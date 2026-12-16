@@ -12,6 +12,8 @@ Choose a task to connect an agent, put shared context to work, or evaluate a wor
 ## Connect and grant access
 
 - [Connect an agent](../getting-started/connect-a-coding-agent.md) through a plugin or MCP.
+- [Connect Loom to a local model and a coding agent](local-model-coding-agent.md). Run
+  Loom's model jobs on Ollama and give Cline Loom's MCP tools.
 - [Add ClickHouse Loom to AGENTS.md and CLAUDE.md](../features/integrations/agent-instructions.md).
   Paste the block a repository's instruction file should carry.
 - [Set up tokens and grants](tokens-and-grants.md) for the namespaces each client needs.
