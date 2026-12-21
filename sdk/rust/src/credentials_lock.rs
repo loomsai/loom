@@ -140,18 +140,19 @@ impl Drop for WriteClaim {
 
 impl CredentialLock {
     /// Fence writes against a stale-lock takeover, using the same claim as breakers.
-    pub(crate) fn claim_write(&self) -> Result<WriteClaim, Error> {
+    /// `sign_in` is the command a lost lock advises.
+    pub(crate) fn claim_write(&self, sign_in: &str) -> Result<WriteClaim, Error> {
         let claim = self.path.with_file_name(".credentials.lock.d.breaking");
         let deadline = Instant::now() + Duration::from_secs(2);
         let claim = WriteClaim::acquire(claim, "write", deadline)?;
-        self.validate_write(&claim)?;
+        self.validate_write(&claim, sign_in)?;
         Ok(claim)
     }
-    pub(crate) fn validate_write(&self, claim: &WriteClaim) -> Result<(), Error> {
+    pub(crate) fn validate_write(&self, claim: &WriteClaim, sign_in: &str) -> Result<(), Error> {
         if owner(&self.path) != self.owner || owner(&claim.path) != claim.owner {
-            return Err(Error::Configuration(
-                "credentials lock ownership was lost; run `loom login` again".into(),
-            ));
+            return Err(Error::Configuration(format!(
+                "credentials lock ownership was lost; run `{sign_in}` again"
+            )));
         }
         touch(&self.path).map_err(|_| failure())?;
         Ok(())
@@ -415,7 +416,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut lock =
             CredentialLock::acquire(dir.path(), Instant::now() + Duration::from_secs(1)).unwrap();
-        let claim = lock.claim_write().unwrap();
+        let claim = lock.claim_write("").unwrap();
         lock.stop.take();
         lock.beat.take().unwrap().join().unwrap();
         let claim_path = dir.path().join(".credentials.lock.d.breaking");
@@ -463,12 +464,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock =
             CredentialLock::acquire(dir.path(), Instant::now() + Duration::from_secs(1)).unwrap();
-        let claim = lock.claim_write().unwrap();
+        let claim = lock.claim_write("").unwrap();
         let path = dir.path().join(".credentials.lock.d.breaking");
         fs::remove_dir_all(&path).unwrap();
         private_dir(&path).unwrap();
         fs::write(path.join("owner"), "successor").unwrap();
-        assert!(lock.validate_write(&claim).is_err());
+        let line = "loom login --server https://loom.example --profile team";
+        assert_eq!(
+            lock.validate_write(&claim, line).unwrap_err().to_string(),
+            format!(
+                "invalid client configuration: credentials lock ownership was lost; \
+                 run `{line}` again"
+            )
+        );
         drop(claim);
         assert_eq!(owner(&path), "successor");
         fs::remove_dir_all(&path).unwrap();
@@ -479,11 +487,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock =
             CredentialLock::acquire(dir.path(), Instant::now() + Duration::from_secs(1)).unwrap();
-        let claim = lock.claim_write().unwrap();
+        let claim = lock.claim_write("").unwrap();
         let path = dir.path().join(".credentials.lock.d.breaking");
         fs::remove_dir_all(&path).unwrap();
         private_dir(&path).unwrap();
-        assert!(lock.validate_write(&claim).is_err());
+        assert!(lock.validate_write(&claim, "").is_err());
         drop(claim);
         assert!(path.exists(), "cleanup must not delete a successor claim");
         fs::remove_dir(&path).unwrap();
@@ -522,7 +530,7 @@ mod tests {
         let second =
             CredentialLock::acquire(dir.path(), Instant::now() + Duration::from_secs(1)).unwrap();
         let held = owner(&second.path);
-        assert!(first.claim_write().is_err());
+        assert!(first.claim_write("").is_err());
         drop(first);
         assert_eq!(owner(&second.path), held);
         drop(second);

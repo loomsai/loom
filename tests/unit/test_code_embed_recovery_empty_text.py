@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from server.code.workers import embed_recovery as w
+from server.embedding.outage import Outage
 
 
 class _Embedder:
@@ -26,7 +27,9 @@ class _Embedder:
 @pytest.mark.asyncio
 async def test_empty_texts_are_not_sent_and_the_rest_embed_in_one_call() -> None:
     emb = _Embedder()
-    vectors, failures = await w._vectors_for(emb, ["def f(): pass", "", "   ", "class A: ..."])
+    vectors, failures = await w._vectors_for(
+        emb, ["def f(): pass", "", "   ", "class A: ..."], Outage()
+    )
     assert emb.batches == [["def f(): pass", "class A: ..."]]
     assert vectors == {0: [13.0], 3: [12.0]}
     assert failures == {1: w.EMPTY_TEXT, 2: w.EMPTY_TEXT}
@@ -35,7 +38,7 @@ async def test_empty_texts_are_not_sent_and_the_rest_embed_in_one_call() -> None
 @pytest.mark.asyncio
 async def test_a_batch_of_only_empty_texts_calls_nothing() -> None:
     emb = _Embedder()
-    vectors, failures = await w._vectors_for(emb, ["", " "])
+    vectors, failures = await w._vectors_for(emb, ["", " "], Outage())
     assert emb.batches == [] and vectors == {}
     assert set(failures) == {0, 1}
 

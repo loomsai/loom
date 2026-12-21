@@ -407,7 +407,7 @@ function Mismatch({ old, now }: { old: string; now: string }) {
       <p className="text-sm text-text">
         {collection ? (
           <>
-            This conversation is about a collection; collections are in the{" "}
+            This conversation is about a collection; collections are in{" "}
             <Link
               component="button"
               type="button"
@@ -417,7 +417,7 @@ function Mismatch({ old, now }: { old: string; now: string }) {
                 useStore.getState().setView("knowledge");
               }}
             >
-              Library
+              Documents
             </Link>
             .
           </>

@@ -41,10 +41,10 @@ def test_a_run_that_judged_nothing_writes_no_calibration(
     data.write_text(json.dumps(_DATA))
     monkeypatch.setenv("OPENAI_API_KEY", "k")
 
-    async def down(*a: object, **k: object) -> str:
+    async def down(*a: object, **k: object) -> tuple[str, str]:
         raise httpx.ConnectError("judge unreachable")
 
-    monkeypatch.setattr(jc, "_chat", down)
+    monkeypatch.setattr(jc, "judge_label", down)
     out = tmp_path / "cal.json"
     args = argparse.Namespace(
         dataset=str(data),

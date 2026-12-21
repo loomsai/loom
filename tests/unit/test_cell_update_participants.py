@@ -188,9 +188,10 @@ async def test_replacement_joins_serving_instance_and_guarded_new_participant(mo
         args=SimpleNamespace(cell="first"), row={"is_first": True}, owner=SimpleNamespace(conn=conn)
     )
     assert await module.replacement(ch, run, rows, captured, target) is (change == "valid")
-    # The live instances from ClickHouse, read complete; their cell rows from the cell's
-    # Postgres, on the command's session.
-    assert isinstance(read_live.call_args.args[0], module.CompleteReads)
+    # The live instances over every deployment; their cell rows from the cell's Postgres,
+    # on the command's session.
+    assert read_live.call_args.args == (ch,)
+    assert read_live.call_args.kwargs == {"all_deployments": True}
     assert conn.fetch.call_args.args == (
         module.instances._CELL_ROWS,
         [row["instance_id"] for row in live],

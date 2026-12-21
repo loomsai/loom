@@ -77,7 +77,7 @@ def run(
 
 
 BUILD = {"version", "preflight", "clickhouse", "build", "verify", "rust-package", "lite"}
-REGISTRIES = {"pypi", "pypi-lite", "npm", "mcp-registry", "crates-io"}
+REGISTRIES = {"pypi", "pypi-lite", "npm", "npm-lite", "mcp-registry", "crates-io"}
 RELEASE = {"github-release", "sign-files", "attach-signatures"}
 OUTSIDE = {"release-check", "sdk-check"}
 PUBLISH = RELEASE | REGISTRIES | OUTSIDE
@@ -167,7 +167,7 @@ def test_a_failed_file_signature_attaches_nothing_and_skips_the_release_check(fa
 
 @pytest.mark.parametrize("failed", ["lite", "pypi-lite"])
 def test_a_failed_lite_holds_a_finals_sdk_that_runs_it(failed: str) -> None:
-    held = {"pypi", "sdk-check"} | ({"pypi-lite"} if failed == "lite" else set())
+    held = {"pypi", "sdk-check", "npm-lite"} | ({"pypi-lite"} if failed == "lite" else set())
     ran = run(event="push", dry_run=None, published=False, fail=frozenset({failed}))
     assert not ran & held and PUBLISH - held - {failed} <= ran
 
@@ -175,28 +175,34 @@ def test_a_failed_lite_holds_a_finals_sdk_that_runs_it(failed: str) -> None:
 def test_before_lites_engine_is_published_a_final_publishes_no_lite_and_holds_nothing() -> None:
     ran = run(event="push", dry_run=None, published=False, engine="false")
     assert "pypi-lite" not in ran
-    assert ran == BUILD | {"docker", "docker-tag", "sign", "docker-smoke"} | PUBLISH - {"pypi-lite"}
+    assert ran == BUILD | {"docker", "docker-tag", "sign", "docker-smoke"} | PUBLISH - {
+        "pypi-lite",
+        "npm-lite",
+    }
 
 
 def test_a_failed_lite_before_its_engine_is_published_holds_only_lite() -> None:
     # lite's engine job answered false, so the SDK does not wait on a Lite that no
     # final publishes yet, whichever later lite.yml job failed.
     ran = run(event="push", dry_run=None, published=False, engine="false", fail=frozenset({"lite"}))
-    assert ran == BUILD | {"docker", "docker-tag", "sign", "docker-smoke"} | PUBLISH - {"pypi-lite"}
+    assert ran == BUILD | {"docker", "docker-tag", "sign", "docker-smoke"} | PUBLISH - {
+        "pypi-lite",
+        "npm-lite",
+    }
 
 
 def test_when_pypi_did_not_say_whether_lites_engine_is_out_a_final_holds_its_sdk() -> None:
     # A final's SDK pins its own Lite: shipping it while that Lite went unpublished
     # would hand out an SDK whose Lite does not install.
     ran = run(event="push", dry_run=None, published=False, engine="unknown")
-    assert not ran & {"pypi-lite", "pypi", "sdk-check"}
+    assert not ran & {"pypi-lite", "npm-lite", "pypi", "sdk-check"}
 
 
 def test_a_candidates_sdk_does_not_wait_on_lite() -> None:
     ran = run(
         event="push", dry_run=None, published=False, prerelease=True, fail=frozenset({"lite"})
     )
-    assert "pypi" in ran and "pypi-lite" not in ran
+    assert "pypi" in ran and not ran & {"pypi-lite", "npm-lite"}
 
 
 def test_a_failed_outside_check_blocks_registry_publication() -> None:

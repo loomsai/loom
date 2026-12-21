@@ -14,9 +14,17 @@ from tests.unit.ask_knowledge_fake import ordinary_knowledge_scope as ordinary_k
 pytestmark = pytest.mark.usefixtures("ordinary_knowledge_scope")
 
 
-def _hit(src: str, idx: int, content: str, title: str = "") -> SimpleNamespace:
+def _hit(
+    src: str, idx: int, content: str, title: str = "", namespace: str = "n"
+) -> SimpleNamespace:
     return SimpleNamespace(
-        source_uri=src, chunk_idx=idx, content=content, title=title, section="", tags=[]
+        source_uri=src,
+        chunk_idx=idx,
+        content=content,
+        title=title,
+        section="",
+        tags=[],
+        namespace=namespace,
     )
 
 
@@ -65,6 +73,20 @@ async def test_passages_follow_the_switch_and_fail_open(monkeypatch) -> None:
     block = await (await knowledge_passages(si, "q", enabled=True)).current()
     assert block.hits == 1 and "[knowledge:a.md#1] A passage." in block.text
     assert [(h.source_uri, h.chunk_idx) for h in block.passages] == [("a.md", 1)]
+
+
+def test_passages_from_several_namespaces_name_theirs() -> None:
+    # A collection's search reads the collections inside it, where two READMEs share a label.
+    block, _kept = knowledge_block(
+        [
+            _hit("README.md", 0, "Database runbook.", namespace="col-eng-db"),
+            _hit("README.md", 0, "Web runbook.", namespace="col-eng-web"),
+        ]
+    )
+    assert block.split("\n")[1:] == [
+        "[knowledge:col-eng-db/README.md#0] Database runbook.",
+        "[knowledge:col-eng-web/README.md#0] Web runbook.",
+    ]
 
 
 def test_request_and_output_fields() -> None:

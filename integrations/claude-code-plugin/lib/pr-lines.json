@@ -71,6 +71,7 @@
     "helper_no_body_file": "loom-pr-decisions: could not write the description to a file for gh ({error}); the PR is unchanged.",
     "helper_paste_forge_unnumbered": "On {forge}, name the PR: {command}. Paste this when you open it:",
     "helper_older_server": "loom-pr-decisions needs a newer Loom server (decision.pr_block).",
+    "helper_repo_not_named": "--repo names no repository: pass a host/owner/name with no @, ? or #, or a URL of a host, an owner and a name with no @, ? or # after the host; loom-pr-decisions takes no other name.",
     "diff_too_long": "(diff too long; compare the description on GitHub)",
     "offer_head": "Loom has {decisions} to show for {repo_name}#{n} from the runs behind it ({visibility}){kept}:",
     "offer_kept_one": "; {count} more is kept private ({why})",

@@ -21,6 +21,8 @@ from typing import Any, NamedTuple
 from server.code.app.index.sandbox import _spellings
 from server.code.app.index.tier_health import ToolOutputError
 from server.code.app.index.untrusted_files import open_regular
+from server.code.domain.index.compiler_tiers import TIER_PRODUCERS
+from server.code.domain.index.repos import sibling_checkout
 from server.core.env_file import env_file_path
 from server.core.paths import REPO_ROOT
 from server.settings import settings
@@ -50,9 +52,12 @@ def entry_dir(root: str, cfg: Any) -> Path:
 
 def unsafe_root(root: str, setting: str = "") -> str:
     """'' when `root` may hold entry directories; otherwise why not: it is `/`; it is or
-    holds HOME, the Loom install (REPO_ROOT), code_repos_root, code_scip_checkout_dir or
-    the env file; or it is, holds or sits in the root of a CACHE_ROOTS row other than
-    `setting`'s. Each path is compared in every spelling, as the sandbox's toolchain
+    holds HOME, the Loom install (REPO_ROOT) or the env file; or it is, holds or sits in
+    code_repos_root, code_scip_checkout_dir, one of that checkout's tier siblings
+    (`<code_scip_checkout_dir>.<producer>`, repos.checkout_for) or the root of a
+    CACHE_ROOTS row other than `setting`'s. A root inside a checkout or the repositories'
+    root is refused because a tier job can write its checkout, and from there every other
+    entry's cache. Each path is compared in every spelling, as the sandbox's toolchain
     check compares them."""
     forms = _spellings(Path(root))
     if any(p == p.parent for p in forms):
@@ -60,20 +65,31 @@ def unsafe_root(root: str, setting: str = "") -> str:
     held = (
         ("HOME", str(Path.home())),
         ("the Loom install", str(REPO_ROOT)),
-        ("code_repos_root", settings.code_repos_root),
-        ("code_scip_checkout_dir", settings.code_scip_checkout_dir),
         ("the env file", env_file_path() or ""),
     )
     for name, path in held:
         if path and any(q.is_relative_to(p) for q in _spellings(Path(path)) for p in forms):
             return f"{root} is or holds {name} ({path})"
-    for cache in CACHE_ROOTS:
-        other = str(getattr(settings, cache.setting) or "")
-        if cache.setting == setting or not other:
-            continue
-        theirs = _spellings(Path(other))
+    overlapping = (
+        ("code_repos_root", settings.code_repos_root),
+        ("code_scip_checkout_dir", settings.code_scip_checkout_dir),
+        *(
+            (
+                f"code_scip_checkout_dir's {p} checkout",
+                sibling_checkout(settings.code_scip_checkout_dir, p),
+            )
+            for p in TIER_PRODUCERS
+        ),
+        *(
+            (cache.setting, str(getattr(settings, cache.setting) or ""))
+            for cache in CACHE_ROOTS
+            if cache.setting != setting
+        ),
+    )
+    for name, other in overlapping:
+        theirs = _spellings(Path(other)) if other else set()
         if any(q.is_relative_to(p) or p.is_relative_to(q) for q in theirs for p in forms):
-            return f"{root} is, holds or sits in {cache.setting} ({other})"
+            return f"{root} is, holds or sits in {name} ({other})"
     return ""
 
 

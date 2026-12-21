@@ -84,14 +84,22 @@ def test_namespace_surface_carries_the_switch() -> None:
     # (test_namespace_register_preserve pins the explicit-null reset).
     from datetime import datetime
 
-    from server.identity.app.namespace import registry_row
+    from server.identity.app.namespace import (
+        _GET_COLUMNS,
+        _LISTED,
+        _registry_row,
+        registry_row,
+    )
 
     unrelated = NamespaceRegisterInput(org="o", namespace="n", owner_email="o@x")
     stored = {"coverage_sweep": True, "conversation_logging_enabled": False}
     row = registry_row(unrelated, stored, datetime(2026, 9, 28))
     assert row["coverage_sweep"] is True
+    # list in either store, get from the Postgres head, get from ClickHouse
+    assert "coverage_sweep" in _LISTED
+    assert "coverage_sweep" in _GET_COLUMNS
+    assert "coverage_sweep," in inspect.getsource(_registry_row)
     handler = (ROOT / "server" / "identity" / "app" / "namespace.py").read_text()
-    assert handler.count("coverage_sweep,") >= 2  # list, get
     assert "_forget_cached_settings(input.org, input.namespace)" in handler
     assert "_sweep_gate.invalidate(org, namespace)" in handler
     schema = (ROOT / "schemas" / "schema.sql").read_text()

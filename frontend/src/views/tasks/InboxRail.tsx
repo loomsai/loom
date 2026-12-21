@@ -1,49 +1,64 @@
+import { Fragment } from "react";
 import { Select } from "@clickhouse/click-ui/Select";
 import type { Inbox, InboxCount } from "../../api/tasks";
 import { Tip } from "../../components/ui";
+import { type Group, groupOf } from "../../lib/tasks";
 
 /**
  * The page's scope, the inbox: on a wide screen a rail of every inbox the namespace owns
- * with "N to do · M running" from `task.counts`, "All inboxes" first; on a phone the same
- * choice as one Click UI Select. Registering an inbox is in the page's options menu.
+ * with its open tasks by group from `task.counts` ("1 in triage · 3 to do · 2 running ·
+ * 1 waiting"), "All inboxes" first; on a phone the same choice as one Click UI Select.
+ * Registering an inbox is in the page's options menu.
  */
 export const ALL_INBOXES = "*";
 
-export interface RailCounts {
-  todo: number;
-  running: number;
+/** An inbox's open tasks by the list's groups (`groupOf`): an open question waits blocked
+ *  on a person. A question for another person is counted apart (`others`), as the list a
+ *  picked inbox opens with shows only the questions for you. */
+export interface RailCounts extends Record<Exclude<Group, "closed">, number> {
+  others: number;
 }
+
+const NONE: RailCounts = { triage: 0, todo: 0, in_progress: 0, waiting: 0, others: 0 };
+
+/** Each count's words, in the list's order. */
+const PARTS: [keyof RailCounts, string][] = [
+  ["triage", "in triage"],
+  ["todo", "to do"],
+  ["in_progress", "running"],
+  ["waiting", "waiting"],
+];
 
 export function railCounts(counts: readonly InboxCount[]): Map<string, RailCounts> {
   const by = new Map<string, RailCounts>();
   for (const c of counts) {
-    let e = by.get(c.inbox);
-    if (!e) {
-      e = { todo: 0, running: 0 };
-      by.set(c.inbox, e);
-    }
-    if (c.status === "todo") e.todo += c.n;
-    else if (c.status === "in_progress") e.running += c.n;
+    const group = groupOf(c.status);
+    if (group === "closed") continue;
+    const e = by.get(c.inbox) ?? { ...NONE };
+    e[c.for_me === false ? "others" : group] += c.n;
+    by.set(c.inbox, e);
   }
   return by;
 }
 
 function totalsOf(counts: Map<string, RailCounts> | null): RailCounts | undefined {
-  return counts
-    ? [...counts.values()].reduce((a, c) => ({ todo: a.todo + c.todo, running: a.running + c.running }), {
-        todo: 0,
-        running: 0,
-      })
-    : undefined;
+  if (!counts) return undefined;
+  const total = { ...NONE };
+  for (const c of counts.values()) {
+    for (const [k] of PARTS) total[k] += c[k];
+    total.others += c.others;
+  }
+  return total;
 }
 
-/** "3 to do · 2 running", "empty", or "" before the counts land. */
+/** What an inbox with no open task for you holds: open questions for others, or none. */
+const nothingWords = (c: RailCounts) => (c.others > 0 ? "nothing for you" : "empty");
+
+/** "3 to do · 2 running · 1 waiting", "empty", or "" before the counts land. */
 export function countLine(c: RailCounts | undefined): string {
   if (!c) return "";
-  const parts: string[] = [];
-  if (c.todo) parts.push(`${c.todo} to do`);
-  if (c.running) parts.push(`${c.running} running`);
-  return parts.length ? parts.join(" · ") : "empty";
+  const parts = PARTS.filter(([k]) => c[k] > 0).map(([k, words]) => `${c[k]} ${words}`);
+  return parts.length ? parts.join(" · ") : nothingWords(c);
 }
 
 /** What the rail's folder leaves out: the inbox's description and the agent that owns it. */
@@ -63,20 +78,16 @@ function CountText({ c }: { c: RailCounts | undefined }) {
         …
       </span>
     );
-  if (!c.todo && !c.running) return <span className="cnt">empty</span>;
+  const shown = PARTS.filter(([k]) => c[k] > 0);
+  if (shown.length === 0) return <span className="cnt">{nothingWords(c)}</span>;
   return (
     <span className="cnt tabular">
-      {c.todo > 0 && (
-        <>
-          <b>{c.todo}</b> to do
-        </>
-      )}
-      {c.todo > 0 && c.running > 0 && " · "}
-      {c.running > 0 && (
-        <>
-          <b>{c.running}</b> running
-        </>
-      )}
+      {shown.map(([k, words], i) => (
+        <Fragment key={k}>
+          {i > 0 && " · "}
+          <b>{c[k]}</b> {words}
+        </Fragment>
+      ))}
     </span>
   );
 }
@@ -89,7 +100,7 @@ interface Props {
 }
 
 const countsOf = (counts: Map<string, RailCounts> | null, inbox: string) =>
-  counts?.get(inbox) ?? (counts ? { todo: 0, running: 0 } : undefined);
+  counts?.get(inbox) ?? (counts ? NONE : undefined);
 
 export function InboxRail({ inboxes, counts, picked, onPick }: Props) {
   return (

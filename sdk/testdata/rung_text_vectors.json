@@ -1,0 +1,65 @@
+[
+  {
+    "rung": {
+      "name": "none",
+      "days": null,
+      "ttl_s": null
+    },
+    "text": "none",
+    "words": "none"
+  },
+  {
+    "rung": {
+      "name": "live",
+      "days": null,
+      "ttl_s": null
+    },
+    "text": "live",
+    "words": "live"
+  },
+  {
+    "rung": {
+      "name": "cache",
+      "days": null,
+      "ttl_s": 900
+    },
+    "text": "cache(900s)",
+    "words": "cache (15 min)"
+  },
+  {
+    "rung": {
+      "name": "cache",
+      "days": null,
+      "ttl_s": 7200
+    },
+    "text": "cache(7200s)",
+    "words": "cache (2 h)"
+  },
+  {
+    "rung": {
+      "name": "rolling",
+      "days": 1,
+      "ttl_s": null
+    },
+    "text": "rolling(1)",
+    "words": "rolling (1 day)"
+  },
+  {
+    "rung": {
+      "name": "rolling",
+      "days": 28,
+      "ttl_s": null
+    },
+    "text": "rolling(28)",
+    "words": "rolling (28 days)"
+  },
+  {
+    "rung": {
+      "name": "index",
+      "days": null,
+      "ttl_s": null
+    },
+    "text": "index",
+    "words": "index"
+  }
+]

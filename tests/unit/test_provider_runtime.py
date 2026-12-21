@@ -153,9 +153,58 @@ def test_openai_only_setup_clears_mixed_provider_job_defaults() -> None:
     assert saved_key_presence() == {"openai": True}
 
 
-def test_drift_recovery_names_the_saved_embedder_while_it_overrides_the_environment() -> None:
-    state = HealthState(config_drift=("LOOM_EMBEDDING_MODEL differs",))
+def test_embedding_only_save_restores_every_startup_llm_setting() -> None:
+    s = runtime.settings
+    s.llm_provider, s.llm_model = "local", "custom:small"
+    s.local_llm_base_url = "http://localhost:8080/v1"
+    s.memory_extract_verify_models = ""
+    s.code_ask_llm_model = "custom:large"
+    before = runtime.environment_settings()
+    assert "local_llm_base_url" not in before
     runtime.apply_configuration(setup_input())
+    setup = ProviderSetupInput.model_validate(
+        {"embedding": {"provider": "local", "model": "local"}}
+    )
+    runtime.apply_configuration(setup)
+    for name in runtime.llm_setup_settings("", "", {}, []):
+        assert getattr(s, name) == before[name]
+    assert s.llm_provider_source() == before["_llm_provider_source"]
+    assert s.local_llm_base_url == "http://localhost:8080/v1"
+    assert s.embedding_provider == "local"
+
+
+def test_local_llm_uses_the_saved_root_until_replaced_or_reset() -> None:
+    s = runtime.settings
+    before = s.local_llm_base_url
+    root = "http://127.0.0.1:8080/v1"
+    local = ProviderSetupInput.model_validate(
+        {
+            "llm": {"provider": "local", "model": "custom:small", "base_url": root},
+            "embedding": {"provider": "local", "model": "local"},
+        }
+    )
+    runtime.apply_configuration(local)
+    assert (s.llm_provider, s.llm_model, s.local_llm_root()) == ("local", "custom:small", root)
+    assert s.local_llm_base_url == before
+    assert ("Models & keys", root) in s.model_endpoints()
+    runtime.apply_configuration(setup_input())
+    assert s.local_llm_root() == before
+    runtime.apply_configuration(local)
+    s.local_llm_base_url = "http://localhost:9000/v1"
+    assert s.local_llm_root() == root
+    runtime.apply_environment_configuration()
+    assert s.local_llm_root() == "http://localhost:9000/v1"
+
+
+@pytest.mark.parametrize("embedding_only", [False, True])
+def test_drift_recovery_names_the_saved_embedder_while_it_overrides_the_environment(
+    embedding_only: bool,
+) -> None:
+    state = HealthState(config_drift=("LOOM_EMBEDDING_MODEL differs",))
+    setup = setup_input()
+    if embedding_only:
+        setup.llm = None
+    runtime.apply_configuration(setup)
     saved = {p.code: p for p in collect_problems(runtime.settings, state)}
     assert "restore the published environment" in saved["config_drift"].fix
     assert "Models & keys" in saved["config_drift"].fix
@@ -467,6 +516,70 @@ def _behind_the_gateway(settings) -> None:
     settings.inference_gateway_hosts = "gateway.example"
     settings.openai_base_url = "https://gateway.example/v1"
     settings.anthropic_base_url = "https://gateway.example"
+
+
+def test_live_settings_check_the_dashboard_llm_against_the_gateway(monkeypatch):
+    s = runtime.settings
+    _behind_the_gateway(s)
+    s.local_llm_base_url = "http://localhost:8080/v1"
+    s.model_endpoint_insecure_allowed = '{"gateway.example":"local server"}'
+    setup = ProviderSetupInput.model_validate(
+        {
+            "llm": {
+                "provider": "local",
+                "model": "custom:3b",
+                "base_url": "https://gateway.example/v1",
+            },
+            "embedding": {"provider": "local", "model": "local"},
+        }
+    )
+    runtime.apply_configuration(setup)
+    monkeypatch.setattr(runtime.settings_overrides, "settings", s)
+    assert runtime.settings_overrides.check("memory_ask_recency_weight", 0.5) == 0.5
+
+
+@pytest.mark.asyncio
+async def test_live_host_permission_holds_and_releases_the_same_saved_revision(monkeypatch):
+    setup = ProviderSetupInput.model_validate(
+        {
+            "llm": {"provider": "local", "model": "custom", "base_url": "http://models.example/v1"},
+            "embedding": {"provider": "local", "model": "local"},
+        }
+    )
+    rows = [{"config_id": "saved", "state": "active", "version": 1, "envelope": "sealed"}]
+    monkeypatch.setattr(runtime, "open_configuration", Mock(return_value=setup))
+    allowed = '{"models.example":"model server"}'
+    runtime.settings.model_endpoint_insecure_allowed = allowed
+    await runtime.load_active_configuration(rows)
+    gate = runtime.get_model_work_gate()
+    assert not gate.closed
+    runtime.settings.model_endpoint_insecure_allowed = "{}"
+    await runtime.load_active_configuration(rows)
+    assert gate.closed and "LOOM_MODEL_ENDPOINT_INSECURE_ALLOWED" in gate.refusal
+    runtime.settings.model_endpoint_insecure_allowed = allowed
+    await runtime.load_active_configuration(rows)
+    assert not gate.closed and not runtime.refused_configuration()
+
+
+def test_saved_local_server_must_still_be_allowed_and_on_the_required_gateway():
+    s = runtime.settings
+    _behind_the_gateway(s)
+    root = "https://gateway.example/v1"
+    setup = ProviderSetupInput.model_validate(
+        {
+            "llm": {"provider": "local", "model": "custom:3b", "base_url": root},
+            "embedding": {"provider": "local", "model": "local"},
+        }
+    )
+    s.local_llm_base_url = "http://localhost:8080/v1"
+    s.model_endpoint_insecure_allowed = '{"gateway.example":"local server"}'
+    assert runtime.gateway_refusal(setup) == ""
+    s.model_endpoint_insecure_allowed = "{}"
+    assert "LOOM_MODEL_ENDPOINT_INSECURE_ALLOWED" in runtime.gateway_refusal(setup)
+    s.local_llm_base_url = root
+    assert setup.llm
+    setup.llm.base_url = "http://localhost:8080/v1"
+    assert "saved local LLM base URL" in runtime.gateway_refusal(setup)
 
 
 @pytest.mark.asyncio

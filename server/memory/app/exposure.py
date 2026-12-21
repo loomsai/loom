@@ -49,6 +49,7 @@ async def handle_memory_owner_report(input: MemoryOwnerReportInput) -> MemoryOwn
     from server.auth.context import (
         current_auth,
         every_namespace_scope,
+        flat_star_claim,
         rollup_member_namespaces,
     )
     from server.identity.domain.read_scope import resolve_read_filters
@@ -66,7 +67,7 @@ async def handle_memory_owner_report(input: MemoryOwnerReportInput) -> MemoryOwn
             noted = await wielding_admits_read(auth, Role.VIEWER, input.org, input.namespace)
             raise PermissionError(unwielded_note(refused, noted, auth))
         scope = namespace_scope([input.namespace])
-    elif auth is None or ("*" in auth.namespaces and not auth.has_ns_roles() and not auth.creator):
+    elif auth is None or flat_star_claim(auth):
         # Auth off, or a flat `*` token: every namespace the gate lets it read.
         scope = await every_namespace_scope(input.org)
     else:

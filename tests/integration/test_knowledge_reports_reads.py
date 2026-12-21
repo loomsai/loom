@@ -19,10 +19,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from server.core import pg  # noqa: E402
 from server.core.ch import get_client  # noqa: E402
-from server.erasure.store import steps_ledgers  # noqa: E402
+from server.erasure.store import steps_ledgers, steps_pg  # noqa: E402
 from server.knowledge.store import reports as reports_store  # noqa: E402
 from tests.integration._eventually import overrides_adopted  # noqa: E402
+from tests.integration._publisher_wait import publisher_wait_s  # noqa: E402
 from tests.integration._resources import unique_org  # noqa: E402
 
 
@@ -57,8 +59,12 @@ class _Team:
         writes, and the list and the read share the one of its other knowledge reads."""
         scope = {"org": self.org, "namespace": self.ns}
         headers = {"Authorization": f"Bearer {token}"}
+        # Under the Postgres authority a redaction waits out the version's publishers.
+        timeout = 60.0 + (publisher_wait_s() if op == "memory.redact" else 0.0)
         for _ in range(60):
-            got = await self.http.post(f"/v1/{op}", json={**scope, **body}, headers=headers)
+            got = await self.http.post(
+                f"/v1/{op}", json={**scope, **body}, headers=headers, timeout=timeout
+            )
             if got.status_code != 429:
                 break
             await asyncio.sleep(float(got.json()["detail"].get("retry_after_s") or 1))
@@ -235,10 +241,16 @@ async def _removal(team: _Team) -> None:
         assert own["reason"] == "", rid
     assert await team.listed(ann) == (set(reports), False)
 
-    # The reports leave with their reporter's erasure, and a second run finds nothing.
+    # The reports leave with their reporter's erasure, run by the step of the store that
+    # holds them, and a second run finds nothing.
     spelling = team.name("ann").lower()
-    assert await steps_ledgers.delete_knowledge_reports_by_user(team.org, [spelling]) > 0
-    assert await steps_ledgers.delete_knowledge_reports_by_user(team.org, [spelling]) == 0
+    erase = (
+        steps_pg.delete_pg_reports_by_user
+        if pg.enabled()
+        else steps_ledgers.delete_knowledge_reports_by_user
+    )
+    assert await erase(team.org, [spelling]) > 0
+    assert await erase(team.org, [spelling]) == 0
     for token in (ann, admin):
         for rid in reports:
             got = await team.call(token, "knowledge.reports.get", report_id=rid)

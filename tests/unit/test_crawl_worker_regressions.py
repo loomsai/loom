@@ -16,11 +16,18 @@ import jwt
 import pytest
 
 from server.clients import gdrive
-from server.knowledge.app import crawl_authority, private_sync, source_sync_crawl
+from server.knowledge.app import (
+    crawl_authority,
+    document_removals,
+    private_sync,
+    source_sync_crawl,
+)
 from server.knowledge.app import source_sync as sync
 from server.knowledge.domain import access_list
+from server.knowledge.domain.removals import Decided, listing_digest
 from server.knowledge.domain.source_crawl import Expansion, File, Person
 from server.knowledge.domain.sources import CUT_TIME, SYNC_WORKER_ACTOR, mirror_uri
+from server.knowledge.store import document_removals as removals_store
 from server.knowledge.store import documents
 from server.memory.domain.provenance import pipeline_actor
 from server.settings import settings
@@ -33,7 +40,7 @@ from tests.unit.test_crawl_composed_flow import key_view as key_view
 from tests.unit.test_crawl_composed_flow import world as world
 from tests.unit.test_crawl_worker_observation import _file
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("draw_scope")]
 
 
 @pytest.fixture(autouse=True)
@@ -130,6 +137,47 @@ async def test_missing_page_file_requires_native_positive_absence(
     assert (
         not checked
     )  # Still reached by the configured docs filter; never considered for deletion.
+
+
+async def test_a_copy_the_listing_lacks_is_retired_as_the_listing_decided(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the crawl's retirement of a copy its complete listing lacks names another
+    mechanism, digests the listing's addresses instead of its file ids, or retires it
+    outside the source's publication guard, which `retire_page` takes per document."""
+    await _register(world)
+    _copies(world, monkeypatch, 1)
+    original = world.handle
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/drive/v3/files/missing-0":
+            return httpx.Response(404, json={"error": "notFound"})
+        return await original(request)  # the listing names one file, `file`
+
+    pages: list[tuple[list[str], str, Decided, Any]] = []
+
+    async def retire_page(
+        src: Any,
+        uris: Any,
+        *,
+        cause: str,
+        decided: Decided,
+        pass_id: str,
+        guard: Any,
+        out_of_time: Any,
+    ) -> set[str]:
+        assert not out_of_time()  # the turn ends well inside its authority's deadline
+        pages.append((list(uris), cause, decided, guard))
+        return set(uris)
+
+    world.handle = provider
+    monkeypatch.setattr(sync, "retire_page", retire_page)
+    result, _ = await _work(world)
+    [(uris, cause, decided, guard)] = pages
+    assert len(uris) == 1 and cause == "store_retired" and result.removed == 1
+    assert decided == Decided("listing", 1, listing_digest(["file"]))
+    assert world.source is not None
+    assert guard.func is sync.publication_guard and guard.args[0].name == world.source.name
 
 
 @pytest.mark.parametrize("left", [0, 1])
@@ -496,6 +544,108 @@ async def test_a_turn_cut_by_time_in_retirement_still_records_its_listing(
     # closing checks still run and it records its listing.
     assert result.status == "ok" and sync.TurnMark.PASS_BOUND in result.marks
     assert world.listings
+
+
+async def test_lookups_that_spend_the_pass_still_retire_the_copies_they_confirmed(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a turn whose absence lookups ran out the pass's time drops the copies they
+    confirmed gone: the next turn asks about the same copies first and can run out again,
+    so they would never be retired."""
+    await _register(world)
+    assert world.source is not None
+    _copies(world, monkeypatch, 2)
+    now = time.monotonic()
+    run = sync.Pass(sync.PassBudget(now, now + 20), 10)
+    stopped = run.budget.stop_after
+    asked: list[str] = []
+
+    async def gone_then_out_of_time(
+        authority: Any,
+        expansion: Any,
+        observations: Any,
+        file_id: str,
+        result: sync.TurnResult,
+        run_: sync.Pass,
+    ) -> bool:
+        asked.append(file_id)
+        run_.budget = sync.PassBudget(now, time.monotonic())  # spent while it asked
+        monkeypatch.setattr(crawl_authority, "_now", lambda: stopped + 1)
+        return True
+
+    pages: list[list[str]] = []
+
+    async def retire_page(src: Any, uris: Any, **_: Any) -> set[str]:
+        pages.append(list(uris))
+        return set(uris)
+
+    monkeypatch.setattr(source_sync_crawl, "_gone", gone_then_out_of_time)
+    monkeypatch.setattr(sync, "retire_page", retire_page)
+    with acting_as(None), pipeline_actor(SYNC_WORKER_ACTOR), private_sync.scope():
+        result = await source_sync_crawl.turn(world.source, {"detail": "{}"}, run)
+    # The copy asked about is retired; the one after it waits for a later turn.
+    assert asked == ["missing-0"] and result.removed == 1
+    assert pages == [
+        [mirror_uri("https://docs.google.com/document/d/missing-0", world.source.source_id)]
+    ]
+    assert result.pass_bound == CUT_TIME and world.listings
+
+
+@pytest.mark.retirement_records
+async def test_retirements_past_the_budget_leave_the_listing_guard_its_margin(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the retirements a complete listing confirmed run on into the time the
+    listing guard and the closing checks keep before the authority's deadline: a guard
+    past the deadline refuses, and the turn fails with its listing unrecorded. Here the
+    lookups end at the pass's budget and each retirement takes 7 s of the 30 s margin."""
+    await _register(world)
+    assert world.source is not None
+    _copies(world, monkeypatch, 5)
+    now = time.monotonic()
+    run = sync.Pass(sync.PassBudget(now, now + 20), 10)
+    clock = [run.budget.stop_after]  # the authority's, from the end of the lookups
+
+    async def gone(
+        authority: Any,
+        expansion: Any,
+        observations: Any,
+        file_id: str,
+        result: sync.TurnResult,
+        run_: sync.Pass,
+    ) -> bool:
+        monkeypatch.setattr(crawl_authority, "_now", lambda: clock[0])
+        return True
+
+    async def slow_retire(src: Any, uri: str, *, decided: Decided) -> bool:
+        clock[0] += 7
+        return True
+
+    async def no_heads(org: str, ns: str, uris: Any) -> dict[str, Any]:
+        return {}
+
+    inserts: list[dict[str, str]] = []
+
+    async def insert(rows: Any, **_: Any) -> None:
+        inserts.append({r["source_uri"]: r["state"] for r in rows})
+
+    monkeypatch.setattr(source_sync_crawl, "_gone", gone)
+    monkeypatch.setattr(sync, "retire", slow_retire)
+    monkeypatch.setattr(document_removals.document_state, "head_facts", no_heads)
+    monkeypatch.setattr(removals_store, "insert", insert)
+    with acting_as(None), pipeline_actor(SYNC_WORKER_ACTOR), private_sync.scope():
+        result = await source_sync_crawl.turn(world.source, {"detail": "{}"}, run)
+    # Two retirements end 14 s past the budget; a third would start inside the last 20 s.
+    assert result.status == "ok" and result.pass_bound == CUT_TIME and world.listings
+    assert result.removed == 2
+    uris = [
+        mirror_uri(f"https://docs.google.com/document/d/missing-{i}", world.source.source_id)
+        for i in range(5)
+    ]
+    assert inserts == [
+        dict.fromkeys(uris, "candidate"),
+        {u: "removed" if u in uris[:2] else "cancelled" for u in uris},
+    ]
 
 
 async def test_a_publication_owed_when_the_copies_are_read_holds_the_listing(

@@ -33,6 +33,7 @@ from server.knowledge.app import suite_stores
 from server.knowledge.app import suites as suites_app
 from server.knowledge.store import pg_suites, suite_drafts, suite_results
 from server.knowledge.store import suites as suites_repo
+from tests.unit.ch_fake import RecordingCH
 from tests.unit.principals import acting_as, principal
 
 ADMIN = principal("admin", namespaces=("ns",), subject="lead@example.com", service_account=False)
@@ -146,6 +147,9 @@ class _Stores:
         async def counts(*a: Any, **k: Any) -> dict[str, int]:
             return {}
 
+        async def no_pins(*a: Any, **k: Any) -> dict[str, list[Any]]:
+            return {}
+
         async def ids(org: str, ns: str, suite: str, case_ids: Any, **k: Any) -> list[str]:
             self.log.append("read")
             return list(case_ids)
@@ -161,6 +165,8 @@ class _Stores:
         monkeypatch.setattr(suite_stores, "head", head)
         monkeypatch.setattr(suite_stores, "pending", nothing)
         monkeypatch.setattr(suite_stores, "pending_counts", counts)
+        # A submit reads the pins of the revision it names before its write: none here.
+        monkeypatch.setattr(suite_stores, "pinned_cases", no_pins)
         monkeypatch.setattr(suite_stores, "pending_ids", ids)
         for store in (suites_repo, suite_results, suite_drafts):
             monkeypatch.setattr(store, "insert_rows", _no_clickhouse)
@@ -479,9 +485,13 @@ class _Postgres:
             self.asked.append(("heads", (k.get("suite", ""), k.get("revision", 0))))
             return list(self.heads)
 
-        async def newest_counts(org: str, ns: str, keys: Any, kind: str, lim: int) -> Any:
+        async def newest_counts(org: str, ns: str, keys: Any, kind: str, lim: int, **k: Any) -> Any:
             self.asked.append(("counts", (kind, *keys)))
             return [r for r in self.counts if r["memory_key"] in keys]
+
+        async def pinned_cases(org: str, ns: str, revisions: Any, **k: Any) -> Any:
+            self.asked.append(("pinned", tuple(sorted(revisions.items()))))
+            return {}
 
         async def pending(org: str, ns: str, suite: str, lim: int, ids: Any = None, **k: Any):
             self.asked.append(("pending", (suite, lim)))
@@ -501,11 +511,12 @@ class _Postgres:
 
         monkeypatch.setattr(pg_suites, "heads", heads)
         monkeypatch.setattr(pg_suites, "newest_counts", newest_counts)
+        monkeypatch.setattr(pg_suites, "pinned_cases", pinned_cases)
         monkeypatch.setattr(pg_suites, "pending", pending)
         monkeypatch.setattr(pg_suites, "pending_ids", pending_ids)
         monkeypatch.setattr(pg_suites, "pending_counts", pending_counts)
         monkeypatch.setattr(pg_suites, "pending_suites", pending_suites)
-        for name in ("heads", "selections", "heads_with_ids", "head"):
+        for name in ("heads", "selections", "heads_with_ids", "head", "pinned_cases"):
             monkeypatch.setattr(suites_repo, name, _no_clickhouse)
         for name in ("newest_counts", "sets_for"):
             monkeypatch.setattr(suite_results, name, _no_clickhouse)
@@ -546,6 +557,8 @@ def test_the_required_suite_read_of_a_memory_write_is_postgres_alone(
     assert postgres.asked == [
         ("heads", ("", 0)),
         ("heads", ("", 0)),
+        # the pins of the covering revision
+        ("pinned", (("billing", 1),)),
         ("counts", ("memory", KEY)),
     ]
 
@@ -566,7 +579,11 @@ def test_the_required_suite_read_of_a_document_write_is_postgres_alone(
     postgres.counts = [_counted(address, failed=1)]
     read = asyncio.run(suite_checks.for_documents("o", "ns", [(address, SHA), (KEY, SHA)]))
     assert read == {(address, SHA): suite_checks.Checks("billing", 1, "failed", 2, 1, 0, True)}
-    assert postgres.asked == [("heads", ("", 0)), ("counts", ("document", address))]
+    assert postgres.asked == [
+        ("heads", ("", 0)),
+        ("pinned", (("billing", 1),)),
+        ("counts", ("document", address)),
+    ]
     postgres.asked.clear()
     admission = asyncio.run(document_gate.admit("o", "ns", [(address, SHA)]))
     assert admission.held and postgres.asked[-1] == ("counts", ("document", address))
@@ -679,6 +696,66 @@ def test_a_head_at_a_revision_binds_the_suite_and_the_revision() -> None:
     (one, one_args), (every, every_args) = conn.sql
     assert "r.revision <= $4" in one and one_args == ("o", "ns", "billing", 2)
     assert "$3" not in every and every_args == ("o", "ns")
+
+
+def test_the_pins_of_named_revisions_are_read_in_one_statement_without_case_text() -> None:
+    """Fails when the statement serves a case's text, or binds the revisions in
+    another order than it names the suites."""
+    conn = _Recorded()
+    asyncio.run(pg_suites.pinned_cases("o", "ns", {"billing": 3, "returns": 1}, conn=conn))
+    ((sql, args),) = conn.sql
+    assert args == ("o", "ns", ["billing", "returns"], [3, 1])
+    assert "jsonb_build_object('case_id', c->'case_id', 'pins', c->'pins')" in sql
+    for field in ("prompt", "expectation", "withdrawn", "origin"):
+        assert field not in sql
+    assert "(r.suite, r.revision) IN (SELECT * FROM unnest($3::text[], $4::int[]))" in sql
+    recorded = RecordingCH().on("FROM loom.knowledge_suites", [])
+    asyncio.run(suites_repo.pinned_cases("o", "ns", {"billing": 3}, ch=recorded))
+    (statement,) = recorded.statements("loom.knowledge_suites")
+    assert statement.params["revisions"] == [("billing", 3)]
+    assert "JSONExtractArrayRaw(cases)" in statement.sql
+    assert not re.search(r"SELECT[^(]*\bcases\b", statement.sql)
+
+
+def test_pinned_cases_parse_each_case_and_name_no_revision_with_no_read(
+    postgres: _Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def held(org: str, ns: str, revisions: Any, **k: Any) -> Any:
+        postgres.asked.append(("pinned", tuple(revisions.items())))
+        return {"billing": ['{"case_id": "a", "pins": []}']}
+
+    monkeypatch.setattr(pg_suites, "pinned_cases", held)
+    assert asyncio.run(suite_stores.pinned_cases("o", "ns", {})) == {}
+    assert postgres.asked == []
+    read = asyncio.run(suite_stores.pinned_cases("o", "ns", {"billing": 2}))
+    assert read == {"billing": [{"case_id": "a", "pins": []}]}
+    assert postgres.asked == [("pinned", (("billing", 2),))]
+
+
+def test_the_counts_with_cases_take_the_ids_and_outcomes_of_one_set() -> None:
+    """Fails when the ids and the outcomes are taken from two sets, which would pair a
+    case with another set's outcome, or when a read without cases selects the ids."""
+    conn = _Recorded()
+    for cases in (True, False):
+        asyncio.run(pg_suites.newest_counts("o", "ns", [KEY], "memory", 10, cases=cases, conn=conn))
+    (with_ids, _), (without, _) = conn.sql
+    # the outer select and the one that picks the deciding set's row
+    assert with_ids.startswith(
+        "SELECT memory_key, suite, content_sha256, suite_revision, sets, case_ids, candidate FROM ("
+    )
+    assert "count(*) OVER w AS sets, case_ids, candidate, recorded_at" in with_ids
+    assert "case_ids" not in without
+    recorded = RecordingCH().on("FROM loom.knowledge_suite_results", [])
+    for cases in (True, False):
+        asyncio.run(
+            suite_results.newest_counts(
+                "o", "ns", [KEY], target_kind="memory", cases=cases, ch=recorded
+            )
+        )
+    first, second = (s.sql for s in recorded.statements("loom.knowledge_suite_results"))
+    assert "argMax((case_ids, candidate), " in first
+    assert "newest.1 AS case_ids, newest.2 AS candidate" in first
+    assert "case_ids" not in second
 
 
 # --- the erasure ----------------------------------------------------------------------

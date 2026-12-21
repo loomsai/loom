@@ -15,6 +15,7 @@ import uuid
 import httpx
 import pytest
 
+from tests.integration._eventually import wait_until
 from tests.integration._resources import past_rate_limit, unique_org
 
 ORG = unique_org("apply")
@@ -373,7 +374,7 @@ def test_applying_expires_seven_and_the_pinned_and_verified_rows_remain(
 
 
 def test_a_row_attested_for_an_earlier_content_is_not_verified(
-    writer: httpx.Client, ns: str
+    writer: httpx.Client, ns: str, ch_client
 ) -> None:
     _set(writer, ns, "fact", _text("fact"), ["old"])
     assert _post(writer, "memory.verify", _ident(ns, memory_key="fact")).json()["changed"] is True
@@ -381,7 +382,20 @@ def test_a_row_attested_for_an_earlier_content_is_not_verified(
     assert _marks(d) == {"fact": (False, True, False)} and d["protected"]["verified"] == 1
 
     # Its value changes: the attestation is of the earlier content.
-    _set(writer, ns, "fact", _text("fact"), ["old"])
+    version = _set(writer, ns, "fact", _text("fact"), ["old"])["version"]
+    # A filter selects from ClickHouse's copy, which under Postgres holds the revision
+    # once its publication lands, after the write answered.
+    wait_until(
+        lambda: (
+            ch_client.query(
+                "SELECT max(version) FROM loom.memory FINAL"
+                " WHERE org = {o:String} AND namespace = {n:String} AND memory_key = 'fact'",
+                parameters={"o": ORG, "n": ns},
+            ).result_rows[0][0]
+            >= version
+        ),
+        description="ClickHouse to hold the revision",
+    )
     got = _post(writer, "memory.get", _ident(ns, memory_key="fact")).json()
     assert got["verified_by"] and got["verification"] == "stale"
     d = _apply(writer, ns, _OLD).json()

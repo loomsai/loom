@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from server.knowledge.app import copy_freshness, discussion_hits, document_state
-from server.knowledge.domain import source_fields
+from server.knowledge.domain import hidden_text, source_fields
 from server.knowledge.domain.discussion import TurnMap, link_source_of
 from server.knowledge.domain.sources import json_object
 from server.knowledge.store import discussion_turns
@@ -107,13 +107,19 @@ async def turn_texts(
     """The text of each live document whose head is at the given revision, keyed
     `(source_uri, revision)`: one `documents.get_many_by_uris` read. A document revised
     since, or gone, is absent: the char ranges of a turn map belong to the text of its own
-    revision."""
+    revision. So is a copy the namespace's reads withhold, and a text a read serves with a
+    hidden passage left out, whose ranges the map's no longer index."""
+    # served: hidden_text.served
     wanted = set(pairs)
-    if not wanted:
+    uris = await copy_freshness.served(org, namespace, sorted({u for u, _ in wanted}))
+    if not uris:
         return {}
-    heads = await documents_repo.get_many_by_uris(org, namespace, sorted({u for u, _ in wanted}))
+    heads = await documents_repo.get_many_by_uris(org, namespace, uris)
     return {
-        (h.source_uri, h.revision): h.content for h in heads if (h.source_uri, h.revision) in wanted
+        (h.source_uri, h.revision): h.content
+        for h in heads
+        if (h.source_uri, h.revision) in wanted
+        and hidden_text.served(h.content, h.hidden_json, h.hidden_visible).text == h.content
     }
 
 

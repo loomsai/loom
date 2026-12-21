@@ -25,10 +25,11 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     async def unreferenced(
         org: str, ns: str, min_age_s: int, limit: int, *, after: str = "", **_: Any
-    ) -> list[str]:
+    ) -> blobs.Unreferenced:
         assert min_age_s == settings.document_blob_min_age_seconds
         state["reads"].append((org, ns, after))
-        return [s for s in sorted(state["orphans"][(org, ns)]) if s > after][:limit]
+        found = [s for s in sorted(state["orphans"][(org, ns)]) if s > after][:limit]
+        return blobs.Unreferenced(found, found[-1] if len(found) == limit else "")
 
     async def delete(
         org: str, ns: str, shas: list[str], *, min_age_s: int = 0, **_: Any

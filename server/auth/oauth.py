@@ -34,6 +34,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from server.auth import (
     agents,
+    attempts,
     claims,
     machines,
     org_connections,
@@ -64,6 +65,7 @@ from server.core.errors import (
     OrgNotFoundError,
     OrgSuspendedError,
 )
+from server.core.listed_names import quoted_name
 from server.core.secrets_at_rest import open_sealed, seal, unseal
 from server.core.ttl_cache import RECENT_USE_S, TtlCache
 from server.observability import audit
@@ -152,6 +154,12 @@ def issuer(request: Request) -> str:
     return org_host.origin(org) if org else own_issuer(request)
 
 
+def idp_return_issuer() -> str:
+    """`issuer()` for an identity provider's callback page, which has no request in hand."""
+    org = org_host.current()
+    return org_host.origin(org) if org else settings.oauth_issuer.rstrip("/")
+
+
 async def host_connection() -> org_connections.Connection | None:
     """The org's own sign-in connection a sign-in on this host goes through: on an org
     host whose org has one serving; None elsewhere."""
@@ -205,6 +213,7 @@ def authorization_server_metadata(issuer: str) -> dict[str, Any]:
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", *meta["grant_types_supported"]],
             "code_challenge_methods_supported": ["S256"],
+            "authorization_response_iss_parameter_supported": True,
         }
     return meta
 
@@ -225,20 +234,51 @@ _PAGE_HEADERS = {
 }
 
 
+# The dashboard's dark theme (Click UI's tokens) and its mark, inline: the pages' CSP admits
+# inline styles and markup, and no stylesheet, script or image.
+_PAGE_STYLE = """:root{color-scheme:dark}
+body{margin:0;background:#151515;color:#fff;font:14px/1.5 Inter,"SF Pro Display",-apple-system,
+BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:26rem;margin:4rem auto;padding:1.5rem;background:#1f1f1c;border:1px solid #323232;
+border-radius:.25rem}
+header{display:flex;align-items:center;gap:.6rem;margin-bottom:1.25rem;font-size:1.25rem;
+font-weight:600}
+h1,h2{font-size:1.125rem;font-weight:600;margin:0 0 .75rem}
+a{color:#faff69}
+input,select{display:block;width:100%;padding:.5rem .75rem;margin:.4rem 0;box-sizing:border-box;
+background:#2d2d2d;color:#e6e7e9;border:1px solid #3c3c3c;border-radius:.25rem;font:inherit}
+input::placeholder{color:#808080}
+button{width:100%;padding:.5rem 1rem;margin:.3rem 0;background:#faff69;color:#1f1f1c;
+border:1px solid #faff69;border-radius:.25rem;font:inherit;font-weight:600;cursor:pointer}
+button.secondary{background:#1f1f1c;color:#fff;border-color:#414141}
+:focus-visible{outline:1px solid #faff69;outline-offset:1px}
+code{font-family:Inconsolata,Consolas,"SF Mono",ui-monospace,monospace;font-size:1.4rem;
+letter-spacing:.15rem}
+.error{color:#ffbaba}"""
+# frontend/public/favicon.svg: the ClickHouse bars the dashboard's rail draws.
+_MARK = (
+    '<svg aria-hidden="true" width="28" height="28" viewBox="0 0 64 64">'
+    '<rect width="64" height="64" rx="14" fill="#1d1d1d"/>'
+    '<g transform="translate(12 12) scale(0.625)" fill="#fff">'
+    '<rect x="5" y="5" width="6" height="54" rx="1.46"/>'
+    '<rect x="17" y="5" width="6" height="54" rx="1.46"/>'
+    '<rect x="29" y="5" width="6" height="54" rx="1.46"/>'
+    '<rect x="41" y="5" width="6" height="54" rx="1.46"/>'
+    '<rect x="53" y="26" width="6" height="12" rx="1.46"/></g></svg>'
+)
+
+
 def html_page(
     title: str, body: str, status_code: int = 200, headers: dict[str, str] | None = None
 ) -> HTMLResponse:
     """One of the server-rendered sign-in pages. `body` is trusted HTML: every
     value in it must already be escaped."""
     return HTMLResponse(
-        f"""<!doctype html><html><head><meta charset="utf-8"><title>{html.escape(title)}</title>
+        f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>{html.escape(title)}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>body{{font-family:system-ui;max-width:26rem;margin:4rem auto;padding:0 1rem}}
-input{{display:block;width:100%;padding:.6rem;margin:.4rem 0;box-sizing:border-box}}
-button{{padding:.6rem 1rem;width:100%;margin:.3rem 0;background:#111;color:#fff;border:0;
-border-radius:6px}} button.secondary{{background:#eee;color:#111}}
-code{{font-size:1.4rem;letter-spacing:.15rem}} .error{{color:#b00020}}
-</style></head><body>{body}</body></html>""",
+<style>{_PAGE_STYLE}</style></head>
+<body><main><header>{_MARK}Loom</header>{body}</main></body></html>""",
         status_code=status_code,
         headers={**_PAGE_HEADERS, **(headers or {})},
     )
@@ -281,12 +321,17 @@ def _destination(redirect_uri: str) -> str:
     return urlsplit(redirect_uri).netloc or redirect_uri.split(":", 1)[0]
 
 
-def back_to_client(redirect_uri: str, params: dict[str, str], state: str) -> RedirectResponse:
-    """Send the browser back to the MCP client with `params` (and its state)."""
+def back_to_client(
+    redirect_uri: str, params: dict[str, str], state: str, *, iss: str
+) -> RedirectResponse:
+    """Send the browser back to the MCP client with `params`, its state and `iss`: the
+    issuer this host's discovery names, on a code and on an error alike (RFC 9207), so a
+    client talking to several servers can tell which one answered."""
     if state:
         params = {**params, "state": state}
+    query = urlencode({**params, "iss": iss})
     sep = "&" if "?" in redirect_uri else "?"
-    return RedirectResponse(url=f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
+    return RedirectResponse(url=f"{redirect_uri}{sep}{query}", status_code=302)
 
 
 def valid_redirect_uri(uri: str) -> bool:
@@ -310,6 +355,27 @@ def valid_redirect_uri(uri: str) -> bool:
 # --------------------------------------------------------------------------
 # Dynamic client registration — public clients, no secret
 # --------------------------------------------------------------------------
+# Under the Postgres authority: registrations per address (an IPv6 /64) in 15 minutes, and
+# the slots-only kind every registration also takes one admission of, bounded
+# deployment-wide by `oauth_registrations_per_window`.
+_registrations_by_address = Attempts("oauth.register", 60, 900)
+REGISTRATIONS = "oauth.register.all"
+
+
+async def _registration_admitted(request: Request) -> bool:
+    """Under the Postgres authority, whether a registration from this address may write
+    its client row: within its address's limit, then within the deployment's. A client row
+    is kept a day unless a sign-in uses it, so these bound the rows nobody signed in
+    through. ClickHouse-only admits every registration."""
+    if not pg.enabled():
+        return True
+    if not await _registrations_by_address.allow(address_key(client_address(request))):
+        return False
+    return await attempts.admit_new(
+        REGISTRATIONS, _registrations_by_address.window_s, settings.oauth_registrations_per_window
+    )
+
+
 @connect_router.post("/oauth/register")
 async def register(request: Request) -> JSONResponse:
     try:
@@ -328,6 +394,13 @@ async def register(request: Request) -> JSONResponse:
             "invalid_redirect_uri",
             description="redirect_uris: 1-10 absolute URIs without a fragment; "
             "https, http to a loopback host, or an app scheme",
+        )
+    if not await _registration_admitted(request):
+        raise OAuthError(
+            "temporarily_unavailable",
+            429,
+            description="too many client registrations; try again in 15 minutes",
+            headers={"Retry-After": "900"},
         )
     client_id = "loom-" + secrets.token_urlsafe(16)
     uris = list(redirect_uris)
@@ -475,6 +548,7 @@ async def authorize_submit(request: Request) -> Response:
         upstream_refresh="",
         state=state,
         since=issued_at,
+        iss=issuer(request),
     )
 
 
@@ -485,13 +559,14 @@ async def _redirect_with_code(
     upstream_refresh: str,
     state: str,
     since: int,
+    iss: str,
     verified_email: str = "",
     via: org_connections.Via = org_connections.DEPLOYMENT_IDP,
 ) -> RedirectResponse:
     """Mint the MCP client's single-use code for a signed-in user and send the
     browser back to the client with it. `since` is when the identity was
-    resolved: a subject revoked after it gets no tokens for the code. `via`: the IdP the
-    sign-in came through."""
+    resolved: a subject revoked after it gets no tokens for the code. `iss`: the issuer
+    the client discovered (`back_to_client`). `via`: the IdP the sign-in came through."""
     subject, org, namespaces, roles = identity
     if await scim.refuses_subject(subject, org=org, verified_email=verified_email):
         raise _invalid_grant("this person cannot sign in under the cell's provisioning policy")
@@ -515,7 +590,7 @@ async def _redirect_with_code(
             "connection_issuer": via.issuer,
         },
     )
-    return back_to_client(client["redirect_uri"], {"code": code}, state)
+    return back_to_client(client["redirect_uri"], {"code": code}, state, iss=iss)
 
 
 # --------------------------------------------------------------------------
@@ -581,7 +656,7 @@ async def start_oidc_login(
     its code only at the IdP the sign-in started at. On an org host with no connection the
     round trip runs on the cell host and its answer is handed back
     (`platform_signin.start_hand_off`).
-    `prompt`: the IdP's `prompt` parameter, if any."""
+    `prompt`: the IdP's `prompt` parameter, if any; a hand-off carries `login` on."""
     from server.auth import oidc
 
     if not await _starts_by_address.allow(address_key(address)):
@@ -595,7 +670,7 @@ async def start_oidc_login(
     if org_host.current() and connection is None:
         from server.auth import platform_signin
 
-        return platform_signin.start_hand_off(org_host.current(), kind, data)
+        return platform_signin.start_hand_off(org_host.current(), kind, data, prompt)
     oidc_state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
@@ -641,11 +716,12 @@ async def start_oidc_login(
 
 
 def refreshes(kind: str, data: dict[str, str]) -> bool:
-    """Whether a sign-in of `kind` keeps an IdP refresh token: a dashboard's and an owner
-    claim's never refresh; a hand-off's round trip asks as its org host's sign-in does."""
+    """Whether a sign-in of `kind` keeps an IdP refresh token: a dashboard's, an owner
+    claim's and an alias proof's never refresh; a hand-off's round trip asks as its org
+    host's sign-in does."""
     if kind == "org_host":
         return data.get("offline") == "1"
-    return kind not in ("dashboard", "org_claim")
+    return kind not in ("dashboard", "org_claim", "alias_confirm")
 
 
 _refused_logged_at: dict[str, float] = {}
@@ -773,8 +849,12 @@ def restart_url(pending: dict[str, Any]) -> str:
         return "/oauth/device?" + urlencode({"user_code": pending["user_code"]})
     if pending["kind"] == "org_claim":
         return "/org/claim"  # the claim is posted again, never put in a link
+    if pending["kind"] == "alias_confirm":
+        from server.auth import alias_proof
+
+        return alias_proof.PLACE  # where the person presses Confirm again
     if pending["kind"] == "org_host":  # the org host's cookie still holds its binder
-        keys = ("org", "b", "offline")
+        keys = ("org", "b", "offline", *(("p",) if pending.get("p") else ()))
         return "/oauth/platform?" + urlencode({k: pending[k] for k in keys})
     return "/oauth/authorize?" + urlencode(
         {
@@ -971,6 +1051,10 @@ async def _finish_oidc_login(request: Request) -> Response:
         from server.auth import org_claims
 
         return await org_claims.finish_oidc(pending, email, upstream)
+    if kind == "alias_confirm":
+        from server.auth import alias_proof
+
+        return await alias_proof.finish_oidc(pending, email, upstream)
     if kind == "org_host":
         return await platform_signin.hand_to_org_host(pending, email, id_claims, upstream)
     if email and platform_signin.routes(pending):
@@ -1519,7 +1603,8 @@ async def connect_approve(request: Request) -> Response:
 
     f = await form_body(request)
     try:
-        return await _decide_connect(f)
+        # The consent page posts to the host that served it, whose issuer the client discovered.
+        return await _decide_connect(f, iss=issuer(request))
     except SignInUnavailable:
         return html_page(
             "Connect Loom",
@@ -1535,7 +1620,7 @@ async def connect_approve(request: Request) -> Response:
         )
 
 
-async def _decide_connect(f: dict[str, str]) -> Response:
+async def _decide_connect(f: dict[str, str], *, iss: str) -> Response:
     ticket = token_id(f.get("ticket", ""))
     expired = html_page("Connect Loom", "<h2>This approval has expired</h2>", 400)
     pending = await store.pending(ticket)
@@ -1565,6 +1650,7 @@ async def _decide_connect(f: dict[str, str]) -> Response:
             upstream_refresh=unseal(UPSTREAM_PURPOSE, pending["upstream_refresh"]),
             state=pending["mcp_state"],
             since=pending["since"],
+            iss=iss,
             verified_email=pending.get("verified_email", ""),
             via=via,
         )
@@ -1584,7 +1670,9 @@ async def _decide_connect(f: dict[str, str]) -> Response:
     if answer is not None:
         return answer
     await revoke_at(sign_in, unseal(UPSTREAM_PURPOSE, pending["upstream_refresh"]))
-    return back_to_client(client["redirect_uri"], {"error": "access_denied"}, pending["mcp_state"])
+    return back_to_client(
+        client["redirect_uri"], {"error": "access_denied"}, pending["mcp_state"], iss=iss
+    )
 
 
 async def _dashboard_signed_in(
@@ -1605,7 +1693,7 @@ async def _dashboard_signed_in(
     from_connection = bool(org_connections.Via.from_pending(pending).connection_id)
     roles, issued_at = await roles_at_issue(subject, org, roles, from_connection=from_connection)
     try:
-        revoked = await subjects_revoked([subject], issued_at=issued_at)
+        revoked = await subjects_revoked([subject], issued_at=issued_at, org=org)
     except Exception as e:  # noqa: BLE001 — unchecked, nobody is signed in: the user retries
         log.warning("dashboard sign-in: revocations not read: %s", e)
         return sign_in_unavailable(restart_url(pending))
@@ -1658,7 +1746,7 @@ class OrgSuspendedGrantError(OAuthError):
     long as its refresh token and the IdP's are both still live."""
 
     def __init__(self, org: str) -> None:
-        super().__init__("access_denied", 403, description=f"org {org!r} is suspended")
+        super().__init__("access_denied", 403, description=f"org {quoted_name(org)} is suspended")
 
 
 async def _refuse_unadmitted_org(org: str) -> None:
@@ -1672,7 +1760,7 @@ async def _refuse_unadmitted_org(org: str) -> None:
     except OrgSuspendedError:
         raise OrgSuspendedGrantError(org) from None
     except OrgNotFoundError:
-        raise _invalid_grant(f"org {org!r} is not registered here") from None
+        raise _invalid_grant(f"org {quoted_name(org)} is not registered here") from None
 
 
 async def issue_tokens(
@@ -1707,7 +1795,7 @@ async def issue_tokens(
         read_must_answer=True,
         from_connection=from_connection,
     )
-    if await subjects_revoked([grant["subject"]], issued_at=since):
+    if await subjects_revoked([grant["subject"]], issued_at=since, org=grant["org"]):
         raise _invalid_grant("this account's tokens are revoked")
     access = mint_token(
         subject=grant["subject"],
@@ -1864,14 +1952,17 @@ async def _write_session_revocation(
 async def _revoke_current_upstream(end: FamilyEnd | None) -> None:
     """Revoke the IdP token of the refresh token the key named when this call
     ended it. Without the deployment's IdP, only a session of an org connection holds
-    one, and only where connections serve."""
+    one, and only where the connection of the grant's org serves."""
     if end is None or end.current_token_id is None:
         return
-    if settings.oauth_login_provider != "oidc" and org_connections.serve_refusal():
+    own_idp = settings.oauth_login_provider == "oidc"
+    if not own_idp and org_connections.deployment_refusal():
         return
     try:
         current = await store.refresh_grant(end.current_token_id)
-        if current is not None:
+        if current is not None and (
+            own_idp or not await org_connections.serve_refusal(current["org"])
+        ):
             await _revoke_upstream(current)
     except Exception:  # the session has ended either way
         log.exception("oauth: could not revoke the identity provider token of an ended session")
@@ -2442,7 +2533,8 @@ async def _machine_tokens(
 
     trust = machines.subject(m["name"])
     subject = agents.subject(m["name"], agent) if agent else trust
-    if await subjects_revoked([trust, subject], issued_at=since):
+    # A bot is no person an org's own SCIM token provisions.
+    if await subjects_revoked([trust, subject], issued_at=since, org=""):
         raise OAuthError("invalid_client", 401, description="this bot is revoked")
     admin = bool(m.get("platform_admin", False)) and not agent  # never an agent's
     if admin:
@@ -2648,7 +2740,7 @@ def _busy_response(request: Request, exc: Exception) -> JSONResponse:
 def attach(app: Any) -> None:
     """Mount sign-in wherever there is something to sign in to, and MCP
     connect (dynamic client registration, an opt-in surface) only when enabled."""
-    from server.auth import device, oidc, platform_signin
+    from server.auth import alias_proof, device, oidc, platform_signin
 
     if settings.auth_actually_required() or settings.oauth_enabled:
         oidc.validate_config()  # fail fast if provider=oidc but IdP config missing
@@ -2656,6 +2748,7 @@ def attach(app: Any) -> None:
         app.add_exception_handler(claims.Busy, _busy_response)
         app.include_router(router)
         app.include_router(platform_signin.router)
+        app.include_router(alias_proof.router)
         app.include_router(device.router)
     if settings.oauth_enabled:
         app.include_router(connect_router)

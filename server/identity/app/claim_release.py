@@ -16,14 +16,23 @@ import time
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
-from server.auth import agents, aliases, identity_index, machines, revocation, sso_links
+from server.auth import (
+    agents,
+    aliases,
+    identity_index,
+    machines,
+    namespace_rows,
+    revocation,
+    sso_links,
+)
 from server.auth.sharing import is_collection
-from server.core import grant_cache
+from server.core import grant_cache, pg, pg_registry
 from server.core.ch import CHClient, get_client
-from server.core.errors import BackendUnavailableError
+from server.core.errors import BackendUnavailableError, NamespaceNotFoundError
+from server.core.listed_names import quoted_name
 from server.core.logging_config import log_value
 from server.identity.app import account_admin, namespace_kinds
 from server.identity.app.namespace_classification import may_administer
@@ -63,12 +72,8 @@ async def claim_release(
     info = await require_org_admin(request)
     await admit_org(info, input.org, "release a claim in")
     actor_subject = info.subject if info is not None else "local"
-    not_found = HTTPException(
-        status_code=404,
-        detail={
-            "code": "NAMESPACE_NOT_FOUND",
-            "message": f"{input.namespace!r} is not claimed in org {input.org!r}",
-        },
+    not_found = NamespaceNotFoundError(
+        f"{quoted_name(input.namespace)} is not claimed in org {quoted_name(input.org)}"
     )
     # A collection is reached by its grants alone, never by an org role, and its
     # name may carry an end user's id: answered like a missing name, as adopt does.
@@ -97,6 +102,7 @@ async def claim_release(
     return out
 
 
+@pg_registry.landing()
 async def release_claim(
     *,
     org: str,
@@ -160,7 +166,6 @@ async def _release(
     # SELECT * so the release row mirrors EVERY column forward: loom.namespaces is
     # ReplacingMergeTree(updated_at), and an omitted column would reset to its schema
     # default under FINAL (a restricted namespace would read back as standard).
-    from server.auth.authz import identity_write
     from server.identity.store import namespaces as namespaces_repo
 
     existing = await namespaces_repo.fetch_row(org, namespace, ch=ch)
@@ -172,14 +177,22 @@ async def _release(
     now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
 
     # Revoke all grants by inserting tombstone rows.
-    grants = await ch.query_all(
-        """
-        SELECT subject, role, granted_by FROM loom.namespace_grants FINAL
-        WHERE org = {org:String} AND namespace = {ns:String}
-              AND revoked_at IS NULL
-        """,
-        params={"org": org, "ns": namespace},
-    )
+    if pg.enabled():
+        grants = await pg.fetch_rows(
+            "SELECT subject, role, granted_by FROM loom.namespace_grants"
+            " WHERE org = $1 AND namespace = $2 AND revoked_at IS NULL",
+            org,
+            namespace,
+        )
+    else:
+        grants = await ch.query_all(
+            """
+            SELECT subject, role, granted_by FROM loom.namespace_grants FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+                  AND revoked_at IS NULL
+            """,
+            params={"org": org, "ns": namespace},
+        )
     grants_count = len({g["subject"] for g in grants})
     if grants:
         tombstones = [
@@ -218,17 +231,22 @@ async def _release(
     # (classification, join_policy, kind, caps, ...) forward.
     # The contact email and password are cleared with the owner, so the old
     # credential dies with the claim.
-    row = dict(existing)
-    row["released_aliases"] = kept_aliases(existing)
-    row["owner_email"] = ""
-    row["contact_email"] = ""
-    row["password_hash"] = ""
-    row["active"] = False
-    row["description"] = f"Released by {actor_subject}" + (f" ({reason})" if reason else "")
-    row["updated_at"] = max(now, existing.get("updated_at") or now)
+    def released(held: dict[str, Any]) -> dict[str, Any]:
+        row = dict(held)
+        row["released_aliases"] = kept_aliases(held)
+        row["owner_email"] = ""
+        row["contact_email"] = ""
+        row["password_hash"] = ""
+        row["active"] = False
+        row["description"] = f"Released by {actor_subject}" + (f" ({reason})" if reason else "")
+        row["updated_at"] = max(now, held.get("updated_at") or now)
+        return row
+
     rewritten.append(True)
-    with identity_write(org):
-        await ch.insert("loom.namespaces", [row])
+    # The claim cap reads which accounts tie a person's spellings from this row.
+    await namespace_rows.write(
+        org, [released(existing)], edit=lambda held: held and released(held), grants=True, ch=ch
+    )
     namespace_kinds.forget(org, namespace)  # its fan-outs here stop reading it at once
 
     # A bot's exchange reads its live namespaces sequentially, so no token
@@ -238,9 +256,10 @@ async def _release(
             machines.subject(name), by=actor_subject, reason=_REASON
         )
     await sso_links.forget_account(org, namespace, actor_subject, ch=ch)
-    await machines.forget_namespace(org, namespace, actor_subject, ch=ch)
-    # The claim cap reads which accounts tie a person's spellings from this table.
-    await grant_cache.changed(org)
+    await machines.forget_namespace(org, namespace, ch=ch)
+    if not pg.enabled():
+        # The claim cap reads which accounts tie a person's spellings from this table.
+        await grant_cache.changed(org)
     aliases.invalidate(org, [previous_owner, str(existing.get("contact_email") or "")])
 
     log.info(

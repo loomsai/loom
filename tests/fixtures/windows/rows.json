@@ -1,0 +1,962 @@
+[
+  {
+    "order_id": "A-1000",
+    "city": "Riverton",
+    "product": "hinge",
+    "quantity": 35,
+    "unit_price": 12.61,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1001",
+    "city": "Hillcrest",
+    "product": "spindle",
+    "quantity": 38,
+    "unit_price": 6.83,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1002",
+    "city": "Hillcrest",
+    "product": "sprocket",
+    "quantity": 36,
+    "unit_price": 21.86,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1003",
+    "city": "Hillcrest",
+    "product": "hinge",
+    "quantity": 36,
+    "unit_price": 43.4,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1004",
+    "city": "Riverton",
+    "product": "gadget",
+    "quantity": 10,
+    "unit_price": 78.26,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1005",
+    "city": "Hillcrest",
+    "product": "spindle",
+    "quantity": 1,
+    "unit_price": 60.76,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1006",
+    "city": "Riverton",
+    "product": "hinge",
+    "quantity": 3,
+    "unit_price": 27.81,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1007",
+    "city": "Lakeside",
+    "product": "bracket",
+    "quantity": 39,
+    "unit_price": 64.98,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1008",
+    "city": "Brookfield",
+    "product": "bracket",
+    "quantity": 26,
+    "unit_price": 65.8,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1009",
+    "city": "Hillcrest",
+    "product": "gadget",
+    "quantity": 24,
+    "unit_price": 9.67,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1010",
+    "city": "Hillcrest",
+    "product": "gadget",
+    "quantity": 17,
+    "unit_price": 86.93,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1011",
+    "city": "Brookfield",
+    "product": "sprocket",
+    "quantity": 27,
+    "unit_price": 46.14,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1012",
+    "city": "Fairview",
+    "product": "sprocket",
+    "quantity": 35,
+    "unit_price": 53.07,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1013",
+    "city": "Riverton",
+    "product": "sprocket",
+    "quantity": 2,
+    "unit_price": 77.22,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1014",
+    "city": "Brookfield",
+    "product": "spindle",
+    "quantity": 11,
+    "unit_price": 63.18,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1015",
+    "city": "Fairview",
+    "product": "hinge",
+    "quantity": 37,
+    "unit_price": 10.26,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1016",
+    "city": "Riverton",
+    "product": "spindle",
+    "quantity": 37,
+    "unit_price": 24.77,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1017",
+    "city": "Springfield",
+    "product": "bracket",
+    "quantity": 31,
+    "unit_price": 8.88,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1018",
+    "city": "Hillcrest",
+    "product": "gadget",
+    "quantity": 2,
+    "unit_price": 27.16,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1019",
+    "city": "Springfield",
+    "product": "widget",
+    "quantity": 39,
+    "unit_price": 55.69,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1020",
+    "city": "Hillcrest",
+    "product": "spindle",
+    "quantity": 38,
+    "unit_price": 30.45,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1021",
+    "city": "Fairview",
+    "product": "gadget",
+    "quantity": 3,
+    "unit_price": 28.56,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1022",
+    "city": "Springfield",
+    "product": "hinge",
+    "quantity": 35,
+    "unit_price": 3.79,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1023",
+    "city": "Hillcrest",
+    "product": "sprocket",
+    "quantity": 40,
+    "unit_price": 24.44,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1024",
+    "city": "Springfield",
+    "product": "sprocket",
+    "quantity": 21,
+    "unit_price": 33.06,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1025",
+    "city": "Hillcrest",
+    "product": "bracket",
+    "quantity": 30,
+    "unit_price": 78.42,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1026",
+    "city": "Brookfield",
+    "product": "hinge",
+    "quantity": 36,
+    "unit_price": 10.13,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1027",
+    "city": "Lakeside",
+    "product": "bracket",
+    "quantity": 16,
+    "unit_price": 84.34,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1028",
+    "city": "Lakeside",
+    "product": "hinge",
+    "quantity": 20,
+    "unit_price": 49.81,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1029",
+    "city": "Hillcrest",
+    "product": "hinge",
+    "quantity": 21,
+    "unit_price": 2.78,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1030",
+    "city": "Fairview",
+    "product": "spindle",
+    "quantity": 9,
+    "unit_price": 6.35,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1031",
+    "city": "Lakeside",
+    "product": "bracket",
+    "quantity": 23,
+    "unit_price": 61.46,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1032",
+    "city": "Fairview",
+    "product": "spindle",
+    "quantity": 18,
+    "unit_price": 66.69,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1033",
+    "city": "Fairview",
+    "product": "widget",
+    "quantity": 2,
+    "unit_price": 86.73,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1034",
+    "city": "Brookfield",
+    "product": "bracket",
+    "quantity": 20,
+    "unit_price": 53.75,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1035",
+    "city": "Riverton",
+    "product": "sprocket",
+    "quantity": 12,
+    "unit_price": 28.83,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1036",
+    "city": "Fairview",
+    "product": "sprocket",
+    "quantity": 20,
+    "unit_price": 71.07,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1037",
+    "city": "Springfield",
+    "product": "hinge",
+    "quantity": 9,
+    "unit_price": 28.59,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1038",
+    "city": "Brookfield",
+    "product": "sprocket",
+    "quantity": 16,
+    "unit_price": 30.17,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1039",
+    "city": "Hillcrest",
+    "product": "spindle",
+    "quantity": 7,
+    "unit_price": 10.06,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1040",
+    "city": "Lakeside",
+    "product": "spindle",
+    "quantity": 15,
+    "unit_price": 40.02,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1041",
+    "city": "Springfield",
+    "product": "sprocket",
+    "quantity": 14,
+    "unit_price": 79.76,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1042",
+    "city": "Lakeside",
+    "product": "gadget",
+    "quantity": 8,
+    "unit_price": 4.02,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1043",
+    "city": "Lakeside",
+    "product": "hinge",
+    "quantity": 12,
+    "unit_price": 77.87,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1044",
+    "city": "Brookfield",
+    "product": "widget",
+    "quantity": 40,
+    "unit_price": 31.73,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1045",
+    "city": "Hillcrest",
+    "product": "sprocket",
+    "quantity": 34,
+    "unit_price": 71.65,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1046",
+    "city": "Hillcrest",
+    "product": "sprocket",
+    "quantity": 27,
+    "unit_price": 26.85,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1047",
+    "city": "Hillcrest",
+    "product": "widget",
+    "quantity": 27,
+    "unit_price": 14.88,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1048",
+    "city": "Hillcrest",
+    "product": "hinge",
+    "quantity": 33,
+    "unit_price": 39.66,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1049",
+    "city": "Riverton",
+    "product": "widget",
+    "quantity": 30,
+    "unit_price": 75.47,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1050",
+    "city": "Brookfield",
+    "product": "hinge",
+    "quantity": 19,
+    "unit_price": 49.4,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1051",
+    "city": "Springfield",
+    "product": "hinge",
+    "quantity": 19,
+    "unit_price": 11.68,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1052",
+    "city": "Springfield",
+    "product": "widget",
+    "quantity": 33,
+    "unit_price": 83.22,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1053",
+    "city": "Fairview",
+    "product": "widget",
+    "quantity": 1,
+    "unit_price": 43.81,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1054",
+    "city": "Riverton",
+    "product": "hinge",
+    "quantity": 20,
+    "unit_price": 22.28,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1055",
+    "city": "Fairview",
+    "product": "hinge",
+    "quantity": 27,
+    "unit_price": 5.74,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1056",
+    "city": "Springfield",
+    "product": "sprocket",
+    "quantity": 9,
+    "unit_price": 23.47,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1057",
+    "city": "Hillcrest",
+    "product": "widget",
+    "quantity": 23,
+    "unit_price": 20.65,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1058",
+    "city": "Fairview",
+    "product": "widget",
+    "quantity": 11,
+    "unit_price": 22.31,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1059",
+    "city": "Riverton",
+    "product": "widget",
+    "quantity": 32,
+    "unit_price": 56.95,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1060",
+    "city": "Springfield",
+    "product": "sprocket",
+    "quantity": 16,
+    "unit_price": 24.9,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1061",
+    "city": "Fairview",
+    "product": "bracket",
+    "quantity": 4,
+    "unit_price": 43.09,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1062",
+    "city": "Springfield",
+    "product": "gadget",
+    "quantity": 3,
+    "unit_price": 12.09,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1063",
+    "city": "Hillcrest",
+    "product": "widget",
+    "quantity": 6,
+    "unit_price": 46.87,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1064",
+    "city": "Lakeside",
+    "product": "gadget",
+    "quantity": 21,
+    "unit_price": 7.39,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1065",
+    "city": "Brookfield",
+    "product": "bracket",
+    "quantity": 38,
+    "unit_price": 28.07,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1066",
+    "city": "Riverton",
+    "product": "sprocket",
+    "quantity": 28,
+    "unit_price": 12.01,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1067",
+    "city": "Springfield",
+    "product": "spindle",
+    "quantity": 25,
+    "unit_price": 71.78,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1068",
+    "city": "Riverton",
+    "product": "widget",
+    "quantity": 24,
+    "unit_price": 42.01,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1069",
+    "city": "Fairview",
+    "product": "bracket",
+    "quantity": 3,
+    "unit_price": 56.44,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1070",
+    "city": "Springfield",
+    "product": "sprocket",
+    "quantity": 32,
+    "unit_price": 68.64,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1071",
+    "city": "Hillcrest",
+    "product": "spindle",
+    "quantity": 27,
+    "unit_price": 42.01,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1072",
+    "city": "Riverton",
+    "product": "hinge",
+    "quantity": 18,
+    "unit_price": 62.87,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1073",
+    "city": "Hillcrest",
+    "product": "gadget",
+    "quantity": 28,
+    "unit_price": 12.6,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1074",
+    "city": "Lakeside",
+    "product": "sprocket",
+    "quantity": 36,
+    "unit_price": 71.39,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1075",
+    "city": "Springfield",
+    "product": "bracket",
+    "quantity": 8,
+    "unit_price": 84.58,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1076",
+    "city": "Brookfield",
+    "product": "hinge",
+    "quantity": 25,
+    "unit_price": 60.41,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1077",
+    "city": "Lakeside",
+    "product": "hinge",
+    "quantity": 35,
+    "unit_price": 10.18,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1078",
+    "city": "Brookfield",
+    "product": "widget",
+    "quantity": 31,
+    "unit_price": 13.77,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1079",
+    "city": "Springfield",
+    "product": "hinge",
+    "quantity": 6,
+    "unit_price": 51.22,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1080",
+    "city": "Hillcrest",
+    "product": "gadget",
+    "quantity": 2,
+    "unit_price": 31.39,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1081",
+    "city": "Springfield",
+    "product": "widget",
+    "quantity": 31,
+    "unit_price": 75.42,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1082",
+    "city": "Fairview",
+    "product": "sprocket",
+    "quantity": 6,
+    "unit_price": 4.23,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1083",
+    "city": "Fairview",
+    "product": "hinge",
+    "quantity": 16,
+    "unit_price": 10.5,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1084",
+    "city": "Springfield",
+    "product": "hinge",
+    "quantity": 4,
+    "unit_price": 49.96,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1085",
+    "city": "Riverton",
+    "product": "widget",
+    "quantity": 16,
+    "unit_price": 89.85,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1086",
+    "city": "Riverton",
+    "product": "bracket",
+    "quantity": 40,
+    "unit_price": 63.31,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1087",
+    "city": "Lakeside",
+    "product": "sprocket",
+    "quantity": 39,
+    "unit_price": 36.3,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1088",
+    "city": "Fairview",
+    "product": "bracket",
+    "quantity": 6,
+    "unit_price": 34.4,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1089",
+    "city": "Hillcrest",
+    "product": "spindle",
+    "quantity": 11,
+    "unit_price": 37.96,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1090",
+    "city": "Fairview",
+    "product": "spindle",
+    "quantity": 34,
+    "unit_price": 62.01,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1091",
+    "city": "Brookfield",
+    "product": "bracket",
+    "quantity": 10,
+    "unit_price": 15.47,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1092",
+    "city": "Brookfield",
+    "product": "bracket",
+    "quantity": 34,
+    "unit_price": 85.61,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1093",
+    "city": "Brookfield",
+    "product": "gadget",
+    "quantity": 9,
+    "unit_price": 24.79,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1094",
+    "city": "Riverton",
+    "product": "hinge",
+    "quantity": 33,
+    "unit_price": 29.02,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1095",
+    "city": "Brookfield",
+    "product": "hinge",
+    "quantity": 19,
+    "unit_price": 60.75,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1096",
+    "city": "Fairview",
+    "product": "hinge",
+    "quantity": 38,
+    "unit_price": 88.55,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1097",
+    "city": "Lakeside",
+    "product": "widget",
+    "quantity": 18,
+    "unit_price": 43.67,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1098",
+    "city": "Riverton",
+    "product": "gadget",
+    "quantity": 37,
+    "unit_price": 33.08,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1099",
+    "city": "Hillcrest",
+    "product": "gadget",
+    "quantity": 27,
+    "unit_price": 89.22,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1100",
+    "city": "Brookfield",
+    "product": "hinge",
+    "quantity": 14,
+    "unit_price": 42.66,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1101",
+    "city": "Fairview",
+    "product": "widget",
+    "quantity": 31,
+    "unit_price": 89.36,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1102",
+    "city": "Hillcrest",
+    "product": "spindle",
+    "quantity": 3,
+    "unit_price": 42.6,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1103",
+    "city": "Riverton",
+    "product": "spindle",
+    "quantity": 5,
+    "unit_price": 86.33,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1104",
+    "city": "Riverton",
+    "product": "gadget",
+    "quantity": 17,
+    "unit_price": 13.24,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1105",
+    "city": "Brookfield",
+    "product": "spindle",
+    "quantity": 3,
+    "unit_price": 81.08,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1106",
+    "city": "Riverton",
+    "product": "widget",
+    "quantity": 21,
+    "unit_price": 17.31,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1107",
+    "city": "Brookfield",
+    "product": "widget",
+    "quantity": 8,
+    "unit_price": 9.25,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1108",
+    "city": "Springfield",
+    "product": "sprocket",
+    "quantity": 29,
+    "unit_price": 52.65,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1109",
+    "city": "Lakeside",
+    "product": "widget",
+    "quantity": 2,
+    "unit_price": 30.8,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1110",
+    "city": "Hillcrest",
+    "product": "bracket",
+    "quantity": 5,
+    "unit_price": 19.7,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1111",
+    "city": "Brookfield",
+    "product": "bracket",
+    "quantity": 26,
+    "unit_price": 12.16,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1112",
+    "city": "Springfield",
+    "product": "sprocket",
+    "quantity": 5,
+    "unit_price": 60.22,
+    "status": "open"
+  },
+  {
+    "order_id": "A-1113",
+    "city": "Hillcrest",
+    "product": "hinge",
+    "quantity": 17,
+    "unit_price": 9.62,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1114",
+    "city": "Lakeside",
+    "product": "spindle",
+    "quantity": 24,
+    "unit_price": 68.4,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1115",
+    "city": "Brookfield",
+    "product": "spindle",
+    "quantity": 17,
+    "unit_price": 10.54,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1116",
+    "city": "Brookfield",
+    "product": "hinge",
+    "quantity": 35,
+    "unit_price": 47.79,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1117",
+    "city": "Hillcrest",
+    "product": "hinge",
+    "quantity": 23,
+    "unit_price": 6.3,
+    "status": "shipped"
+  },
+  {
+    "order_id": "A-1118",
+    "city": "Brookfield",
+    "product": "spindle",
+    "quantity": 37,
+    "unit_price": 67.06,
+    "status": "returned"
+  },
+  {
+    "order_id": "A-1119",
+    "city": "Brookfield",
+    "product": "spindle",
+    "quantity": 10,
+    "unit_price": 16.94,
+    "status": "returned"
+  }
+]

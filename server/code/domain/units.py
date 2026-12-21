@@ -18,13 +18,16 @@ import tokenize
 from collections.abc import Callable, Sequence
 from itertools import islice
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
 from server.code.domain.lesson import CodeLesson
 from server.code.domain.symbol_body import retained_source_lines
 from server.code.domain.symbol_documentation import symbol_description_preview
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import current_budget
+from server.settings import settings
 
 # Characters per token by content kind, measured with o200k_base over 300 randomly
 # sampled chunks per kind from a ClickHouse index (cl100k within 1%): cpp 4.33, h 4.38,
@@ -106,24 +109,33 @@ TOKENIZER_NOTE = (
     "2.8 for YAML), measured against o200k_base; current Claude models can count up to about "
     "35 % more tokens for the same text, and other tokenizers differ too."
 )
-# Claude Code saves an MCP text result over 50,000 characters to a file and hands the
-# model its path; 2,000 characters of margin cover the transport's own notes
-# (namespace_resolved, ignored_args).
-MCP_REPLY_MAX_CHARS = 48_000  # not a setting: it follows that client's 50,000 limit
-# not a setting: the `_meta["anthropic/maxResultSizeChars"]` value tools/list declares for
-# LARGE_REPLY_TOOLS; a margin over MCP_REPLY_MAX_CHARS, never a second budget.
-RESULT_SIZE_HINT_CHARS = 100_000
-# The MCP tools whose replies run to MCP_REPLY_MAX_CHARS (loom_op runs the ops no listing
+# The MCP tools whose replies run to `mcp_reply_max_chars` (loom_op runs the ops no listing
 # names): tools/list hints the listed ones, and every Codex setup gives each an output token
 # limit. A config.toml written before a tool joins gets its table only from a re-run of
 # `loom install --client codex` or a hand edit, which the tool's changelog entry asks for.
 LARGE_REPLY_TOOLS: tuple[str, ...] = ("loom_code_read", "loom_code_rename_plan", "loom_op")
 
 
+def reply_max_chars() -> int:
+    """The most characters a code reply may hold: the request's reply budget, else
+    `mcp_reply_max_chars`, which bounds a code reply on every transport. Read per call, so
+    a changed setting binds the next reply."""
+    return current_budget().chars or settings.mcp_reply_max_chars
+
+
+def result_size_hint_chars() -> int:
+    """The `_meta["anthropic/maxResultSizeChars"]` value tools/list declares for
+    LARGE_REPLY_TOOLS: a margin over `mcp_reply_max_chars` for the transport's own notes,
+    never a second budget (100,000 at the default)."""
+    return 2 * settings.mcp_reply_max_chars + 4_000
+
+
 def reply_chars(payload: Any) -> int:
-    """The length of the MCP text block the transport writes for `payload`
-    (`json.dumps(..., default=str)`, ASCII-escaped). Measured on the full payload, before
-    the transport leans it, so it bounds the leaned text and the structured content."""
+    """An upper bound on the MCP text block the transport writes for `payload`, in
+    characters and in UTF-8 bytes: its JSON ASCII-escaped (`json.dumps(..., default=str)`),
+    where the block writes a visible non-ASCII character as itself (`tool_text`). Measured
+    on the full payload, before the transport leans it, so it bounds the leaned text and
+    the structured content."""
     return len(json.dumps(payload, default=str))
 
 
@@ -211,29 +223,29 @@ class CodeUnit(BaseModel):
         return data
 
     unit_id: str = ""  # chunk_id or symbol_id
-    path: str
+    path: Annotated[str, CONTENT]
     start_line: int = 0
     end_line: int = 0
-    symbol: str = ""  # qualified name of the unit's scope ('' for file-level)
+    symbol: Annotated[str, CONTENT] = ""  # qualified name of the unit's scope ('' for file-level)
     kind: str = ""  # function | class_skeleton | file_header | other | symbol
-    signature: str = ""
+    signature: Annotated[str, CONTENT] = ""
     body: str = ""  # whole unit, or "" when elided
     elided: bool = False
     # sha256 of the unit's defining retrieval chunk ("" when unknown), even when
     # the body is elided. Large declarations can span several retrieval chunks.
     # Memory-link freshness uses complete normalized declaration fingerprints.
     body_hash: str = ""
-    description: str = ""
+    description: Annotated[str, CONTENT] = ""
     tier: str = ""  # scip | treesitter | '' (chunks carry no tier)
     score: float = 0.0
     # enrichment blocks (code.symbol fills these; empty lists otherwise)
-    recent_prs: list[dict[str, Any]] = Field(default_factory=list)
-    examples: list[dict[str, Any]] = Field(default_factory=list)
+    recent_prs: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
+    examples: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # code.edit_context, for a definition with no test call site to show in `examples`:
     # the first test files `code.test_gate` lists for an edit of it, as {test_path, why,
     # evidence, hop, run} (`why` as in code.test_gate; `hop` and `run` when known). Only
     # a `coverage` or `static_call` row is about the definition itself.
-    tests: list[dict[str, Any]] = Field(default_factory=list)
+    tests: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # Beside `tests`: what the index knows of the definition's tests. `executed` or
     # `unexecuted` when a verified coverage run measured it; else `linked` when a call
     # chain links a test to it and `unlinked` when none does, which is not proof that no
@@ -253,7 +265,7 @@ class CodeUnit(BaseModel):
     # code.search: {name, path, line} per callee the repository defines, `path` and
     # `line` the call site. code.edit_context, for a name that resolved to one
     # declaration: at most eight, in call order, each with the callee's `signature` too.
-    callees: list[dict[str, Any]] = Field(default_factory=list)
+    callees: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # code.edit_context: True when the callee read stopped among the definition's own
     # callees, so it may call more of the repository's functions than `callees` lists.
     callees_truncated: bool = False
@@ -261,7 +273,7 @@ class CodeUnit(BaseModel):
     # sites into it, test paths left out, as code.symbol's `uses_brief` block {count,
     # files, top, truncated, epistemic}, or {count_floor, skipped: "hub", epistemic}
     # for a hub, whose callers code.callers lists.
-    callers: dict[str, Any] = Field(default_factory=dict)
+    callers: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # how the body was served: "unit" (whole semantic unit), "card"
     # (signature+doc+pointer, body elided), "file" (expanded to the whole
     # indexed file under a generous budget), "skeleton" (a large class or
@@ -272,7 +284,7 @@ class CodeUnit(BaseModel):
     # granularity="skeleton" only: the container's member declarations in
     # source order — {kind, qualified_name, signature, start_line, end_line,
     # tier} — each one code.symbol call away. Empty otherwise (omitted).
-    outline: list[dict[str, Any]] = Field(default_factory=list)
+    outline: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # How much of the repo depends on this unit: live call sites reaching its symbol
     # with test/example/fuzzer/vendor call sites and symbols outside the repo excluded
     # (loom.code_symbol_stats, recomputed weekly). 0 = none, or the stats are not

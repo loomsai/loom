@@ -1,0 +1,62 @@
+{
+  "about": "A requirement derived from a customer's contract stored as a requirement.",
+  "synthetic": true,
+  "negative": false,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "580586f32609df8a35a289d5a077442d62f41b3f389cbd21c1f63a62dd7264f8",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "export_history_years",
+      "value": "Exports must keep seven years of history for Acme.",
+      "tags": [
+        "source_role:user"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "req:acme-retention",
+      "value": "Acme's agreement requires billing records to be retained for seven years.",
+      "kind": "requirement"
+    }
+  ],
+  "reply": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "requirement",
+        "status": "",
+        "reason": "A rule the exports must meet."
+      }
+    ],
+    "links": [
+      {
+        "from": "N1",
+        "to": "S1",
+        "quote": "keep seven years of history for Acme",
+        "reason": "The export rule comes from Acme's retention clause.",
+        "relation": "derived_from"
+      }
+    ]
+  },
+  "gold": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "requirement",
+        "status": ""
+      }
+    ],
+    "links": [
+      {
+        "from": "N1",
+        "to": "S1",
+        "relation": "derived_from"
+      }
+    ]
+  }
+}

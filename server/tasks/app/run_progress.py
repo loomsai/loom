@@ -63,6 +63,7 @@ from server.tasks.app.questions import questions_for_run
 from server.tasks.app.run import _parse_metadata
 from server.tasks.app.run_resolve import refuse_reserved, resolve_run
 from server.tasks.domain.intents import from_code_index
+from server.tasks.domain.repo_ref import run_repo_name
 from server.tasks.domain.run_states import (
     BRANCH_CHARS,
     CHECK_NAME_CHARS,
@@ -98,7 +99,14 @@ from server.tasks.store import repo as task_repo
 from server.tasks.store import run_checks as checks_store
 from server.tasks.store import run_intents as intent_store
 from server.tasks.store import run_state as state_store
-from server.tasks.store.rows import OpenCountRow, RunCheckRow, RunLedgerRow, RunStateRow
+from server.tasks.store.rows import (
+    OpenCountRow,
+    RunCheckRow,
+    RunLedgerRow,
+    RunStateRow,
+    canonical_task_id,
+    is_uuid,
+)
 
 log = logging.getLogger(__name__)
 
@@ -507,13 +515,13 @@ async def _link_ref(
     """What the run's links copy of it: its person, client, presence and branch from its
     live state, else the caller, its run row's client, presence off and the branch of its
     first commit that names one; its repository from its live state, else the one `repo`
-    names."""
+    names, either name as `run_repo_name` answers it."""
     ident = _identity(run)
     held = state or {}
-    repo_id, repo_name = str(held.get("repo_id") or ""), str(held.get("repo_name") or "")
+    repo_id, repo_name = str(held.get("repo_id") or ""), run_repo_name(held.get("repo_name"))
     if not repo_id and repo.strip():
         found = await repo_ref.resolve(ident["org"], repo)
-        repo_id, repo_name = found.repo_id, found.name
+        repo_id, repo_name = found.repo_id, run_repo_name(found.name)
     if state:
         actor, client = str(state.get("actor") or ""), str(state.get("client") or "")
         presence, branch = known_presence(state.get("presence")), str(state.get("branch") or "")
@@ -556,7 +564,7 @@ async def record_close_links(
 async def task_inbox_of(org: str, task_id: str) -> str:
     """The inbox of the Loom task `task_id` names, when the caller may read it; '' for any
     other id, a task the caller may not read, and a failed read."""
-    if not task_repo.is_uuid(task_id):
+    if not is_uuid(task_id):
         return ""
     try:
         task = await task_repo.fetch_task(org, task_id)
@@ -592,7 +600,7 @@ async def run_waits(
     tasks = {
         (str(r["namespace"]), str(r["run_id"])): (
             str(r.get("task_inbox") or ""),
-            task_repo.canonical_task_id(r.get("task_id")),
+            canonical_task_id(r.get("task_id")),
         )
         for r in rows
     }
@@ -759,7 +767,7 @@ def _view(
         state=label,
         reason=reason,
         state_since=iso_utc_ms(since),
-        repo=str(stored.get("repo_name") or ""),
+        repo=run_repo_name(stored.get("repo_name")),
         repo_id=str(stored.get("repo_id") or ""),
         branch=str(stored.get("branch") or ""),
         head_sha=str(stored.get("head_sha") or ""),

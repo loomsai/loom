@@ -2,14 +2,14 @@
 "Pipeline SLOs").
 
 - `loom.pg.search_wait_ms`: what a read paid at the barrier when ClickHouse was behind
-  (`pg_validation.admit`), by op, outcome and traffic class: the user-visible time
+  (`pg_validation.admit_seen`), by op, outcome and traffic class: the user-visible time
   from a write to its being searchable. It stops at the read's deadline
   (`outcome=deadline`: LOOM_PG_PROJECTION_WAIT_MS, or what a re-entrant pass has left):
   the op answers 503 PROJECTION_BEHIND, a report that may skip the projection reads on.
 - `loom.pg.projection_lag_ms`: from a revision's commit transaction's start to its
-  delivery clearing its last search target (the document landed, or a redelivery settled
-  a revision no longer served unsent), on Postgres's clock, recorded once that commits
-  (`pg_memory.complete`), by path: its first send (`flush`) or a redelivery.
+  delivery clearing its last search target (the document landed, or a claim settled a
+  revision no longer served unsent), on Postgres's clock, recorded once that commits
+  (`pg_memory.complete`), by path: the delivery's first claim (`flush`) or a later one.
 - `loom.pg.backlog` {source, state} and `loom.pg.oldest_pending_age_s` {source}: one
   reading per delivery pass, taken first in the pass by the worker that owns the source
   and exported by the process that runs it (the workers child by default, else the lease
@@ -33,6 +33,12 @@
   (`server.memory.app.pg_lanes`); `loom.pg.journal_ahead_s` and
   `loom.pg.journal_past_horizon_s` from the journal's partition worker; and
   `loom.pg.database.oldest_snapshot_age_s` {holder} from the retention pass's database read.
+- The security mirrors' readings (`server.core.pg_mirrors`): `loom.pg.mirror_owed`,
+  `loom.pg.mirror_parked`, `loom.pg.mirror_oldest_owed_age_s`, `loom.pg.mirror_sender_held`
+  and `loom.pg.mirror_pass_s` {table} from the lane check of the process holding the
+  table's sender, under the same rule; `loom.mirror.left_out` {site}, the orgs the last
+  `skip` or `patch` read of each call site left out; and `loom.mirror.undeclared` {site},
+  the mirror reads with no declared scope since the process started.
 - `loom.ch.inserts` and `loom.ch.insert_rows` {table}: the memory write path's inserts of
   memory rows and search documents (`memory.store.inserts`) and the audit writers' rows
   (`observability.audit`, `pg_publish`), under either authority. Memory rows and search
@@ -89,6 +95,8 @@ class TableStats:
     # None with no vacuum on record since the statistics started.
     vacuum_age_s: float | None
     xid_age: int
+    # The table's bytes with its indexes and TOAST (pg_total_relation_size).
+    bytes: int
 
 
 def table_stats_from(row: Any) -> TableStats:
@@ -100,6 +108,7 @@ def table_stats_from(row: Any) -> TableStats:
         None if reltuples < 0 else dead / max(reltuples, 1.0),
         None if row["vacuum_age"] is None else float(row["vacuum_age"]),
         int(row["xid_age"]),
+        int(row["bytes"]),
     )
 
 
@@ -361,8 +370,9 @@ def register(meter: Any) -> None:
     meter.create_observable_gauge(
         name="loom.pg.backlog",
         callbacks=[_backlog],
-        description="Deliveries owed to ClickHouse by source (memory|audit_outbox|knowledge) "
-        "and state (pending|parked), from the last delivery pass",
+        description="Deliveries owed to ClickHouse by source "
+        "(memory|audit_outbox|knowledge|task_outbox|conversation_threads|conversation_states|"
+        "record) and state (pending|parked), from the last delivery pass",
         unit="1",
     )
     meter.create_observable_gauge(
@@ -371,7 +381,10 @@ def register(meter: Any) -> None:
         description="Age of the oldest pending delivery, by source: memory's (those a "
         "search waits for) from its commit, knowledge's from its source's latest commit, "
         "each among the first LOOM_PG_BACKLOG_COUNT_CAP by lease; the audit outbox's in "
-        "seconds past due, over every row past due",
+        "seconds past due, over every row past due; the task outbox's from its event's "
+        "seq, over every event not parked of an org that takes work; a publish kind's "
+        "(conversation_threads, conversation_states, record) from its job's enqueue, among the "
+        "first LOOM_PG_BACKLOG_COUNT_CAP it counts",
         unit="s",
     )
     meter.create_observable_gauge(
@@ -420,6 +433,7 @@ def register(meter: Any) -> None:
     )
     _register_publication(meter)
     _register_retention(meter)
+    _register_mirrors(meter)
 
 
 def _gauge(meter: Any, name: str, unit: str, description: str, points: Any) -> None:
@@ -557,6 +571,13 @@ def _register_retention(meter: Any) -> None:
     )
     _gauge(
         meter,
+        "loom.pg.table.bytes",
+        "By",
+        "Bytes of a swept table with its indexes and TOAST (pg_total_relation_size)",
+        by_table("bytes"),
+    )
+    _gauge(
+        meter,
         "loom.pg.database.xid_age",
         "1",
         "Age of the database's oldest unfrozen transaction id; Postgres stops writes near 2^31",
@@ -602,4 +623,68 @@ def _register_retention(meter: Any) -> None:
         "1",
         "Transaction ids since the oldest catalog_xmin a replication slot holds; 0 for none",
         database(lambda r: (r.catalog_xmin_age, {})),
+    )
+
+
+def _register_mirrors(meter: Any) -> None:
+    """The security mirrors' gauges."""
+    from server.core import pg_mirrors
+
+    def senders() -> dict[str, pg_mirrors.SenderReading]:
+        limit = 2 * float(settings.otel_metrics_export_interval_s)
+        now = time.monotonic()
+        return {t: r for t, (r, at) in pg_mirrors.sender_readings().items() if now - at <= limit}
+
+    _gauge(
+        meter,
+        "loom.pg.mirror_owed",
+        "1",
+        "Security mirror deliveries owed and not parked, by table, at the sender's last "
+        "check, counted up to LOOM_PG_BACKLOG_COUNT_CAP",
+        lambda: [(r.backlog.owed, {"table": t}) for t, r in senders().items()],
+    )
+    _gauge(
+        meter,
+        "loom.pg.mirror_parked",
+        "1",
+        "Security mirror deliveries parked after LOOM_PG_DELIVERY_MAX_ATTEMPTS refusals, by "
+        "table; their orgs' reads answer MIRROR_BEHIND until `loom deliveries release`",
+        lambda: [(r.backlog.parked, {"table": t}) for t, r in senders().items()],
+    )
+    _gauge(
+        meter,
+        "loom.pg.mirror_oldest_owed_age_s",
+        "s",
+        "Seconds since the oldest security mirror delivery still owed was committed, by "
+        "table; 0 for none",
+        lambda: [(r.backlog.oldest_age_s or 0.0, {"table": t}) for t, r in senders().items()],
+    )
+    _gauge(
+        meter,
+        "loom.pg.mirror_sender_held",
+        "1",
+        "1 for each security mirror table this process sends, by table",
+        lambda: [(1, {"table": t}) for t in senders()],
+    )
+    _gauge(
+        meter,
+        "loom.pg.mirror_pass_s",
+        "s",
+        "Seconds this process's last pass of a security mirror's sender took, by table",
+        lambda: [(r.pass_s, {"table": t}) for t, r in senders().items()],
+    )
+    _gauge(
+        meter,
+        "loom.mirror.left_out",
+        "1",
+        "Orgs the last skip or patch read of a security mirror left out, by call site",
+        lambda: [(n, {"site": site}) for site, n in pg_mirrors.left_out().items()],
+    )
+    _gauge(
+        meter,
+        "loom.mirror.undeclared",
+        "1",
+        "Reads of a security mirror with no declared scope since this process started, by "
+        "call site; each waited on every org's owed rows",
+        lambda: [(n, {"site": site}) for site, n in pg_mirrors.undeclared().items()],
     )

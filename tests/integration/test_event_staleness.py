@@ -7,7 +7,9 @@ namespace.validate and memory.health read the memory as out of date until its wr
 keeps it with memory.verify, again after a reopen and a second close, and every read that
 serves it labels it: search, the loom_search text, context.pack, memory.stack and
 memory.for_file. Without sign-in the session start lists the one user's memory in slot 1
-until a keep over MCP that names actor "process:you" clears it.
+until a keep over MCP that names actor "process:you" clears it. The session start of a
+caller pinned to one user lists that user's memories only, and its listing holds another
+memory stored under a listed key.
 
 Handlers run in-process; skips without LOOM_CH_HOST (house rule).
 """
@@ -17,11 +19,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
+from tests.integration._indexed_repo import registry_snapshot
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -31,10 +35,19 @@ REMOTE = "https://github.com/acme/widgets.git"
 ELSEWHERE = "https://github.com/acme/elsewhere.git"
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _registry_kept() -> Iterator[None]:
+    """`registry_snapshot` for the whole file, between its tests too."""
+    from server.code.app.index import repo_registry
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(repo_registry, "refresh_db_repos", registry_snapshot)
+        yield
+
+
 @pytest.fixture
 async def env(ch_client, tmp_path, monkeypatch):
     """A trunk of `acme/widgets` in the registry, and the queue's newest write."""
-    import server.code.app.memory_links as code_side
     from server.code.domain.index.repos import RepoConfig, set_registry_repos
     from server.core.ch import get_client
     from server.memory.store import code_links as link_store
@@ -58,11 +71,6 @@ async def env(ch_client, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "code_pr_history_enabled", True)
     monkeypatch.setattr(settings, "memory_code_links_settle_seconds", 0)
     set_registry_repos([entry], frozenset())
-
-    async def _no_refresh() -> None:
-        return None
-
-    monkeypatch.setattr(code_side, "refresh_repos", _no_refresh)
     yield {"start": start, "trunk": trunk, "mem": mem}
     set_registry_repos([], frozenset())
 
@@ -541,3 +549,127 @@ async def test_single_user_keep_over_mcp_clears(env, monkeypatch, posture: str) 
     kept = (await call("loom_memory_verify", keep | {"actor": "process:you"}))["structuredContent"]
     assert kept["found"] and kept["changed"] and kept["verification"] == "process"
     assert await slot_keys() == []
+
+
+# --- the session start's slot under a read scope -----------------------------------------
+
+
+def _backend(env: dict[str, Any], **claims: Any) -> Any:
+    """A token of the service account `backend` on the memory namespace and the trunk."""
+    from server.auth.jwt import AuthInfo
+    from server.operations.base import Role
+
+    return AuthInfo(
+        subject="backend",
+        org=ORG,
+        namespaces=(env["mem"], env["trunk"]),
+        roles=(Role.WRITER,),
+        is_service_account=True,
+        **claims,
+    )
+
+
+async def _acting(auth: Any, call: Any) -> Any:
+    """`call()` by `auth`, under the read scope the admission gate resolves for it."""
+    from server.auth.context import set_current_auth
+    from server.identity.domain.read_scope import read_filters_bound, resolve_read_filters
+
+    scope = resolve_read_filters(requested=None, user_id=None, session_id=None, auth=auth)
+    set_current_auth(auth)
+    try:
+        with read_filters_bound(auth, scope):
+            return await call()
+    finally:
+        set_current_auth(None)
+
+
+async def _session_start(env: dict[str, Any], auth: Any) -> Any:
+    """The session-start pack from the repository's checkout, as the gate hands it to
+    the handler: naming the user a pinned token binds."""
+    from server.code.domain.index.remote import repo_tag
+    from server.memory.api.models_context import ContextPackInput
+    from server.memory.app.context_pack import handle_context_pack
+    from server.memory.domain import request_repo
+
+    token = request_repo.set_request_repo(repo_tag(REMOTE))
+    user = {"user_id": auth.read_user_id} if auth.read_user_id else {}
+    try:
+        return await _acting(
+            auth,
+            lambda: handle_context_pack(
+                ContextPackInput(
+                    org=ORG,
+                    namespace=env["mem"],
+                    agent="claude-code",
+                    mode="startup",
+                    attention_slot=True,
+                    **user,
+                )
+            ),
+        )
+    finally:
+        request_repo._REQUEST_REPO.reset(token)
+
+
+async def test_the_slot_of_a_caller_pinned_to_one_user_lists_that_users_memories(env) -> None:
+    """Two memories written under tokens of one subject, each pinned to its user: the
+    worker's refs carry each memory's user, so once both PRs merge the session start of
+    each pinned caller lists and counts its own memory, names no keep operation, and
+    holds nothing of the other's; a namespace-wide caller of that subject lists both."""
+    texts = {
+        "user-a": ("a-status", "Visa renewal form in progress in PR #4501."),
+        "user-b": ("b-status", "Cache change in progress in PR #4502."),
+    }
+    for user, (key, text) in texts.items():
+        pinned = _backend(env, read_user_id=user)
+        await _acting(pinned, lambda k=key, t=text, u=user: _remember(env["mem"], k, t, user_id=u))
+    await _pass(env["start"])
+    await asyncio.sleep(1.1)
+    for number in (4501, 4502):
+        await _item(env["trunk"], number, closed=True, is_pr=True)
+
+    for user, other in (("user-a", "user-b"), ("user-b", "user-a")):
+        out = await _session_start(env, _backend(env, read_user_id=user))
+        slot = out.out_of_date
+        assert slot is not None
+        assert [i.memory_key for i in slot.items] == [texts[user][0]]
+        assert slot.total == 1
+        assert slot.instruction and "memory.verify" not in slot.instruction
+        answer = out.model_dump_json()
+        assert texts[other][0] not in answer and texts[other][1] not in answer
+
+    whole = (await _session_start(env, _backend(env))).out_of_date
+    assert whole is not None
+    assert sorted(i.memory_key for i in whole.items) == ["a-status", "b-status"]
+    assert whole.total == 2 and "memory.verify" in whole.instruction
+
+
+async def test_another_memory_under_a_listed_key_stays_in_the_session_start(env) -> None:
+    """One key written in two sessions of one user. The newer text names a PR that then
+    merges; the older names none. The session start of a caller pinned to that user lists
+    the newer memory in `out_of_date` by its id and holds its text in no section, and
+    `memories` holds the older one: the listing reads the listed row first and keeps one
+    row a key, so the key's place goes to the older row only when the listed row leaves
+    by its id."""
+    kept, listed = "Deploys go out on Thursday mornings.", "Cache change in progress in PR #4601."
+    pinned = _backend(env, read_user_id="user-b")
+    ids: dict[str, str] = {}
+    for session, text in (("s-old", kept), ("s-new", listed)):
+        ids[session] = await _acting(
+            pinned,
+            lambda t=text, s=session: _remember(
+                env["mem"], "b-status", t, user_id="user-b", session_id=s
+            ),
+        )
+    await _pass(env["start"])
+    await asyncio.sleep(1.1)
+    await _item(env["trunk"], 4601, closed=True, is_pr=True)
+
+    out = await _session_start(env, pinned)
+
+    slot = out.out_of_date
+    assert slot is not None
+    assert [(i.memory_key, i.memory_id) for i in slot.items] == [("b-status", ids["s-new"])]
+    assert listed in slot.items[0].line
+    assert kept in out.sections.get("memories", "")
+    assert not [name for name, body in out.sections.items() if listed in body]

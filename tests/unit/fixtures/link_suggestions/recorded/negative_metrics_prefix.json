@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "9226322421c912711709eeb7f6374d925e7b65781b39539c343a6524ff6b8da6",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "metrics_prefix",
+      "value": "Every metric name starts with the service prefix.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "exp:dashboard-load",
+      "value": "Timed the dashboard load with and without the metrics panel.",
+      "kind": "experiment",
+      "status": "done"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

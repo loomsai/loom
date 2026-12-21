@@ -139,7 +139,7 @@ async def test_path_found_meeting_in_the_middle(monkeypatch: pytest.MonkeyPatch)
     (sql0, p0), (sql1, p1) = ch.calls
     assert p0["frontier"] == ["alice", "alices"]
     assert p1["frontier"] == ["retry storm", "retry storms"]
-    assert "(valid_to IS NULL OR valid_to >= now())" in sql0 and "as_of" not in p0
+    assert "(valid_to IS NULL OR valid_to > now())" in sql0 and "as_of" not in p0
     assert "toUInt32(sum(co_occur)) AS pair_co_occur" in sql0
     assert "HAVING pair_co_occur >= {min_co:UInt32}" in sql0
     assert "loom.entity_edges" in sql0 and "loom.entity_triples" not in sql0
@@ -210,11 +210,29 @@ async def test_as_of_and_typed_relations_mirror_traverse(monkeypatch: pytest.Mon
     sql, params = ch.calls[0]
     assert "loom.entity_triples" in sql and "loom.entity_edges" not in sql
     assert "valid_from IS NULL OR valid_from <= {as_of:DateTime}" in sql
-    assert "valid_to IS NULL OR valid_to >= {as_of:DateTime}" in sql
+    assert "valid_to IS NULL OR valid_to > {as_of:DateTime}" in sql
     assert params["as_of"] == as_of
     assert params["rels"] == ["work_at", "caus"]  # normalised like the write path
     assert out.found
     assert [(e.relation, e.direction) for e in out.edges] == [("work_at", "out"), ("caus", "in")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("labeled", [False, True])
+async def test_a_blank_relation_is_no_relation_to_the_path(
+    monkeypatch: pytest.MonkeyPatch, labeled: bool
+) -> None:
+    # Fails when a blank entry of `relations` makes the path typed with no relation to
+    # match (`relation IN []`), so the path is never found.
+    from server.memory.app import facts as facts_handlers
+
+    sent = []
+    for relations in ([], [" ", ""]):
+        ch = StubCH([])
+        monkeypatch.setattr(facts_handlers, "get_client", lambda ch=ch: ch)
+        await facts_handlers.handle_facts_path(_input(labeled=labeled, relations=relations))
+        sent.append(ch.calls[0])
+    assert sent[0] == sent[1]
 
 
 @pytest.mark.asyncio

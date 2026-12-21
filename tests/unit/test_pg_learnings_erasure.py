@@ -18,7 +18,7 @@ from uuid import UUID
 
 import pytest
 
-from server.core import ch_params, jobs, lease_writes, leases, pg
+from server.core import jobs, lease_writes, leases, pg
 from server.erasure.app import saga_steps
 from server.erasure.store import census, steps_pg
 from server.memory.domain.assistant_rules import SOURCE_KIND as ASSISTANT_RULE_KIND
@@ -106,7 +106,8 @@ def _run(monkeypatch: pytest.MonkeyPatch, conn: _Conn, held: set[tuple[str, str]
     async def _dedicated(**_: Any) -> AsyncIterator[_Conn]:
         yield conn
 
-    async def _held(org: str, pairs: list[tuple[str, str]]) -> set[tuple[str, str]]:
+    async def _held(on: Any, org: str, pairs: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        assert on is conn
         reads.append((pairs, conn.in_tx))
         return {p for p in pairs if p in held}
 
@@ -267,26 +268,23 @@ def test_a_run_whose_scope_holds_nothing_still_locks_and_marks(
         assert [_locked(tx) for tx in conn.transactions] == [[("MARK", ("o",))]]
 
 
-def test_the_reports_read_binds_pairs_cut_to_one_parameter_in_sequence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from server.core import ch
+def test_the_reports_read_asks_postgres_on_the_walks_connection() -> None:
+    """Every report is a Postgres head under the Postgres authority: one statement on the
+    walk's connection, the pairs bound as two arrays; no pair, no statement."""
+    sent: list[tuple[str, tuple[Any, ...]]] = []
 
-    sent: list[tuple[list[tuple[str, str]], bool]] = []
+    class _Walk:
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, str]]:
+            sent.append((sql, args))
+            return [{"namespace": "ns", "report_id": "a"}]
 
-    class _CH:
-        async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, str]]:
-            assert "FROM loom.knowledge_reports" in sql and "FINAL" not in sql
-            sent.append((params["pairs"], ch.sequential_reads_active()))
-            return [{"namespace": ns, "report_id": r} for ns, r in params["pairs"][:1]]
-
-    monkeypatch.setattr(ch, "get_client", lambda: _CH())
-    pairs = [("ns", f"{i:0>40}") for i in range(3000)]
-    held = asyncio.run(steps_pg._held_reports("o", pairs))
-    assert len(sent) > 1
-    assert all(seq and ch_params.fits(part) for part, seq in sent)
-    assert [p for part, _ in sent for p in part] == pairs
-    assert held == {part[0] for part, _ in sent}
+    held = asyncio.run(steps_pg._held_reports(_Walk(), "o", [("ns", "a"), ("ns", "b")]))
+    assert held == {("ns", "a")}
+    ((sql, args),) = sent
+    assert "FROM loom.knowledge_reports WHERE org = $1" in sql and "unnest($2" in sql
+    assert args == ("o", ["ns", "ns"], ["a", "b"])
+    assert asyncio.run(steps_pg._held_reports(_Walk(), "o", [])) == set()
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize("bad", ["u\x00", "u\ud800"])
@@ -356,7 +354,7 @@ def test_a_users_residue_counts_their_supporters_and_the_orphan_drafts(
         {"namespace": "a", "candidate_id": UUID(int=i), "source_resource_id": f"report:r{i}"}
         for i in range(3)
     ]
-    conn = _Conn({steps_pg._REPORT_DRAFTS: [drafts]})
+    conn = _Conn({steps_pg._REPORT_DRAFTS: [drafts], steps_pg._PERSON_PAGE: []})
     _run(monkeypatch, conn, {("a", "r0")})
     monkeypatch.setattr(pg, "enabled", lambda: True)
     out = asyncio.run(steps_pg.pg_residue("o", "user_id", "u1"))

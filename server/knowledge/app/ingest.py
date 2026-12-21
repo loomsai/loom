@@ -11,19 +11,23 @@ the namespace's writers'.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from server.auth import machines
 from server.core import org_quota, pg
+from server.core.ch import get_client
 from server.core.document_formats import (
     DEFAULT_FORMAT,
     KNOWN_FORMATS,
+    MEDIA_FORMATS,
     SERVER_FORMATS,
-    format_of,
     legacy_extensions,
     names_of,
+    read_format,
 )
 from server.core.errors import NotFoundError, PreconditionFailedError, ValidationError
 from server.knowledge.api.models_knowledge import (
@@ -33,14 +37,28 @@ from server.knowledge.api.models_knowledge import (
     KnowledgeIngestCancelInput,
     KnowledgeIngestCancelOutput,
     KnowledgeIngestInput,
+    KnowledgeIngestMediaStatus,
     KnowledgeIngestOutput,
     KnowledgeIngestStatusInput,
     KnowledgeIngestStatusOutput,
+    KnowledgeIngestTranscription,
 )
-from server.knowledge.app import document_rules, hidden_visible, ingest_jobs, legal_holds
-from server.knowledge.app.extractors import format_availability
-from server.knowledge.domain import hidden_text, mark_notes
-from server.knowledge.domain.ingest_states import OPEN_STATES, published_waiting
+from server.knowledge.app import (
+    discussion_hits,
+    document_rules,
+    extractors,
+    hidden_visible,
+    ingest_jobs,
+    legal_holds,
+    screening,
+)
+from server.knowledge.app import media as app_media
+from server.knowledge.domain import hidden_text, mark_notes, media
+from server.knowledge.domain.ingest_states import (
+    OPEN_STATES,
+    TURN_MAP_RETRYING,
+    published_waiting,
+)
 from server.knowledge.domain.sources import json_object
 from server.knowledge.store import ingestions, pg_uploads
 from server.settings import settings
@@ -60,12 +78,13 @@ _RECHECK_FIELDS = frozenset(
 )
 
 
-def _queued(row: dict[str, Any]) -> KnowledgeIngestOutput:
+def _queued(row: dict[str, Any], ignored: list[str] | None = None) -> KnowledgeIngestOutput:
     return KnowledgeIngestOutput(
         ingestion_id=row["ingestion_id"],
-        state="pending",
+        state=row["state"],
         source_uri=row["source_uri"],
         namespace=row["namespace"],
+        ignored_args=ignored or [],
     )
 
 
@@ -123,15 +142,82 @@ async def _recheck(input: KnowledgeIngestInput) -> KnowledgeIngestOutput:
     return _queued(row)
 
 
-def _server_format(input: KnowledgeIngestInput, upload: dict[str, Any]) -> str:
-    """The format of an upload the server converts (`SERVER_FORMATS`), as the request
-    names it or else as the file's name or media type does; '' for one an extractor
-    reads."""
+# An audio or video upload holds its file only until a job of it ends (`ingestions.HELD_SQL`,
+# `pg_uploads.held_among`), so the sweep may have taken it.
+RELEASED_TEXT = (
+    "a job of this upload has ended, so its file is no longer kept; upload the file again"
+)
+
+
+async def _queue_media(
+    input: KnowledgeIngestInput, upload: dict[str, Any], author: dict[str, str], fmt: str
+) -> KnowledgeIngestOutput:
+    """The job of an audio or video upload, for the transcribe worker, once every live
+    replica transcribes (503 `rollout_incomplete` before: no job is written). An upload a
+    job of which has ended is refused (409), as an expired one is: that end released its
+    file. One no transcriber of the deployment takes, or past knowledge_stt_max_media_bytes,
+    is written already failed, so its status says why at once; one whose transcriber cannot
+    be read now waits for it."""
+    await machines.require_fleet(get_client(), media.MEDIA_MIGRATION)
+    transcription = input.transcription or KnowledgeIngestTranscription()
     try:
-        fmt = format_of(upload["filename"], upload["content_type"], input.options.format)
-    except ValueError:  # refused by name when the job runs (`unsupported_format`)
-        return ""
-    return fmt if fmt in SERVER_FORMATS else ""
+        opts = media.parse_media_options(transcription.model_dump(mode="json"))
+    except media.MediaOptionsInvalid as e:
+        raise ValidationError(f"transcription.{e}", reason="transcription_invalid") from e
+    if await ingest_jobs.upload_ended(input.org, input.namespace, upload["upload_id"]):
+        raise PreconditionFailedError(RELEASED_TEXT)
+    ended = ""
+    try:
+        async with asyncio.timeout(extractors.CAPABILITIES_READ_S):
+            if await extractors.media_route(fmt, upload["content_type"]) is None:
+                ended = "no_extractor"
+    except (extractors.ExtractorUnavailable, TimeoutError):
+        pass  # configured and unread now: the job waits for it
+    size, bound = int(upload["size"]), settings.knowledge_stt_max_media_bytes
+    if not ended and size > bound:
+        ended = "too_large"
+    text = (
+        media.too_large_text(size, bound)
+        if ended == "too_large"
+        else media.CODE_TEXT.get(ended, "")
+    )
+    title, description = await screening.masked_all(
+        [input.title or upload["filename"], input.description]
+    )
+    # The job's format is its row's alone, never declared in its options: an older build
+    # sends a declared audio or video format to its transcriber as it is, outside every
+    # bound of this build, and reads an undeclared one by its file name as a document, which
+    # its extractor refuses.
+    options = {
+        **input.options.model_dump(mode="json", exclude={"format"}),
+        "transcription": opts.to_json(),
+    }
+    row = ingestions.ingestion_row(
+        **author,
+        org=input.org,
+        namespace=input.namespace,
+        ingestion_id=str(uuid.uuid4()),
+        source_uri=input.source_uri,
+        upload_id=upload["upload_id"],
+        sha256=upload["sha256"],
+        filename=upload["filename"],
+        content_type=upload["content_type"],
+        title=title,
+        description=description,
+        tags=input.tags,
+        metadata=json.dumps(input.metadata, sort_keys=True),
+        options=json.dumps(options, sort_keys=True),
+        expected_revision=-1 if input.expected_revision is None else input.expected_revision,
+        allow_partial=input.allow_partial,
+        state="failed" if ended else "pending",
+        stage="" if ended else ingestions.TRANSCRIBE,
+        error_code=ended,
+        error_message=text,
+        format=fmt,
+        media=media.MediaJob().to_json(),
+    )
+    await ingest_jobs.submit(row)
+    return _queued(row)
 
 
 async def handle_knowledge_ingest(input: KnowledgeIngestInput) -> KnowledgeIngestOutput:
@@ -194,12 +280,22 @@ async def handle_knowledge_ingest(input: KnowledgeIngestInput) -> KnowledgeInges
         raise NotFoundError("no upload of this id in the namespace")
     if upload["expires_at"] <= datetime.now(UTC).replace(tzinfo=None):
         raise PreconditionFailedError("the upload expired; upload the file again")
+    # '' for a name refused by name when the job runs (`unsupported_format`).
+    fmt = read_format(upload["filename"], upload["content_type"], input.options.format)
+    if fmt in MEDIA_FORMATS:
+        return await _queue_media(input, upload, author, fmt)
+    ignored = ["transcription"] if input.transcription is not None else []
     # A file the server converts has its format named in the job's options, so an older
     # worker, which converts none, fails the job `unsupported_format` instead of storing
     # its bytes as text. Its title stays empty when the ingest names none: the conversion
     # takes the file's own title, else its name (`ingest_run._converted`).
-    converted = _server_format(input, upload)
+    converted = fmt if fmt in SERVER_FORMATS else ""
     options = input.options.model_copy(update={"format": converted}) if converted else input.options
+    # Masked as a write's are, so the job row holds no value either (`ingest_run._parse`
+    # masks them again for a job any build queued).
+    title, description = await screening.masked_all(
+        [input.title or ("" if converted else upload["filename"]), input.description]
+    )
     row = ingestions.ingestion_row(
         **author,
         org=input.org,
@@ -210,8 +306,8 @@ async def handle_knowledge_ingest(input: KnowledgeIngestInput) -> KnowledgeInges
         sha256=upload["sha256"],
         filename=upload["filename"],
         content_type=upload["content_type"],
-        title=input.title or ("" if converted else upload["filename"]),
-        description=input.description,
+        title=title,
+        description=description,
         tags=input.tags,
         metadata=json.dumps(input.metadata, sort_keys=True),
         options=options.model_dump_json(),
@@ -220,7 +316,31 @@ async def handle_knowledge_ingest(input: KnowledgeIngestInput) -> KnowledgeInges
         state="pending",
     )
     await ingest_jobs.submit(row)
-    return _queued(row)
+    return _queued(row, ignored)
+
+
+async def _media_format(fmt: str, *, gated: bool) -> KnowledgeFormat:
+    """Audio or video as the formats list answers it: unknown while its route cannot be
+    read; else available when the route declares it and every live replica transcribes
+    (`gated`), with the effective length bound."""
+    exts, media_types = names_of(fmt)
+    try:
+        async with asyncio.timeout(extractors.CAPABILITIES_READ_S):
+            route = await extractors.media_route(fmt)
+    except (extractors.ExtractorUnavailable, TimeoutError):
+        return KnowledgeFormat(format=fmt, extensions=exts, media_types=media_types)
+    bound = (
+        None
+        if route is None
+        else media.effective_max_seconds(settings.knowledge_stt_max_media_seconds, route)
+    )
+    return KnowledgeFormat(
+        format=fmt,
+        extensions=exts,
+        media_types=media_types,
+        available=route is not None and gated,
+        max_media_seconds=bound,
+    )
 
 
 def _retrieval(state: str) -> str:
@@ -238,6 +358,9 @@ def _status(job: dict[str, Any], cancelled: bool) -> KnowledgeIngestStatusOutput
         job = {**job, "state": "cancelled", "error_code": "cancelled"}
         job["error_message"] = "cancelled before it ran"
     expected = int(job["expected_revision"])
+    waits = job["state"] == "pending" and (
+        job["error_code"] in ("retrying", TURN_MAP_RETRYING) or job["error_code"] in media.Waits
+    )
     return KnowledgeIngestStatusOutput(
         found=True,
         ingestion_id=job["ingestion_id"],
@@ -258,6 +381,20 @@ def _status(job: dict[str, Any], cancelled: bool) -> KnowledgeIngestStatusOutput
         cancel_requested=cancelled,
         created_at=job["created_at"],
         updated_at=job["updated_at"],
+        media=_media_status(job) if job["format"] in MEDIA_FORMATS else None,
+        next_attempt_at=job["next_attempt_at"] if waits else None,
+    )
+
+
+def _media_status(job: dict[str, Any]) -> KnowledgeIngestMediaStatus:
+    """An audio or video job's length and transcriber, once transcribed."""
+    try:
+        record = app_media.media_job(job)
+    except ValueError:  # a record no build wrote: nothing to say of it
+        return KnowledgeIngestMediaStatus()
+    return KnowledgeIngestMediaStatus(
+        seconds=record.seconds,
+        transcribed_by=discussion_hits.transcribed_by_out(record.transcribed_by),
     )
 
 
@@ -320,20 +457,25 @@ async def handle_knowledge_ingest_cancel(
 async def handle_knowledge_formats(input: KnowledgeFormatsInput) -> KnowledgeFormatsOutput:
     """Each known format with the names that select it and whether a configured
     extractor declares it: unknown (None) while the service it goes to cannot be read.
-    A format the server converts itself is always available."""
-    served = await format_availability()
-    formats = []
-    for fmt in sorted(KNOWN_FORMATS + SERVER_FORMATS):
-        exts, media = names_of(fmt)
+    A format the server converts itself is always available. Audio and video are
+    available once their transcriber declares them and every live replica transcribes,
+    with the longest media transcribed."""
+    gated = await machines.fleet_at_cached(media.MEDIA_MIGRATION)
+    # The services and the media routes are read at once, each within its bound.
+    media_formats = asyncio.gather(*(_media_format(fmt, gated=gated) for fmt in MEDIA_FORMATS))
+    served, formats = await asyncio.gather(extractors.format_availability(), media_formats)
+    for fmt in KNOWN_FORMATS + SERVER_FORMATS:
+        exts, media_types = names_of(fmt)
         url = "server" if fmt in SERVER_FORMATS else served[fmt]
         formats.append(
             KnowledgeFormat(
                 format=fmt,
                 extensions=exts,
-                media_types=media,
+                media_types=media_types,
                 available=None if url is None else bool(url),
             )
         )
+    formats.sort(key=lambda f: f.format)
     return KnowledgeFormatsOutput(
         formats=formats,
         max_upload_bytes=settings.knowledge_upload_max_bytes,

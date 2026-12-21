@@ -1,0 +1,15 @@
+{
+  "name": "fetch-record",
+  "arguments": {
+    "id": "doc-0002"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"id\":\"doc-0002\",\"title\":\"Paging policy\",\"body\":\"# Paging policy\\n\\nThe on-call engineer answers a page within the hour.\",\"sharing\":{\"emails\":[],\"groups\":[],\"domains\":[\"example.com\"],\"public\":true}}"
+      }
+    ],
+    "isError": false
+  }
+}

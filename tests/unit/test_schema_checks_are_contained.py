@@ -8,19 +8,36 @@ from pathlib import Path
 
 SERVER = Path(__file__).resolve().parents[2] / "server"
 
-# The modules that name the table: its repository, and the erasure steps and census row
-# that cover it.
+# The modules that name the table: its repositories in both stores, the erasure steps and
+# census rows that cover it, an org deletion's batch of it, its class in the authority
+# migration, and the delete paths on it the governance journal classifies.
 _NAMES_THE_TABLE = {
     "knowledge/store/schema_checks.py",
+    "knowledge/store/pg_schema_checks.py",
     "erasure/store/census.py",
     "erasure/store/steps_ledgers.py",
+    "erasure/store/steps_pg.py",
+    "erasure/store/org_scope.py",
+    "core/authority_copy.py",
+    "core/governance_journal.py",
 }
-# The modules whose own names hold the table's: the module that registers the command, and
-# the command that calls the op group over HTTP. Neither spells the table.
-_NAMED_LIKE_THE_TABLE = {"cli/knowledge.py", "cli/knowledge_schema_checks.py"}
-# The modules that import the repository: the handler of the op group, and the reader
-# of a report's references, which asks only whether a result a report cites exists.
-_IMPORTS_THE_STORE = {"knowledge/app/schema_checks.py", "knowledge/app/report_refs.py"}
+# The modules whose own names hold the table's: the module that registers the command, the
+# command that calls the op group over HTTP, and the boot that names the first Postgres
+# boot's copy and the module that runs it. None spells the table.
+_NAMED_LIKE_THE_TABLE = {
+    "cli/knowledge.py",
+    "cli/knowledge_schema_checks.py",
+    "boot.py",
+    "knowledge/app/schema_checks_boot.py",
+}
+# The modules that import the repository: the handler of the op group, the reader of a
+# report's references, which asks only whether a result a report cites exists, and the
+# first Postgres boot's copy of the definitions.
+_IMPORTS_THE_STORE = {
+    "knowledge/app/schema_checks.py",
+    "knowledge/app/report_refs.py",
+    "knowledge/app/schema_checks_boot.py",
+}
 
 
 def test_only_the_repository_and_erasure_name_the_table() -> None:

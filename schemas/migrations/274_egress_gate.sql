@@ -1,0 +1,5 @@
+-- No statement: this file raises the build's schema version past the first build whose
+-- every outbound client checks the outbound host allowlist (`server/core/hosts.py`,
+-- `EGRESS_MIGRATION`). `outbound_hosts_mode=enforce` is refused at save until no live
+-- process reports an older version (`machines.fleet_at`): an older build keeps sending to
+-- hosts the allowlist does not list.

@@ -4,8 +4,9 @@
 and `memory.brief` each passage of the block the model was given: one row a passage, with
 the revision the document held, filed under the namespace that holds the document and
 under the answer's own request, run and reader. A passage the answer dropped has no row,
-a passage is never a served memory, a request that reads a mirrored source writes none,
-and the record's erasure steps remove the rows.
+a passage is never a served memory, a request that reads a mirrored source writes its
+rows to the private store with no content hash, and the record's erasure steps remove
+the rows.
 
 The org is fresh and holds no mirrored source, so no request here is marked except the
 one the mirror test makes on purpose.
@@ -318,15 +319,16 @@ async def test_the_run_lists_the_document_a_pack_served(
     ]
 
 
-async def test_a_private_mirrors_passage_gets_none(
+async def test_a_private_mirrors_passage_is_receipted_in_the_private_store(
     control_plane_url: str, ch_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A namespace with an active mirrored source: a pack and a stack that read documents
-    there serve the mirrored passage to the reader its access list admits and write no
-    receipt at all. The handlers run here as the transport runs them for a person's
+    there serve the mirrored passage to the reader its access list admits, and their
+    receipts go to `loom.read_receipts_private` with no content hash, none to
+    `loom.read_receipts`. The handlers run here as the transport runs them for a person's
     session, on a server that requires auth, which is where a mirrored copy is served.
     The same reader's pack of a namespace with no mirrored source is the control: its
-    passage receipt lands through the same queue."""
+    passage receipt lands in the ordinary store through the same sender."""
     from server.auth.context import set_current_auth
     from server.auth.jwt import AuthInfo
     from server.core import instances, pg, request_work
@@ -347,7 +349,7 @@ async def test_a_private_mirrors_passage_gets_none(
     public = f"the reading room {uuid.uuid4().hex} opens at nine"
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
     # This process sends no heartbeat: the replica check reads the table's migration.
-    monkeypatch.setattr(instances, "live_rows", lambda: [{"schema_version": store.MIGRATION}])
+    monkeypatch.setattr(instances, "live_rows", lambda: [{"schema_version": store.MIGRATION_V2}])
     monkeypatch.setattr(settings, "read_receipts_enabled", True)
 
     async def served(op: str, input: Any, request_id: str) -> Any:
@@ -410,14 +412,23 @@ async def test_a_private_mirrors_passage_gets_none(
     assert public in control.rendered
     landed = await _answer_rows(ch_client, plain, requests["control"])
     assert [r["item_key"] for r in landed] == ["doc://plain"]
-    held_rows = list(
-        ch_client.query(
-            "SELECT namespace, item_key FROM loom.read_receipts"
-            " WHERE org = {org:String} AND request_id IN {ids:Array(String)}",
-            parameters={"org": ORG, "ids": [requests["pack"], requests["stack"]]},
-        ).result_rows
+    marked = {"org": ORG, "ids": [requests["pack"], requests["stack"]]}
+
+    def stored(table: str) -> list[tuple[Any, ...]]:
+        return sorted(
+            ch_client.query(
+                f"SELECT request_id, kind, namespace, content_sha256 FROM {table}"
+                " WHERE org = {org:String} AND request_id IN {ids:Array(String)}",
+                parameters=marked,
+            ).result_rows
+        )
+
+    # One row for each answer, the mirrored passage under the namespace it was read in,
+    # with no content hash.
+    assert stored("loom.read_receipts_private") == sorted(
+        (rid, "document", mirrored, "") for rid in marked["ids"]
     )
-    assert held_rows == []
+    assert stored("loom.read_receipts") == []
 
 
 @pytest_asyncio.fixture

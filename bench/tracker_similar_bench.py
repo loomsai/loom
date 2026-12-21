@@ -131,14 +131,14 @@ async def gold(
     repo: str,
     limit: int,
     *,
+    org: str,
     namespace: str,
     stratum: str = "duplicate",
 ) -> list[dict[str, Any]]:
     import server.tracker.store.source.qa_intel as qi
-    from server.settings import settings
     from server.tracker.domain.namespaces import tracker_namespace
 
-    cfg = tracker_namespace(settings.tracker_org, namespace)
+    cfg = tracker_namespace(org, namespace)
     if cfg is None:
         raise SystemExit(f"{namespace} is not a configured tracker namespace")
     sql = GOLD_SQL if stratum == "duplicate" else RELATED_SQL
@@ -271,7 +271,9 @@ async def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:7953")
     ap.add_argument("--token-file", required=True)
     ap.add_argument("--env-file", default="", help="required unless --pairs-file")
-    ap.add_argument("--org", default="dev", help="org of the tracker.similar calls")
+    ap.add_argument(
+        "--org", default="dev", help="org of the tracker namespace and its tracker.similar calls"
+    )
     ap.add_argument("--namespace", default="tracker-clickhouse")
     ap.add_argument("--repo", default="ClickHouse/ClickHouse")
     ap.add_argument("--limit", type=int, default=500)
@@ -299,7 +301,9 @@ async def main() -> int:
     if args.pairs_file:
         queries = gold_from_file(args.pairs_file)
     else:
-        queries = await gold(args.repo, args.limit, namespace=args.namespace, stratum=args.gold)
+        queries = await gold(
+            args.repo, args.limit, org=args.org, namespace=args.namespace, stratum=args.gold
+        )
     print(
         f"gold ({args.gold}): {len(queries)} issues with an older related_to issue "
         f"({sum(1 for q in queries if q['crash'])} crash-CI)",

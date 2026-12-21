@@ -1,0 +1,99 @@
+{
+  "description": "Error events of the example services, one row per logged error.",
+  "cards": {
+    "analytics.errors": {
+      "description": "One row per error event, by service and time.",
+      "columns": {"service": "The service that logged the error."}
+    }
+  },
+  "operations": [
+    {
+      "id": "errors_by_service",
+      "title": "Errors by service",
+      "description": "How many errors each service logged in a time window, the most first.",
+      "tags": ["topic:errors"],
+      "sql": "SELECT service, count() AS n\nFROM errors\nWHERE ts >= {start:DateTime64(3)} AND ts < {end:DateTime64(3)}\n  AND ({service:Nullable(String)} IS NULL OR service = {service:Nullable(String)})\nGROUP BY service\nORDER BY n DESC",
+      "params": [
+        {
+          "name": "start",
+          "type": "datetime",
+          "required": true,
+          "pair": "end",
+          "max_range_s": 86400,
+          "description": "The window's start, included."
+        },
+        {
+          "name": "end",
+          "type": "datetime",
+          "required": true,
+          "pair": "start",
+          "description": "The window's end, excluded."
+        },
+        {
+          "name": "service",
+          "type": "string",
+          "max_length": 128,
+          "narrows": true,
+          "description": "One service's errors only."
+        }
+      ],
+      "columns": [
+        {"name": "service", "type": "String"},
+        {"name": "n", "type": "UInt64"}
+      ],
+      "golden_params": {"start": "now-1h", "end": "now"},
+      "ingestion_lag_s": 300
+    },
+    {
+      "id": "event",
+      "kind": "get",
+      "title": "One error event",
+      "description": "The error event with an id, with its service, level and message.",
+      "sql": "SELECT id, ts, service, level, message FROM errors WHERE id = {id:UInt64} LIMIT 1",
+      "params": [
+        {"name": "id", "type": "int", "required": true, "min": 0, "description": "The event's id."}
+      ],
+      "columns": [
+        {"name": "id", "type": "UInt64"},
+        {"name": "ts", "type": "DateTime64(3, 'UTC')"},
+        {"name": "service", "type": "String"},
+        {"name": "level", "type": "String"},
+        {"name": "message", "type": "String"}
+      ],
+      "golden_params": {"id": 1}
+    },
+    {
+      "id": "recent",
+      "title": "Recent errors",
+      "description": "The newest error events since a time, at most one hundred.",
+      "view": "analytics.recent_errors",
+      "params": [
+        {"name": "since", "type": "datetime", "required": true, "description": "The oldest time read."}
+      ],
+      "columns": [
+        {"name": "id", "type": "UInt64"},
+        {"name": "ts", "type": "DateTime64(3, 'UTC')"},
+        {"name": "service", "type": "String"},
+        {"name": "message", "type": "String"}
+      ],
+      "golden_params": {"since": "now-1d"}
+    },
+    {
+      "id": "search_events",
+      "kind": "search",
+      "title": "Errors by message",
+      "description": "Error events whose message holds a phrase, the newest first.",
+      "sql": "SELECT id, ts, service, message FROM errors WHERE positionCaseInsensitive(message, {query:String}) > 0 ORDER BY ts DESC LIMIT 50",
+      "params": [
+        {"name": "query", "type": "string", "required": true, "max_length": 200, "description": "The phrase."}
+      ],
+      "columns": [
+        {"name": "id", "type": "UInt64"},
+        {"name": "ts", "type": "DateTime64(3, 'UTC')"},
+        {"name": "service", "type": "String"},
+        {"name": "message", "type": "String"}
+      ],
+      "golden_params": {"query": "timeout"}
+    }
+  ]
+}

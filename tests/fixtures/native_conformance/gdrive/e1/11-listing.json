@@ -1,0 +1,21 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/drive/v3/files",
+    "query": {
+      "supportsAllDrives": "true",
+      "includeItemsFromAllDrives": "true",
+      "q": "('1AcmeHandbookFolder' in parents) and trashed = false and (mimeType = 'application/vnd.google-apps.document') and modifiedTime > '2026-03-05T10:00:00.000Z'",
+      "fields": "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,webViewLink,size,createdTime,owners(displayName))",
+      "pageSize": "1000",
+      "orderBy": "modifiedTime"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"files\":[{\"id\":\"1AcmeDocExpenses0002\",\"name\":\"Expense policy\",\"mimeType\":\"application/vnd.google-apps.document\",\"modifiedTime\":\"2026-03-10T14:00:00.000Z\",\"webViewLink\":\"https://docs.example.com/document/d/1AcmeDocExpenses0002/edit?usp=drivesdk\",\"createdTime\":\"2026-02-01T09:00:00.000Z\",\"owners\":[{\"displayName\":\"Acme Writer\"}]}]}"
+  }
+}

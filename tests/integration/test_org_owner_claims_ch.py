@@ -18,18 +18,29 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
-from server.auth import jit, local_orgs, login, org_claims, revocation, self_signup
+from server.auth import (
+    agents,
+    jit,
+    local_orgs,
+    login,
+    machines,
+    org_claims,
+    revocation,
+    self_signup,
+)
 from server.auth.jwt import TokenError, mint_token, verify_token
 from server.auth.passwords import hash_password_off_loop
 from server.core import ch_names, org_admins
 from server.core.ch import get_client
 from server.core.errors import OrgExistsError
+from server.core.principals import USER, end_user_revocation_subject
 from server.identity.api.models_org import (
     OrgCreateInput,
     OrgGetInput,
     OrgListInput,
     OrgUpdateInput,
 )
+from server.identity.app import account_admin
 from server.identity.app import orgs as handlers
 from server.identity.store import namespace_census
 from server.operations.base import Role
@@ -141,6 +152,65 @@ async def test_removing_an_org_admin_ends_only_that_orgs_org_admin_tokens() -> N
     # The removal is listed under the subject, with its org.
     listed = await revocation.list_active("john")
     assert ("org_admin", org) in [(r["kind"], r.get("org")) for r in listed]
+    # The statement names the removal's org: a listing kept to another org leaves the
+    # removal out, and one kept to its org lists it.
+    assert org in await revocation.named_orgs("john")
+    elsewhere_only = await revocation.list_active("john", orgs=[other])
+    assert "org_admin" not in [r["kind"] for r in elsewhere_only]
+    here = await revocation.list_active("john", orgs=[org])
+    assert ("org_admin", org) in [(r["kind"], r.get("org")) for r in here]
+    # An end user's key names its org too: a listing kept to another org leaves its row
+    # out, and one kept to its org lists it.
+    end_user = end_user_revocation_subject(org, USER + "u-1")
+    await revocation.revoke(end_user, revoked_by="admin:ops")
+    assert await revocation.named_orgs(end_user) == [org]
+    assert await revocation.list_active(end_user, orgs=[other]) == []
+    listed = await revocation.list_active(end_user, orgs=[org])
+    assert [(r["kind"], r["jti"]) for r in listed] == [("revocation", end_user)]
+
+
+async def test_a_bots_revocations_follow_the_org_of_its_registry_row() -> None:
+    """A bot's revocation keys name no org: the listing reads the org from the registry
+    row of the bot the subject names, and of the bot that revoked a row. Fails when a
+    listing kept to another org lists a row of the bot or of its agent, or one either of
+    them revoked; when one kept to the bot's org leaves such a row out; or when an `sa:`
+    subject the registry holds no row for is left out of any listing."""
+    org, other = unique_org("botrows"), unique_org("other")
+    name = f"ci-{uuid.uuid4().hex[:10]}"
+    bot = account_admin.bot_from(
+        name=name,
+        org=org,
+        namespace_roles=["triage=writer"],
+        public_key_pem=machines.generate_key()[1].decode(),
+    )
+    await machines.save(bot, by="admin:ops", active=True)
+    subject, agent = machines.subject(name), agents.subject(name, "builder")
+    await revocation.cut_off(
+        subject, issued_before=revocation.from_now_on(), reason="", revoked_by="admin:ops"
+    )
+    await revocation.revoke(agent, revoked_by="admin:ops")
+    for sub, kind in ((subject, "cutoff"), (agent, "revocation")):
+        assert await revocation.named_orgs(sub) == [org]
+        assert await revocation.list_active(sub, orgs=[other]) == []
+        listed = await revocation.list_active(sub, orgs=[org])
+        assert [(r["kind"], r["jti"]) for r in listed] == [(kind, sub)]
+    # A token its holder ends is keyed by the token's id and names the holder as its
+    # revoker: the row follows the org of that bot as a row whose key names the bot does.
+    for by in (subject, agent):
+        ended = f"jti-{uuid.uuid4().hex}"
+        await revocation.revoke(ended, reason="logout", revoked_by=by)
+        assert await revocation.named_orgs(ended) == [org]
+        assert await revocation.list_active(ended, orgs=[other]) == []
+        listed = await revocation.list_active(ended, orgs=[org])
+        assert [(r["kind"], r["jti"], r["revoked_by"]) for r in listed] == [
+            ("revocation", ended, by)
+        ]
+    # A person's own token is `sa:<name>-<6 hex>`, a name no bot takes: it names no org.
+    own = f"sa:{name}-1a2b3c"
+    await revocation.revoke(own, revoked_by="admin:ops")
+    assert await revocation.named_orgs(own) == []
+    for orgs in ([], [other], [org]):
+        assert [r["jti"] for r in await revocation.list_active(own, orgs=orgs)] == [own]
 
 
 async def test_a_name_in_use_is_refused_to_a_sign_up_and_registered_by_a_create() -> None:

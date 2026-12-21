@@ -13,19 +13,36 @@ from typing import Any
 
 import pytest
 
-from server.core.errors import ChecksRequiredError, PreconditionFailedError, ValidationError
+from server.core.errors import (
+    ChecksRequiredError,
+    OverloadedError,
+    PreconditionFailedError,
+    ValidationError,
+)
+from server.erasure.domain.scopes import ERASED
 from server.knowledge.api.models_knowledge import (
     KnowledgeBulkAddInput,
     KnowledgeDedupResolveInput,
     KnowledgeDeleteInput,
     KnowledgeUpdateMetadataInput,
+    KnowledgeUpsertInput,
 )
-from server.knowledge.app import datasets, dedup, document_gate, source_sync, source_sync_mirror
+from server.knowledge.app import (
+    datasets,
+    dedup,
+    document_gate,
+    document_rules,
+    screening,
+    source_sync,
+    source_sync_mirror,
+)
 from server.knowledge.app import source_worker_turns as turns
 from server.knowledge.app import writes as kh
 from server.knowledge.domain import access_list
 from server.knowledge.domain.document_gate import DocumentAdmission, HeldDocument
+from server.knowledge.domain.source_controls import Controls
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
+from server.knowledge.store import documents as documents_repo
 from tests.unit.test_knowledge_delete_looks_again import (
     OTHER,
     URI,
@@ -38,10 +55,14 @@ from tests.unit.test_knowledge_delete_looks_again import (
 )
 
 Op = Callable[[], Awaitable[Any]]
+CLOUD = "AKIA" + "Q7" * 8  # a cloud key's shape, joined while a test runs
 
 
-def _name(uri: str) -> str:
-    return f"knowledge-source:o:n:{uri}"
+MIRROR = "acl-0123456789abcdef01234567"
+
+
+def _name(uri: str, namespace: str = "n") -> str:
+    return f"knowledge-source:o:{namespace}:{uri}"
 
 
 class _Claimed(_Deletes):
@@ -110,13 +131,14 @@ def _keeps_chunks(store: _Claimed, monkeypatch: pytest.MonkeyPatch) -> Op:
     held = store.documents[URI]
     store.documents[URI] = held.model_copy(update={"actor": SYNC_WORKER_ACTOR})
     monkeypatch.setattr(turns, "_commit_guard", guard)
-    turn = SimpleNamespace(src=SimpleNamespace(org="o", namespace="n"))
+    turn = SimpleNamespace(src=SimpleNamespace(org="o", namespace="n"), home="n")
     upload = (held.title, held.content, list(held.tags))
-    return lambda: turns._keeps_chunks(turn, URI, upload, {})  # type: ignore[arg-type]
+    return lambda: turns._keeps_chunks(turn, URI, upload, {}, access=None)  # type: ignore[arg-type]
 
 
 def _write_lists(store: _Claimed, monkeypatch: pytest.MonkeyPatch) -> Op:
-    """A mirror's rewrite of its documents' permission lists."""
+    """A mirror's rewrite of its documents' permission lists: the documents live in the
+    mirror, as only a mirror stores a list."""
 
     @contextlib.asynccontextmanager
     async def guard(src: Any) -> AsyncIterator[None]:
@@ -128,9 +150,11 @@ def _write_lists(store: _Claimed, monkeypatch: pytest.MonkeyPatch) -> Op:
     monkeypatch.setattr(source_sync, "ours", lambda src, doc: True)
     monkeypatch.setattr(source_sync, "require_current", current)
     monkeypatch.setattr(source_sync, "publication_guard", guard)
-    src = SimpleNamespace(org="o", mirror="n")
+    for uri in (URI, OTHER):
+        store.documents[uri] = store.documents[uri].model_copy(update={"namespace": MIRROR})
+    src = SimpleNamespace(org="o", mirror=MIRROR)
     lists = {u: access_list.AccessList(emails=("a@example.com",)) for u in (URI, OTHER)}
-    return lambda: source_sync_mirror._write_lists(src, lists)  # type: ignore[arg-type]
+    return lambda: source_sync_mirror.write_lists(src, lists)  # type: ignore[arg-type]
 
 
 ROUTES: dict[str, tuple[Callable[[_Claimed, pytest.MonkeyPatch], Op], list[str]]] = {
@@ -161,7 +185,7 @@ def test_every_write_route_holds_its_claim_at_insert(
     store.at_insert.clear()
     takes = len(store.claims.takes)
     asyncio.run(write())
-    claimed = {_name(u) for u in uris}
+    claimed = {_name(u, store.documents[u].namespace) for u in uris}
     assert store.at_insert and all(held == claimed for held in store.at_insert)
     [take] = store.claims.takes[takes:]
     assert set(take.names) == claimed and take.settle_writes
@@ -203,6 +227,105 @@ def test_write_after_a_moved_head_lands_above_it(
     assert own and {json.loads(c["chunk_metadata"])["revision"] for c in own} == {3}
     revision = out.outcomes[0].revision if write is _bulk_add else out.revision
     assert revision == 3
+
+
+ANA = "human:ana@example.com"
+PEOPLE = ("published_by", "protected_by", "hidden_visible_by")
+
+
+def _name_people(store: _Claimed, name: str, monkeypatch: pytest.MonkeyPatch | None = None) -> None:
+    """The stored document names `name` in every person column, at the version it has:
+    a user erasure writes `<erased>` there in place. With `monkeypatch`, the writer is a
+    person, since an agent's write of a protected document is refused."""
+    held = store.documents[URI]
+    store.documents[URI] = held.model_copy(update=dict.fromkeys(PEOPLE, name))
+    if monkeypatch is not None:
+        monkeypatch.setattr(document_rules, "review_actor", lambda: "human:dana@example.com")
+
+
+def _people(store: _Claimed) -> dict[str, str]:
+    return {c: getattr(store.documents[URI], c) for c in PEOPLE}
+
+
+@pytest.mark.parametrize("write", [_add, _upsert, _bulk_add])
+def test_a_text_write_stores_no_name_an_erasure_replaced_while_it_embedded(
+    monkeypatch: pytest.MonkeyPatch, write: Any
+) -> None:
+    """Fails when a text write that read its source before a user erasure wrote
+    `<erased>` over the names in place, and took its claim after, stores the names it
+    read on its new version: the erasure's rewrite is over, so they would stay."""
+    store = _Claimed(monkeypatch)
+    asyncio.run(_bulk_add("first text"))
+    _name_people(store, ANA, monkeypatch)
+    read_at = store.documents[URI].version
+    embed_many = store.embedder.embed_many
+
+    async def erased_meanwhile(texts: list[str]) -> list[list[float]]:
+        _name_people(store, ERASED)  # once the write has read the source, before its claim
+        return await embed_many(texts)
+
+    monkeypatch.setattr(store.embedder, "embed_many", erased_meanwhile)
+    asyncio.run(write("second text"))
+    mine = store.documents[URI]
+    assert mine.version > read_at and mine.content == "second text"
+    # New text names no publisher; the protection and the hidden-text review are sticky.
+    assert _people(store) == {
+        "published_by": "",
+        "protected_by": ERASED,
+        "hidden_visible_by": ERASED,
+    }
+
+
+def test_a_metadata_edit_stores_and_answers_no_name_an_erasure_replaced_before_its_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a metadata edit that read its document before a user erasure wrote
+    `<erased>` over the names in place builds its row from that read, or answers the
+    protector it read."""
+    store = _Claimed(monkeypatch)
+    asyncio.run(_upsert("first text"))
+    _name_people(store, ANA, monkeypatch)
+    read_at = store.documents[URI].version
+    document_heads = store.document_heads
+
+    async def erased_before_the_claim(*args: Any, **kw: Any) -> Any:
+        if store.claims.held:  # the edit's read under its claim: the erasure ran before it
+            _name_people(store, ERASED)
+        return await document_heads(*args, **kw)
+
+    monkeypatch.setattr(documents_repo, "document_heads", erased_before_the_claim)
+    out = asyncio.run(_metadata(title="New"))
+    assert (out.outcome, store.documents[URI].title) == ("updated", "New")
+    assert store.documents[URI].version > read_at
+    assert _people(store) == dict.fromkeys(PEOPLE, ERASED)
+    assert out.protected_by == ERASED
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("route", ["add", "upsert", "bulk_add", "update_metadata"])
+def test_only_a_source_that_names_a_person_is_read_whole_under_the_claim(
+    monkeypatch: pytest.MonkeyPatch, route: str, named: bool
+) -> None:
+    """Fails when a write of a document that names no person reads its whole row under
+    the claim (every write would pay for the text again), or when one that names a person
+    does not: one read of the rows that name one, and none for the others."""
+    store = _Claimed(monkeypatch)
+    asyncio.run(_bulk_add("first text"))
+    if named:
+        _name_people(store, ANA, monkeypatch)
+    make, _uris = ROUTES[route]
+    write = make(store, monkeypatch)
+    whole: list[list[str]] = []
+    get_many_by_uris = store.get_many_by_uris
+
+    async def recorded(org: str, ns: str, uris: list[str], **kw: Any) -> Any:
+        if store.claims.held and uris:
+            whole.append(list(uris))
+        return await get_many_by_uris(org, ns, uris, **kw)
+
+    monkeypatch.setattr(documents_repo, "get_many_by_uris", recorded)
+    asyncio.run(write())
+    assert whole == ([[URI]] if named else [])
 
 
 def _answer(out: Any) -> tuple[str, int, bool, bool]:
@@ -379,6 +502,41 @@ def test_reindex_refused_when_an_ingest_publishes_before_the_claim(
     assert "datasets carried" not in store.log
 
 
+def test_a_metadata_edit_masks_its_title_once_unless_the_live_row_names_another_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The title is masked before the claim and kept under it; a live row whose source
+    tag changed since has other allow patterns, so it is masked again under them."""
+    store = _Claimed(monkeypatch)
+    asyncio.run(_upsert("first text"))
+    policies: list[list[str]] = []
+    owner_policy = screening.owner_policy
+    # The drive source's allow pattern matches the value whole: under it the value stays.
+    drive = screening.policy_for(Controls("drive-1", secret_allow_patterns=(CLOUD,)))
+
+    async def recorded(org: str, namespace: str, tags: Any) -> Any:
+        policies.append(list(tags))
+        return drive if "source:drive" in tags else await owner_policy(org, namespace, [])
+
+    monkeypatch.setattr(screening, "owner_policy", recorded)
+    asyncio.run(_metadata(title=f"Key {CLOUD}"))
+    assert store.documents[URI].title == "Key [secret removed: cloud_key]"
+    assert policies == [[]]
+    admission = kh._title_admission
+
+    async def tagged_since(edited: Any, row: Any) -> Any:
+        held = store.documents[URI]
+        moved = {"tags": ["source:drive"], "version": held.version + 100}
+        store.documents[URI] = held.model_copy(update=moved)
+        return await admission(edited, row)
+
+    monkeypatch.setattr(kh, "_title_admission", tagged_since)
+    policies.clear()
+    out = asyncio.run(_metadata(title=f"New {CLOUD}"))
+    assert policies == [[], ["source:drive"]]
+    assert out.title == f"New {CLOUD}"
+
+
 def test_retire_leftovers_takes_no_claim_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
     """A delete of a deleted source with leftover chunks retires them under the claim the
     delete took: one take, not a second one that would wait for the first."""
@@ -407,3 +565,76 @@ def test_a_write_nested_in_a_claim_of_its_source_raises(monkeypatch: pytest.Monk
 
     with pytest.raises(source_claims.ClaimNested):
         asyncio.run(nested())
+
+
+async def _upsert_at(uri: str, **kw: Any) -> Any:
+    body = KnowledgeUpsertInput(
+        org="o", namespace="n", source_uri=uri, content=f"text of {uri}", title="T"
+    )
+    return await kh.handle_knowledge_upsert(body, **kw)
+
+
+def test_a_write_that_replaces_a_document_holds_both_addresses_from_its_read_to_its_insert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a write that replaces a live document under another address reads that
+    document again, or inserts its row, without the claim of the former address beside
+    its own: a user erasure waits on the claims of the addresses it rewrote, the former
+    one among them, and would find it free while this write holds the names it read."""
+    store = _Claimed(monkeypatch)
+    asyncio.run(_upsert_at(OTHER))
+    former = store.documents[OTHER]
+    get_one = documents_repo.get_one
+    at_read: list[set[str]] = []
+
+    async def read(org: str, ns: str, uri: str, **kw: Any) -> Any:
+        if uri == OTHER and store.claims.held:  # the former document, read under the claim
+            at_read.append(set(store.claims.held))
+        return await get_one(org, ns, uri, **kw)
+
+    monkeypatch.setattr(documents_repo, "get_one", read)
+    store.at_insert.clear()
+    takes = len(store.claims.takes)
+    out = asyncio.run(_upsert_at(URI, moved_from=former))
+    both = {_name(URI), _name(OTHER)}
+    assert out.outcome == "published" and at_read == [both]
+    assert store.at_insert and all(held == both for held in store.at_insert)
+    [take] = store.claims.takes[takes:]
+    assert set(take.names) == both and take.settle_writes
+    assert store.claims.held == set()
+
+
+def test_a_holder_of_the_former_address_makes_the_write_answer_busy_with_nothing_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a write that replaces a live document under another address stores its
+    row while another writer holds the claim of the former address, or answers another
+    refusal than the one a busy claim of its own address gives."""
+    from server.knowledge.app import source_claims
+
+    store = _Claimed(monkeypatch)
+    asyncio.run(_upsert_at(OTHER))
+    former = store.documents[OTHER]
+    documents, chunks = dict(store.documents), list(store.chunks)
+    store.claims.busy.add(_name(OTHER))
+    store.at_insert.clear()
+    with pytest.raises(OverloadedError) as busy:
+        asyncio.run(_upsert_at(URI, moved_from=former))
+    assert busy.value.extra == {
+        "retry_after_s": source_claims.BUSY_RETRY_AFTER_S,
+        "reason": "source_busy",
+    }
+    assert store.at_insert == [] and store.claims.held == set()
+    assert store.documents == documents and store.chunks == chunks
+
+
+def test_a_write_that_replaces_no_document_takes_the_claim_of_its_own_address_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a write that names no replaced document takes a claim name more than
+    its own address's: it would wait on, and be refused for, a document it never reads."""
+    store = _Claimed(monkeypatch)
+    asyncio.run(_upsert_at(OTHER))
+    takes = len(store.claims.takes)
+    asyncio.run(_upsert_at(URI))
+    assert [take.names for take in store.claims.takes[takes:]] == [[_name(URI)]]

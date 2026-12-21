@@ -5,6 +5,7 @@ something run, and a refusal's exit."""
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import shlex
 import sys
@@ -13,10 +14,13 @@ from typing import Any
 
 import httpx
 import pytest
-from loom import cli, cli_holds
+from loom import _checkout, cli, cli_holds
 
 from server.cli.login import SDK_COMMANDS
+from server.core.errors import ValidationError
+from server.knowledge.domain.legal_holds import Target, normalized_targets
 from tests.unit.cli_commands import parsed
+from tests.unit.test_checkout import IDENTITIES, TYPED, read_one_release_behind
 from tests.unit.test_cli_curator import _wired
 
 HOLD = {
@@ -351,6 +355,59 @@ def test_list_every_namespace_says_when_some_were_left_out(
     code, out, _ = _run(capsys, "list", "--namespace", "legal", "--all-namespaces")
     assert code == 0 and out.splitlines()[-1] == cli_holds._PARTIAL
     assert wire.calls[0][1]["namespaces"] == ["*"]
+
+
+def _signed_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default: str) -> _Wire:
+    """A token of org acme whose default namespace the server names as `default` ("" for
+    none), and a server that answers one listing."""
+    listing = (200, {"holds": [HOLD], "next_cursor": None, "placement": "open"})
+    wire = _Wire(listing)
+
+    def server(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/me/default-namespace":
+            return httpx.Response(200, json={"org": "acme", "namespace": default, "readable": []})
+        return wire(request)
+
+    _wired(monkeypatch, tmp_path, server)
+    claims = base64.urlsafe_b64encode(json.dumps({"org": "acme"}).encode()).decode()
+    monkeypatch.setenv("LOOM_API_KEY", f"e30.{claims.rstrip('=')}.sig")
+    return wire
+
+
+def test_list_every_namespace_needs_no_namespace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when `list --all-namespaces` needs `--namespace`, sends no namespace for the
+    server's admin check, or says it read one namespace."""
+    wire = _signed_in(monkeypatch, tmp_path, "legal")
+    code, out, err = _run(capsys, "list", "--all-namespaces")
+    assert (code, err) == (0, "") and "H-7" in out
+    [(op, body)] = wire.calls
+    assert (op, body["namespace"], body["namespaces"]) == (
+        "knowledge.legal_hold.list",
+        "legal",
+        ["*"],
+    )
+
+
+def test_list_every_namespace_with_no_default_namespace_asks_for_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire = _signed_in(monkeypatch, tmp_path, "")
+    assert _run(capsys, "list", "--all-namespaces") == (
+        2,
+        "",
+        f"loom holds: {cli_holds._NO_DEFAULT}\n",
+    )
+    assert wire.calls == []
+
+
+def test_list_of_one_namespace_still_takes_it(
+    wired: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire = wired()
+    assert _run(capsys, "list") == (2, "", f"loom holds: {cli_holds._NAMESPACE_OR_ALL}\n")
+    assert wire.calls == []
 
 
 def test_list_pages_by_cursor_and_prints_the_next_page(
@@ -715,9 +772,27 @@ def test_off_a_terminal_the_preview_prints_no_list_line(
         ({"past_retention": 1}, 1, "This document is past its source's retention."),
         ({"past_retention": 1}, 3, "1 of these documents is past its source's retention."),
         ({"past_retention": 214}, 300, "214 of these documents are past their source's retention."),
+        (
+            {"past_retention": 3, "rule_matched": 1},
+            31,
+            "3 of these documents are past their source's retention and 1 matches an "
+            "exclusion rule. The hold keeps them",
+        ),
+        (
+            {"past_retention": 0, "rule_matched": 2},
+            31,
+            "2 of these documents match an exclusion rule. The hold keeps them",
+        ),
+        (
+            {"rule_matched": 1},
+            4,
+            "1 of these documents matches an exclusion rule. The hold keeps it",
+        ),
+        ({"rule_matched": 1}, 1, "This document matches an exclusion rule. The hold keeps it"),
+        ({"past_retention": 0, "rule_matched": 0}, 3, None),
     ],
 )
-def test_a_hold_warns_of_what_it_keeps_past_its_sources_retention(
+def test_a_hold_warns_of_what_it_keeps_past_retention_or_matched_by_a_rule(
     conflicts: dict[str, int] | None, documents: int, said: str | None
 ) -> None:
     lines = cli_holds.conflicts_lines({"conflicts": conflicts, "documents": documents})
@@ -726,3 +801,424 @@ def test_a_hold_warns_of_what_it_keeps_past_its_sources_retention(
     else:
         (line,) = lines
         assert line.startswith(said) and "until it is released" in line
+
+
+# ---- repository document sets and mirrored copies ----
+
+REMOTE = "https://git.example/acme/handbook.git"
+# What names the repository of REMOTE: what a repository option sends and prints.
+REMOTE_NAMED = "git.example/acme/handbook"
+RID = "9dc8f06881"
+HELD_ELSEWHERE = {
+    **HOLD,
+    "targets": [
+        {"kind": "source", "value": "drive", "source_state": "live", "title": ""},
+        {"kind": "repository", "value": RID, "title": ""},
+    ],
+    "coverage": [
+        {"target": "source:drive", "documents": 0, "mirrored": True},
+        {"target": f"repository:{RID}", "documents": 12, "mirrored": False},
+    ],
+    "documents": 12,
+}
+
+
+def test_place_a_repository_sends_its_kind_and_prints_its_count(
+    wired: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire = wired((200, {"placed": False, "hold": HELD_ELSEWHERE}))
+    argv = ["place", "--namespace", "legal", "--reason", "Matter 2026-14"]
+    code, out, _ = _run(capsys, *argv, "--source", "drive", "--repository", REMOTE, "--dry-run")
+    assert code == 0
+    _, body = wire.calls[0]
+    assert body["dry_run"] is True
+    assert body["targets"] == [
+        {"kind": "source", "value": "drive"},
+        {"kind": "repository", "value": REMOTE_NAMED},
+    ]
+    lines = out.splitlines()
+    assert lines[0] == (
+        "Would cover 12 documents: source drive 0 (copies in the mirror are kept, not counted); "
+        f"repository {RID} 12"
+    )
+    assert lines[-1].strip() == (
+        "loom holds place --namespace legal --reason 'Matter 2026-14' --source drive "
+        f"--repository {REMOTE_NAMED}"
+    )
+
+
+def test_show_words_a_repository_target_and_a_mirrored_source(
+    wired: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wired((200, {"hold": HELD_ELSEWHERE, "documents": [], "next_cursor": None}))
+    _, out, _ = _run(capsys, "show", "H-7", "--namespace", "legal")
+    assert out.splitlines()[1] == (
+        "Targets: source drive (live) · 0 documents (copies in the mirror are kept, not "
+        f"counted); repository {RID} · 12 documents"
+    )
+
+
+def test_update_adds_and_removes_a_repository(
+    wired: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire = wired(
+        (200, {"changed": True, "would_run": NOTHING, "hold": HOLD}),
+        (200, {"changed": False, "would_run": WAITING, "hold": HOLD}),
+    )
+    _run(capsys, "update", "H-7", "--namespace", "legal", "--add-repository", f"repo:{RID}")
+    assert wire.calls[0][1]["add_targets"] == [{"kind": "repository", "value": f"repo:{RID}"}]
+    argv = ["update", "H-7", "--namespace", "legal", "--remove-repository", RID, "--dry-run"]
+    _, out, _ = _run(capsys, *argv)
+    assert wire.calls[1][1]["remove_targets"] == [{"kind": "repository", "value": RID}]
+    lines = out.splitlines()
+    assert lines[0].startswith(f"Removing repository {RID} from H-7 stops preserving")
+    assert (
+        "List them with: loom holds show H-7 --namespace legal --documents --waiting "
+        f"--if-removed-repository {RID}"
+    ) in lines
+
+
+def test_removing_a_repository_with_nothing_waiting_says_what_it_let_go(
+    wired: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wired((200, {"changed": True, "would_run": NOTHING, "hold": HOLD}))
+    _, out, _ = _run(capsys, "update", "H-7", "--namespace", "legal", "--remove-repository", RID)
+    assert out.strip() == (
+        "Changed H-7 in legal. It no longer preserves 32 documents. Nothing waited on it."
+    )
+
+
+def test_show_if_removed_repository_sends_the_target(
+    wired: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire = wired((200, {"hold": HOLD, "documents": [], "next_cursor": None}))
+    _run(capsys, "show", "H-7", "--namespace", "legal", "--if-removed-repository", REMOTE)
+    _, body = wire.calls[0]
+    assert body["documents"] is True
+    assert body["if_removed"] == [{"kind": "repository", "value": REMOTE_NAMED}]
+
+
+# A remote as a person types it, as a repository option reads it, and what names its
+# repository: its host and path, which the option sends and prints.
+WITH_LOGIN = "https://ci:made-up@git.example/acme/api.git"
+READ = "https://git.example/acme/api.git"
+NAMED = "git.example/acme/api"
+# What `loom holds` ends with for a repository option whose value names no repository.
+NOT_NAMED = (
+    "loom holds: {flag} names no repository: pass repo:<id>, an id or host/owner/name "
+    "with no @, ? or #, or a URL of a host, an owner and a name with no @, ? or # after "
+    "the host\n"
+)
+
+
+def _stored(value: str) -> tuple[Target, ...] | None:
+    """The target the server stores for a repository target's value; None for a value
+    it refuses."""
+    try:
+        return normalized_targets([("repository", value)])
+    except ValidationError:
+        return None
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [WITH_LOGIN, "ci:made-up@git.example/acme/api.git", "ssh://ci@git.example:2222/acme/api.git"],
+    ids=["url", "no-scheme", "port"],
+)
+def test_a_repository_option_sends_and_prints_what_names_the_repository(
+    wired: Any, capsys: pytest.CaptureFixture[str], typed: str
+) -> None:
+    """Fails when `--repository`, `--add-repository`, `--remove-repository` or
+    `--if-removed-repository` sends more of a remote than its host and path (a scheme,
+    a user info with a scheme before it or with none, a port, `.git`), or when the
+    command a dry run prints to apply itself, a removal's preview line, the line that
+    says how to list what a removal lets go or the line that prints the next page of
+    `show` holds more, or when a printed command sends another value than the run that
+    printed it."""
+    wire = wired(
+        (200, {"placed": False, "hold": HELD_ELSEWHERE}),
+        (200, {"changed": False, "would_run": WAITING, "hold": HOLD}),
+        (200, {"hold": HOLD, "documents": [], "next_cursor": "abc="}),
+    )
+    target = [{"kind": "repository", "value": NAMED}]
+    printed = []
+
+    argv = ["place", "--namespace", "legal", "--reason", "Matter 2026-14"]
+    code, out, err = _run(capsys, *argv, "--repository", typed, "--dry-run")
+    printed += [out, err]
+    command = out.splitlines()[-1].strip()
+    assert code == 0 and wire.calls[0][1]["targets"] == target
+    assert command == (
+        f"loom holds place --namespace legal --reason 'Matter 2026-14' --repository {NAMED}"
+    )
+    assert parsed(command).repository == [NAMED]
+
+    argv = ["update", "H-7", "--namespace", "legal", "--remove-repository", typed]
+    code, out, err = _run(capsys, *argv, "--add-repository", typed, "--dry-run")
+    printed += [out, err]
+    lines = out.splitlines()
+    sent = wire.calls[1][1]
+    assert code == 0 and (sent["add_targets"], sent["remove_targets"]) == (target, target)
+    assert lines[0].startswith(f"Removing repository {NAMED} from H-7 stops preserving")
+    assert (
+        "List them with: loom holds show H-7 --namespace legal --documents --waiting "
+        f"--if-removed-repository {NAMED}"
+    ) in lines
+    command = lines[-1].strip()
+    assert command == (
+        f"loom holds update H-7 --namespace legal --remove-repository {NAMED} "
+        f"--add-repository {NAMED} --confirm H-7 --preview-sha256 {'c' * 64}"
+    )
+    again = parsed(command)
+    assert (again.add_repository, again.remove_repository) == ([NAMED], [NAMED])
+
+    argv = ["show", "H-7", "--namespace", "legal", "--if-removed-repository", typed]
+    code, out, err = _run(capsys, *argv)
+    printed += [out, err]
+    more = f"loom holds show H-7 --namespace legal --if-removed-repository {NAMED} --cursor abc="
+    sent, last = wire.calls[2][1]["if_removed"], out.splitlines()[-1]
+    assert (code, sent, last) == (0, target, f"More: {more}")
+    assert parsed(more).if_removed_repository == [NAMED]
+
+    said = json.dumps([body for _, body in wire.calls]) + "".join(printed)
+    assert not any(part in said for part in ("ci:", "ci@", "made-up"))
+
+
+@pytest.mark.parametrize("tty", [True, False], ids=["terminal", "script"])
+def test_a_removal_that_needs_confirming_names_the_repository_by_its_host_and_path(
+    wired: Any, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tty: bool
+) -> None:
+    """Fails when a removal sent without a confirm sends more of a `--remove-repository`
+    than the host and path of its remote, in the first request or, at a terminal, in the
+    preview or the confirmed one, or prints more in the preview line or in the line that
+    says how to list what the removal lets go."""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: tty)
+    monkeypatch.setattr("builtins.input", lambda prompt: "h-7")
+    refusal = {"detail": {"code": "CONFIRM_REQUIRED", "message": "confirm", "would_run": WAITING}}
+    wire = wired(
+        (422, refusal),
+        (200, {"changed": False, "would_run": WAITING, "hold": HOLD}),
+        (200, {"changed": True, "would_run": WAITING, "hold": HOLD}),
+    )
+    argv = ["update", "H-7", "--namespace", "legal", "--remove-repository"]
+    code, out, err = _run(capsys, *argv, "ci:made-up@git.example/acme/api.git")
+    lines = out.splitlines()
+    assert lines[0].startswith(f"Removing repository {NAMED} from H-7 stops preserving")
+    assert (code, len(wire.calls)) == ((0, 3) if tty else (1, 1))
+    assert all(
+        body["remove_targets"] == [{"kind": "repository", "value": NAMED}] for _, body in wire.calls
+    )
+    listed = (
+        "List them with: loom holds show H-7 --namespace legal --documents --waiting "
+        f"--if-removed-repository {NAMED}"
+    )
+    assert (listed in lines) is tty
+    said = json.dumps([body for _, body in wire.calls]) + out + err
+    assert not any(part in said for part in ("ci:", "ci@", "made-up"))
+
+
+IN_BRACKETS = "[2001:db8::1]/acme/api"
+COLON_IN_NAME = "git.example/acme/api:team"
+COLON_IN_OWNER = "https://git.example:8443/acme:team/api.git"
+GIT_TWICE = "git.example/acme/api.git.git"
+
+
+@pytest.mark.parametrize(
+    ("typed", "sent"),
+    [
+        (f"repo:{RID}", f"repo:{RID}"),
+        (RID, RID),
+        ("acme/api", "acme/api"),
+        (NAMED, NAMED),
+        (READ, NAMED),
+        ("git@git.example:acme/api.git", NAMED),
+        ("HTTPS://Git.Example:8443/Acme/API.git/", NAMED),
+        ("https://git.example/team/acme/api.git", "git.example/team/acme/api"),
+        ("git.example/team/acme/api", "git.example/team/acme/api"),
+        ("https://ci:made-up@[2001:db8::1]:8443/acme/api.git", IN_BRACKETS),
+        ("https://[2001:db8::1]:8443/acme/api.git", IN_BRACKETS),
+        ("ci:made-up@[2001:db8::1]/acme/api.git", IN_BRACKETS),
+        ("git@git.example:1234/api.git", "git.example/1234/api"),
+        (COLON_IN_NAME, COLON_IN_NAME),
+        ("git.example:acme/api:team", "git.example:acme/api:team"),
+        (COLON_IN_OWNER, COLON_IN_OWNER),
+        ("https://ci:made-up@git.example:8443/acme:team/api.git", COLON_IN_OWNER),
+        (GIT_TWICE, GIT_TWICE),
+        ("git.example/acme/.git.git", "git.example/acme/.git.git"),
+    ],
+)
+def test_the_server_stores_one_target_for_a_repository_as_typed_and_as_sent(
+    wired: Any, capsys: pytest.CaptureFixture[str], typed: str, sent: str
+) -> None:
+    """Fails when a repository option changes a `repo:<id>`, an id or an owner/name;
+    sends a remote or a host/owner/name as anything but its host and every part of its
+    path, a host in brackets and an owner of digits included; sends that reduction for
+    a value whose reduction holds a `:` after its host, or that the server reads as
+    another repository (a name that ends in `.git` twice) or as none (a name of `.git`
+    alone), in place of the value read; prints another value
+    than it sends; or when the server stores another target for the value sent than for
+    the value typed (`normalized_targets`)."""
+    wire = wired((200, {"placed": False, "hold": HELD_ELSEWHERE}))
+    argv = ["place", "--namespace", "legal", "--reason", "m", "--repository", typed]
+    code, out, _ = _run(capsys, *argv, "--dry-run")
+    assert code == 0
+    assert wire.calls[0][1]["targets"] == [{"kind": "repository", "value": sent}]
+    command = out.splitlines()[-1].strip()
+    assert shlex.split(command) == ["loom", "holds", *argv[:-1], sent]
+    assert parsed(command).repository == [sent]
+    assert _stored(sent) == _stored(typed)
+
+
+@pytest.mark.parametrize("typed", sorted({row[0] for row in (*TYPED, *IDENTITIES)}))
+def test_what_a_repository_option_sends_for_a_reference_names_its_target_and_no_login(
+    typed: str,
+) -> None:
+    """Fails when the value a repository option sends for a reference of the table names
+    another hold target to the server than the reference as typed (another repository
+    id, or a refusal for one and a target for the other), holds an `@`, or holds a part
+    of a user info of the table; or when the option sends nothing for a reference the
+    server stores a target for and that holds no `@` as read."""
+    read = _checkout.without_user_info(typed)
+    sent = cli_holds._repository(read)
+    if sent is None:
+        assert _stored(typed) is None or "@" in read
+        return
+    assert _stored(sent) == _stored(typed)
+    assert "@" not in sent and "made" not in sent
+
+
+@pytest.mark.parametrize(
+    ("typed", "sent"),
+    [
+        ("git.example:acme/api:team", "git.example:acme/api:team"),
+        ("git@git.example:acme/api:team", None),
+        ("git.example:acme:team/api", "git.example:acme:team/api"),
+        ("git@git.example:acme/api.git", NAMED),
+        ("git.example:acme/api", NAMED),
+    ],
+)
+def test_a_colon_in_the_path_goes_as_typed_so_each_build_reads_the_typed_repository(
+    typed: str, sent: str | None
+) -> None:
+    """Fails when a repository option sends the host and path of a value written
+    `host:path` whose path holds a `:`: the two builds that serve during an upgrade read
+    that text as two repositories, and each reads the value as written as the one it
+    names. So such a value goes as read, and one that holds an `@` is sent nowhere. A
+    host and path that holds no `:` after its host is read alike by both."""
+    assert cli_holds._repository(typed) == sent
+    named = _checkout.canonical_remote(typed)
+    assert read_one_release_behind(typed) == named
+    assert read_one_release_behind(COLON_IN_NAME) != _checkout.canonical_remote(COLON_IN_NAME)
+    if sent is not None:
+        assert _checkout.canonical_remote(sent) == read_one_release_behind(sent) == named
+
+
+@pytest.mark.parametrize("typed", sorted({row[0] for row in (*TYPED, *IDENTITIES)}))
+def test_the_host_and_path_a_repository_option_sends_reads_alike_one_release_behind(
+    typed: str,
+) -> None:
+    """Fails when a repository option sends, for a reference of the table, a host and
+    path in place of the value read that a server replica one release behind reads as
+    another repository than this build does: the reduction goes only where it holds no
+    `:` after its host, and both builds read such a text alike."""
+    read = _checkout.without_user_info(typed)
+    sent = cli_holds._repository(read)
+    if sent is None or sent == read:
+        return
+    assert ":" not in sent.partition("/")[2]
+    assert read_one_release_behind(sent) == _checkout.canonical_remote(sent)
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "https://made/up@git.example/acme/api.git",
+        "https://git.example/acme/api.git?token=made-up",
+        "https://git.example/acme/api.git#made-up",
+        "https://ci:made-up@git.example/api.git",
+        "git@git.example:acme/api.git.git",
+        "git@git.example:acme/api:team",
+        "/srv/git/acme/api.git",
+        "git.example/acme/api\\1234",
+    ],
+    ids=[
+        "slash-in-user-info",
+        "query",
+        "fragment",
+        "one-part-path",
+        "git-suffix-twice",
+        "colon-in-name",
+        "path-on-the-machine",
+        "backslash",
+    ],
+)
+@pytest.mark.parametrize(
+    ("command", "flag"),
+    [
+        (["place", "--namespace", "legal", "--reason", "m"], "--repository"),
+        (["update", "H-7", "--namespace", "legal"], "--add-repository"),
+        (["update", "H-7", "--namespace", "legal", "--dry-run"], "--remove-repository"),
+        (["show", "H-7", "--namespace", "legal"], "--if-removed-repository"),
+    ],
+    ids=["place", "add", "remove", "show"],
+)
+def test_a_repository_option_that_names_no_repository_ends_the_command_before_a_request(
+    wired: Any, capsys: pytest.CaptureFixture[str], command: list[str], flag: str, typed: str
+) -> None:
+    """Fails when a repository option whose value names no host/owner/name and holds
+    `://`, an `@`, a `?`, a `#` or a `\\`, or is a path on the machine, or whose value
+    holds an `@` and a reduction that holds a `:` after its host or that the server
+    reads as another repository, is sent, or
+    when the command does not exit 2 with the one line that names the option and the
+    forms a hold takes and holds none of the value. A value that names a repository
+    beside it is not sent either."""
+    wire = wired()
+    assert _run(capsys, *command, flag, NAMED, flag, typed) == (2, "", NOT_NAMED.format(flag=flag))
+    assert wire.calls == []
+
+
+@pytest.mark.parametrize("kind", ["source", "document"])
+def test_a_source_name_and_a_document_address_are_sent_and_printed_as_typed(
+    wired: Any, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """Fails when `--source` or `--document`, or the `--add-`, `--remove-` or
+    `--if-removed-` form of either, reads its value as a repository reference: a
+    source's name and a document's address name them as written."""
+    typed = "https://ci:made-up@git.example/acme/api"
+    target = [{"kind": kind, "value": typed}]
+    wire = wired(
+        (200, {"placed": False, "hold": HOLD}),
+        (200, {"changed": False, "would_run": WAITING, "hold": HOLD}),
+        (200, {"hold": HOLD, "documents": [], "next_cursor": None}),
+    )
+    argv = ["place", "--namespace", "legal", "--reason", "m", f"--{kind}", typed]
+    code, out, _ = _run(capsys, *argv, "--dry-run")
+    assert code == 0 and wire.calls[0][1]["targets"] == target
+    assert out.splitlines()[-1].strip() == (
+        f"loom holds place --namespace legal --reason m --{kind} {typed}"
+    )
+    argv = ["update", "H-7", "--namespace", "legal", f"--remove-{kind}", typed]
+    code, out, _ = _run(capsys, *argv, f"--add-{kind}", typed, "--dry-run")
+    sent = wire.calls[1][1]
+    assert code == 0 and (sent["add_targets"], sent["remove_targets"]) == (target, target)
+    lines = out.splitlines()
+    assert lines[0].startswith(f"Removing {kind} {typed} from H-7 stops")
+    assert lines[-1].strip() == (
+        f"loom holds update H-7 --namespace legal --remove-{kind} {typed} "
+        f"--add-{kind} {typed} --confirm H-7 --preview-sha256 {'c' * 64}"
+    )
+    _run(capsys, "show", "H-7", "--namespace", "legal", f"--if-removed-{kind}", typed)
+    assert wire.calls[2][1]["if_removed"] == target
+
+
+@pytest.mark.parametrize(
+    ("command", "flags"),
+    [("place", ["--repository"]), ("update", ["--add-repository", "--remove-repository"])],
+)
+def test_the_help_names_the_repository_flags(
+    capsys: pytest.CaptureFixture[str], command: str, flags: list[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["holds", command, "--help"])
+    out = capsys.readouterr().out
+    assert all(flag in out for flag in flags) and "repository's document set" in out

@@ -92,6 +92,7 @@ async def _plans(
     model: str,
     max_chars: int,
 ) -> list[_Plan]:
+    from server.code.app.index.cpu_gate import off_loop
     from server.code.app.index.ingest_chunks import _chunks_for
     from server.code.domain.extract.lang_reference import REFERENCE_LANG
 
@@ -102,7 +103,7 @@ async def _plans(
             continue
         try:
             # chunking can parse again (a host file's shell, a TLA+ spec): off the event loop
-            chunks, prefixes, _facets = await asyncio.to_thread(
+            chunks, prefixes, _facets = await off_loop(
                 _chunks_for, pf, path, sources[path], max_chars, None, got[1]
             )
         except Exception:  # noqa: BLE001 — the file's own ingest records the error
@@ -180,9 +181,7 @@ async def _embed(ns: str, plans: list[_Plan], embedder: Any, reads: Any) -> None
     from server.code.app.index.ingest import _EMBED_BATCH
     from server.code.app.index.ingest_chunks import chunk_context_texts
 
-    counter = getattr(embedder, "_count_tokens", None)
-    texts: list[str] = []
-    seen: set[str] = set()
+    contexts: list[str] = []
     for plan in plans:
         if not plan.to_insert:
             continue
@@ -195,11 +194,8 @@ async def _embed(ns: str, plans: list[_Plan], embedder: Any, reads: Any) -> None
             plan.prefixes,
             plan.descriptions,
         )
-        for t in ctx:
-            clipped = clip_for_embedding(t, count_tokens=counter)
-            if clipped not in seen:
-                seen.add(clipped)
-                texts.append(clipped)
+        contexts += ctx
+    texts = list(dict.fromkeys(await clip_for_embedding(contexts, embedder)))
     many = getattr(embedder, "embed_many", None)
     if not texts or many is None:
         return

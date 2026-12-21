@@ -9,13 +9,15 @@ from typing import Annotated, Any
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
 from server.code.api.models_common import _CodeIdentity, _drop_unset_resolved_by
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 # ============================================================
 # code.test_gate (pre-PR obligations: tests to run + what no test is shown to run)
 # ============================================================
 
 
-class CodeTestGateInput(_CodeIdentity):
+class CodeTestGateInput(_CodeIdentity, ReplyChars):
     """The pre-PR question in one call: for THIS change, which tests must run, and
     which touched definitions no test is shown to run. Diff-shaped like code.impact
     (files and/or a unified diff); the answer is the tests, two lists of touched
@@ -60,7 +62,7 @@ class CodeTestGateInput(_CodeIdentity):
     at_commit: str = Field(default="", max_length=40, pattern=r"^([0-9a-fA-F]{4,40})?$")
 
 
-class CodeTestHomeInput(_CodeIdentity):
+class CodeTestHomeInput(_CodeIdentity, ReplyChars):
     """Where does a new test case belong? A dedup fingerprint —
     the affected file stems, the settings the test uses, the engine class,
     the symbols it exercises — against the indexed tests tree. Answers
@@ -86,23 +88,23 @@ class CodeTestHomeOutput(BaseModel):
     # add_case_to | new_file_justified | unknown
     verdict: str = "unknown"
     # The top candidate's path when the verdict is add_case_to; '' otherwise.
-    home: str = ""
+    home: Annotated[str, CONTENT] = ""
     # {path, matched: ["setting:x", "engine:MergeTree", …], map_confidence, score,
     #  reference: the candidate's indexed expectation file or null}
-    candidates: list[dict[str, Any]] = Field(default_factory=list)
+    candidates: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # The fingerprint as normalized, `kind:value` per part (stem, setting, engine, symbol).
-    parts: list[str] = Field(default_factory=list)
+    parts: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Indexed source files whose stem is one of `file_stems` (first 20).
-    src_paths: list[str] = Field(default_factory=list)
+    src_paths: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # The highest stateless test number in the index plus one; 0 when none was found.
     next_free_stateless_number: int = 0
     # {symbol, ok}: the positive control this call ran; ok=False ⇒ unknown
-    control: dict[str, Any] = Field(default_factory=dict)
+    control: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # Id of this call's row in `loom.code_search_trace`.
     trace_run_id: str = ""
 
 
-class CodeCoverageClaimInput(_CodeIdentity):
+class CodeCoverageClaimInput(_CodeIdentity, ReplyChars):
     """Is this already tested? One subject — a symbol name (a C++ symbol or a SQL-level
     function name such as `sumMap`), a source path or a setting name — and the tests
     that reach it, each row with its evidence `tier`: `exact_scoped` (a test names the
@@ -143,12 +145,12 @@ class CodeCoverageClaimOutput(BaseModel):
     # covered_by | weak_evidence | uncovered | unknown
     verdict: str = "unknown"
     # {test_path, methods: [...], tier, confidence, evidence}
-    tests: list[dict[str, Any]] = Field(default_factory=list)
+    tests: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # Tests found before `limit` (the larger of the rows and the grep's match count).
     tests_total: int = 0
     # The source files the subject lives in: the path itself, the files defining the
     # resolved symbol (first 20), or [] for a setting.
-    src_paths: list[str] = Field(default_factory=list)
+    src_paths: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # exact when a test names the subject or the include graph reaches it;
     # lower_bound when only mined co-occurrence or a path convention says so
     epistemic: str = "lower_bound"
@@ -159,20 +161,20 @@ class CodeCoverageClaimOutput(BaseModel):
     # The literals the grep ran, each with the tier a hit counts as — the SQL names the
     # class registers and the qualified form are `exact_scoped`, the bare method name
     # `short_name_grep`.
-    search_terms: dict[str, str] = Field(default_factory=dict)
+    search_terms: Annotated[dict[str, str], CONTENT] = Field(default_factory=dict)
     # `registration` when the subject was a SQL-level name bound to its implementing
     # class through the registration statement; '' and off the wire otherwise.
     resolved_by: str = ""
     # {symbol, ok[, via]}: the positive control this call ran; ok=False ⇒ unknown.
     # `via: unit_tests` when a test unit reaching the subject stood in for it.
-    control: dict[str, Any] = Field(default_factory=dict)
+    control: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # Imported execution evidence, {} when none exists: measured, executed, paths,
     # hits, commit (empty for mixed commits), commits, index_commit, run_current,
     # files (per-path commit, indexed_commit, symbol_commits, freshness), freshness,
     # unverified_paths, unmeasured_paths. Only verified source and symbol-span identities
     # contribute hits; nonexecution also requires a run at the current index watermark.
     # Freshness is verified | partial | unverified.
-    measured: dict[str, Any] = Field(default_factory=dict)
+    measured: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # Id of this call's row in `loom.code_search_trace`.
     trace_run_id: str = ""
 
@@ -215,28 +217,28 @@ class CodeTestGateOutput(BaseModel):
     # than the head, a row the index derives whose file differs between that commit and the
     # head carries `changed_since_at: true`; a `changed_test` row is the caller's own and
     # carries none.
-    tests: list[dict[str, Any]] = Field(default_factory=list)
+    tests: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # Touched source definitions a coverage run measured unexecuted, at a commit the index
     # verified: {qualified_name, path, start_line, commit}. Empty without such a run. The
     # run is read against the lines after a definition's first: the declaration line runs
     # when the module is imported, under whichever test imports it first. Empty with
     # `at_commit` older than the head: only a run at the indexed head counts a definition
     # unexecuted, and the commit does not contain the head.
-    untested: list[dict[str, Any]] = Field(default_factory=list)
+    untested: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # Touched source definitions no coverage run measured and no call chain links a test
     # to: {qualified_name, path, start_line}. Not proof that no test runs them: tests reach
     # code through fixtures, string dispatch and entry points the graph has no edge for. A
     # `stem_partner`, `test_map` or `file_neighbor` row never takes a definition off this
     # list.
-    unlinked: list[dict[str, Any]] = Field(default_factory=list)
+    unlinked: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # The change as the gate saw it.
-    changed_files: list[str] = Field(default_factory=list)
+    changed_files: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # The source definitions the change touches, {qualified_name, path, start_line, tier},
     # by path and line (first 200). With `at_commit` older than the head, a row whose file
     # differs between that commit and the head carries `changed_since_at: true`, as do the
     # file's `unlinked` rows: the change's hunks land on the head's definitions, and
     # `files` alone touches every function the head holds in the file.
-    touched_symbols: list[dict[str, Any]] = Field(default_factory=list)
+    touched_symbols: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # True while `tests` or `untested` is non-empty: run the tests, whose green says as much
     # as each row's `why` (a `coverage` test was measured executing a touched definition; a
     # `static_call` test is linked to one by a call chain and usually, not always, runs it;
@@ -314,7 +316,7 @@ class CodeTestGateOutput(BaseModel):
 # ============================================================
 
 
-class CodeTestsForInput(_CodeIdentity):
+class CodeTestsForInput(_CodeIdentity, ReplyChars):
     """Which stateless tests carry EVERY named facet: the tests that `SET` a setting,
     call a function, create an `ENGINE`, read a `system.*` table, use a `FORMAT`, carry
     a `-- Tags:` tag, or expect an error name in a `{ serverError X }` hint — from the
@@ -361,7 +363,7 @@ class CodeTestsForOutput(BaseModel):
     # similarity descending. With `at_commit` older than the head, a row whose file differs
     # between that commit and the head carries `changed_since_at: true`: its facets are
     # the head's, and a statement added after the commit still matches.
-    tests: list[dict[str, Any]] = Field(default_factory=list)
+    tests: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # Matching tests before `limit` (with `closest`, the candidates read). With `at_commit`
     # older than the head, less the files the commit does not hold among the rows read: the
     # first 500 matches (an upper bound when more match), or with `closest` the candidates
@@ -370,7 +372,7 @@ class CodeTestsForOutput(BaseModel):
     # True when `total` exceeds the rows returned, or with `closest` at an older commit
     # when more candidates share a facet than were read.
     truncated: bool = False
-    facets: list[dict[str, str]] = Field(default_factory=list)  # as resolved
+    facets: Annotated[list[dict[str, str]], CONTENT] = Field(default_factory=list)  # as resolved
     # '' when rows were returned, when `at_commit` left out every row read while more match
     # (`truncated`), or when nothing matched at `at_commit` older than the head (the head's
     # facets cannot show that no test the commit held carried them); `no_match` when the

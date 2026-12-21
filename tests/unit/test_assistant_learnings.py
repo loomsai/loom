@@ -22,6 +22,7 @@ from server.memory.domain.extraction_prompts import AGENT_LEARNINGS_ANCHOR
 from server.memory.domain.provenance import pipeline_actor
 from server.memory.store import learnings as learnings_repo
 from server.settings import settings
+from tests.unit._search_plan import NO_DEADLINE, search_plan
 from tests.unit.ask_knowledge_fake import route_scope
 from tests.unit.checked_pack_fakes import install_pack_knowledge
 from tests.unit.checked_repo_search_fakes import install_repo_search
@@ -281,24 +282,24 @@ def blacklist(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     over a cache built from this list; empty by default."""
     patterns: list[str] = []
 
-    async def loaded(policy: Any = None) -> None:
-        blacklist_guard._cache = [
+    async def loaded(*_: Any) -> None:
+        blacklist_guard._cache = blacklist_guard._by_org(
             blacklist_guard.BlacklistPattern(
                 pattern_id=text,
-                org="",
-                namespace="",
+                org="*",
+                namespace="*",
                 pattern=text,
                 pattern_type="substring",
                 scope="global",
                 reason="",
             )
             for text in patterns
-        ]
+        )
 
     async def note_hit(pattern_id: str) -> None:
         pass
 
-    monkeypatch.setattr(blacklist_guard, "_cache", [])
+    monkeypatch.setattr(blacklist_guard, "_cache", {})
     monkeypatch.setattr(blacklist_guard, "_ensure_loaded", loaded)
     monkeypatch.setattr(blacklist_guard, "note_hit", note_hit)
     return patterns
@@ -1575,21 +1576,24 @@ async def test_a_pinned_tokens_loom_search_serves_its_signed_bots_rules(
     monkeypatch.setattr(
         fanout, "answer_first", lambda payload, _ns, explain, moved, keep_conversations: Lead()
     )
-    payload = await fanout.search_sections(
-        org="o",
-        namespace="ns",
-        agent="sales-bot",
-        query="refund",
-        top_k=2,
-        tags=[],
-        kinds_first=[],
-        namespace_scope="this",
-        recipe="",
-        bodies="excerpt",
-        page="",
-        explain=False,
-        repo_namespace="",
-        tracker_plan=None,
+    payload, _ = await fanout.search_sections(
+        await search_plan(
+            org="o",
+            namespace="ns",
+            agent="sales-bot",
+            query="refund",
+            top_k=2,
+            tags=[],
+            kinds_first=[],
+            namespace_scope="this",
+            recipe="",
+            bodies="excerpt",
+            page="",
+            explain=False,
+            repo_namespace="",
+            tracker_plan=None,
+        ),
+        NO_DEADLINE,
     )
 
     uris = [h["source_uri"] for h in payload["knowledge"]["results"]]

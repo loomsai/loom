@@ -71,6 +71,67 @@ tests:
       - eval_time: 11m
         alertname: LoomDeliveryBehind
         exp_alerts: []
+  - name: the oldest task event 300 s old on two processes
+    interval: 1m
+    input_series:
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="task_outbox"}
+        values: 300x30
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-2",source="task_outbox"}
+        values: 300x30
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="memory"}
+        values: 300x30
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomTaskEventsBehind
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LoomTaskEventsBehind
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: The oldest task event not yet in ClickHouse is older than its target, or no process reads the task outbox
+              description: "Task event cursors (webhooks, task.updates, task.watch) wait for the oldest event of their inbox or poster: ClickHouse does not answer the task_event_send worker, or the worker does not run or cannot read the outbox."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtaskeventsbehind
+  - name: the oldest task event waits out one failed send
+    interval: 1m
+    input_series:
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="task_outbox"}
+        values: 120x30
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="memory"}
+        values: 300x30
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomTaskEventsBehind
+        exp_alerts: []
+  - name: the task outbox not read while the other sources are
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x40
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="pending"}
+        values: "0x40"
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="task_outbox",state="pending"}
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomTaskEventsBehind
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomTaskEventsBehind
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: LoomTaskEventsBehind
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              source: task_outbox
+            exp_annotations:
+              summary: The oldest task event not yet in ClickHouse is older than its target, or no process reads the task outbox
+              description: "Task event cursors (webhooks, task.updates, task.watch) wait for the oldest event of their inbox or poster: ClickHouse does not answer the task_event_send worker, or the worker does not run or cannot read the outbox."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtaskeventsbehind
   - name: a parked delivery
     interval: 1m
     input_series:
@@ -90,7 +151,7 @@ tests:
               job: loom/loom.loom
             exp_annotations:
               summary: A delivery to ClickHouse is parked
-              description: ClickHouse kept refusing a delivery, or a restore reconcile holds one; its last_error says which.
+              description: ClickHouse kept refusing a delivery or a task event, a restore reconcile holds a knowledge delivery, or a delivery has nothing to send; its last_error says which.
               runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdeliveryparked
   - name: nothing parked
     interval: 1m
@@ -163,6 +224,56 @@ tests:
     alert_rule_test:
       - eval_time: 5m
         alertname: LoomPublishLaneUnheld
+        exp_alerts: []
+  - name: a mirror row owed for 31 s on its sender
+    interval: 1m
+    input_series:
+      - series: loom_pg_mirror_oldest_owed_age_s_seconds{job="loom/loom.loom",instance="web-1",table="loom.namespaces"}
+        values: 31x3 0x3
+      - series: loom_pg_mirror_parked_ratio{job="loom/loom.loom",instance="web-1",table="loom.namespaces"}
+        values: 0x6
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomMirrorBehind
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: A security mirror in ClickHouse is behind its Postgres head
+              description: "A mirror row has been owed for more than 30 seconds, or one is parked; reads of its org answer 503 MIRROR_BEHIND."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loommirrorbehind
+      - eval_time: 6m
+        alertname: LoomMirrorBehind
+        exp_alerts: []
+  - name: a parked mirror row
+    interval: 1m
+    input_series:
+      - series: loom_pg_mirror_oldest_owed_age_s_seconds{job="loom/loom.loom",instance="web-1",table="loom.namespaces"}
+        values: 5x3
+      - series: loom_pg_mirror_parked_ratio{job="loom/loom.loom",instance="web-1",table="loom.namespaces"}
+        values: 1x3
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomMirrorBehind
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: A security mirror in ClickHouse is behind its Postgres head
+              description: "A mirror row has been owed for more than 30 seconds, or one is parked; reads of its org answer 503 MIRROR_BEHIND."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loommirrorbehind
+  - name: a mirror row owed for 29 s
+    interval: 1m
+    input_series:
+      - series: loom_pg_mirror_oldest_owed_age_s_seconds{job="loom/loom.loom",instance="web-1",table="loom.namespaces"}
+        values: 29x3
+      - series: loom_pg_mirror_parked_ratio{job="loom/loom.loom",instance="web-1",table="loom.namespaces"}
+        values: 0x3
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomMirrorBehind
         exp_alerts: []
   - name: the oldest unconfirmed marker 61 s old
     interval: 1m

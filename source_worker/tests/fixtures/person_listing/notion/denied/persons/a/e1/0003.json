@@ -1,0 +1,41 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/blocks/71cfe98c-7e3f-50fe-9850-478d06547ad5/children",
+    "query": {
+      "page_size": "100"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [
+        {
+          "object": "block",
+          "id": "bc9a6278-60b7-584c-ad4f-44050103ed8f",
+          "type": "paragraph",
+          "has_children": false,
+          "in_trash": false,
+          "paragraph": {
+            "rich_text": [
+              {
+                "type": "text",
+                "text": {
+                  "content": "Notes on a_only.",
+                  "link": null
+                },
+                "plain_text": "Notes on a_only.",
+                "href": null
+              }
+            ],
+            "color": "default"
+          }
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "934dd77e-0cf3-5021-9eea-09d358277de6"
+    }
+  }
+}

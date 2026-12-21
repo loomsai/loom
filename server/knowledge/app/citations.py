@@ -21,13 +21,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from server.auth import authz
 from server.auth.context import current_auth
 from server.auth.gateway import personal_namespace
-from server.core import request_work
 from server.core.errors import ValidationError
 from server.core.naming import is_reserved_name
-from server.identity.app.restricted_access import note_restricted_access
+from server.identity.app.restricted_access import reads_named_namespace
 from server.knowledge.api.models_citations import (
     MAX_DOCUMENT_BYTES,
     MIN_QUOTE_CHARS,
@@ -40,7 +38,7 @@ from server.knowledge.api.models_citations import (
 from server.knowledge.api.models_query import MAX_LIST_BYTES, sent_bytes
 from server.knowledge.app import copy_freshness, discussion_hits, hidden_reads
 from server.knowledge.app.document_reads import document_heads
-from server.knowledge.domain import citation_pointer, discussion
+from server.knowledge.domain import citation_pointer, discussion, media
 from server.knowledge.domain.citations import (
     compared_text,
     holds,
@@ -54,7 +52,6 @@ from server.knowledge.domain.discussion import CitedSpan
 from server.knowledge.domain.sources import json_object
 from server.knowledge.store import documents as documents_repo
 from server.observability.budget_shape import note_budget_shape
-from server.operations.base import Role
 
 if TYPE_CHECKING:
     from server.knowledge.store.documents import DocumentRow
@@ -274,7 +271,7 @@ async def _identified(
     has not replicated it would answer for the revision the write replaced."""
     needed: dict[tuple[str, str], _Document] = {}
     for ns, pending in by_namespace.items():
-        if not await _readable(org, ns):
+        if not await reads_named_namespace(org, ns, op=OP, transport="citation"):
             _unchecked(answers, "unreadable", (p.index for p in pending))
             continue
         listed = _keys_that_fit(pending)
@@ -392,6 +389,7 @@ def _cited_span(
         return None
     span = answer._quote_doc_span
     link, item_time = discussion_hits.row_source(row)
+    meta = json_object(row.metadata)
     return CitedSpan(
         namespace=row.namespace,
         source_uri=row.source_uri,
@@ -405,23 +403,9 @@ def _cited_span(
         title=row.title,
         source_link=link,
         item_time=item_time,
-        link_source=discussion.link_source_of(row.namespace, json_object(row.metadata)),
+        link_source=discussion.link_source_of(row.namespace, meta),
+        transcribed_by=media.transcribed_by_of(row.format, meta),
     )
-
-
-async def _readable(org: str, namespace: str) -> bool:
-    """Whether the current principal reads `namespace` as a viewer: the one gate for
-    every namespace a reference names. A refusal that could not be verified marks the
-    request, since it decides the citation's answer. A restricted namespace that passes
-    leaves one audit row: the transport's gate wrote the row of the scope it admitted,
-    and this writes the row of any other."""
-    if not await authz.row_in_scope(org, namespace, Role.VIEWER):
-        return False
-    if (org, namespace) != request_work.admitted_scope():
-        await note_restricted_access(
-            current_auth(), op=OP, org=org, namespace=namespace, transport="citation"
-        )
-    return True
 
 
 def _keys_that_fit(pending: Sequence[_Pending]) -> dict[str, None]:

@@ -48,8 +48,8 @@ test.describe("1440 px", () => {
       deleted = true;
       return route.fulfill({ json: { tombstoned: true } });
     });
-    await page.goto("/library?collection=col-eng");
-    const tree = page.getByRole("navigation", { name: "Library places" });
+    await page.goto("/documents?collection=col-eng");
+    const tree = page.getByRole("navigation", { name: "Document places" });
     await expect(tree.getByTitle("1 document directly in Engineering").locator("[aria-hidden=true]")).toHaveText("1");
     await expect(tree.getByTitle("0 documents directly in My files").locator("[aria-hidden=true]")).toHaveText("0");
     await expect(tree.getByTitle("0 documents directly in Runbooks").locator("[aria-hidden=true]")).toHaveText("0");
@@ -80,8 +80,8 @@ test.describe("1440 px", () => {
       failCounts = true;
       return route.fulfill({ json: { tombstoned: true } });
     });
-    await page.goto("/library?collection=col-eng");
-    const tree = page.getByRole("navigation", { name: "Library places" });
+    await page.goto("/documents?collection=col-eng");
+    const tree = page.getByRole("navigation", { name: "Document places" });
     const count = tree.getByTitle("Document count unavailable for Engineering").locator("[aria-hidden=true]");
     await expect(count).toHaveText("—");
     await page.screenshot({ path: "test-results/library-document-counts-unknown.png", fullPage: true });
@@ -100,14 +100,14 @@ test.describe("1440 px", () => {
   });
 
   test("the tree lists the places and opens one; the select steps aside", async ({ page }) => {
-    await open(page, "/library");
-    const tree = page.getByRole("navigation", { name: "Library places" });
+    await open(page, "/documents");
+    const tree = page.getByRole("navigation", { name: "Document places" });
     await expect(tree.getByRole("link", { name: "Namespace bench" })).toHaveAttribute("aria-current", "page");
     await expect(page.getByLabel("Show the documents of")).toHaveCount(0);
-    await expect(page).toHaveTitle("Namespace bench · Library · Loom");
+    await expect(page).toHaveTitle("Namespace bench · Documents · Loom");
     await tree.getByRole("link", { name: "Engineering" }).click();
     await expect(page).toHaveURL(/collection=col-eng/);
-    await expect(page).toHaveTitle("Engineering · Library · Loom");
+    await expect(page).toHaveTitle("Engineering · Documents · Loom");
     // Opening it shows what is inside, in the tree and as chips on the path's line.
     await expect(tree.getByRole("link", { name: "Runbooks" })).toBeVisible();
     const chips = page.getByRole("navigation", { name: "Inside Engineering" });
@@ -122,8 +122,8 @@ test.describe("1440 px", () => {
   });
 
   test("a show button hides and shows the collections inside, and the browser keeps it", async ({ page }) => {
-    await open(page, "/library");
-    const tree = page.getByRole("navigation", { name: "Library places" });
+    await open(page, "/documents");
+    const tree = page.getByRole("navigation", { name: "Document places" });
     await expect(tree.getByRole("link", { name: "Runbooks" })).toHaveCount(0);
     // One name either way; aria-expanded says which.
     const toggle = tree.getByRole("button", { name: "Collections in Engineering", exact: true });
@@ -139,11 +139,11 @@ test.describe("1440 px", () => {
   });
 
   test("My files names the browser tab after itself", async ({ page }) => {
-    await open(page, "/library?collection=col-me-1a2b");
+    await open(page, "/documents?collection=col-me-1a2b");
     await expect(
-      page.getByRole("navigation", { name: "Library places" }).getByRole("link", { name: "My files" }),
+      page.getByRole("navigation", { name: "Document places" }).getByRole("link", { name: "My files" }),
     ).toHaveAttribute("aria-current", "page");
-    await expect(page).toHaveTitle("My files · Library · Loom");
+    await expect(page).toHaveTitle("My files · Documents · Loom");
   });
 
   test("New collection makes one inline inside the collection shown, and opens it", async ({ page }) => {
@@ -165,8 +165,8 @@ test.describe("1440 px", () => {
     await page.route("**/v1/collection.list", (route) =>
       route.fulfill({ json: { collections: asked ? [...COLLECTIONS, q4] : COLLECTIONS, next_cursor: null } }),
     );
-    await page.goto("/library?collection=col-eng");
-    const tree = page.getByRole("navigation", { name: "Library places" });
+    await page.goto("/documents?collection=col-eng");
+    const tree = page.getByRole("navigation", { name: "Document places" });
     await tree.getByRole("button", { name: "New collection" }).click();
     const field = page.getByRole("textbox", { name: "New collection in Engineering" });
     await expect(field).toBeFocused();
@@ -177,7 +177,7 @@ test.describe("1440 px", () => {
     await expect(tree.getByRole("button", { name: "New collection" })).toBeFocused();
     await expect(page).toHaveURL(/collection=col-q4/);
     await expect(tree.getByRole("link", { name: "Q4 planning" })).toHaveAttribute("aria-current", "page");
-    await expect(page).toHaveTitle("Q4 planning · Library · Loom");
+    await expect(page).toHaveTitle("Q4 planning · Documents · Loom");
   });
 });
 
@@ -191,8 +191,8 @@ for (const [pointer, touch, side] of [
     test.use({ viewport: { width: 1440, height: 900 }, hasTouch: touch, isMobile: touch });
 
     test(`the show button and a row's empty box are ${side} px`, async ({ page }) => {
-      await open(page, "/library");
-      const tree = page.getByRole("navigation", { name: "Library places" });
+      await open(page, "/documents");
+      const tree = page.getByRole("navigation", { name: "Document places" });
       const toggle = tree.getByRole("button", { name: "Collections in Engineering", exact: true });
       const box = async (l: ReturnType<Page["locator"]>) => {
         const b = await l.boundingBox();
@@ -221,9 +221,9 @@ test.describe("1440 px, eight deep", () => {
 
   test("the deepest row keeps room for its title", async ({ page }) => {
     await installApi(page, { knowledgeRows: 2, collections: DEEP });
-    await page.goto("/library?collection=col-d8");
+    await page.goto("/documents?collection=col-d8");
     const link = page
-      .getByRole("navigation", { name: "Library places" })
+      .getByRole("navigation", { name: "Document places" })
       .getByRole("link", { name: "Quarterly planning notes 8" });
     await expect(link).toBeVisible();
     expect((await link.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(100);
@@ -256,9 +256,9 @@ test.describe("1440 px under a reload bar", () => {
       await route.fulfill({ json: { status: "ok", build_commit: atRequest } });
     });
     const initialHealth = page.waitForResponse("**/v1/health");
-    await page.goto("/library");
+    await page.goto("/documents");
     await (await initialHealth).finished();
-    const tree = page.getByRole("navigation", { name: "Library places" });
+    const tree = page.getByRole("navigation", { name: "Document places" });
     await expect(tree.getByRole("link", { name: "Collection 0", exact: true })).toBeAttached();
     await page.clock.runFor(10_000);
     build = "bbbbbbbbb2";
@@ -268,6 +268,11 @@ test.describe("1440 px under a reload bar", () => {
     finishJump();
     await (await changedHealth).finished();
     await expect(page.getByTestId("reload-bar")).toBeVisible();
+    // The tree takes <main>'s new height when its resize observer sees the bar: a scroll
+    // before that leaves the foot under the fold once the tree shrinks.
+    await expect
+      .poll(() => tree.evaluate((el) => el.style.maxHeight === `${document.getElementById("main")?.clientHeight}px`))
+      .toBe(true);
     await tree.evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });
@@ -288,8 +293,8 @@ test.describe("1280 px", () => {
         document.head.append(style);
       });
     });
-    await page.goto("/library");
-    const tree = page.getByRole("navigation", { name: "Library places" });
+    await page.goto("/documents");
+    const tree = page.getByRole("navigation", { name: "Document places" });
     await expect(tree).toBeVisible();
     // The list scrolls, so <main>'s scrollbar takes some of its width; the tree stays.
     await expect
@@ -303,7 +308,7 @@ test.describe("1280 px", () => {
     await expect(tree).toBeVisible();
     await expect(page.getByLabel("Show the documents of")).toHaveCount(0);
     // Beside the tree the search keeps its room (277 px drawn).
-    expect((await page.getByLabel("Search library").boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(250);
+    expect((await page.getByLabel("Search documents").boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(250);
   });
 });
 
@@ -322,12 +327,12 @@ for (const [width, tree, search] of [
       await page.addInitScript(() =>
         localStorage.setItem("loom_assistant_panel", JSON.stringify({ open: true, width: 420 })),
       );
-      await open(page, "/library?collection=col-eng");
+      await open(page, "/documents?collection=col-eng");
       await expect(page.locator("[data-assistant-panel][data-open]")).toBeVisible();
-      await expect(page.getByRole("navigation", { name: "Library places" })).toHaveCount(tree ? 1 : 0);
+      await expect(page.getByRole("navigation", { name: "Document places" })).toHaveCount(tree ? 1 : 0);
       await expect(page.getByLabel("Show the documents of")).toHaveCount(tree ? 0 : 1);
       await expect
-        .poll(async () => (await page.getByLabel("Search library").boundingBox())?.width ?? 0)
+        .poll(async () => (await page.getByLabel("Search documents").boundingBox())?.width ?? 0)
         .toBeGreaterThanOrEqual(search);
     });
   });
@@ -347,7 +352,7 @@ test.describe("1100 px", () => {
     await page.route("**/v1/collection.list", (route) =>
       route.fulfill({ json: { collections: made ? [...COLLECTIONS, q4] : COLLECTIONS, next_cursor: null } }),
     );
-    await page.goto("/library?collection=col-eng");
+    await page.goto("/documents?collection=col-eng");
     await page.getByRole("button", { name: "New collection" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByRole("textbox", { name: "Title" }).fill("Q4");
@@ -361,7 +366,7 @@ test.describe("1100 px", () => {
   });
 
   test("a wider window draws the tree and hands it the picker's focus", async ({ page }) => {
-    await open(page, "/library?collection=col-runbooks");
+    await open(page, "/documents?collection=col-runbooks");
     const picker = page.getByLabel("Show the documents of");
     await expect(picker).toContainText("Runbooks");
     // The list open, its search field (portalled outside <main>) holding the focus.
@@ -370,13 +375,13 @@ test.describe("1100 px", () => {
       page.getByRole("dialog", { name: "Options" }).getByRole("textbox", { name: "Filter options" }),
     ).toBeFocused();
     await page.setViewportSize({ width: 1440, height: 900 });
-    const tree = page.getByRole("navigation", { name: "Library places" });
+    const tree = page.getByRole("navigation", { name: "Document places" });
     await expect(tree.getByRole("link", { name: "Runbooks" })).toBeFocused();
   });
 
   test("no tree: the select and the chips stand in", async ({ page }) => {
-    await open(page, "/library?collection=col-eng");
-    await expect(page.getByRole("navigation", { name: "Library places" })).toHaveCount(0);
+    await open(page, "/documents?collection=col-eng");
+    await expect(page.getByRole("navigation", { name: "Document places" })).toHaveCount(0);
     await expect(page.getByLabel("Show the documents of")).toBeVisible();
     await expect(page.getByRole("navigation", { name: "Inside Engineering" }).getByRole("link")).toHaveCount(2);
     // The chips list them: no second list below the documents.

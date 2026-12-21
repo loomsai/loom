@@ -4,23 +4,36 @@ when the document they were mined from is removed for privacy or a speaker is er
 
 Per namespace, in groups of at most `GROUP_KEYS` keys: the ids and records are read
 first; then, inside the rule-256 fence a forget takes (`refusals.forget_fence`), the
-Postgres authority's rows and then every ClickHouse table of `DECISION_PURGE_TABLES`;
-then a residue check, of the Postgres heads too, and only for the keys with nothing left
-are the lineage edges written `deleted`. A key whose rows are still readable (a running
-mutation, a fence that was busy, a delivery that landed during the deletes) keeps its
-edges and is answered unconfirmed, for the caller's next call. No content refusal is
-recorded: a purged decision is not refused.
+Postgres authority's rows (the memory heads, then the record heads and the record jobs'
+copies, each step waiting out the sends it scrubbed), under Postgres the wait for the
+namespace's content sends in flight, and then every ClickHouse table of
+`DECISION_PURGE_TABLES`; then a residue check, of the Postgres heads too. Once every group
+has run, and under Postgres once the org's content key partition is rewritten
+(`key_rewrite`), the lineage edges of the keys with nothing left are written `deleted`. A
+key whose rows are still readable (a running mutation, a fence that was busy, a delivery
+that landed during the deletes) keeps its edges and is answered unconfirmed, for the
+caller's next call, as is the group while a content send of its namespace may still land. No
+content refusal is recorded: a purged decision is not refused.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Final, Literal
 
-from server.core import ch_params, lease_writes, pg
+from server.core import (
+    ch_params,
+    content_deliveries,
+    governance_journal,
+    key_rewrite,
+    lease_writes,
+    pg,
+    rmt_carry,
+)
 from server.core.ch import write_limit_s
 from server.memory.app import webhooks
 from server.memory.domain.lineage import ERASURE_CAUSE, EXTRACTOR_AGENT, MemoryKey
@@ -31,6 +44,7 @@ from server.memory.store import (
     decision_sources,
     memory_rows_by_identity_keys,
     pg_memory,
+    pg_records,
     refusals,
 )
 from server.memory.store.lifecycle import downgrade_consolidated_dependents
@@ -41,6 +55,9 @@ log = logging.getLogger(__name__)
 # not a setting: one mutation running and one queued, per table (ClickHouse orders a
 # table's mutations across all parts; a sum over tables would let one table queue six)
 MUTATIONS_AHEAD_PER_TABLE: Final = 2
+# not a setting: the share of the fence block's time left the wait for content sends may
+# take; the rest is the ClickHouse deletes'
+SENDS_SHARE: Final = 0.5
 
 
 async def mutations_behind() -> bool:
@@ -91,13 +108,28 @@ async def purge_decisions(
     calls again with the rest."""
     if vectors not in ("now", "window"):
         raise ValueError(f"vectors is 'now' or 'window', not {vectors!r}")
-    confirmed = 0
+    clean: list[tuple[str, list[MemoryKey]]] = []
     for namespace, names in _groups(keys).items():
         for start in range(0, len(names), store.GROUP_KEYS):
             group = names[start : start + store.GROUP_KEYS]
-            confirmed += await _purge_group(
-                org, namespace, group, cause=cause, pass_id=pass_id, vectors=vectors, due_by=due_by
-            )
+            with governance_journal.not_journalled("decision.purge"):
+                ready = await _purge_group(org, namespace, group, vectors=vectors, due_by=due_by)
+            if ready:
+                clean.append((namespace, ready))
+    if clean and pg.enabled():
+        # The keys' content keys went with their rows, in this call, an earlier one or an
+        # erasure page: no edge reads `deleted` before a rewrite of their partition has
+        # dropped them, so a rewrite that fails leaves the keys to the caller's next call.
+        # One rewrite serves every group, and none runs while the last one covered each key
+        # delete in the partition.
+        await key_rewrite.rewrite(org)
+    confirmed = 0
+    for namespace, ready in clean:
+        with governance_journal.not_journalled("decision.purge"):
+            done = await _confirm(org, ready, cause=cause, pass_id=pass_id)
+            if done:
+                await _focus_resting(org, namespace, done)
+        confirmed += len(done)
     return confirmed
 
 
@@ -106,11 +138,11 @@ async def _purge_group(
     namespace: str,
     group: list[str],
     *,
-    cause: str,
-    pass_id: str,
     vectors: Literal["now", "window"],
     due_by: datetime | None,
-) -> int:
+) -> list[MemoryKey]:
+    """The group's deletes, then its residue check: the keys with nothing left, whose
+    edges the caller writes."""
     identities = [(org, namespace, EXTRACTOR_AGENT, "-", "-", k) for k in group]
     # 1: every id each key ever held, read before any delete, on every call
     heads = await memory_rows_by_identity_keys(identities, sequential=True, include_tombstoned=True)
@@ -118,6 +150,10 @@ async def _purge_group(
     for ident, row in heads.items():
         ids.setdefault(ident[5], set()).add(str(row.memory_id))
     records = await store.record_ids(org, namespace, group)
+    if pg.enabled():
+        # A record whose send is pending is in no ClickHouse table yet.
+        for key, held in (await pg_records.decision_record_ids(org, namespace, group)).items():
+            records.setdefault(key, set()).update(held)
     shared = await store.shared_keys(org, namespace, group)
     rows = [
         {
@@ -134,6 +170,7 @@ async def _purge_group(
     # the deletes and the residue check bind one part at a time.
     parts = list(ch_params.chunks_multi(group, widths=_widths(ids, records)))
     fence = refusals.forget_fence(rows)
+    sends: list[content_deliveries.InFlight] = []
     try:
         async with lease_writes.fenced_many(
             sorted(fence.names), gates=fence.gates, slots=fence.slots, wait_s=write_limit_s()
@@ -141,6 +178,13 @@ async def _purge_group(
             if pg.enabled():  # 3: the authority first; nothing is sent to ClickHouse yet
                 pairs = [(namespace, i) for k in group for i in ids.get(k, ())]
                 await pg_memory.delete_pg_memory_keys(org, pairs, rows=rows)
+                every = {r for held in records.values() for r in held}
+                gone = await pg_records.purge_decision_heads(org, namespace, group, every)
+                # A head a write committed since the reads names a record they missed.
+                for key, held in gone.items():
+                    records.setdefault(key, set()).update(held)
+                parts = list(ch_params.chunks_multi(group, widths=_widths(ids, records)))
+                sends = await _content_sends_left(org, namespace)
             uncertain(True)
             await _delete(org, namespace, parts, ids, records, shared, vectors, due_by)
             uncertain(False)
@@ -149,10 +193,10 @@ async def _purge_group(
             "decision purge fence unavailable",
             extra={"org": org, "namespace": namespace, "cause": lease_writes.cause_summary(e)},
         )
-        return 0
+        return []
     except refusals.RefusalLocked:
         log.info("decision purge: an erasure holds %s; the group waits for the next call", org)
-        return 0
+        return []
     live = [row for ident, row in heads.items() if row.tombstoned_at is None]
     for key in group:
         try:
@@ -163,7 +207,46 @@ async def _purge_group(
         await webhooks.announce(
             [("memory.tombstoned", memory_change(r, int(r.version))) for r in live]
         )
-    return await _confirm(org, namespace, parts, ids, identities, cause=cause, pass_id=pass_id)
+    if sends:
+        # The next call deletes by key what such a send landed, then confirms.
+        log.info(
+            "decision purge: %d content sends of namespace %s (org %s) may still land; the "
+            "group waits for the next call",
+            len(sends),
+            namespace,
+            org,
+        )
+        return []
+    return await _clean(org, namespace, parts, ids, identities)
+
+
+async def _focus_resting(org: str, namespace: str, keys: list[str]) -> None:
+    """Queue the pages resting on the confirmed keys for the settle: no version is left
+    for a delta read to find them by."""
+    from server.knowledge.app import resting_documents
+
+    try:
+        n = await resting_documents.focus_resting(org, namespace, keys)
+    except Exception as e:  # noqa: BLE001 — the purge is confirmed; the rolling sweep settles the pages within a day
+        log.warning("decision purge: resting pages not queued: %s", type(e).__name__)
+        return
+    if n:
+        log.info("decision purge: %d resting pages queued", n)
+
+
+async def _content_sends_left(org: str, namespace: str) -> list[content_deliveries.InFlight]:
+    """Wait for the namespace's content sends in flight, up to `SENDS_SHARE` of the fence
+    block's time left, and answer those still there. Read after the Postgres deletes
+    committed: a send admitted under a purged key's head lock before them opened its row
+    before that. A chunk send takes no head lock: one that opens later retires its own
+    chunks once its read after the insert finds the key gone (`set_chunks`)."""
+    end = rmt_carry.lease_writes_end()
+    if end is None:
+        raise RuntimeError("the purge waits for content sends inside its fence")
+    now = time.monotonic()
+    until = now + (end - rmt_carry.send_bound_s() - now) * SENDS_SHARE
+    seen = await content_deliveries.in_scope(org, [namespace])
+    return await content_deliveries.wait_gone(org, seen, until=until)
 
 
 def _ids_of(part: Sequence[str], ids: Mapping[str, Collection[str]]) -> dict[str, Collection[str]]:
@@ -212,31 +295,31 @@ async def _delete(
         await store.delete_heads(org, namespace, part)
 
 
-async def _confirm(
+async def _clean(
     org: str,
     namespace: str,
     parts: Sequence[list[str]],
     ids: Mapping[str, Collection[str]],
     identities: Sequence[IdentityKey],
-    *,
-    cause: str,
-    pass_id: str,
-) -> int:
-    """The residue check, a part at a time as the deletes bound them, then the edges of
-    the keys with nothing left written `deleted`: no edge reads `deleted` while a row of
-    its key is readable. Under Postgres a head the authority still holds counts too.
-    Answers the keys confirmed."""
+) -> list[MemoryKey]:
+    """The residue check, a part at a time as the deletes bound them: the keys with
+    nothing left. Under Postgres a memory or record head the authority still holds counts
+    too."""
     left: set[str] = set()
     for part in parts:
         left.update(await store.residue(org, namespace, part, _ids_of(part, ids)))
     if pg.enabled():
         heads = await pg_memory.heads_by_keys(identities, include_tombstoned=True)
         left.update(ident[5] for ident in heads)
-    clean = [
+        left.update(await pg_records.decision_heads(org, namespace, [k for p in parts for k in p]))
+    return [
         (namespace, EXTRACTOR_AGENT, "-", "-", k) for part in parts for k in part if k not in left
     ]
-    if not clean:
-        return 0
+
+
+async def _confirm(org: str, clean: list[MemoryKey], *, cause: str, pass_id: str) -> list[str]:
+    """The edges of the keys with nothing left (`_clean`) written `deleted`: no edge reads
+    `deleted` while a row of its key is readable. Answers the keys confirmed."""
     edges = await decision_sources.edges_of_decisions(org, clean)
     erasure = cause == ERASURE_CAUSE
     todo = [e for es in edges.values() for e in es if erasure or e.state != "deleted"]
@@ -244,8 +327,8 @@ async def _confirm(
         todo, state="deleted", cause=cause, pass_id=pass_id
     )
     if written == len(todo):
-        return len(clean)
+        return [c[4] for c in clean]
     # An edge rewritten since its read keeps its key unconfirmed until the next call.
     again = await decision_sources.edges_of_decisions(org, clean)
     held = {k for k, es in again.items() if any(erasure or e.state != "deleted" for e in es)}
-    return len([k for k in clean if k not in held])
+    return [c[4] for c in clean if c not in held]

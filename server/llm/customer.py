@@ -4,7 +4,8 @@ With `LOOM_INFERENCE_CUSTOMER_HEADER` set, every chat, embedding, rerank and
 classify request names its customer, the org whose data it carries, and
 (with `LOOM_INFERENCE_FEATURE_HEADER`) the feature that made it. A request
 names the org it addresses, as authorized for its token, through the identity
-the transports record for every op (`observability.genai`); a background job
+the transports record for every op (`observability.genai.admitted_org`), also
+under private work, whose diagnostics name no org; a background job
 or a CLI names the org of the rows it works on with `for_org`, never
 inheriting a worker's identity; a call for the deployment itself (its startup
 probe, the recalibration worker's fixed pairs, a provider check) runs under
@@ -40,10 +41,12 @@ from dataclasses import dataclass
 from typing import NoReturn
 from urllib.parse import quote
 
+from server.core.diagnostics import public_diagnostics
 from server.core.errors import BackendUnavailableError, LoomServerError, ModelCallRefused
+from server.core.listed_names import quoted_name
 from server.core.polled_copy import PolledCopy
+from server.llm.identity import NAMES_NONE, IdentityUnread, names_agent, split_by, splits
 from server.llm.identity import Attribution as Attribution  # what a job's batch groups by
-from server.llm.identity import IdentityUnread, names_agent, split_by, splits
 from server.llm.identity import render as render_identity
 from server.observability import genai
 from server.settings import settings
@@ -57,10 +60,6 @@ _system: contextvars.ContextVar[bool] = contextvars.ContextVar(
 )
 # Inside a `loom` command (server/cli/dispatch.py), which names its namespace or none.
 _cli: contextvars.ContextVar[bool] = contextvars.ContextVar("loom_model_call_cli", default=False)
-
-# Not an org: the identity tuple's "none", a cell's blanked org and an org-wide token's
-# wildcard.
-NOT_AN_ORG = ("", "-", "*")
 
 log = logging.getLogger(__name__)
 # A missed call path is logged once a minute per feature, not on every call.
@@ -127,8 +126,11 @@ class Customer:
 
 
 async def _read() -> frozenset[str]:
+    from server.core import pg, pg_model_calls
     from server.core.ch import get_client, own_write_reads
 
+    if pg.enabled():
+        return frozenset(await pg_model_calls.switched_off())
     # Every org switched off, one row each: never cut short, which would fail open.
     # Sequentially consistent: the read after `note_switch_change` must see the change
     # just written, and every process's read the newest change on any replica.
@@ -167,7 +169,7 @@ def attributed(a: Attribution) -> Iterator[None]:
 
     token = _attribution.set(a)
     key = None
-    if a.org not in NOT_AN_ORG and not quota_key_var.get() and pg.enabled():
+    if a.org not in NAMES_NONE and not quota_key_var.get() and pg.enabled():
         key = quota_key_var.set(org_quota_key(a.org))
     try:
         yield
@@ -201,23 +203,25 @@ def system() -> Iterator[None]:
 
 
 def current() -> str:
-    """The org the current model call is for: `for_org`'s, else the
-    request's (`genai.request_org`); "" when neither names one."""
+    """The org the current model call is for: `for_org`'s, else the org its
+    request was admitted for (`genai.admitted_org`); "" when neither names one."""
     return attribution().org
 
 
 def attribution() -> Attribution:
     """Whom the current model call is for: what `for_org` names, else the
-    request's identity and its token's subject; empty when neither names an org."""
+    request's identity and its token's subject; empty when neither names an org.
+    Under private work too: the switch, the customer and the endpoint check
+    (`endpoint_posture`) judge the call by the org its request was admitted for."""
     named = _attribution.get()
-    if named is not None and named.org not in NOT_AN_ORG:
+    if named is not None and named.org not in NAMES_NONE:
         return named
-    org = genai.request_org()
+    org = genai.admitted_org()
     if not org:
         return Attribution()
     from server.auth.context import current_auth
 
-    auth, ident = current_auth(), genai.request_identity()
+    auth, ident = current_auth(), genai.admitted_identity()
     return Attribution(
         org=org,
         namespace=ident.get("namespace", ""),
@@ -230,7 +234,7 @@ def named_org() -> str:
     """The org `for_org` or `attributed` names for the current model call; "" when none
     does (a request's org is its admission's, not read here)."""
     named = _attribution.get()
-    return named.org if named is not None and named.org not in NOT_AN_ORG else ""
+    return named.org if named is not None and named.org not in NAMES_NONE else ""
 
 
 def is_system() -> bool:
@@ -255,7 +259,7 @@ async def require() -> Customer:
     who = attribution()
     org = who.org
     if org and await switched_off(org):
-        raise ModelCallsDisabled(f"model calls are switched off for org {org!r}")
+        raise ModelCallsDisabled(f"model calls are switched off for org {quoted_name(org)}")
     if not org and not _system.get() and splits():
         # An identity header names whom a call is for: one that names no org would go
         # out as the gateway's default identity, billed to no one it names.
@@ -286,12 +290,14 @@ def _customer_named(org: str) -> str:
 
 
 def _unattributed(why: str) -> NoReturn:
-    """Refuse a call that names no one, logged once a minute by what made it."""
+    """Refuse a call that names no one, logged once a minute by what made it, but not under
+    private work or while a mirror-marked request's HTTP owner is bound."""
     what = feature()
     # Logged here: a fail-open caller (a reranker, a degraded leg) may swallow
     # the error, and the missed path must still show by its code.
+    # No slot where public_log drops the line, or the next public one goes unlogged.
     now = time.monotonic()
-    if now - _logged_at.get(what, -_LOG_EVERY_S) >= _LOG_EVERY_S:
+    if public_diagnostics() and now - _logged_at.get(what, -_LOG_EVERY_S) >= _LOG_EVERY_S:
         _logged_at[what] = now
         log.error("MODEL_CALL_UNATTRIBUTED: a model call (%s) %s", what, why)
     raise Unattributed(
@@ -347,24 +353,35 @@ def feature() -> str:
     return genai.current_operation() or "other"
 
 
-async def groups(rows: Iterable[Attribution]) -> dict[Attribution, list[int]]:
+async def groups(
+    rows: Iterable[Attribution], *, apart: bool | None = None
+) -> dict[Attribution, list[int]]:
     """The positions of `rows` grouped by whom a call for them is, in first-seen
     order: one model call per group (`attributed`), since a call names a single
     org and identity. Each org is its own group even when no header reads it: the
     usage meter bills a call's spend to the org it names, and the switch refuses
-    one org's call while the others go on."""
+    one org's call while the others go on. With `apart` each namespace is its own
+    group too, judged by its own namespace; None reads it now
+    (`endpoint_posture.keeps_namespaces_apart`: while a model endpoint may hold a
+    restricted scope's call)."""
+    if apart is None:
+        from server.llm import endpoint_posture  # it imports this module
+
+        apart = endpoint_posture.keeps_namespaces_apart()
     rows = list(rows)
     # One group per rendered identity: rows of two namespaces one agent owns share a
-    # call. An identity that cannot be read is its own group, held where it is called.
-    keys: dict[Attribution, tuple[str, object]] = {}
-    out: dict[tuple[str, object], tuple[Attribution, list[int]]] = {}
+    # call, unless namespaces are kept apart. An identity that cannot be read is its own
+    # group, held where it is called.
+    keys: dict[Attribution, tuple[str, str, object]] = {}
+    out: dict[tuple[str, str, object], tuple[Attribution, list[int]]] = {}
     for i, r in enumerate(rows):
-        a = split_by(r)
+        a = split_by(r, apart=apart)
         if a not in keys:
+            ns = a.namespace if apart else ""
             try:
-                keys[a] = (a.org, await render_identity(a))
+                keys[a] = (a.org, ns, await render_identity(a))
             except IdentityUnread:
-                keys[a] = (a.org, a)
+                keys[a] = (a.org, ns, a)
         out.setdefault(keys[a], (a, []))[1].append(i)
     return dict(out.values())
 

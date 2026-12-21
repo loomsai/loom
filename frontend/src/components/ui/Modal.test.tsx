@@ -96,7 +96,7 @@ describe("Modal opened from the assistant panel", () => {
       return (
         <>
           <main id="main">
-            <h1>Library</h1>
+            <h1>Documents</h1>
           </main>
           <section data-assistant-panel="" data-open={panelOpen ? "" : undefined}>
             <button type="button" onClick={() => setOpen(true)}>
@@ -124,7 +124,7 @@ describe("Modal opened from the assistant panel", () => {
     await screen.findByRole("dialog");
     fireEvent.keyDown(screen.getByRole("button", { name: "Close" }), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(screen.getByRole("heading", { name: "Library" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Documents" })).toHaveFocus());
   });
 });
 

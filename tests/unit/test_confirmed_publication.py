@@ -62,7 +62,7 @@ class _Replicas:
         await asyncio.sleep(self.delay)  # the round trip, in which other searches run
         assert "clusterAllReplicas({cluster:String}" in sql and "skip_unavailable_shards" in sql
         assert "select_sequential_consistency = 0" in sql and "FINAL" not in sql
-        assert "empty_result_for_aggregation_by_empty_set = 0" in sql
+        assert "empty_result_for_aggregation_by_empty_set = '0'" in sql
         if self.fails:
             raise self.fails
         out = [{"t": "", "h": "", "p": 0, "seen": [(self.listed, 0)]}]
@@ -364,7 +364,7 @@ async def test_the_sweep_deletes_what_every_replica_shows_or_agrees_on_past_the_
         deleted.extend(s.id for s in gone)
 
     monkeypatch.setattr(unconfirmed, "oldest", oldest)
-    monkeypatch.setattr(unconfirmed, "delete", delete)
+    monkeypatch.setattr(pg_memory, "delete_markers", delete)
     monkeypatch.setattr(pg, "insert_bound_s", lambda: 80.0)
     monkeypatch.setattr(pg_pipeline, "set_unconfirmed", lambda *reading: readings.append(reading))
     assert await visibility.sweep(LISTING, 1, 2) == 4
@@ -389,7 +389,7 @@ async def test_a_direct_writes_marker_is_swept_once_the_confirm_sees_its_rows(
         deleted.extend(s.id for s in gone)
 
     monkeypatch.setattr(unconfirmed, "oldest", oldest)
-    monkeypatch.setattr(unconfirmed, "delete", delete)
+    monkeypatch.setattr(pg_memory, "delete_markers", delete)
     replicas.land(0, "memory_chunks", chunk)
     await visibility.sweep(LISTING)
     assert deleted == []
@@ -457,7 +457,7 @@ def barrier(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg_memory, "barrier", read)
     monkeypatch.setattr(unconfirmed, "captured", captured)
-    monkeypatch.setattr(unconfirmed, "delete", delete)
+    monkeypatch.setattr(pg_memory, "delete_markers", delete)
     monkeypatch.setattr(settings, "pg_projection_wait_ms", 30)
     return seen
 
@@ -687,7 +687,7 @@ async def test_boot_refuses_the_postgres_authority_on_replicas_no_cluster_lists(
     monkeypatch.setattr(pg_profile, "deployment_id", deployment)
     monkeypatch.setattr(boot, "SKIPPED_PG_MIGRATIONS", ())
     monkeypatch.setattr(cell, "_deployment_id", cell.deployment_id())
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
     tables = _Tables("ReplicatedReplacingMergeTree", hosts, replicas=2, database="Replicated")
     with pytest.raises(unconfirmed.ListingMissing, match=why) as refused:
         await boot.require_storage_authority(tables)

@@ -103,6 +103,50 @@ describe("NamespaceSettingsDialog roles", () => {
   });
 });
 
+describe("NamespaceSettingsDialog: who owns it", () => {
+  const openWith = async (row: Partial<NamespaceInfo>, subject = "me@example.com") => {
+    useStore.setState({
+      whoami: { authenticated: true, subject, org: "dev", roles: ["USER"] },
+      myNamespaces: [grant("writer")],
+    });
+    vi.mocked(api.getNamespace).mockResolvedValue({ ...info, ...row });
+    render(<NamespaceSettingsDialog open onOpenChange={() => {}} org="dev" namespace="team" />);
+    await act(async () => undefined);
+  };
+
+  it("names the owner", async () => {
+    await openWith({});
+    expect(screen.getByTestId("settings-owner")).toHaveTextContent("Owner: owner@example.com");
+  });
+
+  it("says a namespace a first write registered has no owner, and who sets it up", async () => {
+    await openWith({ owner_email: "", tags: ["auto-registered"] });
+    expect(screen.getByTestId("settings-owner")).toHaveTextContent(
+      "No owner: the first write that created it named no person. An admin of this namespace or of the org can change its settings and choose who manages it.",
+    );
+  });
+
+  it("names no first write on an ownerless namespace no first write registered", async () => {
+    await openWith({ owner_email: "", tags: [] });
+    expect(screen.getByTestId("settings-owner")).toHaveTextContent(
+      "No owner. An admin of this namespace or of the org can change its settings and choose who manages it.",
+    );
+  });
+
+  it("tells the owner the server says completes the row that it changes the settings", async () => {
+    await openWith({ owner_email: "me@example.com", tags: ["auto-registered"], completes_registration: true });
+    expect(screen.getByTestId("settings-owner")).toHaveTextContent(
+      "You created team by saving to it. You can change its settings until someone else joins.",
+    );
+    expect(screen.queryByTestId("settings-locked")).toBeNull();
+  });
+
+  it("names the owner once someone else joined, though the tag stays", async () => {
+    await openWith({ owner_email: "me@example.com", tags: ["auto-registered"], completes_registration: false });
+    expect(screen.getByTestId("settings-owner")).toHaveTextContent("Owner: me@example.com");
+  });
+});
+
 describe("NamespaceSettingsDialog on a restricted namespace", () => {
   it.each([
     [

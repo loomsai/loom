@@ -1,0 +1,14 @@
+{
+  "rows": [
+    {
+      "first_evidence_ms": 1500,
+      "response_tokens": 900,
+      "turn": "t-1"
+    },
+    {
+      "first_evidence_ms": 1700,
+      "response_tokens": 1100,
+      "turn": "t-2"
+    }
+  ]
+}

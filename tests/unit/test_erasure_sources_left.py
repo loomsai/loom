@@ -96,6 +96,10 @@ class _Reads:
 
 @pytest.fixture
 def reads(monkeypatch: pytest.MonkeyPatch) -> _Reads:
+    async def no_writes_left(*_: Any) -> tuple[list[Any], bool]:
+        return [], False  # read apart: test_erasure_writes_left.py
+
+    monkeypatch.setattr(handlers, "_written_left", no_writes_left)
     degradations.begin()
     return _Reads(monkeypatch)
 

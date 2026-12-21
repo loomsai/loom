@@ -364,8 +364,9 @@ def _steps(
     causes = list(extras.causes)
     if left_out:
         causes.append(f"conventions_left_out:{left_out}")
-    if read.error is not None or read.rows is None or read.rows.refused:
-        # failed, refused, or no repository is configured for the namespace to read from
+    if read.error is not None or read.rows is None or read.rows.refused or read.rows.narrowed:
+        # failed, refused, not made for a narrowed request, or no repository is configured
+        # for the namespace to read from
         causes.append("decisions_unread")
     else:
         # the read stops at the first `code_review_brief_rationale_paths` changed paths

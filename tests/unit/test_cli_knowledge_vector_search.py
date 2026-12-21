@@ -4,8 +4,8 @@ it prints.
 A defect these fail on: a `set` without `--apply` that changes the method, a status
 that prints the index's time without its recall, a reference line invented where the
 benchmark has no row, a method outside the closed set sent to the server, a
-`set --json` that words the answer or drops a field of it, and a `--json` that turns a
-dry run into a write.
+`set --json` that words the answer or drops a field of it, a `--json` that turns a
+dry run into a write, and a status that leaves out a vector class's default.
 """
 
 from __future__ import annotations
@@ -163,6 +163,71 @@ def test_status_of_a_serving_index_says_which_searches_it_serves(
     assert args.func(args) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[1] == "State: ready, serving searches that set only their query"
+
+
+@pytest.mark.parametrize(
+    ("reason", "limit", "line"),
+    [
+        ("held", "vector_index_memory_org_share_max", "held by vector_index_memory_org_share_max"),
+        ("queued", "vector_index_builds_in_flight", "queued (vector_index_builds_in_flight)"),
+    ],
+)
+def test_status_of_a_waiting_build_names_the_setting(
+    calls: _Calls, capsys: pytest.CaptureFixture[str], reason: str, limit: str, line: str
+) -> None:
+    calls.answer = _answer(
+        method="hnsw", state="building", reason=reason, detail="Why.", budget_limit=limit
+    )
+    args = _parse("status", "--namespace", "docs")
+    assert args.func(args) == 0
+    assert capsys.readouterr().out.splitlines()[1] == f"State: building, {line}: Why."
+
+
+@pytest.mark.parametrize(
+    ("counted", "words"),
+    [
+        ("observed", "1.0 GiB loaded (observed)."),
+        ("block_capacity", "1.0 GiB loaded (block model)."),
+    ],
+)
+def test_status_says_how_the_loaded_bytes_were_counted(
+    calls: _Calls, capsys: pytest.CaptureFixture[str], counted: str, words: str
+) -> None:
+    calls.answer = _answer(
+        method="hnsw", state="ready", serving=True, memory_bytes=1 << 30, memory_counted_by=counted
+    )
+    args = _parse("status", "--namespace", "docs")
+    assert args.func(args) == 0
+    assert words in capsys.readouterr().out
+
+
+CLASS_DEFAULTS = [
+    {"vector_class": "documents", "method": "hnsw", "exact_tables": []},
+    {"vector_class": "memory", "method": "codes_first", "exact_tables": []},
+    {"vector_class": "code", "method": "codes_first", "exact_tables": ["code_chunks_prefix"]},
+    {"vector_class": "conversations", "method": "codes_first", "exact_tables": []},
+    {"vector_class": "entities", "method": "codes_first", "exact_tables": []},
+    {"vector_class": "tracker", "method": "codes_first", "exact_tables": []},
+    {"vector_class": "other", "method": "codes_first", "exact_tables": ["events", "query_nodes"]},
+]
+
+
+def test_status_prints_every_class_default_and_its_exact_tables(
+    calls: _Calls, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One line names each class's default method, with the tables it reads exactly; a
+    server that reports no defaults gets no line."""
+    calls.answer = _answer(class_defaults=CLASS_DEFAULTS)
+    args = _parse("status", "--namespace", "docs")
+    assert args.func(args) == 0
+    assert (
+        "Class defaults: documents hnsw; memory codes_first; code codes_first (exact: "
+        "code_chunks_prefix); conversations codes_first; entities codes_first; tracker "
+        "codes_first; other codes_first (exact: events, query_nodes)"
+    ) in capsys.readouterr().out.splitlines()
+    calls.answer = _answer()
+    assert args.func(args) == 0
+    assert "Class defaults" not in capsys.readouterr().out
 
 
 def test_a_width_without_a_benchmark_row_prints_no_figure(

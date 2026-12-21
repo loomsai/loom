@@ -79,42 +79,50 @@ each scope its rows are in, any stripe that is free, and none while a deletion h
 scope's gate; its row count does not change what it takes. Under Postgres a delivery's send
 takes none: its delivery lease bounds it, and the erasure waits that lease out. A verified
 session digest's send takes none either: the transaction that checks it commits delivery
-rows of its own, whose lease the erasure waits out before capturing the digests. A deletion
-takes the gate of each scope it covers, then every stripe of it, in one order shared by all
-deletions, holding what it has while it waits for the rest: a successful delete covers its
-user's scope, or its namespace's when the user id is `'-'`, the default shared across
-namespaces, records refusal under the exact head's write fence, and takes one free stripe of
-each other scope its rows are in; an erasure covers its scope, and a user erasure the
-organization's too. A deletion and a fenced publisher of one scope therefore always share a
-stripe, so one waits for the other. Two publishers wait for each other only on a shared key
-fence, or when every stripe of a scope is held. Each pass of a deletion's wait ends once its
-gate has used half its work time, so the deletion's own work keeps the other half; it then
-releases what it holds and takes again, until the 60 s write limit. While a deletion holds a
-scope's gate, writes of that scope wait for it, usually for one write in flight plus the
-deletion's own work, at most the 60 s write limit, after which a write answers 503
-`BACKEND_UNAVAILABLE`; a gate whose holder died is ignored about a minute after it was last
-renewed. A deletion that meets a stripe another write left to expire waits for it as for a
-write in flight until the stripe has gone unrenewed past its holder's block deadline, about
-a minute at the defaults. From then it releases what it holds, so writes are not held back
-meanwhile, and takes everything again once the stripe expires. When that is past its wait, a
-forget answers 503 `BACKEND_UNAVAILABLE` with `retry_after_s`, the seconds until that stripe
-expires (1 to 60), and an erasure step fails without spending one of the saga's attempts. A
-stripe already expired it takes over at once. No code path takes these fences while it holds
-them, since a deletion holding the gate would wait on the outer block while refusing the
-inner one; such a take raises an internal error before any key is taken. Work the block
-starts and does not wait for, such as an after-write, is outside the block and takes fences
-of its own. An erasure drains before its first capture, so it waits out admitted sends
-before deleting content. Postgres stores policy beside canonical memory. Native writers try
-their namespaces' locks and their users' erasure locks together, then take their user locks,
-then generation and head locks. A namespace erasure takes its namespaces' locks exclusively.
-A user erasure page takes its user's erasure lock exclusively, reads its cut, then takes the
-locks of the cut's namespaces, so the page's locks hold back only its user's writes and
-those namespaces' writes; the erasure's open ledger row still blocks the intake it may reach
-(below). Erasure pages order among themselves on the organization lock, which writers do not
-take: a user erasure holds it exclusively, and a namespace erasure shares it, including when
-it spans several namespaces. Under Postgres, once the erasure has waited out the publishers
-of the deliveries it removed, its next step is the one capture of the scope's memory rows,
-search documents and session digests, so whatever a delivery's send landed is refused too.
+rows of its own, whose lease the erasure waits out before capturing the digests. Nor does a
+content send (evidence, chunks, a user correction, a search document no delivery owes): it
+commits a content delivery row before its checked transaction and deletes it once its send
+answered, and an erasure waits until that row is gone or past its lease and the insert
+bound. A deletion takes the gate of each scope it covers, then every stripe of it, in one
+order shared by all deletions, holding what it has while it waits for the rest: a successful
+delete covers its user's scope, or its namespace's when the user id is `'-'`, the default
+shared across namespaces, records refusal under the exact head's write fence, and takes one
+free stripe of each other scope its rows are in; an erasure covers its scope, and a user
+erasure the organization's too. A deletion and a fenced publisher of one scope therefore
+always share a stripe, so one waits for the other. Two publishers wait for each other only
+on a shared key fence, or when every stripe of a scope is held. Each pass of a deletion's
+wait ends once its gate has used half its work time, so the deletion's own work keeps the
+other half; it then releases what it holds and takes again, until the 60 s write limit.
+While a deletion holds a scope's gate, writes of that scope wait for it, usually for one
+write in flight plus the deletion's own work, at most the 60 s write limit, after which a
+write answers 503 `BACKEND_UNAVAILABLE`; a gate whose holder died is ignored about a minute
+after it was last renewed. A deletion that meets a stripe another write left to expire waits
+for it as for a write in flight until the stripe has gone unrenewed past its holder's block
+deadline, about a minute at the defaults. From then it releases what it holds, so writes are
+not held back meanwhile, and takes everything again once the stripe expires. When that is
+past its wait, a forget answers 503 `BACKEND_UNAVAILABLE` with `retry_after_s`, the seconds
+until that stripe expires (1 to 60), and an erasure step fails without spending one of the
+saga's attempts. A stripe already expired it takes over at once. No code path takes these
+fences while it holds them, since a deletion holding the gate would wait on the outer block
+while refusing the inner one; such a take raises an internal error before any key is taken.
+Work the block starts and does not wait for, such as an after-write, is outside the block
+and takes fences of its own. With ClickHouse alone an erasure drains before its first
+capture, so it waits out admitted sends before deleting content. Under Postgres no send
+takes these fences: each sends under a delivery lease, a content or digest delivery row or a
+shared head's held job, and a deferred extraction request is a job, so an erasure has
+nothing to drain ([content deliveries](storage-authority.md#content-deliveries)). Postgres
+stores policy beside canonical memory. Native writers try their namespaces' locks and their
+users' erasure locks together, then take their user locks, then generation and head locks. A
+namespace erasure takes its namespaces' locks exclusively. A user erasure page takes its
+user's erasure lock exclusively, reads its cut, then takes the locks of the cut's
+namespaces, so the page's locks hold back only its user's writes and those namespaces'
+writes; the erasure's open ledger row still blocks the intake it may reach (below). Erasure
+pages order among themselves on the organization lock, which writers do not take: a user
+erasure holds it exclusively, and a namespace erasure shares it, including when it spans
+several namespaces. Under Postgres, once the erasure has waited out the publishers of the
+deliveries it removed and the content sends in flight, its next step is the one capture of
+the scope's memory rows, search documents, session digests, evidence and chunks, so whatever
+those sends landed is refused too.
 
 Why the fences hold: a deletion holds every stripe of each scope it covers, and a fenced
 write holds at least one stripe of each scope it is in, so the two hold a common key, and a
@@ -142,9 +150,15 @@ blocks every namespace of the organization: its refusals also bind the writers o
 derived copies, which its capture finds only as it runs. A session erasure blocks only
 intake of its own session's rows. The policy read leaves out erasures of other single
 namespaces and other namespaces' sessions; a scope it cannot parse, or a full page of 100
-of the remaining unfinished erasures, blocks the organization too. It filters the
-organization and scope in `PREWHERE`, before `FINAL`, so a write reads its organization's
-ledger rows and only the `org` column of the others. A failed policy read refuses
+of the remaining unfinished erasures, blocks the organization too. The policy read
+filters the organization and scope in `PREWHERE`, before `FINAL`, so a write reads its
+organization's ledger rows and only the `org` column of the others. A user erasure's
+`kinds.recompute` step writes past that erasure and the erasures of users other than the
+user of the rows it writes: it sets again the status of other writers' hypotheses that
+the erased user's experiments assessed, each value unchanged and still checked against
+the policy, so no two user erasures wait on each other. Another erasure that may reach
+those rows holds the step back: once every namespace ran, the step fails and the saga
+runs it again without counting the attempt. A failed policy read refuses
 intake. Raw evidence, deferred extraction, canonical writes, embeddings and shared
 promotion use the same policy. A delayed projection rechecks its source under admission
 before publishing.

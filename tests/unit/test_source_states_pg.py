@@ -90,38 +90,6 @@ class Cursors:
                 out.append(pg_cursors.Member(org, ns, scope, name, text))
         return out
 
-    async def failing(
-        self,
-        consumer: str,
-        org: str,
-        keys: list[tuple[str, str, str]],
-        *,
-        passed: tuple[str, ...],
-        limit: int,
-    ) -> tuple[int, list[tuple[str, str, str]]]:
-        self.statements.append("failing")
-        found = []
-        for ns, scope, source_id in keys:
-            row = self.heads.get((org, consumer, ns, scope))
-            if row and row.source_id == source_id and row.status not in passed:
-                found.append((row.last_synced_at, ns, scope, row.status))
-        never = datetime.min.replace(tzinfo=UTC)
-        found.sort(key=lambda f: (-(f[0] or never).timestamp(), f[1], f[2]))
-        return len(found), [(ns, scope, status) for _, ns, scope, status in found[:limit]]
-
-    async def gap_above(
-        self, consumer: str, keys: list[tuple[str, str, str, str]], bound: int, *, limit: int
-    ) -> tuple[int, list[tuple[str, str, str, int]]]:
-        self.statements.append("gap_above")
-        found = []
-        for org, ns, scope, source_id in keys:
-            row = self.heads.get((org, consumer, ns, scope))
-            gap = row.verified_gap_s if row and row.source_id == source_id else None
-            if gap is not None and gap > bound:
-                found.append((org, ns, scope, gap))
-        found.sort()
-        return len(found), found[:limit]
-
 
 class RefusingCH:
     """A ClickHouse client that fails the test on any statement."""
@@ -142,7 +110,7 @@ def cursors(monkeypatch: pytest.MonkeyPatch) -> Cursors:
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "fetchval", fake.fetchval)
     monkeypatch.setattr(pg_cursors, "_done", set())
-    for name in ("put", "get_many", "members", "failing", "gap_above"):
+    for name in ("put", "get_many", "members"):
         monkeypatch.setattr(pg_cursors, name, getattr(fake, name))
     monkeypatch.setattr(pg_cursors, "entries", fake.entries_of)
     monkeypatch.setattr(store, "_default_client", RefusingCH)
@@ -276,6 +244,26 @@ async def test_a_read_without_maps_reads_no_member(cursors: Cursors) -> None:
     assert list(copies) == ["digest-1"] and "mined" not in json.loads(named["drive"]["detail"])
 
 
+async def test_the_waiting_channel_read_takes_three_members_of_the_head(cursors: Cursors) -> None:
+    """The badge's read of the channels waiting for their notice: each source's channel
+    entries, confirmations and config copy, {} for one its state lacks, and no map by
+    document."""
+    channels = {"C0API": {"name": "eng-api", "follow": "pending_notice", "pending_since": "t"}}
+    confirmed = {"C0API": {"at": "t", "notice_sha256": "a" * 64}}
+    config = {"backfill_days": 30}
+    follow = {"slack_channels": channels, "follow_confirmed": confirmed, "slack_config": config}
+    await _write("chat", _detail(3) | follow)
+    await _write("drive", _detail(3), source_id=OTHER)
+
+    read = await store.read_follow_states(ORG, NS, {"chat": SID, "drive": OTHER, "gone": SID})
+
+    assert read == {
+        "chat": follow,
+        "drive": {"slack_channels": {}, "follow_confirmed": {}, "slack_config": {}},
+    }
+    assert "members" not in cursors.statements and "entries" not in cursors.statements
+
+
 async def test_a_read_modify_write_keeps_the_maps(cursors: Cursors) -> None:
     src = KnowledgeSource(org=ORG, namespace=NS, name="drive", kind="gdrive", source_id=SID)
     await _write("drive", _detail(10))
@@ -313,55 +301,6 @@ async def test_nothing_reads_writes_or_erases_before_the_copy(
     assert cursors.statements == ["record", "get_many", "get_many"]
 
 
-class RegistryCH:
-    """The registry's rows for the two admin reads: answers their ClickHouse statement and
-    records it."""
-
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self.rows = rows
-        self.sent: list[tuple[str, dict[str, Any]]] = []
-
-    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-        assert "loom.code_index_state" not in sql, sql
-        self.sent.append((sql, params or {}))
-        return self.rows
-
-
-async def test_failing_sources_reads_the_registry_then_the_heads(cursors: Cursors) -> None:
-    at = "2026-11-0{}T10:00:00+00:00"
-    states = {
-        "a": ("failed", at.format(2), SID),
-        "b": ("ok", at.format(3), SID),
-        "c": ("", at.format(3), SID),
-        "d": ("provider_removed", at.format(3), SID),
-        "e": ("auth_failed", at.format(4), SID),
-        "f": ("failed", "", SID),
-        "g": ("failed", at.format(5), OTHER),  # an earlier source of the name left it
-    }
-    for name, (status, synced, source_id) in states.items():
-        await _write(name, {"status": status, "last_synced_at": synced}, source_id=source_id)
-    ch = RegistryCH([{"namespace": NS, "name": n, "source_id": SID} for n in states])
-    failing, sample = await store.failing_sources(ORG, sample=2, scope="", scope_params={}, ch=ch)
-    assert failing == 3
-    assert sample == [
-        {"namespace": NS, "name": "e", "status": "auth_failed"},
-        {"namespace": NS, "name": "a", "status": "failed"},
-    ]
-    [(sql, params)] = ch.sent
-    assert "Array" not in sql and params == {"org": ORG}
-    assert cursors.statements.count("failing") == 1
-
-
-async def test_sources_with_gap_above_reads_the_registry_then_the_heads(cursors: Cursors) -> None:
-    for name, gap, source_id in (("a", 50, SID), ("b", 10, SID), ("c", 99, OTHER), ("d", 70, SID)):
-        await _write(name, {"status": "ok", "verified_gap_s": gap}, source_id=source_id)
-    ch = RegistryCH([{"org": ORG, "namespace": NS, "name": n, "source_id": SID} for n in "abcd"])
-    found, rows = await store.sources_with_gap_above(20, limit=1, ch=ch)
-    assert found == 2 and rows == [store.GapSource(ORG, NS, "a", 50)]
-    [(sql, _params)] = ch.sent
-    assert "Array" not in sql
-
-
 def test_typed_columns_come_from_the_detail() -> None:
     row = store.state_row(
         SID,
@@ -384,7 +323,7 @@ _FRESH = {
     ("app.connected_sources", "_add"),
     ("app.crawl_sources", "_commit"),
     ("app.mcp_worker_setup_register", "_write"),
-    ("app.sources", "handle_knowledge_source_add"),
+    ("app.sources", "_add_shared"),
     ("app.sources", "retire_owner_inactive"),
 }
 # Writers that write the state their caller read: each of their callers must read it.
@@ -393,7 +332,7 @@ _READ_MODIFY_WRITE = {
     ("app.source_sync", "_write_state"),
     ("app.source_sync", "_write_mined"),
     ("app.sources", "request_full_turn"),
-    ("app.source_worker_turns", "handle_knowledge_source_worker_commit"),
+    ("app.source_worker_turns", "_commit"),
     ("app.source_worker_turns", "_record"),
     *_HANDED,
 }
@@ -411,12 +350,14 @@ _MAPS_READERS = {
     ("app.source_sync", "_extract_pending"),
     ("app.source_sync", "_extract_source"),
 }
-# The state reads; `source_sync._states` passes its caller's `maps` on.
+# The state reads; `source_sync._states` and `source_revocation._running` pass their
+# caller's `maps` on.
 _STATE_READS = {
     ("store.sources", "read_states"),
     ("store.sources", "read_states_of"),
     ("store.sources", "read_states_across"),
     ("app.source_sync", "_states"),
+    ("app.source_revocation", "_running"),
 }
 Target = tuple[str, str]
 _PACKAGE = "server.knowledge."
@@ -490,7 +431,9 @@ def test_every_write_of_a_sync_state_is_classed() -> None:
     calls = _calls()
     writers = {where for where, found in calls.items() if _calls_named(found, {"write_state"})}
     assert writers == _FRESH | _READ_MODIFY_WRITE, (
-        "class the new writer: a fresh detail, or a read with maps=True under the lease"
+        "class the new writer: a fresh detail, or a read with maps=True under the lease; a"
+        " store function that writes no source sync state takes another name"
+        " (write_backfill_state, write_leg_state)"
     )
 
 

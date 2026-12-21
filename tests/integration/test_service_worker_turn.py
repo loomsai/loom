@@ -51,6 +51,8 @@ class _Site:
     """A reader class: it serves the pages its profile names, whose text the test edits
     between turns. A page's revision is its text's length and first word."""
 
+    budgeted = True
+
     def __init__(self, profile: Profile) -> None:
         self.pages: dict[str, str] = dict(profile.config["pages"])
 
@@ -176,6 +178,7 @@ async def test_a_service_workers_documents_reach_a_shared_namespace(
         )
         assert hit["synced_from"] == {
             "name": NAME,
+            "kind": "pages",
             "document_id": "harbour",
             "synced_at": sync["verified_at"],
             "uploaded_by": SERVICE,
@@ -505,6 +508,7 @@ async def test_a_static_site_is_imported_edited_and_retired(
         )
         assert hit["synced_from"] == {
             "name": NAME,
+            "kind": "sitemap",
             "document_id": "/guide/quillfen.html",
             "synced_at": sync["verified_at"],
             "uploaded_by": SERVICE,
@@ -743,6 +747,7 @@ async def test_a_table_of_records_is_imported_edited_and_retired(
             )
             assert hit["synced_from"] == {
                 "name": NAME,
+                "kind": "table",
                 "document_id": first,
                 "synced_at": sync["verified_at"],
                 "uploaded_by": SERVICE,

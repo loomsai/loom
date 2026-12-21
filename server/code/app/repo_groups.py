@@ -53,6 +53,7 @@ from server.core.errors import (
     PreconditionFailedError,
     ValidationError,
 )
+from server.core.listed_names import quoted_name
 from server.observability.audit import digest
 from server.operations.base import Role
 
@@ -62,7 +63,7 @@ def _acting_org(org: str) -> str:
     org = groups.org_of(org)
     auth = current_auth()
     if auth is not None and not may_act_in_org(auth, org):
-        raise AuthInsufficientError(f"principal cannot act in org {org!r}")
+        raise AuthInsufficientError(f"principal cannot act in org {quoted_name(org)}")
     return org
 
 
@@ -75,7 +76,8 @@ async def _claim(org: str) -> AsyncIterator[None]:
     async with leases.holding(f"code.repo_group/{org}", ttl_s=30, wait_s=5.0) as held:
         if not held:
             raise OverloadedError(
-                f"another repository group edit in org {org!r} is in progress; retry shortly"
+                f"another repository group edit in org {quoted_name(org)} is in progress; "
+                "retry shortly"
             )
         yield
 

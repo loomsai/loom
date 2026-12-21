@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
+from uuid import UUID
 
 import pytest
 
-from server.core import pg
-from server.erasure.store import steps_pg
+from server.core import ch, pg
+from server.erasure.store import consent, refusals, steps_pg
+from server.memory.domain import pg_followers
 from server.settings import settings
 
 
@@ -64,18 +67,23 @@ async def test_a_user_page_sends_postgres_a_statement_within_its_idle_limit(
     """A user page of 1000 memories, whose keys take several parts, traced through
     `_erase_page` with fake I/O: every run of ClickHouse calls between two Postgres
     statements fits the idle limit then in force, the pool's until the page sets its own."""
-    from types import SimpleNamespace
-    from uuid import UUID
-
-    from server.core import ch
-    from server.erasure.store import consent, refusals
-
     monkeypatch.setattr(ch, "class_timeout_s", lambda cls: {"read": 30.0, "write": 60.0}[cls])
     monkeypatch.setattr(settings, "ch_replica_bound_retries", 2)
     monkeypatch.setattr(refusals, "_PAGE", 2)
     events: list[tuple[str, str]] = []
     first_reads: list[str] = []
-    identity = {"org": "o", "namespace": "n", "agent": "a", "user_id": "u", "content_key": None}
+    # The page's journal rows, their typed columns beside the rest of each row.
+    identity = {
+        "org": "o",
+        "namespace": "n",
+        "agent": "a",
+        "user_id": "u",
+        "session_id": "-",
+        "memory_id": UUID(int=1),
+        "version": 1,
+        "content_sha256": "x",
+        "content_key": None,
+    }
     sources = [
         {**identity, "memory_key": f"notes/decision/{n:06d}", "row": {"value": f'"fact {n}"'}}
         for n in range(1000)
@@ -88,7 +96,7 @@ async def test_a_user_page_sends_postgres_a_statement_within_its_idle_limit(
             events.append(("pg", "COMMIT"))
 
         async def cursor(self, sql: str, *args: Any) -> AsyncIterator[dict[str, Any]]:
-            if "loom.memory_revisions" in sql:
+            if "FROM loom.memory_journal" in sql:
                 for source in sources:
                     yield source
 
@@ -124,7 +132,7 @@ async def test_a_user_page_sends_postgres_a_statement_within_its_idle_limit(
             events.append(("pg", "INSERT INTO loom.memory_refusals"))
         return [dict(row) for row in rows]
 
-    async def twin(ch: Any, rows: Any) -> None:
+    async def twin(client: Any, rows: Any) -> None:
         if rows:
             events.append(("write", "INSERT INTO loom.memory_refusals"))
 
@@ -165,3 +173,59 @@ async def test_a_user_page_sends_postgres_a_statement_within_its_idle_limit(
     # two reads and the twin insert of a page they found.
     assert len(first_reads) > 2
     assert max(gaps) == ((2, 0) if found == "in no part" else (2, 1))
+
+
+@pytest.mark.parametrize("user_id", [None, "u"])
+async def test_a_page_locks_its_markers_and_late_rows_before_it_deletes_the_journal(
+    monkeypatch: pytest.MonkeyPatch, user_id: str | None
+) -> None:
+    """A drop copies a marked or late-stamped revision under a share lock on it, so the page
+    locks both, with its own predicate, before its journal delete: the copy commits first
+    and the delete reaches it, or it waits for the page."""
+    sent: list[str] = []
+
+    class Connection:
+        @contextlib.asynccontextmanager
+        async def transaction(self) -> AsyncIterator[None]:
+            yield
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            sent.append(sql)
+
+        async def fetch(self, sql: str, *args: Any) -> list[Any]:
+            return []
+
+        async def fetchval(self, sql: str, *args: Any) -> int:
+            sent.append(sql)
+            return 0
+
+        async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any]:
+            return {"n": 1, "live": 1, "left_s": []}
+
+    async def nothing(*_: Any, **__: Any) -> list[Any]:
+        return []
+
+    async def candidates(*_: Any) -> tuple[list[Any], bool]:
+        return [(("n", UUID(int=1)), 0)], True
+
+    policy = SimpleNamespace(lock_erasure=nothing, lock_namespaces=nothing)
+    monkeypatch.setattr(consent, "_policy", policy)
+    monkeypatch.setattr(steps_pg, "_candidates", candidates)
+    monkeypatch.setattr(steps_pg, "_earlier_run", nothing)
+    monkeypatch.setattr(steps_pg, "_capture_history", nothing)
+    monkeypatch.setattr(steps_pg.usage_counts, "apply", nothing)
+    await steps_pg._erase_page(Connection(), "o", ["n"], user_id, 10)
+
+    where_r = steps_pg._page_where("r.")
+    if user_id is not None:
+        where_r += (
+            " AND (r.user_id = $4 OR (r.namespace, r.memory_id) IN "
+            "(SELECT * FROM unnest($5::text[], $6::uuid[])))"
+        )
+    deliveries = next(i for i, sql in enumerate(sent) if "FOR UPDATE OF d" in sql)
+    at = [
+        sent.index(pg_followers.lock_markers_sql(where_r)),
+        sent.index(pg_followers.lock_late_sql(where_r)),
+        sent.index(pg_followers.delete_followers_sql(where_r)),
+    ]
+    assert [deliveries, *at] == sorted([deliveries, *at])

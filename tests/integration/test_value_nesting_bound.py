@@ -388,6 +388,9 @@ _STORED_DEEPER = {
 }
 # The shapes the parser reads: an answer serves them cut, with the note.
 _SERVED_CUT = {"key-of-1500-parts", "key-of-950-parts-holding-99-arrays"}
+# The shape whose text is past the MCP reply ceiling (`mcp_reply_max_chars`): MCP serves
+# the start of the text, cut.
+_PAST_CEILING = {"key-of-10000-parts"}
 
 
 @pytest.mark.parametrize("shape", sorted(_STORED_DEEPER))
@@ -395,9 +398,9 @@ async def test_a_row_stored_deeper_than_the_parser_reads_is_served_and_deleted(
     caller: _Caller, ch_client: Any, shape: str
 ) -> None:
     """Fails when a read of such a row does not answer, cut with the note or with the
-    text; when the value an MCP read keeps is not the one HTTP serves; when a write, an
-    update that sends no value or a move stores what a read served, or changes the
-    row; or when the row cannot be deleted."""
+    text; when the value an MCP read keeps is not the one HTTP serves, or its start where
+    the MCP reply ceiling cuts it; when a write, an update that sends no value or a move
+    stores what a read served, or changes the row; or when the row cannot be deleted."""
     if (await caller.health()).get("storage_authority") == "postgres":
         pytest.skip("the row is planted in ClickHouse, which serves it under that authority")
     scope, text = dict(caller.ident), _STORED_DEEPER[shape]
@@ -417,7 +420,11 @@ async def test_a_row_stored_deeper_than_the_parser_reads_is_served_and_deleted(
         ("mcp", over_mcp["structuredContent"]),
     ):
         assert answer["found"] is True, name
-        assert answer["value"] == got["value"], name
+        if name == "mcp" and shape in _PAST_CEILING:
+            assert answer["cut"]["reason"] == "transport_ceiling", answer["cut"]
+            assert got["value"].startswith(answer["value"]) and answer["value"] != got["value"]
+        else:
+            assert answer["value"] == got["value"], name
         if shape in _SERVED_CUT:  # the parser reads it: cut, with the note
             assert _NOTE in answer["degraded"], name
             assert _depth(answer["value"]) == _CUT_AT - 1, name

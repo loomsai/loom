@@ -92,6 +92,7 @@ import {
   PATTERN_MAX,
   RENAME_CHANGED_PATHS_MAX,
 } from "./code-contract.mjs";
+import { withoutTrailing } from "./end-strip.mjs";
 import { resolveTimeoutMs } from "./hook-bounds.mjs";
 import { lookupDue, readCache } from "./repo-due.mjs";
 import { resolveIndexedRepo, writeCache } from "./repo-scope.mjs";
@@ -678,12 +679,15 @@ function judgeToolCall(call) {
 // repository-relative (server/code/app/rename/handler.py changed_paths): an
 // empty path, one that starts with `/` or a drive (`c:`), holds a NUL or has a
 // `..` segment, once its ends are trimmed, `\` is read as `/` and each leading
-// `./` is dropped. PY_SPACE trims what Python's str.strip() does and U+FEFF
+// `./` is dropped. The trim takes what Python's str.strip() does and U+FEFF
 // too, which can only make a call run as sent.
-const PY_SPACE = /^[\s\x1c-\x1f\x85]+|[\s\x1c-\x1f\x85]+$/g;
+const PY_SPACE = /[\s\x1c-\x1f\x85]/;
+const LEADING_PY_SPACE = /^[\s\x1c-\x1f\x85]+/;
 
-function repoRelative(raw) {
-  let rel = raw.replace(PY_SPACE, "").replaceAll("\\", "/");
+/** Whether the changed path `raw` is one the server takes as
+ *  repository-relative, by the rule above. */
+export function repoRelative(raw) {
+  let rel = withoutTrailing(raw.replace(LEADING_PY_SPACE, ""), PY_SPACE).replaceAll("\\", "/");
   while (rel.startsWith("./")) rel = rel.slice(2);
   return Boolean(rel) && !/^(\/|[A-Za-z]:)/.test(rel) && !rel.includes("\0") && !rel.split("/").includes("..");
 }

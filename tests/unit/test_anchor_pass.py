@@ -142,6 +142,31 @@ async def test_a_repository_row_says_how_many_baselines_were_taken_at_the_head(
     assert (row["code_namespace"], row["baselined_at_head"]) == (CNS, 2)
 
 
+async def test_repository_rows_with_no_callback_list_every_org(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no callback (`workers.status` with auth off) every org's trunks are listed; a
+    callback keeps the trunks of the orgs it answers."""
+    stored = PassDetail(outcome="ok", head=NEW, checked=NEW)
+
+    async def rows(keys: Any, **_: Any) -> Any:
+        entry = StateEntry(detail=stored.to_json())
+        return {PASS_KEY: {(ORG, CNS): entry, ("globex", "globex-app"): entry}}, 0
+
+    async def counts(pairs: Any, *, since_s: int) -> dict[Any, Any]:
+        return {}
+
+    async def only_acme(orgs: Any) -> list[str]:
+        assert set(orgs) == {ORG, "globex"}
+        return [ORG]
+
+    monkeypatch.setattr(code, "state_rows_for_keys", rows)
+    monkeypatch.setattr(anchor_pass, "repo_for_namespace", lambda org, cns: None)
+    monkeypatch.setattr(anchor_pass.document_marks, "repository_counts", counts)
+    assert sorted(r["org"] for r in await anchor_pass.repository_rows()) == [ORG, "globex"]
+    assert [r["org"] for r in await anchor_pass.repository_rows(only_acme)] == [ORG]
+
+
 async def test_repositories_go_oldest_lag_first(
     follow: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

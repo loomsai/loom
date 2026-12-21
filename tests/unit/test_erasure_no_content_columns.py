@@ -31,12 +31,24 @@ _REVIEWED: dict[str, dict[str, str]] = {
     "loom.org_model_calls": {"reason": "the org admin's note on switching model calls off"},
     "loom.runtime_overrides": {"value": "a rate limit or latency budget as JSON numbers"},
     "loom.frontend_assets": {"body": "the dashboard's own built JS, CSS and fonts"},
+    "loom.control_state": {"body": "a feature's control state as JSON: names, ids and revisions"},
+    "loom.governance_outbox": {
+        "body": "ids, versions, filters and org-salted person hashes, and an erasure's scope "
+        "or a blacklist pattern as given up to 4 KB (`text_field`), kept to replay the removal; "
+        "`canonical` refuses a document-text key"
+    },
     "loom.categories": {"summary": "operator-authored taxonomy text"},
     "loom.code_backport_gaps": {"reason": "a backport verdict over public PRs"},
     "loom.deployment_config": {
         "value": "the root-secret fingerprint and MUST_MATCH values; no secrets"
     },
-    "loom.erasure_requests": {"scope_value": "the erasure ledger naming its own scope"},
+    "loom.erasure_requests": {
+        "scope_value": "the erasure ledger naming its own scope",
+        "detail": "a speaker saga's timestamps and counts",
+    },
+    "loom.speaker_erasure_items": {
+        "value": "a document address, a revision read, a decision key or turn hash prefixes"
+    },
     "loom.erasure_reversals": {"scope_value": "the reversal ledger naming its own scope"},
     "loom.oauth_signin_state": {
         "value": "sign-in state: who signs in, for which client; dropped once it expires"

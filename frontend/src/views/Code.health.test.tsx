@@ -38,7 +38,7 @@ const codeRecentCommits = vi.fn(async () => ({ rows: [] }));
 const listMine = vi.fn(async (..._a: unknown[]): Promise<MyNamespaceEntry[]> => []);
 const codeRefresh = vi.fn(async (..._a: unknown[]) => ({ already_running: false }));
 const listCostRollup = vi.fn(async (..._a: unknown[]) => ({ rows: [] as { ops: number; cost_usd: number }[] }));
-const sharedIndexStatus = vi.fn(async (): Promise<typeof ST> => ST);
+const codeIndexStatus = vi.fn(async (): Promise<typeof ST> => ST);
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
   return {
@@ -49,14 +49,15 @@ vi.mock("../api", async (importOriginal) => {
     listCostRollup: (...a: unknown[]) => listCostRollup(...a),
     listMine: (...a: unknown[]) => listMine(...a),
     codeRefresh: (...a: unknown[]) => codeRefresh(...a),
+    codeIndexStatus: () => codeIndexStatus(),
   };
 });
-vi.mock("../lib/sharedReads", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../lib/sharedReads")>();
-  return { ...actual, sharedIndexStatus: () => sharedIndexStatus() };
-});
 
-afterEach(() => cleanup());
+// The index status is shared for a minute: each test reads its own.
+afterEach(() => {
+  cleanup();
+  invalidateShared();
+});
 
 const REPO = { repo: "acme/app", branch: "main", namespace: "code-app" } as CodeRepoSummary;
 
@@ -220,7 +221,7 @@ describe("HealthTab: spend", () => {
 describe("HealthTab: compiler-tier cards", () => {
   it("dates the JVM tier by when the fast tier reached its commit, another tier by its advance", async () => {
     const tier = { commit: "abc123def456", lag: 0, updated_at: "2026-09-18 20:54:08", note: "", workers: [] };
-    sharedIndexStatus.mockResolvedValueOnce({
+    codeIndexStatus.mockResolvedValueOnce({
       ...ST,
       compiler_tiers: [
         { ...tier, producer: "clang", tool: "scip-clang", label: "C++", watermark_key: "scip_commit", primary: true },
@@ -228,7 +229,7 @@ describe("HealthTab: compiler-tier cards", () => {
           ...tier,
           producer: "jvm",
           tool: "scip-java",
-          label: "Java / Scala",
+          label: "Java / Kotlin / Scala",
           watermark_key: "scip_commit_jvm",
           primary: false,
         },
@@ -240,7 +241,9 @@ describe("HealthTab: compiler-tier cards", () => {
     render(<HealthTab id={{ org: "dev", namespace: "code-app" }} repo={REPO} />);
     const card = async (title: string) =>
       within((await screen.findByText(title)).closest(".rounded-xl") as HTMLElement);
-    expect((await card("Compiler tier · Java / Scala (scip-java) · also indexed")).getByText(/· as of /)).toBeVisible();
+    expect(
+      (await card("Compiler tier · Java / Kotlin / Scala (scip-java) · also indexed")).getByText(/· as of /),
+    ).toBeVisible();
     expect((await card("Compiler tier · C++ (scip-clang)")).getByText(/· advanced /)).toBeVisible();
   });
 });
@@ -254,7 +257,7 @@ describe("HealthTab: a failed poll", () => {
       codeRecentCommits.mockResolvedValue({ rows: [] });
       render(<HealthTab id={{ org: "dev", namespace: "code-app" }} repo={REPO} />);
       expect(await screen.findByText(/generic profile/)).toBeInTheDocument();
-      sharedIndexStatus.mockRejectedValueOnce(new Error("boom"));
+      codeIndexStatus.mockRejectedValueOnce(new Error("boom"));
       codeIndexErrors.mockRejectedValueOnce(new Error("boom"));
       codeRecentCommits.mockRejectedValueOnce(new Error("boom"));
       await act(async () => {

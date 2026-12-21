@@ -70,7 +70,8 @@ class KeyState:
     exists: bool  # the history holds a version of the key (False: erased or never written)
     live: bool  # a decision row is live at the key now (Postgres heads count)
     stage: KeyStage  # of the current record
-    ordinal: int  # distinct record ids at the key: one per decision.record or decision.outcome
+    # The highest `revision` a record of the key stores, else the record ids written at it.
+    ordinal: int
     claims: str  # 32 hex claims digest of the current record; '' with none
     outcome: str  # 32 hex outcome digest of the current record; '' with none
     success: bool | None  # the current record's `success`

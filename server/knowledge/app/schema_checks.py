@@ -36,6 +36,13 @@ The weekly reminder of a namespace counts its checks that need a person
 
 Every statement on the table runs under `own_write_reads()`: a call that lands on
 another replica than the last write still reads it.
+
+Under the Postgres authority an attached target's definition is a Postgres row
+(`server.knowledge.store.pg_schema_checks`), which a detach deletes, and the results stay
+ClickHouse rows. A set reads the registration, the head and the newest result first, then
+decides and writes in one transaction holding the namespace's lock and the org's
+schema-check lock shared, in place of the namespace's lease and the write fence
+(`_set_in_postgres`).
 """
 
 from __future__ import annotations
@@ -50,7 +57,7 @@ from datetime import datetime
 from typing import Any, Final
 
 from server.auth.context import current_auth
-from server.core import lease_writes, leases
+from server.core import lease_writes, leases, pg
 from server.core.ch import get_client, own_write_reads
 from server.core.datetimes import as_aware_utc, naive_utc_now, to_naive_utc
 from server.core.errors import (
@@ -80,8 +87,8 @@ from server.knowledge.api.models_schema_checks import (
 from server.knowledge.app import document_reads
 from server.knowledge.app.gaps import erasure_since
 from server.knowledge.domain import schema_checks as rules
+from server.knowledge.store import pg_schema_checks, schema_check_remote
 from server.knowledge.store import query_history as registrations
-from server.knowledge.store import schema_check_remote
 from server.knowledge.store import schema_checks as store
 from server.memory.app.provenance import label_actor
 from server.memory.app.stewardship import stewardship_heads
@@ -170,6 +177,8 @@ async def handle_schema_checks_set(input: SchemaCheckSetInput) -> SchemaCheckSet
     target = _target(input)
     _refuse_malformed(input)
     await require_fleet()
+    if pg.enabled():
+        return await _set_in_postgres(input, target, started)
     org, ns = input.org, input.namespace
     async with leases.holding(f"schema_checks.set/{org}/{ns}", ttl_s=30) as held:
         if not held:
@@ -186,6 +195,31 @@ async def _attach(
     input: SchemaCheckSetInput, target: _Target, started: int
 ) -> SchemaCheckSetOutput:
     org, ns, source = input.org, input.namespace, input.source
+    declared, head = await _declaration(input, target)
+    with own_write_reads():
+        newest = await store.newest_definition_event(org, ns, *target)
+        last = await _newest_result(org, ns, target)
+    objects = rules.encode(declared)
+    attached = newest is not None and newest["event"] == rules.DEFINE
+    if newest is not None and attached and _same(newest, objects, source, head):
+        return _unchanged(target, source, declared, newest, head, last)
+    if not attached:
+        await _admit(org, ns)
+    definition_id, actor = str(uuid.uuid4()), label_actor()
+    at = next_at(_now_ms(), to_naive_utc(newest["at"]) if newest is not None else None)
+    await _write(
+        _define_row(input, target, head, at, definition_id, objects, actor),
+        started,
+    )
+    return _defined(target, source, declared, definition_id, actor, at, head, last)
+
+
+async def _declaration(
+    input: SchemaCheckSetInput, target: _Target
+) -> tuple[list[rules.DeclaredObject], Head]:
+    """The declaration as the registration admits it, and the target's head, which must
+    hold the content the call names."""
+    org, ns, source = input.org, input.namespace, input.source
     registration = await registrations.find(org, ns, source)
     if registration is None or registration["tombstoned_at"] is not None:
         raise ValidationError(f"source: {source} is not a registered source of {ns}")
@@ -200,50 +234,75 @@ async def _attach(
             "what it says",
             current_sha256=head.content_sha256,
         )
-    with own_write_reads():
-        newest = await store.newest_definition_event(org, ns, *target)
-        last = await _newest_result(org, ns, target)
-    objects = rules.encode(declared)
-    attached = newest is not None and newest["event"] == rules.DEFINE
-    if (
-        newest is not None
-        and attached
-        and (newest["objects"], newest["source_name"], newest["target_sha256"])
-        == (objects, source, head.content_sha256)
-    ):
-        return SchemaCheckSetOutput(
-            changed=False,
-            item=_item(
-                target,
-                source,
-                declared,
-                definition_id=str(newest["definition_id"]),
-                defined_by=str(newest["actor"]),
-                defined_at=to_naive_utc(newest["at"]),
-                head=head,
-                last=last,
-            ),
-        )
-    if not attached:
-        await _admit(org, ns)
-    definition_id, actor = str(uuid.uuid4()), label_actor()
-    at = next_at(_now_ms(), to_naive_utc(newest["at"]) if newest is not None else None)
-    await _write(
-        store.define_row(
-            org,
-            ns,
-            target,
-            at=at,
-            definition_id=definition_id,
-            target_sha256=head.content_sha256,
-            target_version=head.version,
-            source_name=source,
-            objects=objects,
-            actor=actor,
-            source_class=source_class_for(default="asserted"),
-        ),
-        started,
+    return declared, head
+
+
+def _same(newest: Mapping[str, Any], objects: str, source: str, head: Head) -> bool:
+    """Whether the attached definition `newest` declares what a set would write."""
+    return (newest["objects"], newest["source_name"], newest["target_sha256"]) == (
+        objects,
+        source,
+        head.content_sha256,
     )
+
+
+def _unchanged(
+    target: _Target,
+    source: str,
+    declared: list[rules.DeclaredObject],
+    newest: Mapping[str, Any],
+    head: Head,
+    last: Mapping[str, Any] | None,
+) -> SchemaCheckSetOutput:
+    return SchemaCheckSetOutput(
+        changed=False,
+        item=_item(
+            target,
+            source,
+            declared,
+            definition_id=str(newest["definition_id"]),
+            defined_by=str(newest["actor"]),
+            defined_at=to_naive_utc(newest["at"]),
+            head=head,
+            last=last,
+        ),
+    )
+
+
+def _define_row(
+    input: SchemaCheckSetInput,
+    target: _Target,
+    head: Head,
+    at: datetime,
+    definition_id: str,
+    objects: str,
+    actor: str,
+) -> dict[str, Any]:
+    return store.define_row(
+        input.org,
+        input.namespace,
+        target,
+        at=at,
+        definition_id=definition_id,
+        target_sha256=head.content_sha256,
+        target_version=head.version,
+        source_name=input.source,
+        objects=objects,
+        actor=actor,
+        source_class=source_class_for(default="asserted"),
+    )
+
+
+def _defined(
+    target: _Target,
+    source: str,
+    declared: list[rules.DeclaredObject],
+    definition_id: str,
+    actor: str,
+    at: datetime,
+    head: Head,
+    last: Mapping[str, Any] | None,
+) -> SchemaCheckSetOutput:
     return SchemaCheckSetOutput(
         changed=True,
         item=_item(
@@ -259,6 +318,20 @@ async def _attach(
     )
 
 
+def _remove_row(
+    org: str, ns: str, target: _Target, newest: Mapping[str, Any], actor: str
+) -> dict[str, Any]:
+    return store.remove_row(
+        org,
+        ns,
+        target,
+        at=next_at(_now_ms(), to_naive_utc(newest["at"])),
+        definition_id=str(newest["definition_id"]),
+        actor=actor,
+        source_class=source_class_for(default="asserted"),
+    )
+
+
 async def _detach(org: str, ns: str, target: _Target, started: int) -> SchemaCheckSetOutput:
     """End the target's check. No head is read, so a check whose target is gone can be
     detached; with no check attached nothing is written."""
@@ -266,19 +339,62 @@ async def _detach(org: str, ns: str, target: _Target, started: int) -> SchemaChe
         newest = await store.newest_definition_event(org, ns, *target)
     if newest is None or newest["event"] != rules.DEFINE:
         return SchemaCheckSetOutput(changed=False)
-    await _write(
-        store.remove_row(
-            org,
-            ns,
-            target,
-            at=next_at(_now_ms(), to_naive_utc(newest["at"])),
-            definition_id=str(newest["definition_id"]),
-            actor=label_actor(),
-            source_class=source_class_for(default="asserted"),
-        ),
-        started,
-    )
+    await _write(_remove_row(org, ns, target, newest, label_actor()), started)
     return SchemaCheckSetOutput(changed=True)
+
+
+async def _set_in_postgres(
+    input: SchemaCheckSetInput, target: _Target, started: int
+) -> SchemaCheckSetOutput:
+    """The set under the Postgres authority. The registration, the head and the newest
+    result are read first; then one transaction holding the namespace's lock and the
+    org's schema-check lock shared reads the target's definition, counts the ceiling,
+    reads the erasure ledger and writes. An erasure of the namespace's checks takes the
+    org's lock exclusive, so a set either commits before it and is deleted with the rest,
+    or reads the registered erasure and refuses; a set that finds either lock held
+    answers 503, as a busy lease does. Text Postgres cannot store is refused in the row's
+    key, the source and the actor before any read, and in the objects once the
+    registration and the head are read. A detach deletes the target's row: it writes
+    nothing an erasure would have to reach."""
+    org, ns, source = input.org, input.namespace, input.source
+    bound = {"org": org, "namespace": ns, "target_key": target[1], "agent": target[2]}
+    if not input.objects:
+        pg_schema_checks.refuse_unstorable(bound)
+        async with pg_schema_checks.turn(org, ns) as conn:
+            dropped = await pg_schema_checks.drop(conn, org, ns, target)
+        return SchemaCheckSetOutput(changed=dropped)
+    actor = label_actor()
+    pg_schema_checks.refuse_unstorable({**bound, "source": source, "actor": actor})
+    declared, head = await _declaration(input, target)
+    objects = rules.encode(declared)
+    pg_schema_checks.refuse_unstorable({"objects": objects})
+    with own_write_reads():
+        last = await _newest_result(org, ns, target)
+    async with pg_schema_checks.turn(org, ns) as conn:
+        # A Postgres row is always an attached definition.
+        newest = await pg_schema_checks.newest(org, ns, target, conn=conn)
+        if newest is not None and _same(newest, objects, source, head):
+            return _unchanged(target, source, declared, newest, head, last)
+        if newest is None:
+            held = await pg_schema_checks.attached_count(conn, org, ns, rules.MAX_CHECKS)
+            if held >= rules.MAX_CHECKS:
+                raise ValidationError(_CEILING.format(ns=ns, cap=rules.MAX_CHECKS))
+        definition_id = str(uuid.uuid4())
+        at = next_at(_now_ms(), to_naive_utc(newest["at"]) if newest is not None else None)
+        await _put(
+            conn, _define_row(input, target, head, at, definition_id, objects, actor), started
+        )
+    return _defined(target, source, declared, definition_id, actor, at, head, last)
+
+
+async def _put(conn: Any, row: dict[str, Any], started: int) -> None:
+    """Write the definition row in the set's transaction, unless an erasure reached the
+    namespace or the caller since the call began. The ledger, and the caller's spellings
+    a user erasure is matched against, are read on the transaction's connection, so a
+    set holds one pooled connection, not two."""
+    if await erasure_since(row["org"], row["namespace"], started, _callers(), conn=conn):
+        raise ValidationError("an erasure reached this namespace or the caller; retry the change")
+    await pg_schema_checks.put(conn, row)
 
 
 async def handle_schema_checks_get(input: SchemaCheckGetInput) -> SchemaCheckGetOutput:
@@ -599,13 +715,16 @@ async def _reviewable_head(org: str, ns: str, target: _Target) -> Head:
     return head
 
 
+_CEILING = "{ns} has {cap} schema checks; detach one first"
+
+
 async def _admit(org: str, ns: str) -> None:
     """A target that has no check fits under the namespace's ceiling. Read under the
     namespace's lease, so concurrent calls cannot pass it."""
     with own_write_reads():
         rows = await store.attached(org, ns, rules.MAX_CHECKS + 1)
     if len(rows) >= rules.MAX_CHECKS:
-        raise ValidationError(f"{ns} has {rules.MAX_CHECKS} schema checks; detach one first")
+        raise ValidationError(_CEILING.format(ns=ns, cap=rules.MAX_CHECKS))
 
 
 async def _write(
@@ -616,15 +735,19 @@ async def _write(
     reached since the call began. A busy fence refuses at once unless `wait_s` is set.
     A failed or refused insert propagates."""
     org, ns = row["org"], row["namespace"]
-    auth = current_auth()
-    caller = {auth.subject} if auth is not None and auth.subject else set()
     fence = lease_writes.fenced_many([rules.writer_lease_name(org)], wait_s=wait_s)
     async with fence as uncertain:
-        if await erasure_since(org, ns, started, caller):
+        if await erasure_since(org, ns, started, _callers()):
             raise ValidationError(f"an erasure reached this namespace or the caller; retry {retry}")
         uncertain(True)
         await store.insert_event(row)
         uncertain(False)
+
+
+def _callers() -> set[str]:
+    """The caller's subject, whose user erasure refuses the write too."""
+    auth = current_auth()
+    return {auth.subject} if auth is not None and auth.subject else set()
 
 
 def _item(

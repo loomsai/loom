@@ -1,7 +1,7 @@
 """`APPLIED_FIELDS` names the request fields a client checks the server applied, each
 with the answer field that proves it. The table must name real fields, a field of each
 bulk entry must name a proof (a server that does not know it drops it unnamed), every
-op that takes the document guard must be in it, and both SDKs carry it as generated."""
+op that takes the document guard must be in it, and every generated SDK carries it."""
 
 from __future__ import annotations
 
@@ -117,15 +117,43 @@ def test_every_guarded_op_is_listed() -> None:
     assert not unguarded, f"no longer take {GUARD}: {unguarded}"
 
 
-def test_both_sdks_carry_the_table() -> None:
-    """Fails when a generated SDK table drifts from the server's (run the generators)."""
-    assert table.APPLIED_FIELDS == SDK_APPLIED_FIELDS
+def _rows(text: str, row: str, pair: str) -> dict[str, list[tuple[str, str]]]:
+    """Each op's row of a generated table, in order: `row` matches an op name and its
+    pairs' text, and `pair` matches one field and its proof in that text."""
+    return {name: re.findall(pair, pairs) for name, pairs in re.findall(row, text, re.DOTALL)}
+
+
+def _block(path: str, start: str, end: str) -> str:
+    text = (ROOT / path).read_text(encoding="utf-8")
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+def test_every_generated_sdk_carries_the_table() -> None:
+    """Fails when a generated SDK table drifts from the server's, its rows' order
+    included, which is the order of an error's fields (run the generators)."""
+    want = {name: list(fields.items()) for name, fields in table.APPLIED_FIELDS.items()}
+    assert {name: list(fields.items()) for name, fields in SDK_APPLIED_FIELDS.items()} == want
     ops_ts = (ROOT / "sdk/typescript/src/generated/ops.ts").read_text(encoding="utf-8")
     in_ts = {
-        name: json.loads(fields)
+        name: list(json.loads(fields).items())
         for name, fields in re.findall(r'name: "([^"]+)".*?appliedFields: (\{[^}]*\})', ops_ts)
     }
-    assert in_ts == table.APPLIED_FIELDS
+    assert in_ts == want
+    pair = r'"([^"]*)"\s*(?:=>|,)\s*"([^"]*)"'
+    ruby = _block(
+        "sdk/ruby/lib/clickhouse/loom/generated/ops.rb", "APPLIED_FIELDS = {\n", "\n      }.freeze"
+    )
+    assert _rows(ruby, r'"([^"]+)" => \{(.*?)\}\.freeze', pair) == want
+    rust = _block(
+        "sdk/rust/src/wire_models.rs",
+        "pub(crate) const APPLIED_FIELDS: &[(&str, &[(&str, &str)])] = &[",
+        "\n];",
+    )
+    assert _rows(rust, r'\(\s*"([^"]+)",\s*&\[(.*?)\],?\s*\)', pair) == want
+    go = _block(
+        "sdk/go/client.gen.go", "var appliedFieldOperations = map[string][]appliedField{", "\n}"
+    )
+    assert _rows(go, r'"([^"]+)":\s*\{(\{.*?\})\},', pair) == want
 
 
 def test_a_slack_source_s_attestation_and_window_are_checked() -> None:
@@ -134,7 +162,7 @@ def test_a_slack_source_s_attestation_and_window_are_checked() -> None:
     assert {"members_notified", "backfill_days"} <= set(
         table.APPLIED_FIELDS["knowledge.source.add"]
     )
-    assert {"members_notified", "read_again"} <= set(
+    assert {"members_notified", "read_again", "optout_reaction"} <= set(
         table.APPLIED_FIELDS["knowledge.source.update"]
     )
     for op in ("knowledge.source.add", "knowledge.source.update"):

@@ -356,19 +356,39 @@ async def last_write(org: str, namespace: str, *, wait_s: float) -> LastWrite:
     own = (org, namespace) in _unrecorded or (org, namespace) in _recording
     snap = await graph_projections.snapshot(org, namespace, stale_s=STALE_PENDING_S)
     started = snap.now
-    # Only the projections that began before this walk: later ones are after it.
-    busy = set(snap.busy)
     now = time.monotonic()
-    if any(_waited_out.get(t, 0.0) > now for t in busy):
+    if any(_waited_out.get(t, 0.0) > now for t in snap.busy):
         # Waited out once already: not waited on again, still a write.
         return LastWrite(snap.written, started, snap.generation, write_now=True)
+    snap, busy = await _polled(org, namespace, snap, deadline)
+    if busy:
+        _remember_waited_out(busy)
+    return LastWrite(snap.written, started, snap.generation, write_now=own or bool(busy))
+
+
+async def wait_projections(org: str, namespace: str, *, wait_s: float) -> None:
+    """Return once the projections of (org, namespace) in flight in any process when this
+    is called have ended, or after `wait_s`. Unlike `last_write`, it waits on one a walk
+    here gave up on too, and marks none as waited out. With no time left it reads nothing."""
+    if wait_s <= 0:
+        return
+    deadline = time.monotonic() + wait_s
+    snap = await graph_projections.snapshot(org, namespace, stale_s=STALE_PENDING_S)
+    await _polled(org, namespace, snap, deadline)
+
+
+async def _polled(
+    org: str, namespace: str, snap: graph_projections.Snapshot, deadline: float
+) -> tuple[graph_projections.Snapshot, set[str]]:
+    """The namespace read again until the projections in flight at `snap` have ended or
+    `deadline` passes: the last read, and those still in flight. Only those: one that
+    began after `snap` is after the caller."""
+    busy = set(snap.busy)
     while busy and (left := deadline - time.monotonic()) > 0:
         await asyncio.sleep(min(_POLL_S, left))
         snap = await graph_projections.snapshot(org, namespace, stale_s=STALE_PENDING_S)
         busy &= snap.busy
-    if busy:
-        _remember_waited_out(busy)
-    return LastWrite(snap.written, started, snap.generation, write_now=own or bool(busy))
+    return snap, busy
 
 
 def _remember_waited_out(tokens: set[str]) -> None:
@@ -407,4 +427,5 @@ __all__ = [
     "settle_revision",
     "settle_rows",
     "track",
+    "wait_projections",
 ]

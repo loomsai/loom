@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
+from server.insights.app import analysis
 from server.insights.domain import analysis as boundary
 from tests.integration._eventually import eventually, wait_until
 from tests.integration._resources import ch_client_from_env, unique_org
@@ -43,12 +44,17 @@ class _Seed:
 
 
 def _call(
-    base: str, token: str, op: str, body: dict, headers: dict[str, str] | None = None
+    base: str,
+    token: str,
+    op: str,
+    body: dict,
+    headers: dict[str, str] | None = None,
+    timeout: float = 60,
 ) -> httpx.Response:
     """One call, waiting out a rate limit: insights.query has a small bucket."""
     sent = {"Authorization": f"Bearer {token}", **(headers or {})}
     for _ in range(10):
-        r = httpx.post(f"{base}/v1/{op}", json=body, headers=sent, timeout=60)
+        r = httpx.post(f"{base}/v1/{op}", json=body, headers=sent, timeout=timeout)
         if r.status_code != 429 or "analysis statements as it may at once" in r.text:
             return r
         time.sleep(float(r.headers.get("Retry-After") or 1))
@@ -230,9 +236,18 @@ _QUOTING_ERRORS = [
 ]
 
 
+def _stored_key(ch_client) -> bytes:
+    """The scope key the policies hold, from Loom's sealed row: from ClickHouse 26.12
+    `system.row_policies` prints it as [HIDDEN], as SHOW CREATE does."""
+    rows = ch_client.query("SELECT sealed FROM loom.analysis_secrets FINAL WHERE id = 0")
+    opened = analysis.opened_secrets(rows.result_rows[0][0] if rows.result_rows else None)
+    assert opened, "loom.analysis_secrets holds no row this run's LOOM_JWT_SECRET opens"
+    return opened[0]
+
+
 def _key_spellings(ch_client) -> list[str]:
     """Every spelling of the scope key the log could hold."""
-    return boundary.policy_spellings(_scope_filter(ch_client, "memory"))
+    return boundary.key_spellings(_stored_key(ch_client))
 
 
 @pytest.mark.parametrize("sql", _QUOTING_ERRORS)
@@ -418,9 +433,11 @@ async def _wait_for_erasure_setup_publication(
         async def acknowledged() -> bool:
             return (
                 await conn.fetchval(
+                    # A delivery a lane claimed again stays, settled, until a sweep.
                     "SELECT NOT EXISTS (SELECT 1 FROM loom.memory_deliveries d "
-                    "WHERE (d.org, d.namespace, d.seq) = (r.org, r.namespace, r.seq)) "
-                    "FROM loom.memory_current c JOIN loom.memory_revisions r "
+                    "WHERE (d.org, d.namespace, d.seq) = (r.org, r.namespace, r.seq) "
+                    "AND NOT d.settled) "
+                    "FROM loom.memory_current c JOIN loom.memory_journal r "
                     "ON (r.org, r.namespace, r.seq) = (c.org, c.namespace, c.seq) "
                     "WHERE c.org=$1 AND c.namespace=$2 AND c.agent=$3 AND c.user_id=$4 "
                     "AND c.session_id=$5 AND c.memory_key=$6 AND c.memory_id=$7 "
@@ -483,6 +500,9 @@ def test_an_erased_user_is_gone_from_the_next_statement(
         _platform_admin(seed.org_a, seed.nonce),
         "erasure.request",
         {"org": seed.org_a, "scope_type": "user_id", "scope_value": user, "requester": "ops"},
+        # A delivery a lane claimed again stays settled, and the erasure waits out its
+        # lease and the insert bound.
+        timeout=600,
     )
     assert r.status_code == 200, r.text
     for after in (sql, "SELECT memory_key FROM loom.memory", "SELECT count() FROM loom.memory"):
@@ -492,14 +512,15 @@ def test_an_erased_user_is_gone_from_the_next_statement(
 
 
 def test_a_statement_during_a_policy_rewrite_reads_the_right_rows(
-    control_plane_url: str, seed: _Seed, ch_client
+    control_plane_url: str, seed: _Seed, ch_client, prefix: str
 ) -> None:
     """Every write replaces each policy in place under the same key, so a
     statement that runs while the policies are written again still reads its
     own rows and no other org's."""
     import threading
 
-    policies = [_policy(ch_client, t.name) for t in boundary.policy_tables()]
+    scoped = _scope_policies(ch_client, prefix)
+    policies = [scoped[t.name] for t in boundary.policy_tables()]
     done = threading.Event()
     rewrites: list[int] = []
     failures: list[BaseException] = []
@@ -687,8 +708,8 @@ def _rows_hidden_without_a_policy(ch_client, nonce: str) -> bool:
 
 
 def _scope_filter(ch_client, table: str) -> str:
-    """The analyst's scope policy condition on `table`, read from
-    system.row_policies: SHOW CREATE prints the key's literals as [HIDDEN]."""
+    """The analyst's scope policy condition on `table` as system.row_policies
+    prints it, the key as [HIDDEN] from ClickHouse 26.12."""
     return ch_client.query(
         "SELECT select_filter FROM system.row_policies WHERE short_name = {p:String} "
         "AND database = 'loom' AND table = {t:String}",
@@ -696,12 +717,10 @@ def _scope_filter(ch_client, table: str) -> str:
     ).result_rows[0][0]
 
 
-def _policy(ch_client, table: str) -> str:
-    """The analyst's scope policy on `table` as a CREATE statement."""
-    analyst = f"`{boundary.ANALYST_USER}`"
-    return boundary.policy_sql(
-        "loom", boundary.POLICY_NAME, table, _scope_filter(ch_client, table), analyst
-    )
+def _scope_policies(ch_client, prefix: str) -> dict[str, str]:
+    """The analyst's scope policies by table, as Loom writes them under the stored key."""
+    names = boundary.SettingNames(prefix)
+    return boundary.scope_policies_sql("loom", names, _stored_key(ch_client))
 
 
 def test_an_extra_grant_is_revoked_by_the_probe(
@@ -723,7 +742,7 @@ def test_an_extra_grant_is_revoked_by_the_probe(
 
 @pytest.mark.parametrize("table", ["memory", "analysis_canary"])
 def test_a_dropped_policy_reads_nothing_and_is_written_again(
-    control_plane_url: str, seed: _Seed, ch_client, table: str
+    control_plane_url: str, seed: _Seed, ch_client, prefix: str, table: str
 ) -> None:
     """Under the configuration Loom ships, a table the analyst has no policy on
     reads no row; under the server default it reads every row until the probe
@@ -731,7 +750,7 @@ def test_a_dropped_policy_reads_nothing_and_is_written_again(
     its own read with."""
     hidden = _rows_hidden_without_a_policy(ch_client, seed.nonce)
 
-    statement = _policy(ch_client, table)
+    statement = _scope_policies(ch_client, prefix)[table]
     ch_client.command(f"DROP ROW POLICY `{boundary.POLICY_NAME}` ON loom.{table}")
     try:
         sql = (
@@ -763,12 +782,14 @@ def test_a_dropped_policy_reads_nothing_and_is_written_again(
 def test_a_canary_under_another_key_is_written_again(
     control_plane_url: str, seed: _Seed, ch_client, prefix: str
 ) -> None:
-    statement = _policy(ch_client, boundary.CANARY_TABLE)
+    statement = _scope_policies(ch_client, prefix)[boundary.CANARY_TABLE]
+    written = _scope_filter(ch_client, boundary.CANARY_TABLE)
+    # `AND 1` tells the two policies apart where system.row_policies prints neither key.
     other_key = boundary.policy_sql(
         "loom",
         boundary.POLICY_NAME,
         boundary.CANARY_TABLE,
-        boundary.policy_filter(boundary.SettingNames(prefix), os.urandom(32)),
+        boundary.policy_filter(boundary.SettingNames(prefix), os.urandom(32)) + " AND 1",
         f"`{boundary.ANALYST_USER}`",
     )
     ch_client.command(other_key, settings=boundary.LOG_TEXT_CUT)
@@ -776,7 +797,7 @@ def test_a_canary_under_another_key_is_written_again(
         _probed_until(
             control_plane_url,
             seed,
-            lambda: _policy(ch_client, boundary.CANARY_TABLE) == statement,
+            lambda: _scope_filter(ch_client, boundary.CANARY_TABLE) == written,
             "the probe to write the canary's policy again",
         )
     except BaseException:

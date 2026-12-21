@@ -4,8 +4,9 @@ A memory has two clocks. Record time is when Loom committed a version: the `vers
 stamp, epoch nanoseconds. World time is when the content says it held. `resolve_instants`
 turns a request's time fields into one record bound and an optional world instant, and
 refuses a request that names the record time twice or names one that has not come yet.
-`Coverage` is the block an answer about the past carries: which clock it read, which
-kinds it could answer for, and every reason the answer may be incomplete.
+`build_coverage` fills the past-time fields of the shared coverage block
+(`server.core.read_envelope.Coverage`) an answer about the past carries: which clock it
+read, which kinds it could answer for, and every reason the answer may be incomplete.
 
 No I/O: every plane's domain and api code may import this module.
 """
@@ -15,13 +16,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
 from server.core.datetimes import UNIX_EPOCH, as_aware_utc
 from server.core.errors import AsOfAmbiguousError, KnownAsOfInFutureError
 from server.settings import settings
+
+if TYPE_CHECKING:
+    from server.core.read_envelope import Coverage
 
 # not a setting: the clock tolerance between servers, which the erasure ledger uses too
 CLOCK_MARGIN_S = 60
@@ -230,33 +234,6 @@ class ValidBasis(BaseModel):
     first_write: int = Field(default=0, ge=0)
 
 
-class Coverage(BaseModel):
-    """What an answer about the past covers, and what it may leave out."""
-
-    clock: Clock
-    # The record instant the read used.
-    known_as_of: datetime
-    # True when the request named no record time and the read used now.
-    record_defaulted: bool
-    # The world instant asked about, or null.
-    as_of: datetime | None
-    # The one namespace read.
-    namespace: str
-    # True exactly when `gaps` is empty.
-    complete: bool
-    kinds: list[KindCoverage]
-    gaps: list[Gap]
-    # What in the answer is today's state, not the state at the instants asked.
-    todays: list[str]
-    precision: Precision
-    # The retention window in force, in days, or null.
-    retention_days: int | None
-    # Counts by the source of the world start; world questions only.
-    valid_basis: ValidBasis | None = None
-    # The block in one line.
-    summary: str
-
-
 def _stamp(instant: datetime) -> str:
     return as_aware_utc(instant).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -376,6 +353,8 @@ def build_coverage(
 ) -> Coverage:
     """The coverage block of an answer read at `instants`; `searched` for a search's,
     and `gap_phrases` as `summary_sentence` takes them."""
+    from server.core.read_envelope import Coverage  # it imports this module's types
+
     known_as_of = bound_time(instants.record_ns)
     return Coverage(
         clock=instants.clock,

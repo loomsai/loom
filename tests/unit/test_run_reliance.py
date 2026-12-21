@@ -20,7 +20,16 @@ import pytest
 
 import server.core.ch as ch_core
 from server.core.errors import ValidationError
-from server.memory.domain.read_receipts import DOCUMENT, MEMORY
+from server.memory.domain.read_receipts import (
+    CODE_CATCH_UP,
+    DOCUMENT,
+    LIST_ENTRY,
+    LIVE_ITEM,
+    LIVE_OP,
+    MEMORY,
+    SKILL,
+    SOURCE_COPY,
+)
 from server.tasks.api.models_run import RunCompleteInput, RunRelianceInput, RunRelianceOutput
 from server.tasks.domain.reliance import (
     Held,
@@ -871,6 +880,7 @@ def test_the_receipt_read_binds_the_addressed_org_namespace_and_run_id(env) -> N
         "reported": ["k1", "k2"],
         "named": [0, 0],
         "memory": MEMORY,
+        "recalled": [MEMORY, DOCUMENT, SKILL, CODE_CATCH_UP],
         "pairs": runs_store.RECEIPT_PAIRS + 1,
         "lim": runs_store.DERIVED_LIMIT + 1,
     }
@@ -1318,6 +1328,7 @@ def test_a_run_with_no_session_label_reads_one_label(env, metadata: str) -> None
         "reported",
         "named",
         "memory",
+        "recalled",
         "pairs",
         "lim",
     }
@@ -1370,12 +1381,14 @@ def _receipt(
     namespace: str = "n",
     version: int = 0,
     sha256: str = "",
+    kind: str = MEMORY,
 ) -> str:
-    """A receipt of memory `key`, stamped `second` whole seconds after the run's."""
+    """A receipt of `key` (a memory key by default), stamped `second` whole seconds after
+    the run's."""
     ts = (opened + timedelta(seconds=second)).isoformat(sep=" ", timespec="seconds")
     return (
         "INSERT INTO loom.read_receipts (ts, org, namespace, kind, item_key, version,"
-        f" content_sha256, operation, run_id) VALUES ('{ts}', 'o', '{namespace}', 'memory',"
+        f" content_sha256, operation, run_id) VALUES ('{ts}', 'o', '{namespace}', '{kind}',"
         f" '{key}', {version}, '{sha256}', 'memory.get', '{run_id}')"
     )
 
@@ -1533,6 +1546,26 @@ def test_a_session_read_inside_the_window_is_listed(tmp_path: Path) -> None:
 
     # Last served first.
     assert _keys_listed(ch) == ["the_closing_second", "named", "labelled", "the_opening_second"]
+
+
+@needs_clickhouse
+def test_a_runs_list_reads_copies_and_live_legs_are_not_listed(tmp_path: Path) -> None:
+    """The list holds what the run's answers recalled and the catch-up positions it kept.
+    A list read leaves a receipt for each entry, a copy and a live leg one of their own
+    kind: listing them would name every key a listing showed as served."""
+    opened = _opened()
+    ch = _stored(
+        tmp_path,
+        _ledger_row(opened, {}),
+        _receipt(opened, 1, "recalled", "r1"),
+        _receipt(opened, 2, "prefix:src/", "r1", kind=CODE_CATCH_UP),
+        *(
+            _receipt(opened, 3, f"{kind}_row", "r1", kind=kind)
+            for kind in (LIST_ENTRY, SOURCE_COPY, LIVE_OP, LIVE_ITEM)
+        ),
+    )
+
+    assert _keys_listed(ch) == ["prefix:src/", "recalled"]
 
 
 @needs_clickhouse

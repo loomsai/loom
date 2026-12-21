@@ -6,8 +6,10 @@
 # `services:` start BEFORE checkout and can't mount repo files, so CI runs the
 # container as a post-checkout step via this script. The same image as
 # compose.yaml, the latest release, so CI validates what a default install runs.
-# Two mounts are CI's own, each as ClickHouse Cloud runs:
-# dev/clickhouse-ci/log_queries_readonly.xml and custom_settings_prefixes.xml.
+# Three mounts are CI's own: dev/clickhouse-ci/log_queries_readonly.xml and
+# custom_settings_prefixes.xml, each as ClickHouse Cloud runs, and backups.xml,
+# the local disk tests/integration/test_backup_patch_parts.py backs up to and
+# restores from.
 #
 # A second ClickHouse beside a running one (one per worktree) takes its own
 # name and host ports: LOOM_CH_CONTAINER, LOOM_CH_HOST_PORT, LOOM_CH_NATIVE_HOST_PORT.
@@ -51,6 +53,7 @@ docker run -d --pull "$PULL" --name "$NAME" \
   -v "$CFG/system_logs.xml:/etc/clickhouse-server/config.d/system_logs.xml:ro" \
   -v "$ROOT/dev/clickhouse-ci/log_queries_readonly.xml:/etc/clickhouse-server/users.d/log_queries_readonly.xml:ro" \
   -v "$ROOT/dev/clickhouse-ci/custom_settings_prefixes.xml:/etc/clickhouse-server/config.d/custom_settings_prefixes.xml:ro" \
+  -v "$ROOT/dev/clickhouse-ci/backups.xml:/etc/clickhouse-server/config.d/backups.xml:ro" \
   "$IMAGE"
 # named_collections.xml is intentionally omitted: it's gitignored (built from a
 # template against an operator secret) and only powers CH SQL ai* functions,

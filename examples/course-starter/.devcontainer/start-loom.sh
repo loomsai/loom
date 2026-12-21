@@ -57,3 +57,8 @@ cat <<'TEXT'
 Try it: run `cd ~ && claude`, sign in, and say "Remember that I never deploy
 on Friday." In a new `claude` session, ask "When can I deploy?".
 TEXT
+# The installer's telemetry notice offers a rerun and Ctrl-C, neither of which a
+# codespace's creation allows. Left out once .env holds the line the installer
+# writes to turn telemetry off.
+grep -qx 'LOOM_ADOPTION_TELEMETRY_ENABLED=false' "$LOOM_INSTALL_DIR/.env" 2>/dev/null \
+  || printf 'To turn adoption telemetry off, add LOOM_ADOPTION_TELEMETRY_ENABLED=false to %s/.env and run `docker compose --project-directory %s up -d --force-recreate loom`.\n' "$LOOM_INSTALL_DIR" "$LOOM_INSTALL_DIR"

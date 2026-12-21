@@ -107,6 +107,12 @@ const LEAD_IN = "Part of this answer is missing:";
 const entry = () => screen.queryByRole("button", { name: ENTRY });
 /** The count's status region: an answer with a note has a second one under it. */
 const countLine = () => must(document.querySelector<HTMLElement>("#library-passages p[role=status]"), "the count");
+/** What ranked the hits, which the count holds behind a tip that opens on focus. */
+async function engineTip(): Promise<HTMLElement> {
+  const note = within(screen.getByRole("status")).getByRole("note");
+  act(() => note.focus());
+  return screen.findByRole("tooltip");
+}
 /** The region of the notes; null for an answer with none. */
 const notesRegion = () => screen.queryAllByRole("status").find((region) => region !== countLine()) ?? null;
 
@@ -237,7 +243,7 @@ describe("LibraryPassages", () => {
     expect(every).toHaveAccessibleDescription("billing, specs");
     await user.click(every);
     await waitFor(() => expect(sentFields()).toEqual({ tags: ["billing", "specs"], tags_every: true }));
-    expect(screen.getByText(/^Searches the documents in this library that carry every tag chosen\./)).toBeVisible();
+    expect(screen.getByText(/^Searches the documents in this place that carry every tag chosen\./)).toBeVisible();
   });
 
   // Fails when the order by date is offered in a mode with a vector leg, which the server
@@ -871,6 +877,31 @@ describe("LibraryPassages", () => {
     for (const row of rows) expect(row).not.toHaveTextContent("not syncing");
   });
 
+  // Fails when a passage of an archived source reads like a current one, in the badge, in
+  // its tooltip or in the name a screen reader announces, or when a current one is badged.
+  it("badges a passage of an archived source with its date and replacements", async () => {
+    const archived = {
+      next_step: "recheck_source",
+      reasons: ["source_archived"],
+      lifecycle: { status: "archived", archived_on: "2026-01-31", preferred: ["docs/new-wiki"] },
+    };
+    vi.mocked(searchKnowledge).mockResolvedValue({
+      results: [
+        { ...HIT, chunk_idx: 0, use_guidance: archived },
+        { ...HIT, chunk_idx: 1, use_guidance: { ...archived, lifecycle: { status: "current" } } },
+      ],
+    });
+    const { user } = await openAndFind("events");
+    const [old, current] = within(await screen.findByRole("list", { name: "Passages found" })).getAllByRole("listitem");
+    expect(within(old).getByRole("button", { name: OPENS })).toHaveAccessibleName(
+      /, Archived on 2026-01-31\. Use docs\/new-wiki\.$/,
+    );
+    expect(current).not.toHaveTextContent("Archived");
+    expect(await axeViolations(document.body)).toEqual([]);
+    await user.hover(within(old).getByText("Archived"));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Archived on 2026-01-31. Use docs/new-wiki.");
+  });
+
   // Fails when a title or a source name reaches the page as markup, or a stored link the
   // check refuses becomes an href.
   it("shows an imported passage's title and source as text, and no link for one that is not https", async () => {
@@ -1032,9 +1063,9 @@ describe("LibraryPassages", () => {
   ])("labels the method that served the search: %j", async (vector_methods, label) => {
     vi.mocked(searchKnowledge).mockResolvedValue({ results: [HIT], vector_methods, vector_index_skipped: [] });
     await openAndFind("events");
-    await waitFor(() =>
-      expect(screen.getByRole("status").textContent).toBe(`The best passage. Vector search method: ${label}.`),
-    );
+    // Engine detail stays out of the count, behind its tip.
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("The best passage"));
+    expect(await engineTip()).toHaveTextContent(`Vector search method: ${label}.`);
   });
 
   // Fails when an indexed namespace is scanned and the page does not say why.
@@ -1053,11 +1084,8 @@ describe("LibraryPassages", () => {
       vector_index_skipped: [{ namespace: "docs", reason }],
     });
     await openAndFind("events");
-    await waitFor(() =>
-      expect(screen.getByRole("status").textContent).toBe(
-        `The best passage. Vector search method: Brute force (${words}).`,
-      ),
-    );
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("The best passage"));
+    expect(await engineTip()).toHaveTextContent(`Vector search method: Brute force (${words}).`);
   });
 
   // Fails when a search of several places gives a reason without the place it is about,
@@ -1085,10 +1113,9 @@ describe("LibraryPassages", () => {
     const user = userEvent.setup();
     await user.type(screen.getByLabelText("Passage to find"), "events");
     await user.click(screen.getByRole("button", { name: "Find" }));
-    await waitFor(() =>
-      expect(screen.getByRole("status").textContent).toBe(
-        "The best passage. Vector search method: HNSW index and Brute force (index building in Place docs).",
-      ),
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("The best passage"));
+    expect(await engineTip()).toHaveTextContent(
+      "Vector search method: HNSW index and Brute force (index building in Place docs).",
     );
   });
 
@@ -1100,6 +1127,7 @@ describe("LibraryPassages", () => {
       vi.mocked(searchKnowledge).mockResolvedValue({ results: [HIT], ...ranked });
       await openAndFind("events");
       await waitFor(() => expect(screen.getByRole("status").textContent).toBe("The best passage"));
+      expect(within(screen.getByRole("status")).queryByRole("note")).toBeNull();
     },
   );
 
@@ -1117,7 +1145,8 @@ describe("LibraryPassages", () => {
   ])("shows the lexical method: %j", async (ranked, label) => {
     vi.mocked(searchKnowledge).mockResolvedValue({ results: [HIT], ...ranked });
     await openAndFind("events");
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(`The best passage. ${label}`));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("The best passage"));
+    expect(await engineTip()).toHaveTextContent(label);
   });
 
   it("shows no label when nothing was found", async () => {
@@ -1406,6 +1435,43 @@ describe("LibraryPassages", () => {
     ]);
   });
 
+  // Fails when a collection's search, which the server widens to the collections inside it,
+  // names places in the request, says it reads one place, hides what the server left out,
+  // leaves a hit of a collection inside unnamed, or withholds the report: a collection and
+  // the collections inside it are one place.
+  it("a collection's search reads the collections inside it, says what it left out, and files a report", async () => {
+    signedIn("writer", ["col-eng"]);
+    const filed = reportsFiled();
+    const inside = { ...HIT, source_uri: "repo://db/runbook.md", namespace: "col-eng-db" };
+    answers({
+      results: [{ ...HIT, namespace: "col-eng" }, inside],
+      namespaces_skipped: ["col-eng-api", "col-eng-ops"],
+    });
+    const { user } = await openAndFind("events", vi.fn(), vi.fn(), {
+      identity: { org: "o", namespace: "col-eng" },
+      nested: true,
+      placeLabel: (n) => (n === "col-eng-db" ? "Database" : n),
+    });
+    const button = await screen.findByRole("button", { name: ENTRY });
+    expect(button).not.toHaveAttribute("aria-disabled");
+    expect(vi.mocked(searchKnowledge).mock.calls[0]?.[3]?.namespaces).toEqual([]);
+    expect(
+      screen.getByText(/^Searches every document in this collection and the collections inside it/),
+    ).toHaveTextContent(
+      "Searches every document in this collection and the collections inside it, whatever the tag filter; 2 collections inside are not searched.",
+    );
+    const found = screen.getByRole("list", { name: "Passages found" });
+    expect(within(found).getByText("in Database")).toBeInTheDocument();
+    // The hit's name says where it is, as the row shows.
+    expect(openButtons()[1]?.getAttribute("aria-label")).toContain("in Database");
+    // Filed in col-eng, where a hit's address alone names col-eng's document: the hit of a
+    // collection inside is left out.
+    await report(user, "the runbook");
+    expect((filed[0]?.search as { hits: unknown[] }).hits).toEqual([
+      { kind: "document", key: HIT.source_uri, version: "3" },
+    ]);
+  });
+
   // Fails when a search of several places files a report in the first of them, or hides the
   // control without saying why.
   it("a search of several places shows the button unavailable with why", async () => {
@@ -1443,18 +1509,16 @@ describe("LibraryPassages", () => {
   it.each([
     [
       { tie_shortlisted_legs: ["lexical"] },
-      "The best 10 passages. Lexical search method: Postings. More passages matched the words equally than this page holds; the closest in meaning are shown.",
+      "The best 10 passages. More passages matched the words equally than this page holds; the closest in meaning are shown.",
     ],
-    [{ tie_shortlisted_legs: [] }, "The best 10 passages. Lexical search method: Postings."],
-    [{}, "The best 10 passages. Lexical search method: Postings."],
-    [
-      { tie_shortlisted_legs: ["a word a later server sends"] },
-      "The best 10 passages. Lexical search method: Postings.",
-    ],
+    [{ tie_shortlisted_legs: [] }, "The best 10 passages"],
+    [{}, "The best 10 passages"],
+    [{ tie_shortlisted_legs: ["a word a later server sends"] }, "The best 10 passages"],
   ])("says when a tie was cut by meaning: %j", async (tie, line) => {
     vi.mocked(searchKnowledge).mockResolvedValue({ results: page(10), lexical_methods: ["postings"], ...tie });
     await openAndFind("events");
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe(line));
+    expect(await engineTip()).toHaveTextContent("Lexical search method: Postings.");
     expect(line.endsWith(TIE_LINE)).toBe("tie_shortlisted_legs" in tie && tie.tie_shortlisted_legs.includes("lexical"));
   });
 

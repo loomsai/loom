@@ -66,6 +66,10 @@ _GET_NOW = (
     "protected_by",
     "protected_at",
     "protected_prefix",
+    "change_note",
+    "published_by",
+    "drafts",
+    "rests_on",
 )
 
 GIRAFFES = "Teal giraffes graze on the north ridge."
@@ -214,6 +218,14 @@ async def test_head_row_exact_when_unchanged(control_plane_url: str) -> None:
     today = await s.space.get(s.b)
     got = await s.space.get(s.b, known_as_of=_iso(s.k2))
     assert (got["as_recorded"], got["since"], got["superseded_at"]) == ("exact", "current", None)
+    assert (today["change_note"], today["published_by"], today["drafts"], today["rests_on"]) == (
+        "",
+        "",
+        [],
+        [],
+    )
+    assert today.pop("on_hold") is False
+    assert today.pop("hold_ids") == []
     assert {k: v for k, v in got.items() if k not in (*_GET_PAST, *_GET_NOW)} == {
         k: v for k, v in today.items() if k not in _GET_NOW
     }
@@ -545,7 +557,9 @@ async def test_knowledge_search_without_time_field_shape_unchanged(
     s = await _story(control_plane_url)
     plain = await s.space.search("slate owls old mill")
     nulled = await s.space.search("slate owls old mill", known_as_of=None)
-    assert "coverage" not in plain and plain.keys() == nulled.keys()
+    # The coverage of the present: none of the keys of a read at a past time.
+    assert not {"clock", "known_as_of", "as_of", "kinds"} & set(plain["coverage"])
+    assert plain.keys() == nulled.keys()
     assert plain["results"] and not any(set(_HIT_PAST) & set(h) for h in plain["results"])
     assert [h["source_uri"] for h in plain["results"]] == [
         h["source_uri"] for h in nulled["results"]

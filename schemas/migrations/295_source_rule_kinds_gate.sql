@@ -1,0 +1,6 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads the exclusion rule kinds `author`, `label`, `container`, `path_prefix` and
+-- `min_length` (`RULE_KINDS_MIGRATION` in server/knowledge/domain/source_rules.py).
+-- knowledge.source.set_rules and knowledge.source.add save a rule of one of them only once
+-- every live process runs this version (`machines.fleet_at`): an older build reads such a
+-- rule as unreadable and blocks its source's sync.

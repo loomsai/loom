@@ -7,8 +7,8 @@ import { TextField } from "@clickhouse/click-ui/TextField";
 import { createGrant, revokeGrant, approveGrant, type GrantEntry, type GrantRole, isAuthDisabled } from "../api";
 import { withdrawRequest } from "../lib/membership";
 import { useStore } from "../lib/state";
-import { holdsAdminGrant } from "../lib/role";
-import { needsRole } from "../lib/namespaceRole";
+import { holdsAdminGrant, withdrawWords } from "../lib/namespaceUpdate";
+import { needsRole, useNamespaceRoleRead } from "../lib/namespaceRole";
 import { manageLine } from "../lib/callReason";
 import { invalidateShared } from "../lib/sharedReads";
 import { toast, toastError, toastErrorLine } from "../components/Toast";
@@ -20,7 +20,7 @@ import { fieldError, ListTime, Loading, Unavailable } from "../components/ui";
 import { ListState } from "../components/ui/ListState";
 import { humanizeError } from "../lib/errorWords";
 import { oneOf } from "../lib/oneOf";
-import { isCollectionName, roleWord as kindRoleWord, withdrawWords } from "../lib/namespace";
+import { isCollectionName, roleWord as kindRoleWord } from "../lib/namespace";
 import { allGrants, GRANTS_READ } from "../lib/grantPages";
 import { andList, fmtInt } from "../lib/format";
 import { MORE_SHOWN, type ShowMoreRows, useShowMore } from "../lib/useShowMore";
@@ -217,6 +217,8 @@ export function MembersDialog({
   startAdding = false,
 }: Props) {
   const whoami = useStore((s) => s.whoami);
+  // A scoped or delegated token's own role here, which the grant list does not carry.
+  const held = useNamespaceRoleRead(namespace).role;
   const isCode = kind === "code";
   // A collection is also shared with a group, an agent or everyone (`grants.create`).
   const isCollection = isCollectionName(namespace);
@@ -243,8 +245,9 @@ export function MembersDialog({
   const [sent, setSent] = useState<{ key: string; email: string; result: InviteResult }[]>([]);
   // Invitations made here; a change reads the open ones again.
   const [invited, setInvited] = useState(0);
-  // A code index has no writer role, so its default must be one the select offers.
-  const defaultRole: GrantRole = isCode ? "viewer" : "writer";
+  // A code index has no writer role, so its default must be one the select offers; a
+  // collection is shared to read unless its admin picks more.
+  const defaultRole: GrantRole = isCode || isCollection ? "viewer" : "writer";
   // A role as this namespace names it: a repository's are reader and maintainer.
   const roleWord = (role: string) => kindRoleWord(kind, role);
   const [newRole, setNewRole] = useState<GrantRole>(defaultRole);
@@ -302,6 +305,7 @@ export function MembersDialog({
     holdsAdminGrant(
       whoami,
       rows?.find((r) => namesMe(r, me)),
+      held,
     );
   // What a change of members does to the documents imported here, read at each open for
   // whoever can make one.
@@ -314,12 +318,13 @@ export function MembersDialog({
     canManage || rows === null
       ? null
       : manage === false
-        ? needsRole("admin", name)
+        ? needsRole("admin", name, whoami)
         : manageLine(
             whoami,
             rows.some((r) => namesMe(r, me)),
             isCode,
             name,
+            held,
           );
 
   const onAdd = async () => {
@@ -491,7 +496,8 @@ export function MembersDialog({
         onOpenChange(v);
       }}
       title={`${isCode ? "Readers of" : "Members of"} ${label ?? namespace}`}
-      description={label ? namespace : undefined}
+      // A repository's address under its label; a collection's `col-…` address is shown nowhere.
+      description={label && !isCollection ? namespace : undefined}
       className="w-full max-w-[600px]"
       onCloseAutoFocus={onCloseAutoFocus}
     >

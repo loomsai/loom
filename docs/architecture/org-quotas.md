@@ -4,8 +4,8 @@ An org can be held to a limit on what it holds: its live memories, its live know
 and its code repository indexes. The memories and documents limits hold under the Postgres
 memory authority ([storage authority](storage-authority.md)); a ClickHouse-only deployment
 holds no org to one, and the code repository limit holds in both modes. This page covers the
-limits, which writes are refused, how usage is counted, how far usage can pass a limit, and
-how to watch the count. The code is `server/core/org_quota.py`.
+limits, which writes are refused, how usage is counted, how far usage can pass a limit, how
+an org near its limit is reported, and the Orgs page. The code is `server/core/org_quota.py`.
 
 ## Units and limits
 
@@ -57,8 +57,10 @@ that extracts more facts than the room left is refused after the model call and 
 attempt, as any failed replay does.
 
 A write that retires the heads it replaces counts them against the ones it adds: a
-consolidation of k memories into one and a move without a redirect add none, and are admitted
-whatever the org holds, so an org over its limit can always get back under it.
+consolidation of k memories into one, a move without a redirect and a
+[repository file's document](../features/code-index/repositories.md#markdown-files-as-documents)
+that replaces the one under its repository's former id add none, and are admitted whatever
+the org holds, so an org over its limit can always get back under it.
 
 ## Usage
 
@@ -114,8 +116,57 @@ org, as its commits do: an org not counted is admitted and its hint dropped.
 Commits of one org in flight together each see the committed sum, so the org can pass its
 limit by the new heads of those commits, each at most its batch. Before its first count an
 org is not checked at all. A write that retires heads after it (a consolidation, a move
-without a redirect) is admitted at the limit; one cut off before its retirement leaves the
-org one head higher until it is resent.
+without a redirect, a repository file's document that replaces the one under its
+repository's former id) is admitted at the limit; one cut off before its retirement leaves
+the org one head higher until it is resent, or for a repository file until the ingest pass
+compares again. A repository file whose former document that retirement kept (a legal hold
+placed since the pass read the holds, holds that could not be read, a document at another
+revision) leaves the org one document higher until a pass can retire the document: the
+same pass tries once more after its writes, and after it the first pass that compares
+again, which for a held document is the first after its hold is released.
+
+## Near the limit
+
+An org that holds 80% or more of a limit that holds on the deployment is near it. The share
+is fixed, not a setting. Three places show it:
+
+- `LoomQuotaNear`. Under the Postgres authority the `org_usage_recount` worker counts, at
+  most every 5 minutes and outside any recount, how many counted orgs hold 80% or more of
+  their `memories` or `documents` limit (their own or the default; a limit of 0 holds
+  none), and reports the count as the gauge `loom.quota.orgs_near{unit}`. The gauge never
+  names an org, and the process reports it for an hour after its last count. The alert
+  fires once an org has been near a limit for 15 minutes
+  ([runbook](../operations/alerts.md#loomquotanear)).
+- `ops.incidents`. A call naming its org lists one `quota` entry per unit the org is near:
+  `warn` below the limit, `error` at or past it, with the share the org holds and never
+  its count, since any viewer of the org polls it. A unit whose limit is 0 is not read.
+- The Orgs page, below.
+
+`code_repos` has no gauge, since no worker counts repository indexes in both modes, and
+its limit refuses at registration (`REPO_QUOTA`). The incident list and the Orgs page show
+it beside the other units.
+
+## Orgs page
+
+A platform admin's Orgs page shows each org's limits in a Limits column: per unit, usage
+over the limit with its share, "no limit", "usage not counted yet" for an org the recount
+has not counted, or "usage unavailable" when its count could not be read. At 80% or more
+the cell adds "near limit" beside a warning icon, and at or past the limit "at limit"
+beside an error icon, so the state does not rest on colour. Set limit… on a row's menu
+sets or clears an org's own limit through `/v1/admin/tenant_quota.set`.
+
+The page reads the column from `POST /v1/admin/tenant_quota.list`, one page of orgs (at
+most 200) a call: for each org the caller may read, each unit's own and default limit, the
+limit in force, the usage and its ratio, and whether the limit holds here. The own limits
+are read from the stored overrides, so the page shows a set as soon as it answers, from
+any process, while the other processes adopt it at their next refresh; if the overrides
+cannot be read, the answering process lists the limits it holds. An org that refuses the
+caller is left out. A count that cannot be read answers a null usage with
+`usage_unread` set, and the rest still answers. On a ClickHouse-only deployment the
+answer's `authority` is `clickhouse`: the column says that org memory and document limits
+need the Postgres memory authority, and Set limit… offers only `code_repos`. A server that
+does not serve the route (an older build during a rolling upgrade) or refuses it shows the
+page without the column.
 
 ## Self-service sign-up
 

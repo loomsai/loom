@@ -21,7 +21,8 @@ class Kind:
     kind: str
     # Why a row of this kind waits.
     reason: str
-    # The op that settles a row of this kind, and the role it takes.
+    # The op that settles a row of this kind, and the role that settles one: the op's own,
+    # or above it where the op's handler asks more of a caller.
     settle_op: str
     settle_role: str
     # True for a kind of live memory rows, which the ranking statement lists; a kind
@@ -40,12 +41,29 @@ class Kind:
 EVIDENCE_CHANGED = "evidence_changed"
 # The kind of the document sections with an open mark, listed by the knowledge plane.
 STALE_SECTION = "stale_section"
+# The kind of the accepted vocabulary entries whose code refs read renamed, changed or
+# missing, listed by the identity plane: one entry a vocabulary entry.
+STALE_TERM = "stale_term"
 # The kind of the rows that rest on a memory that changed after they were written or last
 # confirmed (`server.memory.app.upstream_worklist`): one entry a row and edge.
 UPSTREAM_CHANGED = "upstream_changed"
 # The kind of the agents' document drafts waiting for a person, listed by the knowledge
 # plane.
 DOCUMENT_DRAFT = "document_draft"
+# The kind of the meeting and chat decisions no person confirmed yet, listed as
+# `decision.review_queue` lists them by default.
+DISCUSSION_DECISION = "discussion_decision"
+# The kind of the rows stored as a duplicate of another live row.
+DUPLICATE = "duplicate"
+# The kind of the candidates a seeder proposed for promotion, but the curator's drafted
+# answers, which are a kind of their own.
+LEARNING = "learning"
+# The kind of the pending link and kind suggestions the suggestion pass made
+# (`server.memory.app.link_suggestions`).
+LINK_SUGGESTION = "link_suggestion"
+# The kind of the Slack channels a follow item matched that wait for their notice, listed
+# by the knowledge plane: one entry a channel.
+CHANNEL_PENDING_NOTICE = "channel_pending_notice"
 
 # Who else settles a kind whose settling op the owner rule lists (`agents.OWNER_OPS`):
 # the agent is admitted by that rule, not by a role, so `settle_role` does not name it.
@@ -103,14 +121,21 @@ KINDS: tuple[Kind, ...] = (
         kind=UPSTREAM_CHANGED,
         reason=(
             "The memory rests on another through a depends_on or derived_from edge, and that "
-            "memory was revised, superseded, retired or expired after this one was written "
-            "or last confirmed. Read the change first. A writer settles the note on the edge "
-            "by writing the edge again with memory.link, which settles it for every row at "
-            "the memory's key; when the upstream was replaced at another key, point the edge "
-            "at the replacement instead, since an edge left on the old key never raises a "
-            "note again. Revising the memory (memory.update_by_id) or verifying it "
-            "(memory.verify) also settles its note and leaves its edges where they are. The "
-            "settle applies to the memory that rests on the change, never to the upstream."
+            "memory was revised, superseded, retired, expired, refuted or set aside after "
+            "this one was written or last confirmed; a refutation or set-aside counts even "
+            "when it came before someone other than this memory's writer linked the two. "
+            "Read the change first. A writer settles the note on the edge by writing the edge "
+            "again with memory.link, which settles it for every row at the memory's key; when "
+            "the upstream was replaced at another key, point the edge at the replacement "
+            "instead, since an edge left on the old key never raises a note again. Revising "
+            "the memory (memory.update_by_id), verifying it (memory.verify) or, for a "
+            "requirement, hypothesis, experiment or decision not already set aside or "
+            "refuted, setting it aside (memory.set_aside) also settles its note and leaves "
+            "its edges where they are. A memory set aside with reason premise and the "
+            "upstream's key as its note also waits when that upstream is no longer refuted or "
+            "set aside (reinstated): writing the edge again keeps the memory set aside, and "
+            "memory.set_aside with restore brings it back. The settle applies to the memory "
+            "that rests on the change, never to the upstream."
         ),
         settle_op="memory.link",
         settle_role="writer",
@@ -129,6 +154,19 @@ KINDS: tuple[Kind, ...] = (
         settle_role="writer",
         row=False,
         listing_role="viewer",
+    ),
+    Kind(
+        kind=STALE_TERM,
+        reason=(
+            "A team vocabulary term may no longer match its code: a code ref it points at was "
+            "renamed, changed or removed since the term was accepted or last confirmed. A "
+            "namespace admin reads what changed, then confirms it still holds "
+            "(namespace.confirm_ontology) or edits the term (namespace.register_ontology)."
+        ),
+        settle_op="namespace.confirm_ontology",
+        settle_role="admin",
+        row=False,
+        listing_role="admin",
     ),
     Kind(
         kind="report",
@@ -169,16 +207,73 @@ KINDS: tuple[Kind, ...] = (
         row=False,
     ),
     Kind(
+        kind=DISCUSSION_DECISION,
+        reason=(
+            "A decision mined from a meeting or a chat conversation in the last 30 days waits "
+            "for a person: readers are served it as unconfirmed. A writer of the namespace "
+            "confirms it, corrects it or marks it wrong, and a person who took part in the "
+            "conversation confirms it with read access. The count can hold a decision a "
+            "review confirmed moments ago."
+        ),
+        settle_op="decision.review",
+        # Above the op's viewer role, which admits a participant for its own conversations.
+        settle_role="writer",
+        row=False,
+    ),
+    Kind(
         kind="proposal",
         reason=(
             "The row was written as a proposal and waits for a person to accept or reject "
-            "it. An admin of the namespace decides it; in a namespace that is its writer's "
-            "own, the writer keeps or drops a session memory it wrote. Its served count "
-            "holds the reads of every live copy of its key; 0 means no read returned the "
-            "key, and a read returns a proposal only when it asks for proposals."
+            "it. A signed-in admin of the namespace who did not propose it accepts it, and "
+            "an admin rejects it; in a namespace that is its writer's own, the writer keeps "
+            "or drops a session memory it wrote. Outside the caller's own namespace a "
+            "session memory another writer captured waits unseen for its writer and is not "
+            "counted, as memory.proposals leaves it out. Its served count holds the reads of "
+            "every live copy of its key; 0 means no read returned the key, and a read returns "
+            "a proposal only when it asks for proposals."
         ),
         settle_op="memory.proposal_decide",
+        # Above the op's writer role, which admits a writer for its own session memories.
+        settle_role="admin",
+        # 2: another writer's session memory outside the caller's own namespace is left out.
+        rule_version=2,
+    ),
+    Kind(
+        kind=LINK_SUGGESTION,
+        reason=(
+            "Loom suggested a kind or a link for a memory a coding session wrote. A writer "
+            "accepts it, which writes the edge or kind, or rejects it, which stops it coming "
+            "back."
+        ),
+        settle_op="memory.suggestion_decide",
         settle_role="writer",
+        row=False,
+        listing_role="viewer",
+    ),
+    Kind(
+        kind=DUPLICATE,
+        reason=(
+            "The row was stored as a duplicate of another live row of the namespace, the "
+            "same fact in other words, and readers are served the other row in its place. "
+            "An admin keeps one of the two, which deletes the other (it can be restored for "
+            "14 days), or keeps both. A duplicate whose other row was deleted is made active "
+            "again by memory.resolve_orphan_duplicates."
+        ),
+        settle_op="memory.dedup_resolve",
+        settle_role="admin",
+        listing_role="admin",
+    ),
+    Kind(
+        kind=LEARNING,
+        reason=(
+            "A seeder proposed a candidate for promotion: a fact several memories support, a "
+            "rule people told an assistant, or a definition drafted from the query history "
+            "or a knowledge gap, which only an admin is shown. It is not a fact, and no "
+            "reader is served it until an admin promotes or rejects it."
+        ),
+        settle_op="learnings.review",
+        settle_role="admin",
+        row=False,
     ),
     Kind(
         kind=CURATOR_DRAFT_KIND,
@@ -228,6 +323,20 @@ KINDS: tuple[Kind, ...] = (
         listing_role="admin",
     ),
     Kind(
+        kind=CHANNEL_PENDING_NOTICE,
+        reason=(
+            "The source's app joined a channel its follow item matches, and nothing of the "
+            "channel is read until a namespace admin posts the source's notice in it and "
+            "confirms it with knowledge.source.update confirm_channels and members_notified. A "
+            "channel not to be read leaves the list, with nothing read, after two syncs once the "
+            "app is removed from it, or at once under an exclude pattern."
+        ),
+        settle_op="knowledge.source.update",
+        settle_role="admin",
+        row=False,
+        listing_role="admin",
+    ),
+    Kind(
         kind="question",
         reason=(
             "An agent asked a person a question and waits for the answer. A writer of the "
@@ -254,9 +363,11 @@ KINDS: tuple[Kind, ...] = (
     ),
 )
 
-# The kinds that count a caller below admin only its own. A stored count is an admin's
-# read, so `finding_history.shown_worklist` shows it to an admin alone.
-OWN_BELOW_ADMIN: frozenset[str] = frozenset({"correction", "question"})
+# The kinds that count a caller below admin less than an admin: only its own corrections
+# and questions, and no drafted definition among the learnings, as `learnings.list` shows
+# none below admin. A stored count is an admin's read, so `finding_history.shown_worklist`
+# shows it to an admin alone.
+NARROWED_BELOW_ADMIN: frozenset[str] = frozenset({"correction", LEARNING, "question"})
 
 # What the served count holds, said once on every answer.
 SERVED_COVERS = (
@@ -406,7 +517,8 @@ class Entry:
 
     kind: str
     # What waits: `memory`, `document`, `definition`, `skill`, `suite`, `report`,
-    # `correction` or `task`.
+    # `correction`, `task`, `channel` (its key is the Slack source) or `ontology` (a
+    # vocabulary term; its key is `<kind>/<name>`).
     target_kind: str
     target_key: str
     # '-' when the target has no agent.
@@ -427,13 +539,16 @@ class Entry:
     steward_problem: str | None = ""
     # Under `UPSTREAM_CHANGED` the rest of the dependent row's writer identity, the
     # edge's newest change as the wire lists it, how many rows at the upstream key changed
-    # on the edge, and how many notes the upstream's change raises. None under every
-    # other kind.
+    # on the edge, how many notes the upstream's change raises, and the dependent row's
+    # kind (`record_kinds`) and its own state, refuted or set aside, each None unless it
+    # has one. None under every other kind.
     user_id: str | None = None
     session_id: str | None = None
     upstream: Mapping[str, Any] | None = None
     upstream_changed_rows: int | None = None
     upstream_dependents_flagged: int | None = None
+    dependent_kind: str | None = None
+    dependent_state: str | None = None
     # On a stale section, to a writer of the namespace: the document's open drafts, each
     # with the marks publishing it clears; None to another reader and on other kinds.
     open_drafts: tuple[OpenDraft, ...] | None = None
@@ -471,12 +586,14 @@ class Counted:
     """One kind read for the caller, with its whole count. `capped`: the read stopped
     at a scan cap, so `total` is a floor. `groups`: under `UPSTREAM_CHANGED` the changed
     upstream keys with an open note, a floor too when capped; None under every other
-    kind."""
+    kind. `open_conflicts`: under `conflict` the open conflicts, two rows that name each
+    other being one; None under every other kind."""
 
     kind: Kind
     total: int
     capped: bool
     groups: int | None = None
+    open_conflicts: int | None = None
 
 
 @dataclass(frozen=True)

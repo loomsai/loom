@@ -94,9 +94,17 @@ async def test_file_recall_classifies_procedure_beyond_the_preview(
         assert "failed runs" not in file["rendered"]
 
 
+def _but_status(guidance: dict) -> dict:
+    """`guidance` without its document's lifecycle status, which `knowledge.search` reads
+    and a pack or a stack does not (`unknown` there)."""
+    lifecycle = {k: v for k, v in guidance["lifecycle"].items() if k != "status"}
+    return {**guidance, "lifecycle": lifecycle}
+
+
 def _handed(base: str, member: str, org: str, uri: str) -> list[dict]:
     """The use guidance of the copy at `uri` as a `context.pack` knowledge item carries
-    it, then as a `memory.stack` knowledge entry does."""
+    it, then as a `memory.stack` knowledge entry does, each but its lifecycle status,
+    which both report as `unknown`."""
     from tests.integration.test_assigned_source_turn import QUERY
     from tests.integration.test_source_worker_turn_ch import HOME, _post
 
@@ -114,7 +122,8 @@ def _handed(base: str, member: str, org: str, uri: str) -> list[dict]:
         if e["section"] == "knowledge" and e["memory_key"] == uri
     ]
     assert items and entries, (pack.text[:300], stack.text[:300])
-    return [items[0], entries[0]]
+    assert items[0]["lifecycle"]["status"] == entries[0]["lifecycle"]["status"] == "unknown"
+    return [_but_status(items[0]), _but_status(entries[0])]
 
 
 @pytest.mark.asyncio
@@ -125,7 +134,8 @@ async def test_a_worker_copy_reads_unchanged_then_not_syncing_when_its_source_ne
     source's sync: `unchanged` after a turn that ended with no error, then `not_syncing`
     with the step `recheck_source` once a turn ended asking for a reconnect. Fails too
     when a `context.pack` knowledge item or a `memory.stack` knowledge entry of the same
-    copy carries another use guidance than the search hit at either point."""
+    copy carries another use guidance than the search hit at either point, but for the
+    lifecycle status only a search reads."""
     from loom_source_worker.sync_types import ReaderError
 
     from tests.integration.test_assigned_source_turn import _assigned, _copy, _hits, _sync_now
@@ -144,7 +154,7 @@ async def test_a_worker_copy_reads_unchanged_then_not_syncing_when_its_source_ne
     assert guidance["freshness"] == {"source": "unchanged", "code": "not_applicable"}
     assert guidance["next_step"] == "validate_lead"
     assert "source_unchanged" in guidance["reasons"]
-    assert _handed(base, member, org, uri) == [guidance, guidance]
+    assert _handed(base, member, org, uri) == [_but_status(guidance)] * 2
 
     async def signed_out(ref: str) -> list:
         raise ReaderError("reconnect_required")
@@ -160,4 +170,4 @@ async def test_a_worker_copy_reads_unchanged_then_not_syncing_when_its_source_ne
     assert guidance["freshness"]["source"] == "not_syncing"
     assert guidance["next_step"] == "recheck_source"
     assert guidance["reasons"][0] == "source_recheck_needed"
-    assert _handed(base, member, org, uri) == [guidance, guidance]
+    assert _handed(base, member, org, uri) == [_but_status(guidance)] * 2

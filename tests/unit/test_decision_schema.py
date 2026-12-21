@@ -80,3 +80,68 @@ def test_is_decision_key(text: str, key: bool) -> None:
 
 def test_a_written_decision_key_is_a_decision_key() -> None:
     assert schema.is_decision_key(decision_key("deploy", "How releases roll out"))
+
+
+# The people fields and the version keys a decision record holds, in the schema's order.
+LINEAGE_KEYS = (
+    "decision_maker_basis",
+    "decision_maker_ref",
+    "owner",
+    "owner_basis",
+    "owner_ref",
+    "due",
+    "due_basis",
+    "due_text",
+    "scope",
+    "origin_item",
+    "source_gone",
+    "rederived_from",
+    "scrubbed",
+    "revision",
+)
+
+
+def test_every_lineage_key_is_an_optional_scalar_field_after_the_question() -> None:
+    names = [f["name"] for f in schema.SCHEMA_FIELDS]
+    after = names[names.index("question_id") + 1 :]
+    assert tuple(after) == LINEAGE_KEYS
+    for spec in schema.SCHEMA_FIELDS[-len(LINEAGE_KEYS) :]:
+        assert not spec.get("required") and not spec.get("identity"), spec["name"]
+        assert spec["type"] in ("string", "boolean", "integer"), spec["name"]
+    bases = {f["name"]: f.get("enum_values") for f in schema.SCHEMA_FIELDS}
+    assert bases["decision_maker_basis"] == list(schema.BASES)
+    assert "self" not in bases["owner_basis"] and "self" not in bases["due_basis"]
+
+
+def test_record_fields_writes_each_lineage_key_as_a_value() -> None:
+    from server.memory.app.decisions import record_fields
+
+    payload = {
+        "decision_maker_basis": "stated",
+        "decision_maker_ref": '{"group":"","keys":["k1"],"name":"Ana"}',
+        "owner": "Ana",
+        "owner_basis": "field",
+        "owner_ref": '{"group":"","keys":[],"name":"Ana"}',
+        "due": "2031-04-02",
+        "due_basis": "stated",
+        "due_text": "by April 2",
+        "scope": "list-1",
+        "origin_item": "item:42",
+        "source_gone": True,
+        "rederived_from": "docs:a.md",
+        "scrubbed": False,
+        "revision": 3,
+    }
+    fields = record_fields(payload)
+    assert {k: fields[k] for k in LINEAGE_KEYS} == {
+        k: {"value": v, "state": "value"} for k, v in payload.items()
+    }
+    # Unset, each is written absent.
+    empty = record_fields({})
+    assert all(empty[k] == {"state": "absent"} for k in LINEAGE_KEYS)
+
+
+def test_the_people_prefixes_are_distinct_from_the_decision_tags() -> None:
+    assert schema.PEOPLE_FAMILY == ("decision:owner:", "decision:maker:")
+    for tag in (schema.PROPOSED_TAG, schema.OUTCOME_KNOWN_TAG, schema.SUCCESS_TAG):
+        assert not tag.startswith(schema.PEOPLE_FAMILY)

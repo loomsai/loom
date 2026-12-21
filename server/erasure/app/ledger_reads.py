@@ -4,8 +4,9 @@ org, which the knowledge plane's move of originals to the bucket is fenced by; t
 that may reach one namespace's rows, which a document restore checks; the namespace
 erasures that will still run, which a document source's add waits for; the
 unfinished namespace erasures that source worker setup writes (an approval, an account
-enrollment) are fenced by; and the session sagas that will still run, which a session
-delete reuses and caps by.
+enrollment) are fenced by; the session sagas that will still run, which a session
+delete reuses and caps by; and the erasures not completed, which the boot copy of the
+conversation messages' saved state leaves out.
 
 Under the Postgres authority the fences (`unfinished_since`, `unfinished_reaching`,
 `open_namespace_erasures`) read Postgres's ledger, which records every saga before its
@@ -17,7 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from server.core import pg
-from server.erasure.domain.scopes import may_cover
+from server.erasure.domain.scopes import Unfinished, may_cover, unfinished
 from server.erasure.store import census, ledger, pg_ledger, steps_pg
 
 LEDGER_CLOCK_MARGIN_S = 60  # not a setting: a bound on clock skew, answered conservatively
@@ -30,8 +31,26 @@ def namespace_tables() -> list[str]:
 
 
 async def pg_holds_namespace(org: str, namespace: str) -> bool:
-    """Whether Postgres holds a memory of (org, namespace) (`steps_pg.pg_holds_namespace`)."""
+    """Whether Postgres holds a memory or a live repository entry of (org, namespace)
+    (`steps_pg.pg_holds_namespace`)."""
     return await steps_pg.pg_holds_namespace(org, namespace)
+
+
+def pg_answered_tables() -> frozenset[str]:
+    """The census and state tables Postgres answers for in the in-use check under the
+    Postgres authority (`pg_holds_namespace` reads their rows there), so the ClickHouse
+    check (`namespace_census.in_use`) leaves them out: the heads of
+    `steps_pg.PG_IN_USE_LIVE`, whose mirrors' read would wait on the org's deliveries, and
+    the tables of `steps_pg.PG_IN_USE_FROZEN`, whose ClickHouse rows are stale. None under
+    ClickHouse-only."""
+    if not pg.enabled():
+        return frozenset()
+    return frozenset(steps_pg.PG_IN_USE_LIVE) | steps_pg.PG_IN_USE_FROZEN
+
+
+async def pg_holds_org(org: str) -> bool:
+    """Whether Postgres holds a row that takes `org` (`steps_pg.pg_holds_org`)."""
+    return await steps_pg.pg_holds_org(org)
 
 
 async def unfinished_since(
@@ -50,6 +69,12 @@ async def open_namespace_erasures(org: str, *, ch: Any = None) -> list[dict[str,
     if pg.enabled():
         return await pg_ledger.open_namespace_erasures(org)
     return await ledger.open_namespace_erasures(org, ch=ch)
+
+
+async def uncompleted() -> Unfinished:
+    """The scopes of the erasures Postgres's ledger holds not completed, abandoned ones
+    included (`pg_ledger.uncompleted_scopes`)."""
+    return unfinished(await pg_ledger.uncompleted_scopes())
 
 
 async def open_session_sagas(
@@ -99,12 +124,13 @@ async def unfinished_reaching(
     margin_s: int,
     *,
     skip_abandoned: bool = False,
+    conn: Any = None,
 ) -> list[dict[str, Any]]:
     """The org's unfinished erasures that may reach `namespace` (`ledger.unfinished_reaching`,
-    `pg_ledger.unfinished_reaching`)."""
+    `pg_ledger.unfinished_reaching`, on `conn` when a Postgres transaction passes one)."""
     if pg.enabled():
         return await pg_ledger.unfinished_reaching(
-            org, namespace, user_id, since_s, margin_s, skip_abandoned=skip_abandoned
+            org, namespace, user_id, since_s, margin_s, skip_abandoned=skip_abandoned, conn=conn
         )
     return await ledger.unfinished_reaching(
         org, namespace, user_id, since_s, margin_s, skip_abandoned=skip_abandoned

@@ -44,7 +44,10 @@
 // path, so one account results.
 // Sign-up off, refused or unreachable → no bearer: the server then answers 401
 // and Claude Code shows the connection as failed, which is the honest state.
-// Stdout is exactly one JSON object; nothing else is written.
+// The same for a token that is not printable ASCII, found or handed back:
+// no bearer, nobody signed up beside it, and one line on standard error that
+// names its source.
+// Stdout is exactly one JSON object; nothing else is written to it.
 import { isAbsolute } from "node:path";
 import { ID_RE } from "../lib/code-contract.mjs";
 import { ensureCredential } from "../lib/first-session.mjs";
@@ -62,7 +65,8 @@ import {
   repoIdentity,
   resolveRemote,
   resolveServerUrl,
-  resolveToken,
+  tokenLookup,
+  tokenRefusal,
 } from "../lib/loom-client.mjs";
 import { claudeEndpoint, claudeEndpointOrNull } from "../lib/mcp-endpoint.mjs";
 import { entryIsFixed, projectContextOn, repoContextOn } from "../lib/plugin-options.mjs";
@@ -198,6 +202,21 @@ export async function hookToken({
   }
 }
 
+/** The token the connection carries: the lookup's; with none, the one the
+ *  SessionStart hook saves, then a first-session sign-up's. A token the lookup
+ *  refuses as a header value is still a token: "" is answered, no saved one
+ *  is waited for and nobody is signed up beside it. What the hook saves or a
+ *  sign-up hands back is in the config file, and is judged as the lookup
+ *  judges the one it finds there. */
+export async function connectionToken({ lookup = tokenLookup, hook = hookToken, signUp = signedUpToken } = {}) {
+  const found = lookup();
+  if (found.token || found.refusal) return found.token;
+  const saved = String((await hook()) || (await signUp()) || "").trim();
+  const refusal = tokenRefusal(saved, "config");
+  if (refusal) process.stderr.write(`${refusal}\n`);
+  return refusal ? "" : saved;
+}
+
 /** The scope this connection carries, noted under the session's receipt for
  *  the SessionStart hook. Without the session's context, no scope: a checkout
  *  or `code_repo` guessed here could bind the connection to another repository
@@ -230,7 +249,7 @@ async function main() {
     // An invalid endpoint throws here: the helper then sends no token.
     resolveServerUrl();
     const fixed = entryIsFixed();
-    token = resolveToken() || (await hookToken()) || (await signedUpToken());
+    token = await connectionToken();
     out = await connectionHeaders(token, await helperProject(), { fixed });
   } catch {
     out = headersFor(token);

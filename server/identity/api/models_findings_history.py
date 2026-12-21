@@ -12,8 +12,10 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, Field
 
+from server.operations.reply_shape import ReplyChars
 
-class NamespaceFindingsHistoryInput(BaseModel):
+
+class NamespaceFindingsHistoryInput(ReplyChars):
     """Read a namespace's stored finding counts by day, newest first: how many findings
     each rule of the usage report, the integrity report and the worklist counted, with
     the codes that rose against the previous stored day. Each count was computed by the

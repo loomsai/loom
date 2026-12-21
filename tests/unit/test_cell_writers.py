@@ -940,3 +940,26 @@ def test_the_policies_loom_s_analyst_setup_writes_pass() -> None:
             "no permissive policy `USING 1` covers attach: it reads no row",
         )
     ]
+
+
+def test_the_sql_surfaces_own_postgres_tables_are_the_only_ones_admitted() -> None:
+    """Under the Postgres authority the SQL surface's tables read Postgres views over this
+    deployment's collection (server/insights/app/sql_surface_pg.py); any other PostgreSQL
+    table reads outside the configured databases."""
+    from server.insights.domain import sql_surface_pg as surface_pg
+
+    name = surface_pg.collection("loom")
+    table = surface_pg.SCOPE_TABLE
+    own = _inside("PostgreSQL", name=table, engine_full=surface_pg.engine_full(name, table))
+    elsewhere = {**own, "engine_full": surface_pg.engine_full("other_sql_surface", table)}
+    renamed = {**own, "name": "copied_pg"}
+    for row, admitted in ((own, True), (elsewhere, False), (renamed, False)):
+        found = cell_writers.object_problems([row], DBS).get(f"loom.{row['name']}", "")
+        assert (found == "") is admitted, row
+    # The scan leaves the surface's tables to this check; another PostgreSQL table refuses.
+    tables = [
+        cell_scan.Table("loom", table, "PostgreSQL"),
+        cell_scan.Table("loom", "x", "PostgreSQL"),
+    ]
+    scanned, refusals = cell_scan.judge_clickhouse(tables, set(), ONE)
+    assert scanned == [] and [r.subject for r in refusals] == ["clickhouse loom.x"]

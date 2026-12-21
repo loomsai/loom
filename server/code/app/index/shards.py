@@ -21,6 +21,10 @@ members once (`owned`). Each run still takes its entry's lease without waiting, 
 what a second run repeats harmlessly, as two pods whose reads of the members differ may
 both start one.
 
+A pod serves one group, `code_shard_group` ("" the default group), and runs only the entries
+whose namespace `code_shard_group_namespaces` lists in it; its presence rows are its group's
+(`_prefix`), so the hash below is among the pods of that group.
+
 A pod keeps the mirrors it would own if it were a member (`kept`): the warm-up clones only
 those, and the mirror sweep removes one it has not kept for the grace (`long_unkept`),
 counted from the end of the last run of its entries in this process (`running`).
@@ -34,11 +38,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import socket
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from functools import cache
 from typing import Any
 
 from server.core import leases, readiness
@@ -71,9 +77,34 @@ def host() -> str:
     return socket.gethostname()
 
 
+def _entry_namespace(entry: Any) -> str:
+    return str(entry.namespace)
+
+
 def mirror_key(cfg: Any) -> str:
     """What an entry is placed by: its mirror, which the branches of a repository share."""
     return str(cfg.git_dir or cfg.git_remote)
+
+
+def _prefix() -> str:
+    """The lease-name prefix of the presence rows of this pod's group: `code_shard/` for the
+    default group, and for another one a prefix that never begins with it, so a build that
+    knows no groups counts none of them."""
+    group = settings.code_shard_group
+    return f"code_shard_group/{group}/" if group else MEMBER_PREFIX
+
+
+@cache
+def _listed(raw: str) -> dict[str, str]:
+    """Namespace -> its group, from `code_shard_group_namespaces` (the settings validate it)."""
+    return {ns: g for g, names in json.loads(raw or "{}").items() for ns in names}
+
+
+def _mine[T](entries: Sequence[T], namespace: Callable[[T], str]) -> list[T]:
+    """The entries whose namespace is listed in this pod's group; a namespace no group lists
+    is in the default group ("")."""
+    listed = _listed(settings.code_shard_group_namespaces)
+    return [e for e in entries if listed.get(namespace(e), "") == settings.code_shard_group]
 
 
 def owner(key: str, members: Iterable[str]) -> str | None:
@@ -88,8 +119,9 @@ def owner(key: str, members: Iterable[str]) -> str | None:
 async def _member_rows() -> dict[str, float]:
     """Host -> seconds it has been a member, across its restarts within the grace, for each
     member. LeaseUnavailable when Postgres cannot answer."""
-    rows = await leases.rows_renewed_within(MEMBER_PREFIX, settings.code_shard_grace_s)
-    return {name.removeprefix(MEMBER_PREFIX): held for name, held in rows.items()}
+    prefix = _prefix()
+    rows = await leases.rows_renewed_within(prefix, settings.code_shard_grace_s)
+    return {name.removeprefix(prefix): held for name, held in rows.items()}
 
 
 async def members() -> list[str]:
@@ -98,11 +130,14 @@ async def members() -> list[str]:
     return sorted(await _member_rows())
 
 
-async def _won[T](entries: Sequence[T], key: Callable[[T], str], *, joined: bool) -> list[T]:
+async def _won[T](
+    entries: Sequence[T], key: Callable[[T], str], namespace: Callable[[T], str], *, joined: bool
+) -> list[T]:
     """The entries this pod wins among the members, as if it were one with `joined`;
     every entry outside a workers pod, with no statement."""
     if not leader.runs_shards():
         return list(entries)
+    entries = _mine(entries, namespace)
     me = host()
     found = set(await members())
     if joined:
@@ -110,11 +145,15 @@ async def _won[T](entries: Sequence[T], key: Callable[[T], str], *, joined: bool
     return [e for e in entries if owner(key(e), found) == me]
 
 
-async def owned[T](entries: Sequence[T], key: Callable[[T], str] = mirror_key) -> list[T]:
+async def owned[T](
+    entries: Sequence[T],
+    key: Callable[[T], str] = mirror_key,
+    namespace: Callable[[T], str] = _entry_namespace,
+) -> list[T]:
     """The entries this pod runs, each placed by `key`: on a workers pod the ones it wins
     among the members, none while it is not one or waits for a forming cell's pods
     (`join_cold_cell`); elsewhere every entry."""
-    won = await _won(entries, key, joined=False)
+    won = await _won(entries, key, namespace, joined=False)
     # Asked after the read: a read that counts this pod's early row was made while it waits.
     return [] if time.monotonic() < _forming_until else won
 
@@ -127,13 +166,13 @@ async def owned_namespaces(pairs: Sequence[tuple[str, str]]) -> list[tuple[str, 
     from server.code.domain.index.repos import configured_repos
 
     keys = {(c.org, c.namespace): mirror_key(c) for c in configured_repos()}
-    return await owned(pairs, key=lambda p: keys.get(p) or "/".join(p))
+    return await owned(pairs, key=lambda p: keys.get(p) or "/".join(p), namespace=lambda p: p[1])
 
 
 async def kept[T](entries: Sequence[T]) -> list[T]:
     """The entries whose mirror this pod keeps: the ones it would win were it a member;
     elsewhere every entry."""
-    return await _won(entries, mirror_key, joined=True)
+    return await _won(entries, mirror_key, _entry_namespace, joined=True)
 
 
 async def heirs(entries: Sequence[Any]) -> dict[str, str] | None:
@@ -144,7 +183,7 @@ async def heirs(entries: Sequence[Any]) -> dict[str, str] | None:
     me = host()
     others = set(await members()) - {me}
     out: dict[str, str] = {}
-    for cfg in entries:
+    for cfg in _mine(entries, lambda e: e.namespace):
         key = mirror_key(cfg)
         heir = owner(key, others)
         if heir is None or owner(key, (heir, me)) == me:
@@ -236,7 +275,7 @@ def _aside() -> bool:
 async def _keep_presence() -> None:
     set_query_tag("code.shard_presence")
     await _warm.wait()
-    name = MEMBER_PREFIX + host()
+    name = _prefix() + host()
     lease: leases.Lease | None = None
     while True:
         try:

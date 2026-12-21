@@ -109,7 +109,7 @@ describe("a document's row menu", () => {
         rewritten_since_review: true,
       },
     });
-    window.history.replaceState(null, "", `/library?collection=${COLLECTION}`);
+    window.history.replaceState(null, "", `/documents?collection=${COLLECTION}`);
     const box = await dialog();
     await userEvent.click(await within(box).findByRole("button", { name: "Open the document" }));
     expect(await screen.findByRole("dialog", { name: "Refunds" })).toBeVisible();

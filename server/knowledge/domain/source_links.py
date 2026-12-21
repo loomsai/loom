@@ -29,10 +29,19 @@ _DOCS_RE = re.compile(
 _NOTION_ID_RE = re.compile(r"(?:^|-)([0-9a-fA-F]{32})$")
 _LINEAR_RE = re.compile(r"/[^/]+/(project|issue|document|team|view)/([^/]+)")
 _LINEAR_SLUG_RE = re.compile(r"(?:.*-)?([0-9a-f]{12})")
-_NOTION_HOSTS = {"notion.so", "www.notion.so"}
 _DOCS_UNREAD = {"spreadsheets": "a spreadsheet", "forms": "a form", "drawings": "a drawing"}
 _TEAM_ID_RE = re.compile(r"T[A-Z0-9]{6,20}")
 _GOOGLE_DOCS = {"document", "presentation"}
+
+# The hosts each kind's links live on; an entry with a leading dot names every subdomain
+# of the domain after the dot, and not that domain itself. Links read as items, and a
+# source card's links, take these hosts.
+KIND_HOSTS: dict[str, tuple[str, ...]] = {
+    "gdrive": ("drive.google.com", "docs.google.com"),
+    "notion": ("notion.so", "www.notion.so", ".notion.site"),
+    "linear": ("linear.app",),
+    "slack": (".slack.com",),
+}
 
 MAX_SLACK_TEAMS = 20  # not a setting: the Slack workspaces one namespace's sources read
 # Not a setting: the candidates one value names, its link forms and two Slack addresses
@@ -55,6 +64,14 @@ def parse_links(links: list[str]) -> list[ParsedLink]:
     return [_parse(link) for link in links]
 
 
+def kind_of_host(host: str) -> str:
+    """The kind whose links live on `host` (`KIND_HOSTS`), '' for none."""
+    for kind, hosts in KIND_HOSTS.items():
+        if any(host.endswith(h) if h.startswith(".") else host == h for h in hosts):
+            return kind
+    return ""
+
+
 def _parse(link: str) -> ParsedLink:
     text = link.strip()
     if not text:
@@ -70,15 +87,14 @@ def _parse(link: str) -> ParsedLink:
         return ParsedLink(link, unreadable="not a web link")
     path = url.path.rstrip("/")
     query = parse_qs(url.query)
-    if host == "drive.google.com":
-        found = _drive(path)
-    elif host == "docs.google.com":
-        found = _docs(path)
-    elif host in _NOTION_HOSTS or host.endswith(".notion.site"):
+    reads = kind_of_host(host)
+    if reads == "gdrive":
+        found = _drive(path) if host == "drive.google.com" else _docs(path)
+    elif reads == "notion":
         found = _notion(path, query)
-    elif host == "linear.app":
+    elif reads == "linear":
         found = _linear(path)
-    elif host == "app.slack.com" or host.endswith(".slack.com"):
+    elif reads == "slack":
         found = _slack(text)
     else:
         return ParsedLink(link, unreadable=f"{host or 'no host'}: not a store a source reads")

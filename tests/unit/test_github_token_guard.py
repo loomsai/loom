@@ -96,11 +96,11 @@ class GitHubTokenShapes(unittest.TestCase):
             [row.label for row in findings], ["OpenAI API key", "loom secret assignment"]
         )
 
-    def test_cli_finding_text_masks_the_full_value(self):
+    def test_cli_finding_text_holds_no_part_of_the_value(self):
         token = "ghp_" + body(36)
         finding = self.one(token)
-        self.assertNotIn(token, str(finding))
-        self.assertIn("…", str(finding))
+        self.assertTrue(str(finding).endswith(": GitHub personal access token"))
+        self.assertNotIn(token[-8:], str(finding))
 
     def test_annotation_has_the_actual_location_and_static_rule(self):
         finding = self.one("ghp_" + body(36))

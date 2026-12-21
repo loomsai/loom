@@ -24,7 +24,7 @@ from datetime import datetime
 from typing import Final, Literal, Protocol, get_args
 
 from server.code.domain.index import repo_documents
-from server.core.naming import validate_namespace_name
+from server.core.naming import fits_namespace
 from server.knowledge.domain import marks
 from server.knowledge.domain.decision_links import (
     DECISIONS_MAX,
@@ -55,8 +55,6 @@ LinkWarningCode = Literal[
     "decision_key_in_supersedes",
 ]
 
-DERIVED_FROM_MAX = 50  # not a setting: sources one write may name
-REPLACES_MAX = 10  # not a setting: documents one field or one frontmatter may replace
 UNVERIFIED = "unverified"  # a replaces_unknown detail: no request could check the writer
 # a not_linked_yet detail: the writer's grants allowed the link while the gate was closed
 VERIFIED = "verified"
@@ -506,12 +504,14 @@ def declared_refs(entries: Sequence[str], home_ns: str) -> DeclaredRefs:
     return DeclaredRefs(tuple(refs), tuple(warnings), order)
 
 
-def decision_key_in_supersedes(links: Sequence[tuple[str, str]], home_ns: str) -> list[LinkWarning]:
-    """A warning for each of a frontmatter's first REPLACES_MAX `replaces` / `supersedes`
+def decision_key_in_supersedes(
+    links: Sequence[tuple[str, str]], home_ns: str, *, limit: int
+) -> list[LinkWarning]:
+    """A warning for each of a frontmatter's first `limit` `replaces` / `supersedes`
     entries that is a decision key: those name documents, so it links nothing."""
     return [
         LinkWarning("decision_key_in_supersedes", FM_KEY, raw, key)
-        for key, raw in links[:REPLACES_MAX]
+        for key, raw in links[:limit]
         if parse_ref(raw, home_ns) is not None
     ]
 
@@ -629,11 +629,7 @@ def parse_address(
 def _address_of(text: str, *, namespace: str, repo: str, repo_path: str) -> tuple[str, str] | str:
     if text.startswith(KNOWLEDGE_PREFIX):
         ns, _, uri = text.removeprefix(KNOWLEDGE_PREFIX).partition("/")
-        try:
-            valid = validate_namespace_name(ns) == ns
-        except ValueError:
-            valid = False
-        if not valid:
+        if not fits_namespace(ns):
             return "not a namespace"
         return (ns, uri) if uri else "no address after the namespace"
     if not repo or text.startswith("repo-doc:"):

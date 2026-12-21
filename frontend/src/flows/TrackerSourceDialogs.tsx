@@ -25,6 +25,7 @@ import { Checkbox } from "@clickhouse/click-ui/Checkbox";
 import { Icon, type IconName } from "@clickhouse/click-ui/Icon";
 import { PasswordField } from "@clickhouse/click-ui/PasswordField";
 import { Table } from "@clickhouse/click-ui/Table";
+import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import {
   addTrackerSource,
@@ -33,33 +34,45 @@ import {
   inspectTrackerSource,
   removeTrackerSource,
   rotateTrackerSource,
+  setTrackerAudience,
   setTrackerMapping,
 } from "../api";
 import { ApiError } from "../lib/errors";
 import { humanizeError } from "../lib/errorWords";
 import { docsUrl } from "../lib/docsLinks";
 import {
+  acceptedRepos,
+  audienceOf,
   CAPABILITY_LABEL,
   contractRows,
+  danglingLine,
   defaultNamespaceFor,
   FILLS_DOCS_ANCHOR,
   FILLS_DOCS_PAGE,
   FILLS_LINK,
   FILLS_NOTE,
   formFingerprint,
+  idBasisLine,
   mappingProblems,
+  notProvidedRows,
   parseClickHouseUrl,
+  samplesLine,
   sourceAddBody,
   sourceFormProblems,
   templatesFile,
+  templatesLine,
   type SourceMapping,
   type TrackerInspectResult,
   type ContractTable,
   type ContractTableRow,
   type TrackerContractCatalogue,
+  type TrackerAudienceCheck,
   type TrackerContractReport,
   type TrackerSourceAddResult,
+  type TrackerSourceCheckResult,
   type TrackerSourceForm,
+  type TrackerSourceNamespace,
+  type TemplateReadiness,
 } from "../lib/trackerSources";
 import { CopyButton } from "../components/CopyButton";
 import { IconButton } from "../components/IconButton";
@@ -98,19 +111,31 @@ const STATE_ICON: Record<ContractTableRow["state"], { icon: IconName; color: str
   incomplete: { icon: "warning", color: WARN, word: "incomplete" },
   missing: { icon: "cross", color: DANGER, word: "missing" },
   absent: { icon: "info-in-circle", color: MUTED, word: "absent" },
+  refused: { icon: "warning", color: WARN, word: "refused" },
+  unknown: { icon: "info-in-circle", color: MUTED, word: "unknown" },
 };
 
-/** The schema check, one row per table, and a copyable fix per failing table. */
+/** The schema check, one row per table, and a copyable fix per failing table; with the
+ *  check's `readiness`, the answer templates and parts the source does not provide, and a
+ *  source's check adds what its item ids follow and its dangling edges (`ids`). */
 export function ContractReportView({
   report,
   templates,
+  audiences,
+  readiness,
+  ids,
 }: {
   report: TrackerContractReport;
   templates?: Record<string, string>;
+  audiences?: TrackerAudienceCheck[];
+  readiness?: TemplateReadiness[];
+  ids?: Pick<TrackerSourceCheckResult, "id_basis" | "id_note" | "dangling_edges">;
 }) {
   const rows = contractRows(report);
   const drafts = Object.entries(templates ?? {});
   const all = drafts.map(([, sql]) => sql).join("\n\n");
+  const basis = ids ? idBasisLine(ids) : null;
+  const dangling = ids?.dangling_edges;
   return (
     <div className="space-y-3">
       <ul className="space-y-1" aria-label="Views, table by table">
@@ -129,6 +154,8 @@ export function ContractReportView({
           );
         })}
       </ul>
+      <FeatureList report={report} />
+      {readiness?.some((r) => r.status !== "unchecked") && <ReadinessList rows={readiness} />}
       {drafts.length > 0 && (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -144,7 +171,122 @@ export function ContractReportView({
           ))}
         </div>
       )}
+      {(basis || dangling) && (
+        <ul className="space-y-0.5 text-xs text-text-muted" aria-label="Item ids">
+          {basis && <li>{basis}</li>}
+          {dangling && <li className={dangling.dangling > 0 ? "text-warn" : undefined}>{danglingLine(dangling)}</li>}
+        </ul>
+      )}
+      {audiences && audiences.length > 0 && <AudienceChecks checks={audiences} />}
     </div>
+  );
+}
+
+const BASIS_WORD: Record<string, string> = {
+  containers: "by container",
+  values: "by audience value",
+  "containers+values": "by container and audience value",
+  "configured container": "whole, through the incident repository",
+  "not covered": "not read",
+};
+
+/** Each private namespace's audience: whether it serves, what admits each private table's
+ *  rows, the declared containers no row carries, and what could not be checked. */
+export function AudienceChecks({ checks }: { checks: TrackerAudienceCheck[] }) {
+  return (
+    <ul className="space-y-2" aria-label="Private namespaces' audiences">
+      {checks.map((c) => (
+        <li key={c.namespace} className="text-xs space-y-0.5">
+          <div className="flex items-start gap-2">
+            <Icon
+              name={c.ok ? "check-in-circle" : "cross"}
+              size="xs"
+              color={c.ok ? SUCCESS : DANGER}
+              aria-hidden="true"
+              className="shrink-0 mt-0.5"
+            />
+            <span className="font-mono text-text shrink-0">{c.namespace}</span>
+            {c.ok ? (
+              <span className="text-text-muted">
+                {c.containers} {c.containers === 1 ? "container" : "containers"}, {c.values}{" "}
+                {c.values === 1 ? "value" : "values"}
+              </span>
+            ) : (
+              <span className="text-danger min-w-0 break-words">{c.problem}</span>
+            )}
+          </div>
+          {Object.keys(c.tables).length > 0 && (
+            <p className="pl-5 text-text-muted break-words">
+              {Object.entries(c.tables)
+                .map(([t, basis]) => `${t}: ${BASIS_WORD[basis] ?? basis}`)
+                .join(" · ")}
+            </p>
+          )}
+          {c.unmatched_count > 0 && (
+            <p className="pl-5 text-warn break-words">
+              {c.unmatched_containers.length
+                ? `No row carries: ${c.unmatched_containers.join(", ")}`
+                : `${c.unmatched_count} declared ${c.unmatched_count === 1 ? "container" : "containers"} no row carries`}
+            </p>
+          )}
+          {c.notes.map((n) => (
+            <p key={n} className="pl-5 text-text-muted break-words">
+              {n}
+            </p>
+          ))}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Each feature, advertised or not, with what the sample of each of its tables held. */
+function FeatureList({ report }: { report: TrackerContractReport }) {
+  const features = Object.entries(report.features ?? {});
+  if (features.length === 0) return null;
+  return (
+    <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs" aria-label="Feature columns">
+      {features.map(([name, on]) => {
+        const held = samplesLine(report.feature_samples?.[name]);
+        return (
+          <li key={name} className={`flex items-center gap-1.5 min-w-0 ${on ? "" : "text-text-muted"}`}>
+            <Icon name={on ? "check-in-circle" : "circle"} size="xs" color={on ? SUCCESS : MUTED} aria-hidden="true" />
+            <span className="font-mono">{name}</span>
+            <span className="sr-only">{on ? "advertised" : "not advertised"}</span>
+            {held && <span className="break-words">({held})</span>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** How many answer templates are ready, then each template, and each part of a ready one,
+ *  the source does not provide, with the inputs it needs. */
+function ReadinessList({ rows }: { rows: TemplateReadiness[] }) {
+  const lacking = notProvidedRows(rows);
+  const ready = rows.filter((r) => r.status === "ready").length;
+  const whole = rows.filter((r) => r.status === "not_provided").length;
+  return (
+    <section aria-label="Answer templates" className="space-y-1">
+      <p className="text-xs">Answer templates: {templatesLine(ready, whole)}</p>
+      {lacking.length > 0 && (
+        <ul className="space-y-1" aria-label="Not provided">
+          {lacking.map((n) => (
+            <li key={`${n.template}/${n.part}`} className="flex items-start gap-2 text-xs min-w-0">
+              <Icon name="info-in-circle" size="xs" color={MUTED} aria-hidden="true" className="shrink-0 mt-0.5" />
+              <span className="font-mono text-text shrink-0">
+                {n.template}
+                {n.part && ` · ${n.part}`}
+              </span>
+              <span className="text-text-muted min-w-0 break-words">
+                needs <span className="font-mono">{n.missing.join(", ")}</span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -183,6 +325,8 @@ const EMPTY: TrackerSourceForm = {
   repos: [],
   restricted: false,
   join_policy: "open",
+  audience_containers: "",
+  audience_values: "",
 };
 
 /** The gate a refusal belongs to, by its code, so it lands beside that check. */
@@ -738,9 +882,10 @@ function ViewsStep({ org, database }: { org: string; database: string }) {
             ))}
             <p className="text-xs text-text-muted">
               The templates create <span className="font-mono">DEFINER</span> views (they read with your rights, so
-              Loom's user needs access to the views only) and a <span className="font-mono">loom_uuid5</span> function
-              that makes each item's <span className="font-mono">id</span> from its{" "}
-              <span className="font-mono">source_id</span> — the same id Loom computes. Keep both.
+              Loom's user needs access to the views only) and the <span className="font-mono">loom_item_id</span> and{" "}
+              <span className="font-mono">loom_uuid5</span> functions that make each row's{" "}
+              <span className="font-mono">id</span> from its <span className="font-mono">upstream_id</span> or{" "}
+              <span className="font-mono">source_id</span> — the same id Loom computes. Keep them.
             </p>
           </section>
           <section aria-label="Read-only user" className="space-y-2">
@@ -1032,6 +1177,14 @@ function ConnectStep({
                 { value: "private", label: "Private — approval, and a token must name it" },
               ]}
             />
+            {form.restricted && (
+              <AudienceFields
+                containers={form.audience_containers}
+                values={form.audience_values}
+                onContainers={(v) => set("audience_containers", v)}
+                onValues={(v) => set("audience_values", v)}
+              />
+            )}
           </div>
         )}
       </div>
@@ -1188,6 +1341,7 @@ function CheckStep({
             </ul>
           )}
           {checked.contract.capabilities && <Capabilities caps={checked.contract.capabilities} />}
+          {(checked.audiences ?? []).length > 0 && <AudienceChecks checks={checked.audiences ?? []} />}
           {checked.contract.ok && !stale && (
             <div className="text-sm text-success flex items-center gap-1.5">
               <Icon name="check-in-circle" size="sm" color={SUCCESS} aria-hidden="true" /> Ready to add. Nothing has
@@ -1261,6 +1415,7 @@ function DoneStep({ added, repo }: { added: TrackerSourceAddResult; repo?: strin
         {repo && <li>{repo} is linked to it: agents in that repository's checkout see its issues and PRs.</li>}
         <li>Issue and PR counts appear on the card within a minute.</li>
       </ul>
+      {(added.audiences ?? []).length > 0 && <AudienceChecks checks={added.audiences ?? []} />}
     </div>
   );
 }
@@ -1429,7 +1584,8 @@ export function EditMappingDialog({
   const [checked, setChecked] = useState<{ fp: string; contract: TrackerContractReport } | null>(null);
   useEffect(() => {
     let live = true;
-    inspectTrackerSource({ org, name: source.name, repos: source.repos })
+    // Only the stored entries the server accepts: one it refuses would refuse the whole call.
+    inspectTrackerSource({ org, name: source.name, repos: acceptedRepos(source.repos) })
       .then((out) => {
         if (!live) return;
         setInspected(out);
@@ -1534,6 +1690,159 @@ export function EditMappingDialog({
             <ErrorNote>{checked.contract.summary}</ErrorNote>
           )}
           {checked.contract.capabilities && <Capabilities caps={checked.contract.capabilities} />}
+        </div>
+      )}
+    </DialogFrame>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// A private namespace's audience
+// ---------------------------------------------------------------------------
+
+/** The two text areas of a private namespace's audience. */
+function AudienceFields({
+  containers,
+  values,
+  onContainers,
+  onValues,
+}: {
+  containers: string;
+  values: string;
+  onContainers: (v: string) => void;
+  onValues: (v: string) => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <p className="text-xs text-text-muted">
+        A private namespace reads only the private rows its audience names, and nothing until it names one.
+      </p>
+      <TextAreaField
+        label={hinted("Repositories and containers (one per line)", "Org/repo")}
+        value={containers}
+        rows={3}
+        onChange={onContainers}
+      />
+      <TextAreaField label="Audience values (one per line)" value={values} rows={2} onChange={onValues} />
+    </div>
+  );
+}
+
+export function EditAudienceDialog({
+  open,
+  onOpenChange,
+  org,
+  name,
+  namespaces,
+  choices,
+  onSaved,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  org: string;
+  name: string;
+  /** The source's namespaces, for each one's declared audience. */
+  namespaces: TrackerSourceNamespace[];
+  /** The private namespaces the caller administers (`trackerVerbs(...).audience`). */
+  choices: string[];
+  onSaved: () => void;
+}) {
+  const rowOf = (ns: string) => namespaces.find((n) => n.namespace === ns);
+  const [ns, setNs] = useState(() => choices.find((c) => rowOf(c)?.audience_declared === false) ?? choices[0] ?? "");
+  const [containers, setContainers] = useState(() => (rowOf(ns)?.audience?.containers ?? []).join("\n"));
+  const [values, setValues] = useState(() => (rowOf(ns)?.audience?.values ?? []).join("\n"));
+  const [busy, setBusy] = useState<"check" | "save" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [shown, setShown] = useState<{ check: TrackerAudienceCheck; saved: boolean } | null>(null);
+  const pick = (next: string) => {
+    setNs(next);
+    setContainers((rowOf(next)?.audience?.containers ?? []).join("\n"));
+    setValues((rowOf(next)?.audience?.values ?? []).join("\n"));
+    setShown(null);
+  };
+  const edit = (setter: (v: string) => void) => (v: string) => {
+    setter(v);
+    setShown(null);
+  };
+  const audience = audienceOf(containers, values);
+  // Each Check and Save reads the tracker's database once: never per keystroke
+  const run = async (dryRun: boolean) => {
+    setBusy(dryRun ? "check" : "save");
+    setError(null);
+    try {
+      const out = await setTrackerAudience(org, name, ns, audience, dryRun);
+      setShown({ check: out.check, saved: !dryRun });
+      if (!dryRun) onSaved();
+    } catch (e) {
+      setError(humanizeError(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <DialogFrame
+      open={open}
+      onOpenChange={onOpenChange}
+      width={560}
+      title={`Edit audience · ${name}`}
+      description="Which private rows a private namespace reads: the repositories and containers whose private records it sees, and the audience values of the private tables. Check reads the tracker before anything is saved."
+      footer={
+        <>
+          <CancelButton />
+          <Button
+            type="secondary"
+            htmlType="button"
+            loading={busy === "check"}
+            disabled={busy !== null || !ns}
+            onClick={() => void run(true)}
+          >
+            Check
+          </Button>
+          <Button
+            type="primary"
+            htmlType="button"
+            loading={busy === "save"}
+            disabled={busy !== null || !ns}
+            onClick={() => void run(false)}
+          >
+            Save audience
+          </Button>
+        </>
+      }
+    >
+      {choices.length > 1 && (
+        <ChoiceGroup
+          label="Private namespace"
+          value={ns}
+          onChange={pick}
+          options={choices.map((c) => ({
+            value: c,
+            label: rowOf(c)?.audience_declared === false ? `${c} (no audience)` : c,
+          }))}
+        />
+      )}
+      {choices.length === 1 && (
+        <p className="text-sm">
+          Private namespace <span className="font-mono">{ns}</span>
+        </p>
+      )}
+      <AudienceFields
+        containers={containers}
+        values={values}
+        onContainers={edit(setContainers)}
+        onValues={edit(setValues)}
+      />
+      {!audience && <p className="text-xs text-warn">With no entry, {ns} declares no audience and serves nothing.</p>}
+      {error && <ErrorNote>{error}</ErrorNote>}
+      {shown && (
+        <div role="status" className="space-y-1">
+          {shown.saved && (
+            <p className="text-sm text-success">
+              Saved. This server applies it at once, other servers at their next sources refresh (
+              <code>LOOM_TRACKER_SOURCES_REFRESH_SECONDS</code>).
+            </p>
+          )}
+          <AudienceChecks checks={[shown.check]} />
         </div>
       )}
     </DialogFrame>

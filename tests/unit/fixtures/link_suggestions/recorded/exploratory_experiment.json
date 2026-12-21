@@ -1,0 +1,49 @@
+{
+  "about": "An exploratory run with no hypothesis: a kind only.",
+  "synthetic": true,
+  "negative": false,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "cbb9f484a3d58c3d692174da04e816230991ff6688c4ad77202269de02271911",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "batch_insert_trial",
+      "value": "Tried batching inserts in groups of 500 to see what happens; throughput doubled.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:export-format",
+      "value": "Exports are written as Parquet files.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "experiment",
+        "status": "done",
+        "reason": "A run whose result is reported."
+      }
+    ],
+    "links": []
+  },
+  "gold": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "experiment",
+        "status": "done"
+      }
+    ],
+    "links": []
+  }
+}

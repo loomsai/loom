@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.app.loom_search.tracker_leg import prepare_tracker_search
 from server.settings import settings
 from server.tracker.app import binding
@@ -55,9 +54,9 @@ def stored_links(monkeypatch):
     monkeypatch.setattr("server.auth.authz.row_reach", readable)
     monkeypatch.setattr("server.identity.app.namespace_kinds.kind_map", kinds)
     monkeypatch.setattr("server.code.domain.scope.current_code_scope", lambda: None)
-    monkeypatch.setattr("server.identity.app.request_scope.request_scope", lambda: WHOLE_NAMESPACE)
     monkeypatch.setattr(
-        "server.tracker.domain.namespaces.configured_namespaces", lambda: dict(targets)
+        "server.tracker.domain.namespaces.org_namespaces",
+        lambda org: dict(targets) if org == ORG else {},
     )
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.tracker_namespace",
@@ -121,5 +120,6 @@ async def test_persisted_binding_read_obeys_the_discovery_deadline(stored_links,
         lambda: SimpleNamespace(state_values_for_keys=blocked_read),
     )
 
-    assert await prepare_tracker_search("retention decision", org=ORG, timeout_s=0.01) is None
+    with pytest.raises(TimeoutError):
+        await prepare_tracker_search("retention decision", org=ORG, timeout_s=0.01)
     assert cancelled.is_set()

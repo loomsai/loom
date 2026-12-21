@@ -1,0 +1,24 @@
+{
+  "about": "A token as a lookup finds it, its ends stripped, and whether a client puts it on a header: only when every character is U+0020 to U+007E. The loom commands (token_refusal in server/cli/_client.py), the Python SDK (_header_text in loom/credentials.py) and the coding-agent plugins (tokenRefusal in integrations/claude-code-plugin/lib/loom-client.mjs) each carry or refuse every row as it says. Made-up values; every character outside printable ASCII is written as an escape.",
+  "rows": [
+    {"token": "sk-made-up-key", "carried": true},
+    {"token": "sk-made up-key", "carried": true},
+    {"token": "sk-made~up-key", "carried": true},
+    {"token": "sk-made\tup-key", "carried": false},
+    {"token": "sk-made\nup-key", "carried": false},
+    {"token": "sk-made\r\nup-key", "carried": false},
+    {"token": "sk-made\u0000up-key", "carried": false},
+    {"token": "sk-made\u0001up-key", "carried": false},
+    {"token": "sk-made\u001fup-key", "carried": false},
+    {"token": "sk-made\u007fup-key", "carried": false},
+    {"token": "sk-made\u0080up-key", "carried": false},
+    {"token": "sk-made\u0085up-key", "carried": false},
+    {"token": "sk-made\u00a0up-key", "carried": false},
+    {"token": "sk-made\u00e9up-key", "carried": false},
+    {"token": "sk-made\u200bup-key", "carried": false},
+    {"token": "sk-made\u2028up-key", "carried": false},
+    {"token": "sk-made\u20acup-key", "carried": false},
+    {"token": "sk-made\ufeffup-key", "carried": false},
+    {"token": "sk-made\ud83d\ude00up-key", "carried": false}
+  ]
+}

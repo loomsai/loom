@@ -1,5 +1,6 @@
 """What the kind tests share: one namespace of a fresh org, called with an admin token,
-and the state tags a kind writer adds to a row, written through the store."""
+the state tags a kind writer adds to a row, written through the store, and the record ops
+of the kinds and `memory.set_aside`, each sent as one call through an SDK agent."""
 
 from __future__ import annotations
 
@@ -90,3 +91,34 @@ async def add_tags(ns: KindsNamespace, memory_id: str, tags: list[str]) -> None:
     finally:
         await ch.disconnect()
     assert written == 1
+
+
+async def record_hypothesis(agent: Any, *, name: str, claim: str, **kw: Any) -> dict[str, Any]:
+    out: dict[str, Any] = await agent.call(
+        "hypothesis.record", {"name": name, "claim": claim, **kw}
+    )
+    return out
+
+
+async def record_experiment(
+    agent: Any, *, name: str, tried: str, status: str = "done", **kw: Any
+) -> dict[str, Any]:
+    body = {"name": name, "tried": tried, "status": status, **kw}
+    out: dict[str, Any] = await agent.call("experiment.record", body)
+    return out
+
+
+async def record_requirement(agent: Any, *, name: str, statement: str, **kw: Any) -> dict[str, Any]:
+    body = {"name": name, "statement": statement, **kw}
+    out: dict[str, Any] = await agent.call("requirement.record", body)
+    return out
+
+
+async def set_aside(
+    agent: Any, key: str, reason: str | None, note: str = "", restore: bool = False
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"memory_key": key, "note": note, "restore": restore}
+    if reason is not None:
+        body["reason"] = reason
+    out: dict[str, Any] = await agent.call("memory.set_aside", body)
+    return out

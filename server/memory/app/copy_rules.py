@@ -10,7 +10,8 @@ live rules holds and two saves of one id are ordered: the second sees the first'
 conditions select, the destination's rows at their keys and the copies the rule's runs
 proposed. A preview writes nothing. A run writes each new match as a proposal under the
 owner's name (`copy_ops.copy_one`), up to the rule's bound of undecided proposals, so
-the destination's review decides every copy and the owner cannot accept their own. On a
+the destination's review decides every copy, and the owner accepts their own only where
+its review rule is off, on their own call (`reviewers.reviews_own`). On a
 single-user server only this machine reaches, the one user saves and runs rules
 (`server.auth.single_user.single_user_subject`) and, with no second person, decides the
 copies too (`reviewers.Reviewer.single_user`). Runs of one rule write one at a time,
@@ -37,7 +38,7 @@ from typing import Any, NamedTuple
 from fastapi import HTTPException
 
 import server.memory.store as memory_repo
-from server.auth.authz import row_in_scope, row_reach, scope_refusal
+from server.auth.authz import row_in_scope, scope_refusal
 from server.auth.context import current_auth
 from server.auth.machines import fleet_at
 from server.auth.single_user import acting_subject, single_user_subject
@@ -53,10 +54,11 @@ from server.core.errors import (
     PreconditionFailedError,
     ValidationError,
 )
+from server.core.listed_names import quoted_name, quoted_scope
 from server.core.logging_config import request_id_var
 from server.identity.app.namespace import refuse_unwritable_name
 from server.identity.app.request_scope import request_scope
-from server.identity.app.restricted_access import note_restricted_access
+from server.identity.app.restricted_access import named_namespaces, note_restricted_access
 from server.identity.app.reviewers import person
 from server.identity.domain.read_scope import ReadFilters
 from server.memory.api.models_copy_rules import (
@@ -151,6 +153,47 @@ def _run_busy() -> OverloadedError:
     return OverloadedError("another run of this copy rule is writing; retry shortly")
 
 
+def run_outcome(output: MemoryCopyRuleRunOutput) -> tuple[str, str]:
+    """The outcome and reason of a run that evaluated its rule: `waiting` when the rule's
+    bound deferred every match and nothing was proposed, else `ran`."""
+    if not output.applied and (output.reasons or {}).get("deferred"):
+        return "waiting", "deferred"
+    return "ran", ""
+
+
+async def store_run(
+    stored: dict[str, Any],
+    output: MemoryCopyRuleRunOutput,
+    *,
+    trigger: str,
+    started_at: datetime,
+    outcome: str,
+    reason: str,
+) -> None:
+    """Insert the row of a run of the rule `stored` into `loom.memory_copy_rule_runs`,
+    where it replaces the rule's previous run. The caller holds the rule's run claim."""
+    org, namespace, rule_id = str(stored["org"]), str(stored["namespace"]), str(stored["rule_id"])
+    await run_repo.insert(
+        run_repo.run_row(
+            org=org,
+            namespace=namespace,
+            rule_id=rule_id,
+            from_namespace=str(stored["from_namespace"]),
+            revision=int(stored["revision"]),
+            trigger=trigger,
+            started_at=started_at,
+            finished_at=naive_utc_now(),
+            outcome=outcome,
+            reason=reason,
+            applied=output.applied,
+            failed=output.failed,
+            # After the run: the proposals it found undecided and the ones it wrote.
+            pending=output.pending + output.applied,
+            version=await run_repo.next_run_version(org, namespace, rule_id),
+        )
+    )
+
+
 # The whole audit subject of the run this request made, which `run_audit_subject`
 # prefers to the answer: an answer may withhold the source's counts from its caller,
 # and the stored row holds them for the readers of the source. It lives for one request.
@@ -164,8 +207,9 @@ async def handle_copy_rule_set(input: MemoryCopyRuleSetInput) -> MemoryCopyRuleS
     conditions as they are is not refused for them."""
     if input.from_namespace == input.namespace:
         raise ValidationError("a copy rule reads another namespace than the one it writes into")
-    for name in (input.namespace, input.from_namespace):
-        refuse_unwritable_name(name)
+    refuse_unwritable_name(input.namespace)
+    if input.from_namespace != "*":  # rows stored under `*` may be copied out
+        refuse_unwritable_name(input.from_namespace)
     owner = _rule_person()
     if not owner:
         raise AuthInsufficientError("a person saves a copy rule")
@@ -177,7 +221,8 @@ async def handle_copy_rule_set(input: MemoryCopyRuleSetInput) -> MemoryCopyRuleS
     # The same answer whether the source exists or not.
     if not await row_in_scope(input.org, input.from_namespace, Role.VIEWER):
         raise await scope_refusal(
-            f"{owner!r} cannot read {input.org}/{input.from_namespace}; cannot copy from it",
+            f"{quoted_name(owner)} cannot read "
+            f"{quoted_scope(input.org, input.from_namespace)}; cannot copy from it",
             Role.VIEWER,
             input.org,
             input.from_namespace,
@@ -264,9 +309,12 @@ async def _refuse_without_standing(
         raise ValidationError("a scheduled run never reads a restricted namespace", reason=reason)
     if reason == "owner_lost_access":
         raise AuthInsufficientError(
-            f"a scheduled run reads with its owner's grants: {owner} needs a viewer grant on "
-            f"{org}/{source} and a writer grant on {org}/{destination}; access from a token's "
-            "claims or a role is not enough",
+            # No apostrophe of its own before the last name: the ledger row's quoted-span
+            # rule would pair one with the quote of a name.
+            f"a scheduled run reads with the grants of its owner: {quoted_name(owner)} needs "
+            f"a viewer grant on {quoted_scope(org, source)} and a writer grant on "
+            f"{quoted_scope(org, destination)}; access from the claims of a token or a role "
+            "is not enough",
             reason=reason,
         )
     if reason == "owner_revoked":
@@ -328,7 +376,7 @@ def _schedule_left(
 
 async def handle_copy_rule_list(input: MemoryCopyRuleListInput) -> MemoryCopyRuleListOutput:
     """The namespace's live rules by id, or the one named, each with its last
-    unattended run and when it is next due. One read of the run rows serves the call,
+    run and when it is next due. One read of the run rows serves the call,
     by the ids listed, and a namespace with no rule makes none. A run read that fails
     fails the call: a rule whose run state could not be read is never answered as one
     that never ran."""
@@ -346,52 +394,26 @@ async def handle_copy_rule_list(input: MemoryCopyRuleListInput) -> MemoryCopyRul
         for run in await run_repo.for_namespace(input.org, input.namespace, ids)
     }
     runs = [counted_run(stored.get(str(row["rule_id"])), row["created_at"]) for row in rows]
-    reads = await _reason_readers(input.org, rows, runs)
-    return MemoryCopyRuleListOutput(
-        rules=[
-            _listed(row, run, reason_served=served)
-            for row, run, served in zip(rows, runs, reads, strict=True)
-        ],
-        unattended_runs_enabled=enabled,
+    # One viewer check for each distinct source (`named_namespaces`), which decides both
+    # what the source's name and the reason of a rule's last run are told to.
+    named = await named_namespaces(
+        input.org,
+        (str(row["from_namespace"]) for row in rows),
+        op="memory.copy_rule.list",
+        transport="copy_rule",
     )
-
-
-_REACH_UNCHECKED = (
-    "memory.copy_rule.list: the caller's reach of a copy rule's source could not be "
-    "checked (%s); the reason of its last run is withheld"
-)
-
-
-async def _reason_readers(
-    org: str, rows: Sequence[Mapping[str, Any]], runs: Sequence[Mapping[str, Any] | None]
-) -> list[bool]:
-    """For each rule of `rows`, whether the caller is served the reason of its last run
-    in `runs`. A reason can say that the rule's source is restricted or what its owner
-    can no longer reach, so it is the owner's and the source's to read: served to the
-    rule's owner, to a caller who reads the rule's source, and with sign-in off. Each
-    distinct source of another person's rule that ran takes one scope check, and a check
-    that cannot be made, or whose grant could not be read, withholds and is logged."""
     caller = current_auth()
-    if caller is None:
-        return [True] * len(rows)
-    own = [row["owner"] == caller.subject for row in rows]
-    asked = {
-        str(row["from_namespace"])
-        for row, run, mine in zip(rows, runs, own, strict=True)
-        if run is not None and not mine
-    }
-    readable: set[str] = set()
-    for source in sorted(asked):
-        try:
-            reach = await row_reach(org, source, Role.VIEWER)
-        except LoomServerError as e:
-            log.warning(_REACH_UNCHECKED, type(e).__name__)
-            continue
-        if reach is None:
-            log.warning(_REACH_UNCHECKED, "its grant was not read")
-        elif reach:
-            readable.add(source)
-    return [mine or row["from_namespace"] in readable for row, mine in zip(rows, own, strict=True)]
+    rules = []
+    for row, run in zip(rows, runs, strict=True):
+        source = str(row["from_namespace"])
+        # A reason can say that the source is restricted or what the owner can no
+        # longer reach: it is the owner's and the source's readers' to read.
+        own = caller is not None and row["owner"] == caller.subject
+        rule = _listed(row, run, reason_served=own or source in named)
+        if source not in named:
+            rule.from_namespace = ""
+        rules.append(rule)
+    return MemoryCopyRuleListOutput(rules=rules, unattended_runs_enabled=enabled)
 
 
 async def handle_copy_rule_delete(input: MemoryCopyRuleDeleteInput) -> MemoryCopyRuleDeleteOutput:
@@ -447,9 +469,9 @@ async def handle_copy_rule_run(input: MemoryCopyRuleRunInput) -> MemoryCopyRuleR
     # On every call: the grant that let the owner save the rule may be gone, and the
     # caller need not be the owner.
     if not await row_in_scope(input.org, source, Role.VIEWER):
+        # The source is named only to a reader of it.
         raise await scope_refusal(
-            f"the caller cannot read {input.org}/{source}, the source of copy rule "
-            f"{input.rule_id!r}",
+            f"the caller cannot read the source of copy rule {input.rule_id!r}",
             Role.VIEWER,
             input.org,
             source,
@@ -467,6 +489,7 @@ async def handle_copy_rule_run(input: MemoryCopyRuleRunInput) -> MemoryCopyRuleR
             _run_claim(input.org, input.namespace, input.rule_id), ttl_s=RUN_CLAIM_TTL_S
         )
     )
+    now = naive_utc_now()
     async with claim as held:
         if not held:
             raise _run_busy()
@@ -478,9 +501,23 @@ async def handle_copy_rule_run(input: MemoryCopyRuleRunInput) -> MemoryCopyRuleR
             actor=acting_actor(),
             audit_actor=acting_subject(),
             trigger="manual",
-            now=naive_utc_now(),
+            now=now,
             ch=get_client(),
         )
+        # The owner's run is recorded as the rule's last run, the same row a scheduled or
+        # requested run stores.
+        if not input.dry_run and await fleet_at(get_client(), COPY_RULE_RUNS_MIGRATION):
+            outcome, reason = run_outcome(out)
+            try:
+                await store_run(
+                    stored, out, trigger="manual", started_at=now, outcome=outcome, reason=reason
+                )
+            except Exception as e:  # noqa: BLE001 — the run's proposals are written; its record must not fail the answer
+                log.warning(
+                    "copy rule %s: the owner's run was not recorded: %s",
+                    input.rule_id,
+                    type(e).__name__,
+                )
     if not input.dry_run:
         _RUN_SUBJECT.set(_whole_subject(out, stored, "manual"))
     return out.model_copy(update={"rows": _listed_rows(out.rows, input.limit)})
@@ -526,23 +563,13 @@ async def _run_on_request(
     whole = run.output
     # The rule read under the claim: the one that ran, whatever `stored` held.
     _RUN_SUBJECT.set(_whole_subject(whole, run.rule, "request"))
+    # The run is made and recorded: this check decides what the answer shows, not
+    # whether it is given, and one that cannot be made withholds.
     source = whole.from_namespace
-    # The refusal of this check decides what the answer shows, not whether it is given.
-    try:
-        reads = await row_in_scope(input.org, source, Role.VIEWER, hides_answer=False)
-    except LoomServerError as e:
-        # The run is made and recorded: a reach that cannot be checked withholds.
-        log.warning(
-            "memory.copy_rule.run: the requester's reach of the source could not be "
-            "checked (%s); its counts are withheld",
-            type(e).__name__,
-        )
-        reads = False
-    if not reads:
+    if source not in await named_namespaces(
+        input.org, [source], op="memory.copy_rule.run", transport="op"
+    ):
         return _withheld(whole)
-    await note_restricted_access(
-        current_auth(), op="memory.copy_rule.run", org=input.org, namespace=source, transport="op"
-    )
     return whole.model_copy(update={"rows": _listed_rows(whole.rows, input.limit)})
 
 
@@ -554,9 +581,9 @@ def _listed_rows(rows: Sequence[CopyRuleRow], limit: int) -> list[CopyRuleRow]:
 
 def _withheld(whole: MemoryCopyRuleRunOutput) -> MemoryCopyRuleRunOutput:
     """`whole` for a caller who does not read the rule's source: what the run did in
-    the destination. The counts over the source and the reason are null, and the rows
-    are the proposals written, each of which the destination holds, without the agent
-    and session the source files the memory under."""
+    the destination. The source's name is blank, the counts over the source and the
+    reason are null, and the rows are the proposals written, each of which the
+    destination holds, without the agent and session the source files the memory under."""
     rows = [
         row.model_copy(update={"agent": "", "session_id": ""})
         for row in whole.rows
@@ -564,7 +591,13 @@ def _withheld(whole: MemoryCopyRuleRunOutput) -> MemoryCopyRuleRunOutput:
     ]
     hidden: dict[str, Any] = dict.fromkeys(RUN_SUBJECT_WITHHELD)
     return whole.model_copy(
-        update={**hidden, "source_counts": "withheld", "rows": rows, "reason": None}
+        update={
+            **hidden,
+            "from_namespace": "",
+            "source_counts": "withheld",
+            "rows": rows,
+            "reason": None,
+        }
     )
 
 
@@ -970,7 +1003,7 @@ def _view(row: dict[str, Any]) -> CopyRule:
 
 
 def _listed(row: dict[str, Any], run: Mapping[str, Any] | None, *, reason_served: bool) -> CopyRule:
-    """`row` as the list answers it: with `run`, its last unattended run, and when it
+    """`row` as the list answers it: with `run`, its last run, and when it
     is next due. Every viewer of the destination reads the run's outcome, times and
     counts, which are the destination's; the reason only when `reason_served`."""
     last = (

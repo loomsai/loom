@@ -32,7 +32,7 @@ def registry(monkeypatch: pytest.MonkeyPatch) -> Any:
     async def find(*args: Any) -> Any:
         return dict(state.rows[-1]) if state.rows else None
 
-    async def insert(row: Any) -> None:
+    async def insert(row: Any, **kw: Any) -> None:
         state.pending = dict(row)
         if state.failure:
             raise state.failure
@@ -179,7 +179,7 @@ async def test_registry_eraser_cannot_finish_during_an_admitted_insert(
     entered, resume = asyncio.Event(), asyncio.Event()
     insert = sources.repo.insert
 
-    async def paused(row: Any) -> None:
+    async def paused(row: Any, **kw: Any) -> None:
         entered.set()
         await resume.wait()
         await insert(row)

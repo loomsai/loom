@@ -6,6 +6,11 @@ it seals every stored credential, `server/core/secrets_at_rest.py`), so a Loom
 that reaches this ClickHouse with the same root secret verifies every token any
 other Loom of the deployment minted.
 
+Under the Postgres authority the keyring is the Postgres table of that name
+(`server.auth.pg_keyring`, schemas/pg_migrations/080_signing_keys.sql), on the
+Postgres clock, copied from ClickHouse at the upgrade's boot, which then deletes
+the rows it copied there (`copy_step`). ClickHouse-only keeps the ClickHouse table.
+
 Every process loads the keyring at boot and every
 `jwt_keyring_refresh_seconds`, and records that interval in
 `loom.keyring_readers`. `rotate` writes a new key whose `activate_at` lies
@@ -29,6 +34,7 @@ A PEM RSA `LOOM_JWT_SECRET` seals, and signs and verifies RS256 as kid
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -46,7 +52,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from server.core import readiness
+from server.auth import pg_keyring
+from server.core import mode_steps, pg, readiness
 from server.core.errors import BackendUnavailableError, LoomServerError
 from server.core.repo_base import _CHClient
 from server.core.secrets_at_rest import seal, unseal
@@ -105,8 +112,8 @@ class _View:
     # The `default` row: "match" (sealed under this root secret), "other"
     # (another root's), "absent", or None before a read.
     root_row: str | None = None
-    # The ClickHouse server's clock minus this host's: `activate_at` is on the
-    # server's clock.
+    # The store's clock (Postgres's under the Postgres authority, else the ClickHouse
+    # server's) minus this host's: `activate_at` is on the store's clock.
     skew: timedelta = timedelta(0)
     # time.monotonic() of the read that gave this view; None = never read.
     read_at: float | None = None
@@ -160,14 +167,13 @@ def sign_with_root_only() -> None:
 
 
 def load_for_offline_mint(*, run: Callable[..., Any] | None = None) -> bool:
-    """For a process that mints without serving (a CLI, a dev or bench
-    script): read the keyring once, or sign as kid `default` when ClickHouse
-    cannot be read. `run` can supply a connected read; without it the read
-    uses a client of its own. Native CLI minting uses `load_for_connected_mint`
-    inside its enrolled command instead. True when it was read. Raises ValueError when
-    the keyring was recorded under another root secret: no server would
-    accept what this process signs; through `run`, raises AuthorityMismatch
-    when the shell is configured for another deployment (`connect_checked`)."""
+    """For a process that mints without serving (a CLI, a dev or bench script): read the
+    keyring once, or sign as kid `default` when it cannot be read. `run` can supply a
+    connected read; without it the read uses a client of its own. Native CLI minting uses
+    `load_for_connected_mint` inside its enrolled command instead. True when it was read.
+    Raises ValueError when the keyring was recorded under another root secret: no server
+    would accept what this process signs; through `run`, raises AuthorityMismatch when the
+    shell is configured for another deployment (`connect_checked`)."""
 
     async def _read() -> bool:
         from server.core.ch import CHClient
@@ -177,9 +183,15 @@ def load_for_offline_mint(*, run: Callable[..., Any] | None = None) -> bool:
         try:
             return await refresh(ch=ch)
         finally:
+            if pg.enabled():
+                # The pool the read opened on this thread's loop; one a process holds on
+                # another loop as well stays, as it would without this close.
+                with contextlib.suppress(ProcessStopping):
+                    await pg.close_pool()
             await ch.disconnect()
 
     from server.core.pg import AuthorityMismatch
+    from server.core.retirement import ProcessStopping
 
     try:
         if run is not None:
@@ -223,8 +235,9 @@ def _now() -> datetime:
 
 
 def server_now(view: _View | None = None) -> datetime:
-    """The ClickHouse server's clock, as of the read that gave `view` (by
-    default this process's last keyring read)."""
+    """The keyring store's clock (Postgres's under the Postgres authority, else the
+    ClickHouse server's), as of the read that gave `view` (by default this process's
+    last keyring read)."""
     return _now() + (_view if view is None else view).skew
 
 
@@ -472,11 +485,14 @@ async def _read(*, ch: _CHClient | None = None) -> _View | None:
 
     global _view
     try:
-        # Sequentially consistent: a rotation or retirement another process
-        # acknowledged is in the read, whichever replica answers.
-        with sequential_reads():
-            rows = await (ch or get_client()).query_all(READ_SQL)
-    except Exception as e:  # noqa: BLE001 — keep the last keyring on a CH glitch
+        if pg.enabled():
+            rows = await pg_keyring.rows()
+        else:
+            # Sequentially consistent: a rotation or retirement another process acknowledged
+            # is in the read, whichever replica answers.
+            with sequential_reads():
+                rows = await (ch or get_client()).query_all(READ_SQL)
+    except Exception as e:  # noqa: BLE001 — keep the last keyring on a store glitch
         log.warning("signing keyring read failed: %s — keeping %d keys", e, len(_view.keys))
         return None
     view = _keep_retired(_parse(rows), _view)
@@ -582,7 +598,11 @@ async def record_root(*, ch: _CHClient, force: bool = False) -> None:
     """Write the `default` row for this root secret, when it has none (or
     always, with `force`: the operator replaced the root on purpose). A
     retired `default` stays retired: the row is written one version above the
-    one read, so a retire written meanwhile stays the newer row."""
+    one read, so a retire written meanwhile stays the newer row (under the
+    Postgres authority only the record is written, in place)."""
+    if pg.enabled():
+        await pg_keyring.record_root(ROOT_KID, _root_record(), force=force)
+        return
     row = await ch.query_one(
         f"SELECT {', '.join(_COLUMNS)}, version FROM loom.signing_keys FINAL "
         "WHERE kid = {kid:String}",
@@ -699,8 +719,9 @@ async def slowest_refresh_s(*, ch: _CHClient) -> float | None:
     return float(row["s"]) if row and row["s"] else None
 
 
-# The start of the last day `loom.signing_keys.activate_at` (DateTime64) holds: a day's
-# slack for the host clock this check reads against the ClickHouse clock `rotate` adds to.
+# The start of the last day ClickHouse's `loom.signing_keys.activate_at` (DateTime64) holds:
+# a day's slack for the host clock this check reads against the store clock `rotate` adds
+# to. Postgres's timestamptz holds later times; the one cap serves both modes.
 _LATEST_ACTIVATION = datetime(2299, 12, 31, tzinfo=UTC)
 
 
@@ -745,8 +766,11 @@ def start_refresh_loop() -> asyncio.Task[None]:
     return asyncio.get_running_loop().create_task(_run(), name="loom-keyring-refresh")
 
 
-async def _ch_now(ch: _CHClient) -> datetime:
-    """The ClickHouse server's clock, which `activate_at` and `retired_at` use."""
+async def _store_now(ch: _CHClient) -> datetime:
+    """The keyring store's clock, which `activate_at` and `retired_at` use: Postgres's
+    under the Postgres authority, else the ClickHouse server's."""
+    if pg.enabled():
+        return await pg_keyring.store_now()
     row = await ch.query_one("SELECT now64(3) AS now")
     return row["now"] if row else server_now()
 
@@ -773,14 +797,14 @@ def _new_key(algorithm: str) -> tuple[str, str]:
 
 
 async def rotate(algorithm: str, *, activate_in_s: float, ch: _CHClient) -> SigningKey:
-    """Write a new key that signs from `activate_in_s` from now on the
-    ClickHouse server's clock: it must exceed two of the servers' keyring
-    refresh intervals, so every process verifies the key before it signs."""
+    """Write a new key that signs from `activate_in_s` from now on the keyring
+    store's clock: it must exceed two of the servers' keyring refresh intervals, so
+    every process verifies the key before it signs."""
     if algorithm not in ALGORITHMS:
         raise ValueError(f"algorithm must be one of {ALGORITHMS}")
     await _same_root(ch)
     secret, public = _new_key(algorithm)
-    now = await _ch_now(ch)
+    now = await _store_now(ch)
     key = SigningKey(
         f"k{now:%Y%m%d%H%M%S}-{secrets.token_hex(3)}",
         algorithm,
@@ -788,11 +812,11 @@ async def rotate(algorithm: str, *, activate_in_s: float, ch: _CHClient) -> Sign
         public,
         now + timedelta(seconds=activate_in_s),
     )
-    await ch.insert(
-        "loom.signing_keys",
-        [_row(key, created_at=now, retired_at=None)],
-        settings={"async_insert": 0},
-    )
+    row = _row(key, created_at=now, retired_at=None)
+    if pg.enabled():
+        await pg_keyring.insert(row)
+    else:
+        await ch.insert("loom.signing_keys", [row], settings={"async_insert": 0})
     return key
 
 
@@ -864,32 +888,95 @@ async def retire_refusal(kid: str, *, ch: _CHClient) -> str | None:
     view, refusal = await _other_root(ch)
     if view is None or refusal:
         return refusal
-    return _signers_left(kid, view, await _ch_now(ch))
+    return _signers_left(kid, view, await _store_now(ch))
 
 
 async def _retire(kid: str, *, ch: _CHClient, held: Callable[[], bool]) -> bool:
     view = await _same_root(ch)
-    row = await ch.query_one(
-        f"SELECT {', '.join(_COLUMNS)} FROM loom.signing_keys FINAL WHERE kid = {{kid:String}}",
-        params={"kid": kid},
-    )
+    if pg.enabled():
+        row = await pg_keyring.get(kid)
+    else:
+        row = await ch.query_one(
+            f"SELECT {', '.join(_COLUMNS)} FROM loom.signing_keys FINAL WHERE kid = {{kid:String}}",
+            params={"kid": kid},
+        )
     if row is None and kid != ROOT_KID:
         return False
-    now = await _ch_now(ch)
+    now = await _store_now(ch)
     if refusal := _signers_left(kid, view, now):
         raise ValueError(refusal)
     if not held():
         raise ValueError(_LAPSED)
+    if pg.enabled():
+        await pg_keyring.retire(kid, now, root_record=_root_record())
+        return True
     row = row or {**_root_row_values(), "sealed_key": _root_record()}
     await ch.insert("loom.signing_keys", [{**row, "retired_at": now}], settings={"async_insert": 0})
     return True
 
 
 async def listing(*, ch: _CHClient) -> list[dict[str, Any]]:
+    if pg.enabled():
+        return await pg_keyring.listing()
     return await ch.query_all(
         "SELECT kid, algorithm, created_at, activate_at, retired_at "
         "FROM loom.signing_keys FINAL ORDER BY activate_at"
     )
+
+
+# -- the one-time step of the upgrade's boot (`boot.MODE_STEPS`) ---------------------------
+
+STEP = "table_copied:signing_keys"
+_COPY_PAGE = 5000  # not a setting: one read and one transaction of a step run once
+
+
+async def require_copied() -> None:
+    """Under the Postgres authority, raise mode_steps.StepOpen until the upgrade's copy of
+    the keyring has passed: a keyring command would read or change a keyring without
+    ClickHouse's rows. Nothing under ClickHouse-only."""
+    if pg.enabled():
+        await mode_steps.require_passed(STEP)
+
+
+def copy_step(ch: _CHClient) -> mode_steps.Step:
+    """The one-time step that copies every key, retirement and the root's record from
+    ClickHouse into Postgres, a page of kids at a time from the last kid copied, then
+    deletes the copied rows from ClickHouse. No erasure reaches a signing key, which holds
+    no tenant data, so it leaves no saga's scope out."""
+
+    async def page(after: str | None) -> mode_steps.Page:
+        rows = await _copy_page(ch, after, _COPY_PAGE)
+        if not rows:
+            return mode_steps.Page(None, None)
+        last = rows[-1]["kid"] if len(rows) == _COPY_PAGE else None
+        return mode_steps.Page(lambda conn: pg_keyring.copy_rows(conn, rows), last)
+
+    return mode_steps.Step(page, clear=lambda: _forget_copied(ch))
+
+
+async def _copy_page(ch: _CHClient, after: str | None, limit: int) -> list[dict[str, Any]]:
+    """The next `limit` rows after the kid `after`, in kid order: every row, since none
+    lapses."""
+    return await ch.query_all(
+        f"SELECT {', '.join(_COLUMNS)} FROM loom.signing_keys FINAL "
+        "WHERE kid > {after:String} ORDER BY kid LIMIT {limit:UInt32}",
+        params={"after": after or "", "limit": limit},
+    )
+
+
+async def _forget_copied(ch: _CHClient) -> None:
+    """Once the pages have read every row: delete from ClickHouse the rows Postgres holds,
+    the root's record included, so no key sealed under a root a reseal retires stays where
+    the reseal no longer reaches."""
+    await _delete_rows(ch, await pg_keyring.kids())
+
+
+async def _delete_rows(ch: _CHClient, kids: list[str]) -> None:
+    """A few rows: a lightweight delete, which the statement waits for."""
+    if kids:
+        await ch.execute(
+            "DELETE FROM loom.signing_keys WHERE kid IN {kids:Array(String)}", {"kids": kids}
+        )
 
 
 def _row(key: SigningKey, *, created_at: datetime, retired_at: datetime | None) -> dict[str, Any]:

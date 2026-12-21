@@ -275,7 +275,7 @@ async def run(args: argparse.Namespace) -> int:
     if not token:
         print("LOOM_API_KEY required", file=sys.stderr)
         return 2
-    client = _Client(args.base_url, token)
+    client = _Client(argparse.Namespace(server_url=args.base_url), token)
     target = args.target or f"bench-okf-rt-{secrets.token_hex(4)}"
     minted = not args.target
     t0 = datetime.now(UTC)
@@ -310,7 +310,7 @@ async def run(args: argparse.Namespace) -> int:
         src_digests: list[okf_ev.DigestRecord] = []
         if not args.no_evidence:
             # Raw chunks and session digests travel too
-            src_chunks, src_digests, _ = await _fetch_evidence(
+            src_chunks, src_digests, _, _ = await _fetch_evidence(
                 client, args.org, args.namespace, include_high=True
             )
             paths = okf.concept_paths_by_key(okf.plan_concepts(source, src_edges))
@@ -372,7 +372,7 @@ async def run(args: argparse.Namespace) -> int:
         imp_digests: list[okf_ev.DigestRecord] = []
         if not args.no_evidence:
             # A round trip measures fidelity, so it keeps everything.
-            imp_chunks, imp_digests, _ = await _fetch_evidence(
+            imp_chunks, imp_digests, _, _ = await _fetch_evidence(
                 client, args.org, target, include_high=True
             )
         evidence = evidence_drift(src_chunks, imp_chunks, src_digests, imp_digests)

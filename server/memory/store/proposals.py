@@ -22,7 +22,11 @@ from typing import Any, NamedTuple
 from server.core.hashing import hash_text
 from server.core.repo_base import _CHClient, query_all_sliced
 from server.identity.domain.read_scope import ReadFilters, scope_and, scope_where
-from server.memory.domain.capture_review import CAPTURE_SQL, NOT_DECIDED_REASONS
+from server.memory.domain.capture_review import (
+    CAPTURE_SQL,
+    NOT_DECIDED_REASONS,
+    VISIBLE_PROPOSAL_SQL,
+)
 
 
 def _pending(
@@ -63,7 +67,7 @@ def _pending(
         where.append("actor = {me:String}")
         params["me"] = captures_of
     if visible_to is not None:
-        where.append(f"(NOT {CAPTURE_SQL} OR actor = {{viewer:String}})")
+        where.append(VISIBLE_PROPOSAL_SQL)
         params["viewer"] = visible_to
     where.extend(scope_where(scope, params))
     return " AND ".join(where), params

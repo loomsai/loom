@@ -1,7 +1,8 @@
 """namespace.tune's ontology drafts.
 
 A relation verb the namespace's rows state on enough memories and facts, that no entry
-names at any status, drafts an accept and a reject, both namespace.register_ontology.
+names at any status and that is no seed relation's name, drafts an accept and a reject,
+both namespace.register_ontology.
 Entity types are drafted only on request, for an admin, under the spend cap and the model
 timeout; of the model's reply the server keeps a plain lower-case name no entry holds and
 that holds no sampled entity, with enough members from the sample, and a definition in
@@ -38,8 +39,8 @@ def _prose_names(p: Any) -> list[str]:
     return [r for r in p.refs if r in text]
 
 
-def _entry(kind: str, name: str, status: str = "accepted") -> Any:
-    return SimpleNamespace(kind=kind, name=name, status=status)
+def _entry(kind: str, name: str, status: str = "accepted", aliases: tuple[str, ...] = ()) -> Any:
+    return SimpleNamespace(kind=kind, name=name, status=status, aliases=list(aliases))
 
 
 class World:
@@ -68,6 +69,8 @@ class World:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def listed(inp: Any) -> Any:
             assert inp.status is None  # every status: a rejected name is not drafted again
+            # The namespace's own entries: the drafts add the seed relations' names.
+            assert inp.origin == "namespace"
             self.reads.append("ontology")
             return SimpleNamespace(entries=self.entries)
 
@@ -226,6 +229,9 @@ async def test_no_draft_reads_no_writers(world: World) -> None:
         # Registered by hand: blocks both the point write's and the extraction's form.
         ("founded_by", "found_by"),
         ("founded_by", "find_by"),
+        # A seed relation's name, stored by retiring the relation: an entry of the
+        # namespace's own, which blocks the stemmed form too.
+        ("blocks", "block"),
     ],
 )
 @pytest.mark.asyncio
@@ -236,6 +242,35 @@ async def test_a_registered_verb_blocks_every_form_a_write_stores(
     world.entries = [_entry("relation_verb", registered, "tombstoned")]
     drafts, _, _ = await _drafts()
     assert drafts == []
+
+
+@pytest.mark.asyncio
+async def test_a_seed_relation_blocks_only_its_own_name(world: World) -> None:
+    # Triples store `member_of` as written and `blocks` as `block`. A draft of the seed's
+    # own name would be declined by registering it tombstoned, which retires the seed
+    # relation for links in the whole namespace. An entry named `block` leaves `blocks`
+    # as it is, and accepting it is what stops extraction's warnings for the verb.
+    world.verbs = [_verb("member_of"), _verb("block"), _verb("depend_on")]
+    drafts, _, _ = await _drafts()
+    assert [d.proposed for d in drafts] == ["block", "depend_on"]
+
+
+@pytest.mark.asyncio
+async def test_a_name_the_register_would_refuse_to_accept_is_not_drafted(world: World) -> None:
+    # Each folds as an accepted entry's name or alias, of any kind (`key_text`), which
+    # `_words` alone does not see: a plural, and an alias.
+    world.entries = [
+        _entry("entity_type", "customer", aliases=("client",)),
+        _entry("relation_verb", "depend_on"),
+        _entry("entity_type", "ledger", "pending"),
+    ]
+    world.verbs = [_verb("customers"), _verb("depends_on"), _verb("run_on")]
+    people = ["alice", "bob", "carol", "dave", "erin"]
+    names = ("customers", "clients", "client", "ledgers", "team")
+    world.reply = {"types": [{"name": n, "members": people} for n in names]}
+    drafts, _, _ = await _drafts(draft_entity_types=True)
+    # A pending entry's name blocks only itself: accepting `ledgers` beside it is not refused.
+    assert [d.proposed for d in drafts] == ["run_on", "ledgers", "team"]
 
 
 @pytest.mark.asyncio
@@ -347,7 +382,8 @@ async def test_the_server_keeps_only_safe_types_from_the_reply(world: World) -> 
         _entry("entity_type", "owner", "tombstoned"),
         # Folded as names are: the fullwidth spelling is `billing service`.
         _entry("entity_type", "Ｂｉｌｌｉｎｇ Service", "tombstoned"),
-        _entry("relation_verb", "person"),
+        # Another kind's retired name: an accepted one would be refused (`name_taken`).
+        _entry("relation_verb", "person", "tombstoned"),
     ]
     world.reply = {
         "types": [
@@ -384,6 +420,9 @@ async def test_the_server_keeps_only_safe_types_from_the_reply(world: World) -> 
     person = drafts[0]
     assert person.apply.args["kind"] == "entity_type" and person.reject is not None
     assert person.reject.args["status"] == "tombstoned" and person.evidence.supporting_count == 5
+    # A rejected draft keeps what was drafted, so a restore from Structure brings it back.
+    assert person.reject.args["description"] == "A human who works here."
+    assert "code_refs" not in person.apply.args and "code_refs" not in person.reject.args
     assert (
         "`alice`, `bob`, `carol`, `dave`, `erin`" in person.rationale
         and "zed" not in person.rationale

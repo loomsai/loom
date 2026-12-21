@@ -55,3 +55,20 @@ Do not pick Loom Lite for a team or more than one process. It binds `127.0.0.1`,
 - **Workers in that one process.** Background workers default on. Replica count above 1, a cell, and Postgres as the memory authority are refused.
 
 Python 3.12 or 3.13, and at least 4 GiB, are the design's floor. Platforms and backup are in the [package README](https://github.com/ClickHouse/loom/blob/main/lite/README.md) and [backup](../operations/backup-and-recovery.md#loom-lite).
+
+## Moving to the full server
+
+Live memories, and documents with their originals, move from Loom Lite to the full server with `loom instance export` and `loom instance import`. Run the export with Lite stopped, under Lite's settings (`LOOM_STORAGE=chdb`, `LOOM_CHDB_PATH`, and `LOOM_ENV_FILE` for the data directory's `loom.env`), as a [restore](../operations/backup-and-recovery.md#restoring-lite) does for other commands on that directory. It writes the selected orgs into a new or empty directory:
+
+```bash
+loom instance export --org <org> --out ./loom-bundle
+```
+
+Repeat `--org` for another org. `--namespace` exports that memory namespace, and the accounts that own it or hold grants on it, instead of every memory namespace of the org (repeat it for another). On the full server, the import prints a plan and writes nothing until `--apply` and `--expect-plan` name the digest the plan printed:
+
+```bash
+loom instance import --bundle ./loom-bundle
+loom instance import --bundle ./loom-bundle --apply --expect-plan <digest>
+```
+
+The full server embeds the memories and documents it imports. The code index stays behind. Register the repositories the manifest lists, and the full server indexes them again. The flags, the map file and everything else the bundle leaves behind are in [moving orgs into another deployment](../operations/consolidation.md).

@@ -1,9 +1,9 @@
 """The tenancy check's statements against a real Postgres (server/auth/tenancy.py): the
 recording insert records an org only while the mode is `recording`, a second insert
-conflicts, the placement insert is idempotent, attach's write of the mode and a
-recording insert never cross, and `loom.cell_first` refuses an update, a delete or a
-truncate, also under `session_replication_role = replica`. Each test leaves the
-database as it found it."""
+conflicts, the placement insert is idempotent, the read of the held orgs answers each
+recorded or placed org once, attach's write of the mode and a recording insert never
+cross, and `loom.cell_first` refuses an update, a delete or a truncate, also under
+`session_replication_role = replica`. Each test leaves the database as it found it."""
 
 from __future__ import annotations
 
@@ -46,6 +46,9 @@ async def test_the_recording_and_placement_statements() -> None:
             await conn.execute(TENANCY_ADD, c)
             await conn.execute(TENANCY_ADD, c)  # a retried placement writes no second row
             assert await conn.fetchval("SELECT count(*) FROM loom.tenancy WHERE org = $1", c) == 1
+            # The orgs the cell holds: each recorded or placed org once, no other.
+            held = [row["org"] for row in await conn.fetch(tenancy._HELD)]
+            assert (held.count(a), held.count(c), held.count(b)) == (1, 1, 0)
         finally:
             await tx.rollback()
     finally:

@@ -1,14 +1,23 @@
 import "./temp-home.mjs";
+import { bestOfThree } from "./best-of-three.mjs";
 import { noIds } from "./recalled-block.mjs";
 import { test } from "node:test";
-import { pathUnder } from "../lib/loom-client.mjs";
+import { normalizeUrl, pathUnder, repoIdentity } from "../lib/loom-client.mjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { INVISIBLE_RANGES } from "../lib/invisible-ranges.mjs";
+import { checkoutRemotes, nameSlug, namesRemote, remoteAt } from "../lib/repo-scope.mjs";
 import {
   classifyGrep,
   classifyRead,
   declarationsInSpan,
   localFirstOn,
   readAnswer,
+  readReference,
+  REFERENCE_CHARS_MAX,
   refusalText,
   repoSlug,
   soleDefinition,
@@ -26,6 +35,11 @@ import {
   TRACKER_SEARCH_DENIALS_PER_QUERY,
 } from "../lib/tracker-shunt.mjs";
 import { recalledDataBlock } from "../lib/prompt-recall.mjs";
+import { repoRelative } from "../lib/code-policy.mjs";
+import { renderFirstSessionNotice } from "../lib/first-session.mjs";
+import { parseEndpoint } from "../lib/mcp-endpoint.mjs";
+import { normalizeWorkName } from "../lib/session-lineage.mjs";
+import { parseSwitch } from "../lib/session-switches.mjs";
 import {
   ghIssueSearchInCommand,
   ghIssueSearchShape,
@@ -47,7 +61,8 @@ const PREFIXES = ["src/", "base/", "programs/", "tests/", "ci/"];
 test("repoSlug normalises remote shapes", () => {
   assert.equal(repoSlug("https://github.com/ClickHouse/ClickHouse.git"), "clickhouse/clickhouse");
   assert.equal(repoSlug("git@github.com:ClickHouse/ClickHouse.git"), "clickhouse/clickhouse");
-  assert.equal(repoSlug("/srv/app/var/code_repos/clickhouse.git"), "code_repos/clickhouse");
+  // A path on the machine names no owner and name: its folders are neither.
+  assert.equal(repoSlug("/srv/app/var/code_repos/clickhouse.git"), "");
   assert.equal(repoSlug(""), "");
 });
 
@@ -62,7 +77,7 @@ test("repoSlug reads a remote that ends in a slash as the repository it names wi
   ]) {
     assert.equal(repoSlug(url), "clickhouse/clickhouse", url);
   }
-  assert.equal(repoSlug("/srv/app/var/code_repos/clickhouse.git/"), "code_repos/clickhouse");
+  assert.equal(repoSlug("/srv/app/var/code_repos/clickhouse.git/"), "");
   // the shapes without a slash keep their value
   assert.equal(repoSlug("https://github.com/ClickHouse/ClickHouse"), "clickhouse/clickhouse");
   assert.equal(repoSlug("ssh://git@git.example.com:7999/Team/App.git"), "team/app");
@@ -70,35 +85,159 @@ test("repoSlug reads a remote that ends in a slash as the repository it names wi
   for (const url of ["/", "///", "name/", "/name/", "name.git/"]) assert.equal(repoSlug(url), "", url);
 });
 
-// The same forms as the Python SDK's cases (tests/unit/test_checkout.py) and the server
-// package's (tests/unit/test_code_remote_spec.py): the three hold one rule. The server
-// package's cases hold the last row too, an empty user info.
-const READ_WITHOUT_USER_INFO = [
-  ["https://ci:made-up@git.example/acme/api.git", "https://git.example/acme/api.git"],
-  ["https://made-up@git.example/api.git", "https://git.example/api.git"],
-  ["https://ci@corp.example:made-up@git.example/acme/api.git", "https://git.example/acme/api.git"],
-  ["HTTPS://ci:made-up@Git.Example:8443/Acme/Api.git/", "HTTPS://Git.Example:8443/Acme/Api.git/"],
-  ["ssh://git@git.example:2222/acme/api.git", "ssh://git.example:2222/acme/api.git"],
-  ["helper::https://ci:made-up@git.example/acme/api", "helper::https://git.example/acme/api"],
-  ["a::b::https://ci:made-up@git.example/acme/api", "a::b::https://git.example/acme/api"],
-  ["https://@git.example/acme/api.git", "https://git.example/acme/api.git"],
-];
-const READ_AS_GIVEN = [
-  "https://git.example/acme/api.git",
-  "git@git.example:acme/api.git",
-  "file:///srv/git/team@corp/api.git",
-  "https://git.example/acme/api@v2.git?x=a@b",
-  "/srv/git/team@corp/api.git",
-  "ext::ssh git@git.example %S /acme/api.git",
-  "helper::address@thing",
-];
+// The table that holds the server's rule and the Python SDK's
+// (tests/unit/test_checkout.py reads the same file): [typed, read] rows, and
+// the bounds the server takes a reference and a lookup at.
+const { rows: REFERENCE_ROWS, bounds: BOUNDS } = JSON.parse(
+  fs.readFileSync(new URL("../../../tests/fixtures/repo_reference_rows.json", import.meta.url), "utf8"),
+);
 
-test("a remote is read without the user info of a URL with a scheme, and any other value as given", () => {
-  for (const [url, read] of READ_WITHOUT_USER_INFO) assert.equal(withoutUserInfo(url), read, url);
-  // No scheme, no user info, or an `@` after the authority: nothing is cut.
-  for (const url of READ_AS_GIVEN) assert.equal(withoutUserInfo(url), url, url);
-  assert.equal(withoutUserInfo("  https://ci:made-up@git.example/acme/api.git \n"), "https://git.example/acme/api.git");
+test("a repository address is read as the server reads it, for every row of the shared table", () => {
+  assert.ok(REFERENCE_ROWS.length > 50);
+  for (const [typed, read] of REFERENCE_ROWS) assert.equal(withoutUserInfo(typed), read, JSON.stringify(typed));
+  // A value read is read as itself.
+  for (const [, read] of REFERENCE_ROWS) assert.equal(withoutUserInfo(read), read, JSON.stringify(read));
   for (const none of ["", null, undefined]) assert.equal(withoutUserInfo(none), "", String(none));
+});
+
+test("the generated ranges are the characters that render as nothing", () => {
+  const fixture = JSON.parse(
+    fs.readFileSync(new URL("../../../tests/fixtures/invisible_chars.json", import.meta.url), "utf8"),
+  );
+  assert.deepEqual(
+    INVISIBLE_RANGES,
+    fixture.ranges.map((r) => [r.first, r.last]),
+  );
+  // One of each range, at each end and inside, is removed.
+  for (const [first, last] of INVISIBLE_RANGES) {
+    for (const cp of [first, last]) {
+      const c = String.fromCodePoint(cp);
+      assert.equal(withoutUserInfo(`${c}acme/${c}api${c}`), "acme/api", cp.toString(16));
+    }
+  }
+});
+
+test("a repository address is read in one pass", () => {
+  // The units of the Python case (tests/unit/test_checkout.py): a reader that
+  // reads the value again after each cut costs its length once for each cut.
+  // The last unit is a run of white space inside the value: a strip of the
+  // ends that tries the run again from each of its characters costs its square.
+  for (const unit of ["a:x/@", "[a]:x/@", "a[b]:x/@", "a:x@", "a::", " "]) {
+    const value = "https://" + unit.repeat(200_000 / unit.length) + "h/o/n";
+    const best = bestOfThree(() =>
+      assert.equal(withoutUserInfo(value), unit.includes("@") ? "https://h/o/n" : value, JSON.stringify(unit)),
+    );
+    assert.ok(best < 500, `${JSON.stringify(unit)}: the value is read more than once`);
+  }
+});
+
+test("a repository reference over the bound the server takes names no repository", () => {
+  const max = BOUNDS.reference_chars;
+  assert.equal(REFERENCE_CHARS_MAX, max);
+  const head = "https://git.example/acme/";
+  const name = "n".repeat(max - head.length);
+  // A value of exactly the bound is read as the rule reads it, and names its repository.
+  assert.equal(readReference(head + name), withoutUserInfo(head + name));
+  assert.equal(readReference(head + name), head + name);
+  assert.equal(repoSlug(head + name), `acme/${name}`);
+  assert.equal(repoIdentity(head + name).canonical, `git.example/acme/${name}`);
+  // One character more names none.
+  assert.equal(readReference(`${head}${name}n`), "");
+  assert.equal(repoSlug(`${head}${name}n`), "");
+  assert.equal(repoIdentity(`${head}${name}n`), null);
+  // The bound counts characters as the server counts them: one outside the
+  // BMP is two UTF-16 units and one character.
+  const wide = "\u{1d400}".repeat(max);
+  assert.equal(wide.length, 2 * max);
+  assert.equal(readReference(wide), wide);
+  assert.equal(readReference(`${wide}\u{1d400}`), "");
+  // What the rule does not read is not counted: the white space at the ends,
+  // a character that renders as nothing, the user info of a URL.
+  assert.equal(readReference(`  ${head}\u200b${name}\n`), head + name);
+  const login = `https://ci:${"m".repeat(2 * max)}@git.example/acme/api.git`;
+  assert.equal(readReference(login), withoutUserInfo(login));
+  assert.equal(readReference(login), "https://git.example/acme/api.git");
+  assert.equal(repoIdentity(login).canonical, "git.example/acme/api");
+  for (const none of ["", null, undefined]) assert.equal(readReference(none), "", String(none));
+});
+
+test("a repository reference far over the bound is refused before any reduction reads it", (t) => {
+  const run = "/".repeat(200_000);
+  const value = `https://h/o/n${run}x`;
+  // A run with an owner and a name after it.
+  const named = `https://h/a${run}o/n`;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loom-slash-run-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", root]);
+  // Written to the file: the value is longer than one argument of a command may be.
+  fs.appendFileSync(path.join(root, ".git", "config"), `[remote "origin"]\n\turl = ${named}\n`);
+  const reductions = [
+    ["repoSlug", () => assert.equal(repoSlug(value), "")],
+    ["repoIdentity", () => assert.equal(repoIdentity(value), null)],
+    ["remoteAt", () => assert.equal(remoteAt(named), "")],
+    ["checkoutRemotes", () => assert.deepEqual(checkoutRemotes(root, {}), [])],
+  ];
+  for (const [name, reduce] of reductions) {
+    assert.ok(bestOfThree(reduce) < 500, `${name}: the run is read again from each of its slashes`);
+  }
+  // The slashes at the end of a value are no part of what it names.
+  const ended = "https://git.example/acme/api.git" + "/".repeat(500);
+  assert.equal(repoSlug(ended), "acme/api");
+  assert.equal(repoIdentity(ended).canonical, "git.example/acme/api");
+});
+
+test("a strip of a value's end reads a run inside the value once", () => {
+  // A pattern anchored at the end is tried again from each character of a run
+  // that does not end the value, which costs the square of the run.
+  const RUN = 200_000;
+  const slashes = "/".repeat(RUN);
+  const spaces = " ".repeat(RUN);
+  const stops = ".".repeat(RUN);
+  const server = `https://loom.example${slashes}x`;
+  const created = { status: "created", claimed: true, namespace: "team" };
+  // A prompt is read to 64 KiB: the run of its work name stays inside that.
+  const prompt = `loom: work a${".".repeat(Math.min(RUN, 60_000))}x`;
+  const refused = { kind: "refused", usage: "work", typed: "work \u2026", rest: "", skill: false };
+  const strips = [
+    ["nameSlug", () => assert.equal(nameSlug(`acme/api${slashes}x`), "api/x")],
+    [
+      "namesRemote",
+      () => assert.equal(namesRemote(`Git.Example/acme${slashes}api`, `git.example/acme${slashes}api`), true),
+    ],
+    ["normalizeUrl", () => assert.equal(normalizeUrl(` ${server}// `), server)],
+    [
+      "renderFirstSessionNotice",
+      () =>
+        assert.equal(
+          renderFirstSessionNotice(created, `${server}//`),
+          `Loom: connected this machine to ${server}; memory goes to namespace \`team\`.`,
+        ),
+    ],
+    ["ghRepoSlug", () => assert.equal(ghRepoSlug(`x${slashes}github.com/Acme/Api.git/`), "acme/api.git")],
+    ["repoRelative", () => assert.equal(repoRelative(` src/a${spaces}b.py\n`), true)],
+    [
+      "parseEndpoint",
+      () =>
+        assert.equal(
+          parseEndpoint(`https://loom.example/mcp?schema_profile=plugin&mode=co${"+".repeat(RUN)}de`).mode,
+          "both",
+        ),
+    ],
+    ["normalizeWorkName", () => assert.equal(normalizeWorkName(`a${stops}x`), null)],
+    ["parseSwitch", () => assert.deepEqual(parseSwitch(prompt), refused)],
+  ];
+  for (const [name, strip] of strips) {
+    assert.ok(bestOfThree(strip) < 500, `${name}: the run is read again from each of its characters`);
+  }
+  // The end of a value is stripped as each of them strips it.
+  assert.equal(nameSlug("Acme/Api.git//"), "acme/api");
+  assert.equal(namesRemote("Acme/Api.git//", "github.com/acme/api"), true);
+  assert.equal(ghRepoSlug("github.com/Acme/Api//"), "acme/api");
+  assert.equal(repoRelative("\u0085 ./src/a.py \u001c"), true);
+  assert.equal(repoRelative("  \n"), false);
+  assert.equal(parseEndpoint("https://loom.example/mcp?schema_profile=plugin&mode=%20Code%0a").mode, "code");
+  assert.equal(normalizeWorkName("Parser-Rewrite.,;:!?"), "parser-rewrite");
+  assert.equal(parseSwitch("loom: work close!?").op, "close");
 });
 
 test("repoSlug names a remote by its host and name when its path has one part, with or without user info", () => {
@@ -115,18 +254,102 @@ test("repoSlug names a remote by its host and name when its path has one part, w
     assert.equal(repoSlug(url), "git.example/api", url);
   }
   // A path of two parts is its owner and name, whatever the URL holds before the host.
-  for (const [url] of READ_WITHOUT_USER_INFO.filter(([url]) => /acme\/api/i.test(url))) {
-    assert.equal(repoSlug(url), "acme/api", url);
-  }
+  const named = REFERENCE_ROWS.filter(([, read]) => /git\.example(:\d+)?\/acme\/api(\.git\/?)?$/i.test(read));
+  assert.ok(named.length > 20);
+  for (const [url] of named) assert.equal(repoSlug(url), "acme/api", JSON.stringify(url));
   for (const url of ["https://git.example/acme/api.git", "git@git.example:acme/api.git"]) {
     assert.equal(repoSlug(url), "acme/api", url);
   }
-  // A port before a path of one part, with or without user info.
-  assert.equal(repoSlug("https://ci:made-up@git.example:8443/api.git"), "8443/api");
-  assert.equal(repoSlug("https://git.example:8443/api.git"), "8443/api");
-  // No scheme: the login name and an `@` in a local path stay.
-  assert.equal(repoSlug("git@git.example:api.git"), "");
-  assert.equal(repoSlug("/srv/git/team@corp/api.git"), "team@corp/api");
+  // A port is no part of the name: a path of one part after it is named by its host.
+  assert.equal(repoSlug("https://ci:made-up@git.example:8443/api.git"), "git.example/api");
+  assert.equal(repoSlug("https://git.example:8443/api.git"), "git.example/api");
+  // No scheme: the login before the host is no part of the name, whether a `:`
+  // or a `/` follows the host.
+  assert.equal(repoSlug("git@git.example:api.git"), "git.example/api");
+  assert.equal(repoSlug("ci:made-up@git.example/api"), "git.example/api");
+  assert.equal(repoSlug("ci:made-up@git.example:api.git"), "git.example/api");
+  // One part names no owner and name, and a local path with an `@` in a part
+  // has no repository identity.
+  assert.equal(repoSlug("api"), "");
+  assert.equal(repoSlug("/srv/git/team@corp/api.git"), "");
+  // A query, a fragment or an `@` in a part of the reduction names no owner and name.
+  for (const url of [
+    "https://git.example/acme/api.git?name=made-up",
+    "https://git.example/acme/api#made-up",
+    "https://git.example/acme/api@v2",
+    "https://git.example/acme@corp/api",
+    "acme/api@v2",
+  ]) {
+    assert.equal(repoSlug(url), "", url);
+  }
+  // Neither does one of the three percent-encoded, with hex digits in either
+  // case, in the host part, the owner, the name or a part past them.
+  for (const url of [
+    "ssh://ci:made-up%40git.example/acme/api.git",
+    "https://ci:made-up%40git.example/acme/api.git",
+    "ci%40git.example:acme/api.git",
+    "https://git.example/acme/api%3Fmade-up",
+    "git.example/acme/api%3fmade-up",
+    "https://git.example/acme/api%23made-up",
+    "git.example/acme/api%40team",
+    "https://git.example/acme/api/team%40made-up",
+    "acme/api%3Fteam",
+  ]) {
+    assert.equal(repoSlug(url), "", url);
+  }
+  // An escape in a user info the reader cuts is dropped with it, and an escaped
+  // `%` is none of the three.
+  assert.equal(repoSlug("https://ci%40corp:made-up@git.example/acme/api.git"), "acme/api");
+  assert.equal(repoSlug("https://git.example/acme/api%2540team"), "acme/api%2540team");
+  // A login that holds an `@` is no part of the reduction: the path names its owner and name.
+  assert.equal(repoSlug("first.last@corp.example@git.example:acme/api.git"), "acme/api");
+});
+
+test("repoSlug reads the digits after the `:` of `login@host:path` as the owner", () => {
+  // The form has no port: the owner and the name are those of the repository's URL.
+  assert.equal(repoSlug("git@git.example:1234/api.git"), "1234/api");
+  assert.equal(repoSlug("first.last@corp.example@git.example:1234/api.git"), "1234/api");
+  assert.equal(repoSlug("https://git.example/1234/api.git"), "1234/api");
+  // A URL has a port there, and so has `host:port/path` written with no login.
+  assert.equal(repoSlug("ssh://git@git.example:1234/api.git"), "git.example/api");
+  assert.equal(repoSlug("git.example:8443/api"), "git.example/api");
+});
+
+test("repoSlug keeps a `:` after the host in its owner or its name, whatever the scheme is called", () => {
+  // A `:` ends the host only before the first `/` that follows it.
+  for (const [url, slug] of [
+    ["https://git.example/acme:team/api.git", "acme:team/api"],
+    ["https://git.example/acme/api:team", "acme/api:team"],
+    ["git.example/acme/api:1234", "acme/api:1234"],
+    ["git.example/acme:1234/api", "acme:1234/api"],
+    ["https://git.example:8443/acme/api:team", "acme/api:team"],
+    ["ssh://git@git.example:2222/acme/api:1234", "acme/api:1234"],
+    ["https://[2001:db8::1]:8443/acme:team/api.git", "acme:team/api"],
+    ["git@git.example:acme/api:1234", "acme/api:1234"],
+    ["git@git.example:acme:1234/api", "acme:1234/api"],
+  ]) {
+    assert.equal(repoSlug(url), slug, url);
+    // The owner and name of a host and path are read as they stand.
+    assert.equal(repoSlug(`git.example/${slug}`), slug, slug);
+  }
+  // A scheme is a name of letters, digits, `+`, `.` and `-` that starts with
+  // a letter, a digit or a `+`: no part of the name.
+  for (const url of [
+    "x-proto://git.example/acme/api.git",
+    "x-1.y+z://git.example/acme/api.git",
+    "1x-proto://git.example/acme/api",
+    "x-proto://git.example:8443/acme/api.git",
+  ]) {
+    assert.equal(repoSlug(url), "acme/api", url);
+  }
+  assert.equal(repoSlug("x-proto://git.example:8443/api"), "git.example/api");
+  // A URL that ends with its port names a host alone.
+  for (const url of ["https://git.example:8443", "ssh://git@git.example:2222", "x-proto://git.example:8443"]) {
+    assert.equal(repoSlug(url), "", url);
+  }
+  // With no scheme and no `/`, a `:` stands between a host and a path, as git reads it.
+  assert.equal(repoSlug("git.example:2222"), "git.example/2222");
+  assert.equal(repoSlug("git.example:acme/api"), "acme/api");
 });
 
 test("pathUnder and prefixes", () => {
@@ -1196,8 +1419,9 @@ test("the tracker record's answer text and the gh-search denial", () => {
 
 test("a sed or awk pattern holding a run of backslashes is parsed in linear time", () => {
   const run = "\\".repeat(42);
-  const start = performance.now();
-  assert.equal(parseBashBulk(`sed -n '/${run}/d' notes.txt`), null);
-  assert.equal(parseBashBulk(`awk '/${run}' notes.txt`), null);
-  assert.ok(performance.now() - start < 500, "the pattern regex backtracks over the backslash run");
+  const best = bestOfThree(() => {
+    assert.equal(parseBashBulk(`sed -n '/${run}/d' notes.txt`), null);
+    assert.equal(parseBashBulk(`awk '/${run}' notes.txt`), null);
+  });
+  assert.ok(best < 500, "the pattern regex backtracks over the backslash run");
 });

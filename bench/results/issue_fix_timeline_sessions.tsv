@@ -1,0 +1,613 @@
+task	repository	position	arm	repetition	state	set_aside	dollars	wall_seconds	answered_requests	graded	resolved	rows_fix_record	rows_repository	rows_working_memory_note	rows_other	rows_tool_calls	rows_turns	handed
+pylint-dev__pylint-10801	pylint-dev/pylint	1	N	1	valid		0.071419	11.5	5	yes	yes							
+pylint-dev__pylint-10801	pylint-dev/pylint	1	L	1	valid		0.072294	16.3	4	yes	yes	0	0	0	0	0	0	
+pylint-dev__pylint-11140	pylint-dev/pylint	2	N	1	valid		0.078249	15.2	6	yes	yes							
+pylint-dev__pylint-11140	pylint-dev/pylint	2	L	1	valid		0.078483	15.0	4	yes	yes	1	0	1	0	3	3	fix_record,working_memory_note,own_records
+pylint-dev__pylint-pr11150	pylint-dev/pylint	3	N	1	valid		0.063749	9.5	5	yes	yes							
+pylint-dev__pylint-pr11150	pylint-dev/pylint	3	L	1	valid		0.070533	11.6	4	yes	yes	1	0	1	0	7	6	fix_record,working_memory_note,own_records
+pylint-dev__pylint-11228	pylint-dev/pylint	4	N	1	valid		0.080779	16.7	7	yes	no							
+pylint-dev__pylint-11228	pylint-dev/pylint	4	L	1	valid		0.089794	22.8	7	yes	no	1	0	1	0	10	8	fix_record,working_memory_note,own_records
+pylint-dev__pylint-pr11270	pylint-dev/pylint	5	N	1	valid		0.101634	23.8	7	yes	yes							
+pylint-dev__pylint-pr11270	pylint-dev/pylint	5	L	1	valid		0.094543	26.3	5	yes	yes	2	0	1	0	17	12	fix_record,working_memory_note,own_records
+pylint-dev__pylint-11315	pylint-dev/pylint	6	N	1	valid		0.078909	24.2	4	yes	yes							
+pylint-dev__pylint-11315	pylint-dev/pylint	6	L	1	valid		0.080834	25.7	3	yes	yes	3	0	1	0	20	15	fix_record,working_memory_note,own_records
+pylint-dev__pylint-pr11363	pylint-dev/pylint	7	N	1	valid		0.081636	20.1	7	yes	yes							
+pylint-dev__pylint-pr11363	pylint-dev/pylint	7	L	1	valid		0.080784	13.8	4	yes	yes	4	0	1	0	22	17	fix_record,working_memory_note
+pylint-dev__pylint-11295	pylint-dev/pylint	8	N	1	valid		0.096166	27.4	7	yes	no							
+pylint-dev__pylint-11295	pylint-dev/pylint	8	L	1	valid		0.130122	158.0	9	yes	no	4	0	1	0	25	19	fix_record,working_memory_note
+pylint-dev__pylint-9274	pylint-dev/pylint	9	N	1	valid		0.102338	28.6	7	yes	no							
+pylint-dev__pylint-9274	pylint-dev/pylint	9	L	1	valid		0.108443	32.8	7	yes	no	4	1	1	0	32	22	fix_record,repository,working_memory_note
+pylint-dev__pylint-3668	pylint-dev/pylint	10	N	1	valid		0.079919	17.2	7	yes	yes							
+pylint-dev__pylint-3668	pylint-dev/pylint	10	L	1	valid		0.103643	32.1	8	yes	yes	4	1	1	0	37	24	fix_record,repository,working_memory_note
+pylint-dev__pylint-3136	pylint-dev/pylint	11	N	1	valid		0.144069	131.5	13	yes	yes							
+pylint-dev__pylint-3136	pylint-dev/pylint	11	L	1	valid		0.121983	215.3	10	yes	yes	4	1	1	0	44	27	fix_record,repository,working_memory_note
+pylint-dev__pylint-3705	pylint-dev/pylint	12	N	1	valid		0.089691	24.2	8	yes	yes							
+pylint-dev__pylint-3705	pylint-dev/pylint	12	L	1	valid		0.090938	27.1	6	yes	yes	4	1	1	0	50	32	fix_record,repository,working_memory_note
+pylint-dev__pylint-10029	pylint-dev/pylint	13	N	1	valid		0.081933	16.0	6	yes	yes							
+pylint-dev__pylint-10029	pylint-dev/pylint	13	L	1	valid		0.082187	23.7	4	yes	yes	5	1	1	0	54	34	fix_record,repository,working_memory_note
+pylint-dev__pylint-8192	pylint-dev/pylint	14	N	1	valid		0.071890	20.4	3	yes	no							
+pylint-dev__pylint-8192	pylint-dev/pylint	14	L	1	valid		0.102430	32.8	6	yes	no	5	1	1	0	58	37	fix_record,repository,working_memory_note
+pylint-dev__pylint-11511	pylint-dev/pylint	15	N	1	valid		0.061979	10.4	3	yes	no							
+pylint-dev__pylint-11511	pylint-dev/pylint	15	L	1	valid		0.073889	14.5	3	yes	yes	6	1	1	0	62	39	fix_record,repository,working_memory_note
+pylint-dev__pylint-11521	pylint-dev/pylint	16	N	1	valid		0.058669	7.3	3	yes	yes							
+pylint-dev__pylint-11521	pylint-dev/pylint	16	L	1	valid		0.072289	9.8	3	yes	yes	6	1	1	0	64	41	fix_record,repository,working_memory_note
+pylint-dev__pylint-11530	pylint-dev/pylint	17	N	1	valid		0.073325	8.5	4	yes	no							
+pylint-dev__pylint-11530	pylint-dev/pylint	17	L	1	valid		0.086472	16.0	5	yes	no	6	1	1	0	67	43	fix_record,repository,working_memory_note
+pylint-dev__pylint-11440	pylint-dev/pylint	18	N	1	valid		0.116542	33.3	10	yes	yes							
+pylint-dev__pylint-11440	pylint-dev/pylint	18	L	1	valid		0.165344	71.6	14	yes	no	6	1	1	0	70	46	fix_record,repository,working_memory_note
+pylint-dev__pylint-3325	pylint-dev/pylint	19	N	1	valid		0.093044	21.9	7	yes	yes							
+pylint-dev__pylint-3325	pylint-dev/pylint	19	L	1	valid		0.091615	21.2	5	yes	yes	7	1	1	0	83	49	fix_record,repository,working_memory_note
+pylint-dev__pylint-11459	pylint-dev/pylint	20	N	1	valid		0.083413	21.5	7	yes	yes							
+pylint-dev__pylint-11459	pylint-dev/pylint	20	L	1	valid		0.073434	11.0	3	yes	yes	7	1	1	0	86	51	fix_record,repository,working_memory_note,own_records
+pylint-dev__pylint-7545	pylint-dev/pylint	21	N	1	valid		0.086606	22.7	6	yes	no							
+pylint-dev__pylint-7545	pylint-dev/pylint	21	L	1	valid		0.132311	46.5	11	yes	no	7	1	1	0	88	53	fix_record,repository,working_memory_note
+pylint-dev__pylint-9126	pylint-dev/pylint	22	N	1	valid	code_host	0.193874	131.2	18	yes	yes							
+pylint-dev__pylint-9126	pylint-dev/pylint	22	L	1	valid		0.203007	57.7	18	yes	no	8	1	1	0	99	57	fix_record,repository,working_memory_note
+pylint-dev__pylint-5955	pylint-dev/pylint	23	N	1	valid	code_host	0.189515	317.9	20	yes	no							
+pylint-dev__pylint-5955	pylint-dev/pylint	23	L	1	valid		0.125349	56.1	9	yes	no	9	1	1	0	117	61	fix_record,repository,working_memory_note,own_records
+pylint-dev__pylint-8600	pylint-dev/pylint	24	N	1	valid		0.076802	13.0	4	yes	no							
+pylint-dev__pylint-8600	pylint-dev/pylint	24	L	1	valid		0.100073	23.8	5	yes	yes	10	1	1	0	125	64	fix_record,repository,working_memory_note
+pylint-dev__pylint-11567	pylint-dev/pylint	25	N	1	valid		0.082795	20.3	4	yes	no							
+pylint-dev__pylint-11567	pylint-dev/pylint	25	L	1	valid		0.106598	34.8	6	yes	no	10	1	1	0	130	66	fix_record,repository,working_memory_note
+pylint-dev__pylint-11701	pylint-dev/pylint	26	N	1	valid		0.131583	65.8	11	yes	no							
+pylint-dev__pylint-11701	pylint-dev/pylint	26	L	1	valid		0.118802	33.9	7	yes	no	11	1	1	0	136	68	fix_record,repository,working_memory_note
+pylint-dev__pylint-11679	pylint-dev/pylint	27	N	1	valid		0.073261	9.9	3	yes	no							
+pylint-dev__pylint-11679	pylint-dev/pylint	27	L	1	valid		0.088770	18.2	4	yes	no	12	1	1	0	144	70	fix_record,repository,working_memory_note
+pylint-dev__pylint-22	pylint-dev/pylint	28	N	1	valid		0.086075	14.9	4	yes	no							
+pylint-dev__pylint-22	pylint-dev/pylint	28	L	1	valid		0.105799	25.4	5	yes	no	12	1	1	0	148	73	fix_record,repository,working_memory_note
+pylint-dev__pylint-11809	pylint-dev/pylint	29	N	1	valid		0.083422	21.4	4	yes	yes							
+pylint-dev__pylint-11809	pylint-dev/pylint	29	L	1	valid		0.098779	26.0	4	yes	yes	13	1	1	0	152	75	fix_record,repository,working_memory_note
+pylint-dev__pylint-8831	pylint-dev/pylint	30	N	1	valid		0.084843	16.0	6	yes	yes							
+pylint-dev__pylint-8831	pylint-dev/pylint	30	L	1	valid		0.094218	29.9	6	yes	yes	14	1	1	0	156	77	fix_record,repository,working_memory_note
+sympy__sympy-29392	sympy/sympy	1	N	1	valid		0.111721	44.0	6	yes	no							
+sympy__sympy-29392	sympy/sympy	1	L	1	valid		0.107930	44.6	6	yes	no	0	0	0	0	0	0	
+sympy__sympy-27436	sympy/sympy	2	N	1	valid		0.094042	33.3	7	yes	no							
+sympy__sympy-27436	sympy/sympy	2	L	1	valid		0.098914	34.0	6	yes	no	1	0	1	0	5	3	fix_record,working_memory_note,own_records
+sympy__sympy-30110	sympy/sympy	3	N	1	valid		0.147674	80.0	9	yes	no							
+sympy__sympy-30110	sympy/sympy	3	L	1	valid		0.148777	75.1	8	yes	no	2	0	1	0	10	5	fix_record,working_memory_note,own_records
+sympy__sympy-30268	sympy/sympy	4	N	1	valid		0.203512	114.8	17	yes	no							
+sympy__sympy-30268	sympy/sympy	4	L	1	valid		0.227379	245.7	19	yes	no	2	0	1	0	18	7	fix_record,working_memory_note,own_records
+sympy__sympy-30272	sympy/sympy	5	N	1	valid		0.104282	30.1	6	yes	no							
+sympy__sympy-30272	sympy/sympy	5	L	1	valid		0.121187	34.7	8	yes	no	2	1	1	0	36	11	fix_record,repository,working_memory_note,own_records
+sympy__sympy-30271	sympy/sympy	6	N	1	valid		0.077019	14.6	4	yes	no							
+sympy__sympy-30271	sympy/sympy	6	L	1	valid		0.101222	24.7	5	yes	no	2	1	1	0	42	13	fix_record,repository,working_memory_note,own_records
+sympy__sympy-30387	sympy/sympy	7	N	1	valid		0.590809	552.7	41	yes	no							
+sympy__sympy-30387	sympy/sympy	7	L	1	valid		0.683498	526.1	45	yes	no	2	1	1	0	45	15	fix_record,repository,working_memory_note,own_records
+sympy__sympy-30560	sympy/sympy	8	N	1	valid		0.082272	24.7	5	yes	no							
+sympy__sympy-30560	sympy/sympy	8	L	1	valid		0.097409	22.2	6	yes	no	2	1	1	0	89	22	fix_record,repository,working_memory_note,own_records
+sympy__sympy-30395	sympy/sympy	9	N	1	valid		0.082671	14.2	4	yes	no							
+sympy__sympy-30395	sympy/sympy	9	L	1	valid		0.086763	18.4	3	yes	no	3	1	1	0	93	24	fix_record,repository,working_memory_note
+sympy__sympy-pr30601	sympy/sympy	10	N	1	valid		0.238715	359.8	18	yes	no							
+sympy__sympy-pr30601	sympy/sympy	10	L	1	valid		0.255717	214.4	18	yes	no	4	1	1	0	95	26	fix_record,repository,working_memory_note
+sympy__sympy-30588	sympy/sympy	11	N	1	valid		0.069645	12.9	4	yes	no							
+sympy__sympy-30588	sympy/sympy	11	L	1	valid		0.083887	78.4	4	yes	yes	4	1	1	0	112	30	fix_record,repository,working_memory_note
+sympy__sympy-30398	sympy/sympy	12	N	1	valid		0.084996	56.5	6	yes	no							
+sympy__sympy-30398	sympy/sympy	12	L	1	valid		0.099667	63.3	6	yes	no	4	1	1	0	115	32	fix_record,repository,working_memory_note
+sympy__sympy-30663	sympy/sympy	13	N	1	valid		0.067499	24.2	3	yes	no							
+sympy__sympy-30663	sympy/sympy	13	L	1	valid		0.081202	30.4	3	yes	no	4	1	1	0	121	34	fix_record,repository,working_memory_note
+sympy__sympy-23983	sympy/sympy	14	N	1	valid		0.153500	223.3	15	no								
+sympy__sympy-23983	sympy/sympy	14	L	1	valid		0.159188	171.5	13	no		4	1	1	0	124	36	fix_record,repository,working_memory_note
+sympy__sympy-30714	sympy/sympy	15	N	1	valid		0.168588	177.9	15	yes	yes							
+sympy__sympy-30714	sympy/sympy	15	L	1	valid		0.122874	98.3	8	yes	yes	5	1	1	0	136	38	fix_record,repository,working_memory_note
+sympy__sympy-26206	sympy/sympy	16	N	1	valid		0.097472	54.5	7	yes	yes							
+sympy__sympy-26206	sympy/sympy	16	L	1	valid		0.083555	34.5	4	yes	yes	6	1	1	0	142	40	fix_record,repository,working_memory_note
+sympy__sympy-pr30779	sympy/sympy	17	N	1	valid		0.061089	7.9	3	yes	yes							
+sympy__sympy-pr30779	sympy/sympy	17	L	1	valid		0.074844	10.6	3	yes	yes	7	1	1	0	145	42	fix_record,repository,working_memory_note
+sympy__sympy-30759	sympy/sympy	18	N	1	valid		0.061839	6.8	3	yes	yes							
+sympy__sympy-30759	sympy/sympy	18	L	1	valid		0.074129	12.2	3	yes	yes	7	1	1	0	148	45	fix_record,repository,working_memory_note
+sympy__sympy-pr29693	sympy/sympy	19	N	1	valid		0.064085	7.7	4	yes	yes							
+sympy__sympy-pr29693	sympy/sympy	19	L	1	valid		0.076514	13.8	4	yes	yes	7	1	1	0	151	47	fix_record,repository,working_memory_note
+sympy__sympy-30804	sympy/sympy	20	N	1	valid		0.090357	65.1	6	yes	yes							
+sympy__sympy-30804	sympy/sympy	20	L	1	valid		0.094529	32.9	6	yes	yes	7	1	1	0	154	49	fix_record,repository,working_memory_note
+sympy__sympy-30884	sympy/sympy	21	N	1	valid		0.064811	12.9	3	yes	yes							
+sympy__sympy-30884	sympy/sympy	21	L	1	valid		0.075637	26.3	3	yes	yes	8	1	1	0	158	51	fix_record,repository,working_memory_note
+sympy__sympy-24112	sympy/sympy	22	N	1	valid		0.101550	21.8	7	yes	no							
+sympy__sympy-24112	sympy/sympy	22	L	1	valid		0.081496	12.2	3	yes	no	9	1	1	0	160	53	fix_record,repository,working_memory_note
+sympy__sympy-9154	sympy/sympy	23	N	1	valid		0.145438	193.6	13	yes	no							
+sympy__sympy-9154	sympy/sympy	23	L	1	valid		0.143265	56.6	11	yes	no	9	1	1	0	162	55	fix_record,repository,working_memory_note
+sympy__sympy-16498	sympy/sympy	24	N	1	not_ended		0.750000	0.0	0	no								
+sympy__sympy-16498	sympy/sympy	24	L	1	not_ended		0.750000	0.0	0	no								
+sympy__sympy-23912	sympy/sympy	25	N	1	valid		0.066607	11.7	4	yes	yes							
+sympy__sympy-23912	sympy/sympy	25	L	1	valid		0.079460	18.9	4	yes	yes	10	1	1	0	182	57	fix_record,repository,working_memory_note
+sympy__sympy-31096	sympy/sympy	26	N	1	valid		0.057404	6.0	3	yes	yes							
+sympy__sympy-31096	sympy/sympy	26	L	1	valid		0.068776	9.4	3	yes	yes	11	1	1	0	185	60	fix_record,repository,working_memory_note
+sympy__sympy-31130	sympy/sympy	27	N	1	valid		0.085533	20.5	4	yes	no							
+sympy__sympy-31130	sympy/sympy	27	L	1	valid		0.092143	20.4	3	yes	no	11	1	1	0	187	62	fix_record,repository,working_memory_note,own_records
+pydata__xarray-10900	pydata/xarray	1	N	1	valid		0.107645	129.8	7	yes	no							
+pydata__xarray-10900	pydata/xarray	1	L	1	valid		0.104814	134.2	6	yes	yes	0	0	0	0	0	0	
+pydata__xarray-11567	pydata/xarray	2	N	1	valid		0.089427	38.7	5	yes	no							
+pydata__xarray-11567	pydata/xarray	2	L	1	valid		0.115723	42.5	5	yes	no	1	1	1	0	4	2	fix_record,repository,working_memory_note,own_records
+pydata__xarray-10338	pydata/xarray	3	N	1	valid		0.150705	47.8	12	yes	yes							
+pydata__xarray-10338	pydata/xarray	3	L	1	valid		0.175854	121.5	12	yes	yes	2	1	1	0	10	4	fix_record,repository,working_memory_note,own_records
+pydata__xarray-11651	pydata/xarray	4	N	1	valid		0.172300	60.6	14	yes	no							
+pydata__xarray-11651	pydata/xarray	4	L	1	valid		0.197893	96.3	13	yes	yes	3	1	1	0	21	7	fix_record,repository,working_memory_note
+pydata__xarray-7527	pydata/xarray	5	N	1	valid		0.079328	17.1	6	yes	yes							
+pydata__xarray-7527	pydata/xarray	5	L	1	valid		0.098564	32.5	7	yes	yes	4	1	1	0	34	9	fix_record,repository,working_memory_note
+pydata__xarray-pr11687	pydata/xarray	6	N	1	valid		0.064942	10.0	4	yes	no							
+pydata__xarray-pr11687	pydata/xarray	6	L	1	valid		0.073259	20.5	3	yes	no	4	1	1	0	39	11	fix_record,repository,working_memory_note
+pydata__xarray-11455	pydata/xarray	7	N	1	valid		0.082803	22.1	5	yes	no							
+pydata__xarray-11455	pydata/xarray	7	L	1	valid		0.090034	27.6	3	yes	no	5	1	1	0	42	14	fix_record,repository,working_memory_note
+pydata__xarray-pr11696	pydata/xarray	8	N	1	valid		0.122555	122.5	8	yes	yes							
+pydata__xarray-pr11696	pydata/xarray	8	L	1	valid		0.129690	132.6	7	yes	yes	6	1	1	0	45	16	fix_record,repository,working_memory_note
+pydata__xarray-11672	pydata/xarray	9	N	1	valid		0.065165	9.5	3	yes	yes							
+pydata__xarray-11672	pydata/xarray	9	L	1	valid		0.076991	14.1	3	yes	yes	6	1	1	0	50	18	fix_record,repository,working_memory_note
+pydata__xarray-11019	pydata/xarray	10	N	1	valid		0.088516	53.8	5	yes	no							
+pydata__xarray-11019	pydata/xarray	10	L	1	valid		0.092274	32.8	5	yes	no	6	1	1	0	53	21	fix_record,repository,working_memory_note
+pydata__xarray-10325	pydata/xarray	11	N	1	valid		0.081896	83.9	5	yes	yes							
+pydata__xarray-10325	pydata/xarray	11	L	1	valid		0.122420	104.6	8	yes	yes	7	1	1	0	57	23	fix_record,repository,working_memory_note
+pydata__xarray-11560	pydata/xarray	12	N	1	valid		0.080908	33.4	5	yes	no							
+pydata__xarray-11560	pydata/xarray	12	L	1	valid		0.095808	35.0	5	yes	no	8	1	1	0	64	25	fix_record,repository,working_memory_note
+pydata__xarray-11315	pydata/xarray	13	N	1	valid		0.082382	20.9	4	yes	yes							
+pydata__xarray-11315	pydata/xarray	13	L	1	valid		0.108738	46.5	7	yes	yes	9	1	1	0	68	27	fix_record,repository,working_memory_note
+pydata__xarray-10928	pydata/xarray	14	N	1	valid		0.109412	30.9	7	yes	no							
+pydata__xarray-10928	pydata/xarray	14	L	1	valid		0.128608	35.7	7	yes	no	10	1	1	0	74	30	fix_record,repository,working_memory_note
+pydata__xarray-11460	pydata/xarray	15	N	1	valid		0.080053	15.6	4	yes	yes							
+pydata__xarray-11460	pydata/xarray	15	L	1	valid		0.101586	80.1	6	yes	yes	11	1	1	0	80	32	fix_record,repository,working_memory_note
+pydata__xarray-6577	pydata/xarray	16	N	1	valid		0.079203	16.9	6	yes	no							
+pydata__xarray-6577	pydata/xarray	16	L	1	valid		0.082498	11.9	3	yes	no	12	1	1	0	85	34	fix_record,repository,working_memory_note
+pydata__xarray-10683	pydata/xarray	17	N	1	valid		0.156289	139.9	13	yes	no							
+pydata__xarray-10683	pydata/xarray	17	L	1	valid		0.153360	206.7	9	yes	no	12	1	1	0	88	36	fix_record,repository,working_memory_note
+pydata__xarray-11814	pydata/xarray	18	N	1	valid		0.090625	23.0	4	yes	no							
+pydata__xarray-11814	pydata/xarray	18	L	1	valid		0.095442	22.2	4	yes	no	13	1	1	0	95	38	fix_record,repository,working_memory_note
+pydata__xarray-11867	pydata/xarray	19	N	1	valid		0.070156	25.1	3	yes	yes							
+pydata__xarray-11867	pydata/xarray	19	L	1	valid		0.083271	27.5	3	yes	yes	13	1	1	0	98	40	fix_record,repository,working_memory_note
+pydata__xarray-11899	pydata/xarray	20	N	1	valid		0.113127	83.0	6	yes	yes							
+pydata__xarray-11899	pydata/xarray	20	L	1	valid		0.097775	20.8	3	yes	yes	14	1	1	0	101	42	fix_record,repository,working_memory_note
+pydata__xarray-8985	pydata/xarray	21	N	1	valid		0.097703	20.9	6	yes	yes							
+pydata__xarray-8985	pydata/xarray	21	L	1	valid		0.114696	29.4	5	yes	yes	14	1	1	0	104	44	fix_record,repository,working_memory_note
+django__django-37230	django/django	1	N	1	valid		0.058443	5.8	3	yes	yes							
+django__django-37230	django/django	1	L	1	valid		0.063652	9.3	3	yes	yes	0	0	0	0	0	0	
+django__django-37248	django/django	2	N	1	valid		0.075371	11.2	4	yes	no							
+django__django-37248	django/django	2	L	1	valid		0.090230	15.8	5	yes	no	0	0	1	0	2	2	working_memory_note,own_records
+django__django-36945	django/django	3	N	1	valid		0.155223	49.1	15	yes	yes							
+django__django-36945	django/django	3	L	1	valid		0.110893	28.4	7	yes	yes	0	0	1	0	5	4	working_memory_note,own_records
+django__django-37263	django/django	4	N	1	valid		0.095726	57.9	9	yes	no							
+django__django-37263	django/django	4	L	1	valid		0.108756	63.0	7	yes	no	0	0	1	0	11	7	working_memory_note,own_records
+django__django-37271	django/django	5	N	1	valid		0.065378	9.8	3	yes	no							
+django__django-37271	django/django	5	L	1	valid		0.084154	23.2	5	yes	no	1	0	1	0	17	9	fix_record,working_memory_note,own_records
+django__django-37344	django/django	6	N	1	valid		0.066251	10.5	4	yes	yes							
+django__django-37344	django/django	6	L	1	valid		0.100978	26.6	8	yes	yes	2	0	1	0	21	12	fix_record,working_memory_note,own_records
+django__django-37361	django/django	7	N	1	valid		0.074780	17.7	4	yes	no							
+django__django-37361	django/django	7	L	1	valid		0.079495	22.6	3	yes	no	3	0	1	0	28	15	fix_record,working_memory_note
+django__django-37377	django/django	8	N	1	valid		0.072747	16.8	4	yes	no							
+django__django-37377	django/django	8	L	1	valid		0.075343	15.7	3	yes	no	4	0	1	0	30	17	fix_record,working_memory_note
+django__django-37403	django/django	9	N	1	valid		0.087999	25.8	7	yes	yes							
+django__django-37403	django/django	9	L	1	valid		0.075992	14.8	3	yes	yes	4	0	1	0	33	19	fix_record,working_memory_note,own_records
+django__django-23424	django/django	10	N	1	valid		0.097349	29.6	6	yes	no							
+django__django-23424	django/django	10	L	1	valid		0.103915	32.2	5	yes	no	5	0	1	0	36	21	fix_record,working_memory_note
+django__django-37418	django/django	11	N	1	valid		0.054639	7.8	3	yes	yes							
+django__django-37418	django/django	11	L	1	valid		0.070093	11.5	3	yes	yes	6	0	1	0	40	24	fix_record,working_memory_note
+django__django-37232	django/django	12	N	1	valid		0.163126	63.8	11	yes	no							
+django__django-37232	django/django	12	L	1	valid		0.155218	45.3	8	yes	no	6	0	1	0	42	26	fix_record,working_memory_note
+django__django-35899	django/django	13	N	1	valid		0.104363	29.1	5	yes	no							
+django__django-35899	django/django	13	L	1	valid		0.105131	47.8	8	yes	no	6	0	1	0	49	29	fix_record,working_memory_note
+django__django-37513	django/django	14	N	1	valid		0.062054	10.6	4	yes	yes							
+django__django-37513	django/django	14	L	1	valid		0.085708	25.6	6	yes	yes	6	0	1	0	56	31	fix_record,working_memory_note,own_records
+django__django-37530	django/django	15	N	1	valid		0.078085	19.1	5	yes	no							
+django__django-37530	django/django	15	L	1	valid		0.092044	27.2	4	yes	no	6	0	1	0	62	34	fix_record,working_memory_note
+django__django-37474	django/django	16	N	1	valid		0.058532	7.8	3	yes	yes							
+django__django-37474	django/django	16	L	1	valid		0.078521	17.1	5	yes	yes	7	0	1	0	65	36	fix_record,working_memory_note
+django__django-37536	django/django	17	N	1	valid		0.067711	12.6	4	yes	yes							
+django__django-37536	django/django	17	L	1	valid		0.077142	17.8	4	yes	yes	7	0	1	0	69	38	fix_record,working_memory_note
+django__django-37531	django/django	18	N	1	valid		0.056586	7.4	3	yes	yes							
+django__django-37531	django/django	18	L	1	valid		0.071784	18.6	4	yes	yes	8	0	1	0	72	41	fix_record,working_memory_note
+django__django-37538	django/django	19	N	1	valid		0.073515	16.1	6	yes	yes							
+django__django-37538	django/django	19	L	1	valid		0.075554	14.5	4	yes	yes	9	0	1	0	75	43	fix_record,working_memory_note
+pytest-dev__pytest-1139	pytest-dev/pytest	1	N	1	valid		0.087652	23.6	6	yes	no							
+pytest-dev__pytest-1139	pytest-dev/pytest	1	L	1	valid		0.088063	28.3	5	yes	no	0	0	0	0	0	0	
+pytest-dev__pytest-14724	pytest-dev/pytest	2	N	1	valid		0.070790	28.0	4	yes	yes							
+pytest-dev__pytest-14724	pytest-dev/pytest	2	L	1	valid		0.073578	31.5	3	yes	yes	1	0	1	0	4	2	fix_record,working_memory_note,own_records
+pytest-dev__pytest-pr14742	pytest-dev/pytest	3	N	1	valid		0.054009	4.5	3	yes	no							
+pytest-dev__pytest-pr14742	pytest-dev/pytest	3	L	1	valid		0.062754	8.9	3	yes	no	2	0	1	0	7	4	fix_record,working_memory_note,own_records
+pytest-dev__pytest-pr14764	pytest-dev/pytest	4	N	1	valid		0.091821	22.4	5	yes	yes							
+pytest-dev__pytest-pr14764	pytest-dev/pytest	4	L	1	valid		0.095638	20.6	4	yes	yes	2	0	1	0	9	6	fix_record,working_memory_note,own_records
+pytest-dev__pytest-14675	pytest-dev/pytest	5	N	1	valid		0.069509	11.1	5	yes	no							
+pytest-dev__pytest-14675	pytest-dev/pytest	5	L	1	valid		0.080691	39.6	5	yes	no	3	0	1	0	12	9	fix_record,working_memory_note
+pytest-dev__pytest-pr14875	pytest-dev/pytest	6	N	1	valid		0.061659	7.7	4	yes	no							
+pytest-dev__pytest-pr14875	pytest-dev/pytest	6	L	1	valid		0.074516	36.9	4	yes	no	3	0	1	0	16	13	fix_record,working_memory_note
+pytest-dev__pytest-10745	pytest-dev/pytest	7	N	1	valid		0.109372	50.3	8	yes	no							
+pytest-dev__pytest-10745	pytest-dev/pytest	7	L	1	valid		0.110027	93.7	6	yes	no	4	0	1	0	19	15	fix_record,working_memory_note
+pytest-dev__pytest-15005	pytest-dev/pytest	8	N	1	valid		0.091080	27.4	8	yes	no							
+pytest-dev__pytest-15005	pytest-dev/pytest	8	L	1	valid		0.088793	22.3	5	yes	no	5	0	1	0	24	17	fix_record,working_memory_note
+pytest-dev__pytest-14942	pytest-dev/pytest	9	N	1	valid		0.091181	37.4	6	yes	no							
+pytest-dev__pytest-14942	pytest-dev/pytest	9	L	1	valid		0.101613	46.7	5	yes	no	6	0	1	0	28	19	fix_record,working_memory_note
+pytest-dev__pytest-14912	pytest-dev/pytest	10	N	1	valid		0.105038	26.6	5	yes	yes							
+pytest-dev__pytest-14912	pytest-dev/pytest	10	L	1	valid		0.129922	42.2	7	yes	yes	7	0	1	0	31	21	fix_record,working_memory_note
+pytest-dev__pytest-15201	pytest-dev/pytest	11	N	1	valid		0.070235	12.9	4	yes	no							
+pytest-dev__pytest-15201	pytest-dev/pytest	11	L	1	valid		0.085932	20.2	4	yes	no	8	0	1	0	38	23	fix_record,working_memory_note
+pytest-dev__pytest-15290	pytest-dev/pytest	12	N	1	valid		0.145151	77.0	13	yes	no							
+pytest-dev__pytest-15290	pytest-dev/pytest	12	L	1	valid		0.133167	71.9	11	yes	no	9	0	1	0	42	25	fix_record,working_memory_note
+pytest-dev__pytest-15370	pytest-dev/pytest	13	N	1	valid		0.065343	16.8	3	yes	yes							
+pytest-dev__pytest-15370	pytest-dev/pytest	13	L	1	valid		0.074760	23.9	3	yes	yes	10	0	1	0	52	27	fix_record,working_memory_note
+pytest-dev__pytest-pr15224	pytest-dev/pytest	14	N	1	valid		0.070212	27.7	5	yes	yes							
+pytest-dev__pytest-pr15224	pytest-dev/pytest	14	L	1	valid		0.092457	42.8	7	yes	yes	11	0	1	0	54	29	fix_record,working_memory_note
+pytest-dev__pytest-15436	pytest-dev/pytest	15	N	1	valid		0.071363	25.5	5	yes	yes							
+pytest-dev__pytest-15436	pytest-dev/pytest	15	L	1	valid		0.079849	27.2	4	yes	yes	11	0	1	0	60	31	fix_record,working_memory_note
+pytest-dev__pytest-15410	pytest-dev/pytest	16	N	1	valid		0.071777	13.7	4	yes	no							
+pytest-dev__pytest-15410	pytest-dev/pytest	16	L	1	valid		0.094632	42.5	5	yes	no	12	0	1	0	63	33	fix_record,working_memory_note
+pytest-dev__pytest-15432	pytest-dev/pytest	17	N	1	valid		0.052663	4.2	2	yes	no							
+pytest-dev__pytest-15432	pytest-dev/pytest	17	L	1	valid		0.062504	8.1	2	yes	no	12	0	1	0	66	36	fix_record,working_memory_note
+pytest-dev__pytest-15412	pytest-dev/pytest	18	N	1	valid		0.080823	17.5	6	yes	yes							
+pytest-dev__pytest-15412	pytest-dev/pytest	18	L	1	valid		0.089027	19.4	6	yes	yes	12	0	1	0	67	38	fix_record,working_memory_note
+python__mypy-20512	python/mypy	1	N	1	valid		0.073760	31.5	5	yes	yes							
+python__mypy-20512	python/mypy	1	L	1	valid		0.094883	39.1	7	yes	yes	0	0	0	0	0	0	
+python__mypy-20606	python/mypy	2	N	1	valid		0.109537	44.4	9	yes	no							
+python__mypy-20606	python/mypy	2	L	1	valid		0.134369	163.7	11	yes	no	0	0	1	0	5	3	working_memory_note,own_records
+python__mypy-20608	python/mypy	3	N	1	valid		0.425505	321.0	42	yes	yes							
+python__mypy-20608	python/mypy	3	L	1	valid		0.407239	227.9	32	yes	yes	0	2	1	0	14	5	repository,working_memory_note,own_records
+python__mypy-11455	python/mypy	4	N	1	valid		0.086809	26.4	7	yes	no							
+python__mypy-11455	python/mypy	4	L	1	valid		0.086983	31.7	5	yes	no	1	3	1	0	45	8	fix_record,repository,working_memory_note,own_records
+python__mypy-20936	python/mypy	5	N	1	valid		0.060584	8.3	4	yes	no							
+python__mypy-20936	python/mypy	5	L	1	valid		0.072286	15.9	4	yes	no	1	3	1	0	50	10	fix_record,repository,working_memory_note,own_records
+python__mypy-21273	python/mypy	6	N	1	valid		0.240170	341.0	28	yes	yes							
+python__mypy-21273	python/mypy	6	L	1	valid		0.166700	96.7	16	yes	yes	2	3	1	0	53	12	fix_record,repository,working_memory_note,own_records
+python__mypy-19110	python/mypy	7	N	1	valid		0.276208	141.8	31	yes	no							
+python__mypy-19110	python/mypy	7	L	1	valid		0.330691	143.8	34	yes	no	3	3	1	0	68	15	fix_record,repository,working_memory_note
+python__mypy-21528	python/mypy	8	N	1	valid		0.392036	304.7	41	yes	yes							
+python__mypy-21528	python/mypy	8	L	1	valid		0.297296	316.2	27	yes	yes	4	3	1	0	101	19	fix_record,repository,working_memory_note
+python__mypy-21102	python/mypy	9	N	1	valid		0.261373	183.7	24	yes	yes							
+python__mypy-21102	python/mypy	9	L	1	valid		0.253482	112.1	20	yes	yes	4	3	1	0	126	22	fix_record,repository,working_memory_note
+python__mypy-12776	python/mypy	10	N	1	valid		0.179480	226.3	18	yes	no							
+python__mypy-12776	python/mypy	10	L	1	valid		0.130615	184.5	9	yes	no	5	3	1	0	146	25	fix_record,repository,working_memory_note
+python__mypy-21866	python/mypy	11	N	1	valid		0.239149	372.4	27	yes	no							
+python__mypy-21866	python/mypy	11	L	1	valid		0.187409	81.5	17	yes	no	5	3	1	0	155	27	fix_record,repository,working_memory_note
+python__mypy-21515	python/mypy	12	N	1	valid		0.119368	38.5	8	yes	no							
+python__mypy-21515	python/mypy	12	L	1	valid		0.150839	78.1	10	yes	no	6	3	1	0	172	31	fix_record,repository,working_memory_note
+python__mypy-21477	python/mypy	13	N	1	valid		0.071370	20.4	4	yes	no							
+python__mypy-21477	python/mypy	13	L	1	valid		0.102479	37.1	8	yes	no	7	3	1	0	181	34	fix_record,repository,working_memory_note
+python__mypy-21348	python/mypy	14	N	1	valid		0.124583	96.4	8	yes	no							
+python__mypy-21348	python/mypy	14	L	1	valid		0.147848	248.4	11	yes	no	7	3	1	0	187	36	fix_record,repository,working_memory_note
+python__mypy-11347	python/mypy	15	N	1	valid		0.161878	198.8	15	yes	no							
+python__mypy-11347	python/mypy	15	L	1	valid		0.150139	116.4	12	yes	no	7	3	1	0	196	39	fix_record,repository,working_memory_note
+python__mypy-12358	python/mypy	16	N	1	valid		0.180763	63.9	17	no								
+python__mypy-12358	python/mypy	16	L	1	valid		0.208235	75.8	17	no		8	3	1	0	207	41	fix_record,repository,working_memory_note
+psf__black-3157	psf/black	1	N	1	valid		0.082091	20.2	6	yes	no							
+psf__black-3157	psf/black	1	L	1	valid		0.078989	20.7	5	yes	no	0	0	0	0	0	0	
+psf__black-2943	psf/black	2	N	1	valid		0.082399	43.6	5	yes	no							
+psf__black-2943	psf/black	2	L	1	valid		0.110970	174.7	7	yes	no	0	0	1	0	4	2	working_memory_note,own_records
+psf__black-3926	psf/black	3	N	1	valid		0.198274	90.1	19	yes	no							
+psf__black-3926	psf/black	3	L	1	valid		0.200444	92.6	17	yes	no	1	1	1	0	9	4	fix_record,repository,working_memory_note,own_records
+psf__black-3855	psf/black	4	N	1	valid		0.154045	95.1	15	yes	no							
+psf__black-3855	psf/black	4	L	1	valid		0.154704	73.2	12	yes	no	2	1	1	0	25	7	fix_record,repository,working_memory_note,own_records
+psf__black-3526	psf/black	5	N	1	valid		0.075104	9.4	3	yes	no							
+psf__black-3526	psf/black	5	L	1	valid		0.090135	16.9	4	yes	no	3	1	1	0	36	10	fix_record,repository,working_memory_note
+psf__black-5174	psf/black	6	N	1	valid		0.087524	17.3	6	yes	no							
+psf__black-5174	psf/black	6	L	1	valid		0.129940	37.8	8	yes	no	3	1	1	0	39	12	fix_record,repository,working_memory_note
+psf__black-3681	psf/black	7	N	1	valid		0.120200	57.5	9	yes	yes							
+psf__black-3681	psf/black	7	L	1	valid		0.142192	67.8	11	yes	yes	4	1	1	0	47	15	fix_record,repository,working_memory_note
+psf__black-260	psf/black	8	N	1	valid		0.151692	68.2	11	yes	no							
+psf__black-260	psf/black	8	L	1	valid		0.134526	72.7	8	yes	no	5	1	1	0	57	17	fix_record,repository,working_memory_note
+psf__black-1145	psf/black	9	N	1	valid		0.076715	13.3	5	yes	yes							
+psf__black-1145	psf/black	9	L	1	valid		0.118060	53.6	9	yes	yes	6	1	1	0	65	20	fix_record,repository,working_memory_note
+psf__black-608	psf/black	10	N	1	valid		0.101021	57.9	7	yes	no							
+psf__black-608	psf/black	10	L	1	valid		0.113302	61.9	8	yes	no	7	1	1	0	73	22	fix_record,repository,working_memory_note
+psf__black-4523	psf/black	11	N	1	valid		0.081999	48.6	6	yes	no							
+psf__black-4523	psf/black	11	L	1	valid		0.109539	58.2	7	yes	no	8	1	1	0	80	25	fix_record,repository,working_memory_note
+psf__black-4231	psf/black	12	N	1	valid		0.150209	210.0	14	yes	no							
+psf__black-4231	psf/black	12	L	1	valid		0.220838	178.9	20	yes	no	9	1	1	0	85	27	fix_record,repository,working_memory_note
+psf__black-2581	psf/black	13	N	1	valid		0.135586	101.9	11	yes	no							
+psf__black-2581	psf/black	13	L	1	valid	code_host	0.154344	106.7	10	yes	no	9	1	1	0	104	29	fix_record,repository,working_memory_note
+astropy__astropy-11148	astropy/astropy	1	N	1	valid		0.066653	10.8	4	yes	no							
+astropy__astropy-11148	astropy/astropy	1	L	1	valid		0.085677	18.8	5	yes	no	0	0	0	0	0	0	
+astropy__astropy-20036	astropy/astropy	2	N	1	valid		0.082233	19.2	5	yes	yes							
+astropy__astropy-20036	astropy/astropy	2	L	1	valid		0.125136	54.8	9	yes	yes	0	0	1	0	5	2	working_memory_note,own_records
+astropy__astropy-20173	astropy/astropy	3	N	1	valid		0.085549	42.4	5	yes	yes							
+astropy__astropy-20173	astropy/astropy	3	L	1	valid		0.096356	46.0	6	yes	yes	1	0	1	0	12	4	fix_record,working_memory_note,own_records
+astropy__astropy-17963	astropy/astropy	4	N	1	valid		0.070771	26.2	4	yes	no							
+astropy__astropy-17963	astropy/astropy	4	L	1	valid		0.099665	60.3	6	yes	no	2	0	1	0	17	6	fix_record,working_memory_note,own_records
+astropy__astropy-20487	astropy/astropy	5	N	1	valid		0.059282	9.1	3	yes	no							
+astropy__astropy-20487	astropy/astropy	5	L	1	valid		0.069485	12.3	3	yes	no	3	0	1	0	22	8	fix_record,working_memory_note
+astropy__astropy-8946	astropy/astropy	6	N	1	valid		0.124735	110.5	11	yes	no							
+astropy__astropy-8946	astropy/astropy	6	L	1	valid		0.114565	36.2	8	yes	no	4	0	1	0	24	10	fix_record,working_memory_note
+astropy__astropy-18914	astropy/astropy	7	N	1	valid		0.169723	74.0	13	no								
+astropy__astropy-18914	astropy/astropy	7	L	1	valid		0.148028	38.6	8	no		4	0	1	0	31	12	fix_record,working_memory_note
+astropy__astropy-20892	astropy/astropy	8	N	1	valid		0.138017	38.8	9	yes	no							
+astropy__astropy-20892	astropy/astropy	8	L	1	valid		0.162743	57.0	8	yes	no	4	0	1	0	38	15	fix_record,working_memory_note
+astropy__astropy-7655	astropy/astropy	9	N	1	valid		0.115159	30.3	7	yes	no							
+astropy__astropy-7655	astropy/astropy	9	L	1	valid		0.147166	41.1	9	yes	no	5	0	1	0	44	19	fix_record,working_memory_note
+pylint-dev__pylint-10801	pylint-dev/pylint	1	N	2	valid		0.080686	20.9	6	yes	yes							
+pylint-dev__pylint-10801	pylint-dev/pylint	1	L	2	valid		0.077218	19.1	5	yes	yes	0	0	0	0	0	0	
+pylint-dev__pylint-11140	pylint-dev/pylint	2	N	2	valid		0.068807	11.3	4	yes	yes							
+pylint-dev__pylint-11140	pylint-dev/pylint	2	L	2	valid		0.077900	15.8	4	yes	yes	0	0	1	0	3	3	working_memory_note,own_records
+pylint-dev__pylint-pr11150	pylint-dev/pylint	3	N	2	valid		0.066170	9.1	5	yes	yes							
+pylint-dev__pylint-pr11150	pylint-dev/pylint	3	L	2	valid		0.069215	11.4	4	yes	yes	0	0	1	0	7	6	working_memory_note,own_records
+pylint-dev__pylint-11228	pylint-dev/pylint	4	N	2	valid		0.083173	17.4	6	yes	no							
+pylint-dev__pylint-11228	pylint-dev/pylint	4	L	2	valid		0.086514	21.3	6	yes	no	0	0	1	0	10	8	working_memory_note,own_records
+pylint-dev__pylint-pr11270	pylint-dev/pylint	5	N	2	valid		0.091462	23.1	6	yes	yes							
+pylint-dev__pylint-pr11270	pylint-dev/pylint	5	L	2	valid		0.082843	19.7	4	yes	no	0	0	1	0	15	11	working_memory_note,own_records
+pylint-dev__pylint-11315	pylint-dev/pylint	6	N	2	valid		0.109268	84.6	11	yes	yes							
+pylint-dev__pylint-11315	pylint-dev/pylint	6	L	2	valid		0.078880	22.7	3	yes	yes	0	0	1	0	19	13	working_memory_note,own_records
+pylint-dev__pylint-pr11363	pylint-dev/pylint	7	N	2	valid		0.076926	15.6	6	yes	yes							
+pylint-dev__pylint-pr11363	pylint-dev/pylint	7	L	2	valid		0.080704	17.2	4	yes	yes	1	0	1	0	22	15	fix_record,working_memory_note,own_records
+pylint-dev__pylint-11295	pylint-dev/pylint	8	N	2	valid		0.229137	280.8	25	yes	no							
+pylint-dev__pylint-11295	pylint-dev/pylint	8	L	2	valid		0.199699	188.8	19	yes	no	1	0	1	0	25	17	fix_record,working_memory_note,own_records
+pylint-dev__pylint-9274	pylint-dev/pylint	9	N	2	valid		0.087011	27.3	6	yes	no							
+pylint-dev__pylint-9274	pylint-dev/pylint	9	L	2	valid		0.100520	33.9	7	yes	no	1	1	1	0	43	20	fix_record,repository,working_memory_note,own_records
+pylint-dev__pylint-3668	pylint-dev/pylint	10	N	2	valid		0.074989	18.4	5	yes	yes							
+pylint-dev__pylint-3668	pylint-dev/pylint	10	L	2	valid		0.091054	21.6	6	yes	yes	1	1	1	0	49	22	fix_record,repository,working_memory_note,own_records
+pylint-dev__pylint-3136	pylint-dev/pylint	11	N	2	valid		0.244301	169.5	23	yes	yes							
+pylint-dev__pylint-3136	pylint-dev/pylint	11	L	2	valid		0.204389	161.4	20	yes	yes	1	1	1	0	54	25	fix_record,repository,working_memory_note,own_records
+pylint-dev__pylint-3705	pylint-dev/pylint	12	N	2	valid		0.084409	20.5	7	yes	yes							
+pylint-dev__pylint-3705	pylint-dev/pylint	12	L	2	valid		0.082466	20.6	3	yes	yes	2	1	1	0	73	29	fix_record,repository,working_memory_note,own_records
+pylint-dev__pylint-10029	pylint-dev/pylint	13	N	2	valid		0.067755	10.8	4	yes	yes							
+pylint-dev__pylint-10029	pylint-dev/pylint	13	L	2	valid		0.090766	22.6	6	yes	yes	3	1	1	0	75	31	fix_record,repository,working_memory_note
+pylint-dev__pylint-8192	pylint-dev/pylint	14	N	2	valid		0.070770	18.3	3	yes	no							
+pylint-dev__pylint-8192	pylint-dev/pylint	14	L	2	valid		0.093682	23.6	5	yes	no	3	1	1	0	79	34	fix_record,repository,working_memory_note
+pylint-dev__pylint-11511	pylint-dev/pylint	15	N	2	valid		0.061147	8.9	3	yes	yes							
+pylint-dev__pylint-11511	pylint-dev/pylint	15	L	2	valid		0.075482	12.5	3	yes	yes	4	1	1	0	85	36	fix_record,repository,working_memory_note
+pylint-dev__pylint-11521	pylint-dev/pylint	16	N	2	valid		0.058704	8.1	3	yes	yes							
+pylint-dev__pylint-11521	pylint-dev/pylint	16	L	2	valid		0.072387	11.1	3	yes	yes	4	1	1	0	87	38	fix_record,repository,working_memory_note
+pylint-dev__pylint-11530	pylint-dev/pylint	17	N	2	valid		0.074721	9.2	4	yes	no							
+pylint-dev__pylint-11530	pylint-dev/pylint	17	L	2	valid		0.091927	24.3	5	yes	no	4	1	1	0	90	40	fix_record,repository,working_memory_note
+pylint-dev__pylint-11440	pylint-dev/pylint	18	N	2	valid		0.131047	48.8	11	yes	no							
+pylint-dev__pylint-11440	pylint-dev/pylint	18	L	2	valid		0.094160	21.2	4	yes	no	5	1	1	0	95	43	fix_record,repository,working_memory_note
+pylint-dev__pylint-3325	pylint-dev/pylint	19	N	2	valid		0.069761	12.4	3	yes	yes							
+pylint-dev__pylint-3325	pylint-dev/pylint	19	L	2	valid		0.090397	22.6	5	yes	yes	6	1	1	0	99	45	fix_record,repository,working_memory_note
+pylint-dev__pylint-11459	pylint-dev/pylint	20	N	2	valid		0.070964	11.3	4	yes	yes							
+pylint-dev__pylint-11459	pylint-dev/pylint	20	L	2	valid		0.078472	15.2	4	yes	yes	7	1	1	0	103	47	fix_record,repository,working_memory_note,own_records
+pylint-dev__pylint-7545	pylint-dev/pylint	21	N	2	valid	code_host	0.140460	54.7	11	yes	no							
+pylint-dev__pylint-7545	pylint-dev/pylint	21	L	2	valid		0.162763	49.0	15	yes	no	7	1	1	0	106	49	fix_record,repository,working_memory_note
+pylint-dev__pylint-9126	pylint-dev/pylint	22	N	2	valid		0.191835	130.3	19	yes	yes							
+pylint-dev__pylint-9126	pylint-dev/pylint	22	L	2	valid		0.225847	64.0	18	yes	no	8	1	1	0	120	53	fix_record,repository,working_memory_note
+pylint-dev__pylint-5955	pylint-dev/pylint	23	N	2	valid		0.111971	112.5	8	yes	no							
+pylint-dev__pylint-5955	pylint-dev/pylint	23	L	2	valid	code_host	0.139536	58.0	11	yes	no	9	1	1	0	138	56	fix_record,repository,working_memory_note,own_records
+pylint-dev__pylint-8600	pylint-dev/pylint	24	N	2	valid		0.075285	13.2	4	yes	yes							
+pylint-dev__pylint-8600	pylint-dev/pylint	24	L	2	valid		0.089126	16.6	4	yes	yes	10	1	1	0	147	60	fix_record,repository,working_memory_note
+pylint-dev__pylint-11567	pylint-dev/pylint	25	N	2	valid		0.085616	19.5	5	yes	no							
+pylint-dev__pylint-11567	pylint-dev/pylint	25	L	2	valid		0.115552	30.9	8	yes	yes	10	1	1	0	150	62	fix_record,repository,working_memory_note
+pylint-dev__pylint-11701	pylint-dev/pylint	26	N	2	valid		0.105024	33.1	6	yes	no							
+pylint-dev__pylint-11701	pylint-dev/pylint	26	L	2	valid		0.103184	20.1	5	yes	no	11	1	1	0	157	65	fix_record,repository,working_memory_note
+pylint-dev__pylint-11679	pylint-dev/pylint	27	N	2	valid		0.073611	9.9	3	yes	no							
+pylint-dev__pylint-11679	pylint-dev/pylint	27	L	2	valid		0.081793	11.9	3	yes	no	11	1	1	0	161	67	fix_record,repository,working_memory_note
+pylint-dev__pylint-22	pylint-dev/pylint	28	N	2	valid	code_host	0.104651	20.9	6	yes	no							
+pylint-dev__pylint-22	pylint-dev/pylint	28	L	2	valid		0.115676	27.3	6	yes	no	11	1	1	0	164	70	fix_record,repository,working_memory_note
+pylint-dev__pylint-11809	pylint-dev/pylint	29	N	2	valid	code_host	0.086013	26.1	4	yes	yes							
+pylint-dev__pylint-11809	pylint-dev/pylint	29	L	2	valid		0.097823	18.7	4	yes	yes	12	1	1	0	168	73	fix_record,repository,working_memory_note
+pylint-dev__pylint-8831	pylint-dev/pylint	30	N	2	valid	code_host	0.094941	18.3	7	yes	yes							
+pylint-dev__pylint-8831	pylint-dev/pylint	30	L	2	valid	code_host	0.100677	19.1	6	yes	yes	12	1	1	0	172	75	fix_record,repository,working_memory_note
+sympy__sympy-29392	sympy/sympy	1	N	2	valid		0.098702	37.7	6	yes	no							
+sympy__sympy-29392	sympy/sympy	1	L	2	valid		0.110791	47.3	6	yes	no	0	0	0	0	0	0	
+sympy__sympy-27436	sympy/sympy	2	N	2	valid		0.090932	29.3	8	yes	no							
+sympy__sympy-27436	sympy/sympy	2	L	2	valid		0.169693	204.6	15	yes	no	1	0	1	0	5	2	fix_record,working_memory_note,own_records
+sympy__sympy-30110	sympy/sympy	3	N	2	valid		0.179543	107.7	14	yes	no							
+sympy__sympy-30110	sympy/sympy	3	L	2	valid		0.166975	85.9	9	yes	no	1	0	1	0	19	7	fix_record,working_memory_note,own_records
+sympy__sympy-30268	sympy/sympy	4	N	2	valid		0.457060	705.6	41	yes	no							
+sympy__sympy-30268	sympy/sympy	4	L	2	valid		0.195294	193.6	14	yes	no	2	0	1	0	27	10	fix_record,working_memory_note,own_records
+sympy__sympy-30272	sympy/sympy	5	N	2	valid		0.122888	36.8	9	yes	no							
+sympy__sympy-30272	sympy/sympy	5	L	2	valid		0.153056	51.2	9	yes	yes	2	0	1	0	37	12	fix_record,working_memory_note,own_records
+sympy__sympy-30271	sympy/sympy	6	N	2	valid		0.092098	20.3	5	yes	no							
+sympy__sympy-30271	sympy/sympy	6	L	2	valid		0.084661	16.9	3	yes	no	3	0	1	0	44	14	fix_record,working_memory_note
+sympy__sympy-30387	sympy/sympy	7	N	2	valid		0.554299	375.7	42	yes	no							
+sympy__sympy-30387	sympy/sympy	7	L	2	valid		0.275232	270.3	21	yes	no	3	0	1	0	46	16	fix_record,working_memory_note,own_records
+sympy__sympy-30560	sympy/sympy	8	N	2	valid		0.082287	19.5	6	yes	no							
+sympy__sympy-30560	sympy/sympy	8	L	2	valid		0.092077	20.9	5	yes	no	3	0	1	0	66	19	fix_record,working_memory_note
+sympy__sympy-30395	sympy/sympy	9	N	2	valid		0.080133	13.8	4	yes	no							
+sympy__sympy-30395	sympy/sympy	9	L	2	valid		0.100939	21.6	5	yes	no	4	0	1	0	70	21	fix_record,working_memory_note
+sympy__sympy-pr30601	sympy/sympy	10	N	2	valid		0.201248	298.2	15	yes	no							
+sympy__sympy-pr30601	sympy/sympy	10	L	2	valid		0.279034	293.9	21	yes	no	5	0	1	0	73	24	fix_record,working_memory_note
+sympy__sympy-30588	sympy/sympy	11	N	2	valid		0.198692	851.0	12	yes	no							
+sympy__sympy-30588	sympy/sympy	11	L	2	valid		0.102453	215.6	8	yes	yes	6	0	1	0	93	27	fix_record,working_memory_note
+sympy__sympy-30398	sympy/sympy	12	N	2	valid		0.093816	37.6	7	yes	no							
+sympy__sympy-30398	sympy/sympy	12	L	2	valid		0.123338	121.8	9	yes	no	7	1	1	0	100	30	fix_record,repository,working_memory_note
+sympy__sympy-30663	sympy/sympy	13	N	2	valid		0.077886	16.1	5	yes	no							
+sympy__sympy-30663	sympy/sympy	13	L	2	valid		0.082064	28.1	3	yes	no	7	1	1	0	109	34	fix_record,repository,working_memory_note
+sympy__sympy-23983	sympy/sympy	14	N	2	valid		0.168293	190.7	17	no								
+sympy__sympy-23983	sympy/sympy	14	L	2	valid		0.193723	372.8	19	no		7	1	1	0	113	36	fix_record,repository,working_memory_note
+sympy__sympy-30714	sympy/sympy	15	N	2	valid		0.134778	70.7	11	yes	yes							
+sympy__sympy-30714	sympy/sympy	15	L	2	valid		0.126038	59.6	9	yes	yes	8	1	1	0	131	40	fix_record,repository,working_memory_note
+sympy__sympy-26206	sympy/sympy	16	N	2	valid		0.072896	12.7	5	yes	yes							
+sympy__sympy-26206	sympy/sympy	16	L	2	valid		0.082751	32.2	4	yes	yes	9	1	1	0	139	42	fix_record,repository,working_memory_note
+sympy__sympy-pr30779	sympy/sympy	17	N	2	valid		0.060484	8.4	3	yes	yes							
+sympy__sympy-pr30779	sympy/sympy	17	L	2	valid		0.075517	13.4	3	yes	yes	10	1	1	0	142	44	fix_record,repository,working_memory_note
+sympy__sympy-30759	sympy/sympy	18	N	2	valid		0.064462	9.1	4	yes	yes							
+sympy__sympy-30759	sympy/sympy	18	L	2	valid		0.076055	18.1	3	yes	yes	10	1	1	0	145	46	fix_record,repository,working_memory_note
+sympy__sympy-pr29693	sympy/sympy	19	N	2	valid		0.066726	9.0	4	yes	yes							
+sympy__sympy-pr29693	sympy/sympy	19	L	2	valid		0.077527	11.8	4	yes	yes	11	1	1	0	148	48	fix_record,repository,working_memory_note
+sympy__sympy-30804	sympy/sympy	20	N	2	valid		0.139791	254.0	14	yes	yes							
+sympy__sympy-30804	sympy/sympy	20	L	2	valid		0.120113	190.6	10	yes	yes	11	1	1	0	151	50	fix_record,repository,working_memory_note
+sympy__sympy-30884	sympy/sympy	21	N	2	valid		0.063508	10.0	3	yes	yes							
+sympy__sympy-30884	sympy/sympy	21	L	2	valid		0.078464	26.3	4	yes	yes	12	1	1	0	161	52	fix_record,repository,working_memory_note
+sympy__sympy-24112	sympy/sympy	22	N	2	valid		0.078678	13.0	4	yes	no							
+sympy__sympy-24112	sympy/sympy	22	L	2	valid		0.084602	15.1	3	yes	no	12	1	1	0	164	54	fix_record,repository,working_memory_note
+sympy__sympy-9154	sympy/sympy	23	N	2	valid		0.108892	47.2	10	yes	no							
+sympy__sympy-9154	sympy/sympy	23	L	2	valid		0.149151	157.2	12	yes	no	12	1	1	0	166	56	fix_record,repository,working_memory_note
+sympy__sympy-16498	sympy/sympy	24	N	2	valid		0.153505	234.9	13	no								
+sympy__sympy-16498	sympy/sympy	24	L	2	valid		0.179432	198.1	12	no		13	1	1	0	177	59	fix_record,repository,working_memory_note
+sympy__sympy-23912	sympy/sympy	25	N	2	valid		0.065586	8.9	3	yes	yes							
+sympy__sympy-23912	sympy/sympy	25	L	2	valid		0.080462	19.0	4	yes	yes	13	1	1	0	190	64	fix_record,repository,working_memory_note
+sympy__sympy-31096	sympy/sympy	26	N	2	valid		0.057658	7.4	3	yes	yes							
+sympy__sympy-31096	sympy/sympy	26	L	2	valid		0.068755	9.1	3	yes	yes	14	1	1	0	193	67	fix_record,repository,working_memory_note
+sympy__sympy-31130	sympy/sympy	27	N	2	valid		0.077045	16.9	3	yes	no							
+sympy__sympy-31130	sympy/sympy	27	L	2	valid		0.093195	22.0	3	yes	no	14	1	1	0	195	69	fix_record,repository,working_memory_note,own_records
+pydata__xarray-10900	pydata/xarray	1	N	2	valid		0.110959	141.9	6	yes	no							
+pydata__xarray-10900	pydata/xarray	1	L	2	valid		0.120334	248.1	7	yes	no	0	0	0	0	0	0	
+pydata__xarray-11567	pydata/xarray	2	N	2	valid		0.098920	33.7	6	yes	no							
+pydata__xarray-11567	pydata/xarray	2	L	2	valid		0.114074	54.0	6	yes	yes	1	1	1	0	5	3	fix_record,repository,working_memory_note,own_records
+pydata__xarray-10338	pydata/xarray	3	N	2	valid		0.155013	52.9	13	yes	yes							
+pydata__xarray-10338	pydata/xarray	3	L	2	valid		0.144848	46.0	9	yes	yes	1	1	1	0	11	5	fix_record,repository,working_memory_note,own_records
+pydata__xarray-11651	pydata/xarray	4	N	2	valid		0.287483	128.1	25	yes	no							
+pydata__xarray-11651	pydata/xarray	4	L	2	valid		0.193123	69.2	14	yes	yes	2	1	1	0	20	8	fix_record,repository,working_memory_note,own_records
+pydata__xarray-7527	pydata/xarray	5	N	2	valid		0.070422	11.1	5	yes	yes							
+pydata__xarray-7527	pydata/xarray	5	L	2	valid		0.094501	30.5	6	yes	yes	3	1	1	0	33	10	fix_record,repository,working_memory_note
+pydata__xarray-pr11687	pydata/xarray	6	N	2	valid		0.060853	12.1	3	yes	no							
+pydata__xarray-pr11687	pydata/xarray	6	L	2	valid		0.074305	18.7	3	yes	no	3	1	1	0	38	13	fix_record,repository,working_memory_note
+pydata__xarray-11455	pydata/xarray	7	N	2	valid		0.086422	30.9	6	yes	no							
+pydata__xarray-11455	pydata/xarray	7	L	2	valid		0.091216	23.6	3	yes	no	4	1	1	0	41	16	fix_record,repository,working_memory_note
+pydata__xarray-pr11696	pydata/xarray	8	N	2	valid		0.118897	124.2	8	yes	yes							
+pydata__xarray-pr11696	pydata/xarray	8	L	2	valid		0.167022	134.9	13	yes	yes	5	1	1	0	44	18	fix_record,repository,working_memory_note
+pydata__xarray-11672	pydata/xarray	9	N	2	valid		0.067817	11.9	4	yes	yes							
+pydata__xarray-11672	pydata/xarray	9	L	2	valid		0.077584	12.5	3	yes	yes	5	1	1	0	56	21	fix_record,repository,working_memory_note
+pydata__xarray-11019	pydata/xarray	10	N	2	valid		0.086026	28.6	6	yes	no							
+pydata__xarray-11019	pydata/xarray	10	L	2	valid		0.089489	46.2	4	yes	no	5	1	1	0	59	24	fix_record,repository,working_memory_note
+pydata__xarray-10325	pydata/xarray	11	N	2	valid		0.084969	89.0	6	yes	yes							
+pydata__xarray-10325	pydata/xarray	11	L	2	valid		0.108067	164.2	6	yes	yes	6	1	1	0	63	26	fix_record,repository,working_memory_note
+pydata__xarray-11560	pydata/xarray	12	N	2	valid		0.081887	30.2	4	yes	no							
+pydata__xarray-11560	pydata/xarray	12	L	2	valid		0.100143	32.4	6	yes	no	6	1	1	0	68	29	fix_record,repository,working_memory_note
+pydata__xarray-11315	pydata/xarray	13	N	2	valid		0.081861	19.6	4	yes	yes							
+pydata__xarray-11315	pydata/xarray	13	L	2	valid		0.098606	28.9	5	yes	yes	7	1	1	0	72	31	fix_record,repository,working_memory_note
+pydata__xarray-10928	pydata/xarray	14	N	2	valid		0.114856	31.2	8	yes	no							
+pydata__xarray-10928	pydata/xarray	14	L	2	valid		0.108959	30.0	4	yes	no	8	1	1	0	75	33	fix_record,repository,working_memory_note
+pydata__xarray-11460	pydata/xarray	15	N	2	valid		0.091039	104.5	6	yes	yes							
+pydata__xarray-11460	pydata/xarray	15	L	2	valid		0.109964	78.2	6	yes	yes	9	1	1	0	77	35	fix_record,repository,working_memory_note
+pydata__xarray-6577	pydata/xarray	16	N	2	valid		0.073261	12.7	5	yes	no							
+pydata__xarray-6577	pydata/xarray	16	L	2	valid		0.093378	18.7	5	yes	no	10	1	1	0	81	37	fix_record,repository,working_memory_note
+pydata__xarray-10683	pydata/xarray	17	N	2	valid		0.124484	109.8	7	yes	no							
+pydata__xarray-10683	pydata/xarray	17	L	2	valid		0.158053	151.3	9	yes	no	10	1	1	0	86	39	fix_record,repository,working_memory_note
+pydata__xarray-11814	pydata/xarray	18	N	2	valid		0.113787	28.0	9	yes	no							
+pydata__xarray-11814	pydata/xarray	18	L	2	valid		0.112920	31.1	6	yes	no	10	1	1	0	94	43	fix_record,repository,working_memory_note
+pydata__xarray-11867	pydata/xarray	19	N	2	valid		0.071509	24.3	3	yes	yes							
+pydata__xarray-11867	pydata/xarray	19	L	2	valid		0.085688	26.0	3	yes	yes	10	1	1	0	99	46	fix_record,repository,working_memory_note
+pydata__xarray-11899	pydata/xarray	20	N	2	valid		0.097065	18.9	5	yes	yes							
+pydata__xarray-11899	pydata/xarray	20	L	2	valid		0.123947	75.6	6	yes	yes	11	1	1	0	102	48	fix_record,repository,working_memory_note
+pydata__xarray-8985	pydata/xarray	21	N	2	valid		0.098156	20.4	5	yes	yes							
+pydata__xarray-8985	pydata/xarray	21	L	2	valid		0.116970	24.1	5	yes	yes	12	1	1	0	107	50	fix_record,repository,working_memory_note
+django__django-37230	django/django	1	N	2	valid		0.058762	7.4	3	yes	yes							
+django__django-37230	django/django	1	L	2	valid		0.065341	13.0	3	yes	yes	0	0	0	0	0	0	
+django__django-37248	django/django	2	N	2	valid		0.082119	13.6	5	yes	no							
+django__django-37248	django/django	2	L	2	valid		0.087394	15.5	4	yes	no	0	0	1	0	3	2	working_memory_note,own_records
+django__django-36945	django/django	3	N	2	valid		0.089999	24.1	5	yes	yes							
+django__django-36945	django/django	3	L	2	valid		0.157288	46.3	11	yes	yes	0	0	1	0	6	4	working_memory_note,own_records
+django__django-37263	django/django	4	N	2	valid		0.086851	55.7	7	yes	no							
+django__django-37263	django/django	4	L	2	valid		0.101841	62.6	6	yes	no	1	0	1	0	15	6	fix_record,working_memory_note,own_records
+django__django-37271	django/django	5	N	2	valid		0.070127	13.0	4	yes	no							
+django__django-37271	django/django	5	L	2	valid		0.083915	21.2	5	yes	no	2	0	1	0	22	8	fix_record,working_memory_note,own_records
+django__django-37344	django/django	6	N	2	valid		0.078236	17.9	6	yes	yes							
+django__django-37344	django/django	6	L	2	valid		0.095313	22.9	7	yes	yes	3	0	1	0	26	11	fix_record,working_memory_note
+django__django-37361	django/django	7	N	2	valid		0.080585	18.1	6	yes	no							
+django__django-37361	django/django	7	L	2	valid		0.075041	16.9	3	yes	no	4	0	1	0	31	13	fix_record,working_memory_note
+django__django-37377	django/django	8	N	2	valid		0.079642	18.6	5	yes	no							
+django__django-37377	django/django	8	L	2	valid		0.080809	16.5	3	yes	no	5	0	1	0	34	15	fix_record,working_memory_note
+django__django-37403	django/django	9	N	2	valid		0.080004	19.3	5	yes	yes							
+django__django-37403	django/django	9	L	2	valid		0.080070	18.3	3	yes	yes	6	0	1	0	37	17	fix_record,working_memory_note,own_records
+django__django-23424	django/django	10	N	2	valid		0.121443	43.5	8	yes	no							
+django__django-23424	django/django	10	L	2	valid		0.113573	37.6	6	yes	no	7	0	1	0	40	19	fix_record,working_memory_note
+django__django-37418	django/django	11	N	2	valid		0.055569	6.6	3	yes	yes							
+django__django-37418	django/django	11	L	2	valid		0.069979	11.2	3	yes	yes	8	0	1	0	45	22	fix_record,working_memory_note
+django__django-37232	django/django	12	N	2	valid		0.151651	81.0	9	yes	no							
+django__django-37232	django/django	12	L	2	valid		0.175439	70.5	10	yes	no	8	0	1	0	47	24	fix_record,working_memory_note
+django__django-35899	django/django	13	N	2	valid		0.094179	36.7	7	yes	no							
+django__django-35899	django/django	13	L	2	valid		0.114444	35.0	6	yes	no	9	0	1	0	56	28	fix_record,working_memory_note
+django__django-37513	django/django	14	N	2	valid		0.060621	7.7	3	yes	yes							
+django__django-37513	django/django	14	L	2	valid		0.084721	25.3	6	yes	yes	10	0	1	0	60	31	fix_record,working_memory_note
+django__django-37530	django/django	15	N	2	valid		0.096029	29.3	6	yes	no							
+django__django-37530	django/django	15	L	2	valid		0.084672	22.7	3	yes	no	10	0	1	0	66	34	fix_record,working_memory_note
+django__django-37474	django/django	16	N	2	valid		0.070078	12.6	4	yes	yes							
+django__django-37474	django/django	16	L	2	valid		0.072457	17.4	4	yes	yes	10	0	1	0	68	36	fix_record,working_memory_note
+django__django-37536	django/django	17	N	2	valid		0.072509	17.8	6	yes	yes							
+django__django-37536	django/django	17	L	2	valid		0.088442	19.8	5	yes	yes	10	0	1	0	71	39	fix_record,working_memory_note
+django__django-37531	django/django	18	N	2	valid		0.056426	6.1	3	yes	yes							
+django__django-37531	django/django	18	L	2	valid		0.070419	13.8	3	yes	yes	11	0	1	0	75	42	fix_record,working_memory_note
+django__django-37538	django/django	19	N	2	valid		0.066406	11.2	4	yes	yes							
+django__django-37538	django/django	19	L	2	valid		0.077443	16.4	4	yes	yes	12	0	1	0	78	45	fix_record,working_memory_note
+pytest-dev__pytest-1139	pytest-dev/pytest	1	N	2	valid		0.082661	16.0	5	yes	no							
+pytest-dev__pytest-1139	pytest-dev/pytest	1	L	2	valid		0.083037	25.8	5	yes	no	0	0	0	0	0	0	
+pytest-dev__pytest-14724	pytest-dev/pytest	2	N	2	valid		0.070089	13.7	4	yes	yes							
+pytest-dev__pytest-14724	pytest-dev/pytest	2	L	2	valid		0.079239	36.0	4	yes	yes	1	0	1	0	4	2	fix_record,working_memory_note,own_records
+pytest-dev__pytest-pr14742	pytest-dev/pytest	3	N	2	valid		0.054613	6.5	3	yes	no							
+pytest-dev__pytest-pr14742	pytest-dev/pytest	3	L	2	valid		0.063262	11.4	3	yes	no	2	0	1	0	8	4	fix_record,working_memory_note
+pytest-dev__pytest-pr14764	pytest-dev/pytest	4	N	2	valid		0.094448	25.9	6	yes	yes							
+pytest-dev__pytest-pr14764	pytest-dev/pytest	4	L	2	valid		0.092634	15.6	3	yes	yes	2	0	1	0	10	6	fix_record,working_memory_note,own_records
+pytest-dev__pytest-14675	pytest-dev/pytest	5	N	2	valid		0.086947	79.5	8	yes	no							
+pytest-dev__pytest-14675	pytest-dev/pytest	5	L	2	valid		0.085030	37.5	6	yes	no	3	0	1	0	12	8	fix_record,working_memory_note
+pytest-dev__pytest-pr14875	pytest-dev/pytest	6	N	2	valid		0.063759	9.3	4	yes	no							
+pytest-dev__pytest-pr14875	pytest-dev/pytest	6	L	2	valid		0.073326	36.8	4	yes	no	3	0	1	0	17	10	fix_record,working_memory_note
+pytest-dev__pytest-10745	pytest-dev/pytest	7	N	2	valid		0.145376	117.6	13	yes	no							
+pytest-dev__pytest-10745	pytest-dev/pytest	7	L	2	valid		0.187935	220.0	15	yes	no	4	0	1	0	20	12	fix_record,working_memory_note
+pytest-dev__pytest-15005	pytest-dev/pytest	8	N	2	valid		0.077811	16.8	5	yes	no							
+pytest-dev__pytest-15005	pytest-dev/pytest	8	L	2	valid		0.088483	19.9	5	yes	no	4	0	1	0	34	15	fix_record,working_memory_note
+pytest-dev__pytest-14942	pytest-dev/pytest	9	N	2	valid		0.096986	47.5	6	yes	no							
+pytest-dev__pytest-14942	pytest-dev/pytest	9	L	2	valid		0.097165	31.3	4	yes	no	5	0	1	0	38	18	fix_record,working_memory_note
+pytest-dev__pytest-14912	pytest-dev/pytest	10	N	2	valid		0.095202	21.0	4	yes	yes							
+pytest-dev__pytest-14912	pytest-dev/pytest	10	L	2	valid		0.118965	31.1	6	yes	yes	6	0	1	0	41	20	fix_record,working_memory_note
+pytest-dev__pytest-15201	pytest-dev/pytest	11	N	2	valid		0.071140	13.3	4	yes	no							
+pytest-dev__pytest-15201	pytest-dev/pytest	11	L	2	valid		0.081617	16.2	4	yes	no	7	0	1	0	46	24	fix_record,working_memory_note
+pytest-dev__pytest-15290	pytest-dev/pytest	12	N	2	valid		0.084070	17.1	8	yes	no							
+pytest-dev__pytest-15290	pytest-dev/pytest	12	L	2	valid		0.116474	40.2	8	yes	no	8	0	1	0	49	26	fix_record,working_memory_note
+pytest-dev__pytest-15370	pytest-dev/pytest	13	N	2	valid		0.069866	19.6	4	yes	yes							
+pytest-dev__pytest-15370	pytest-dev/pytest	13	L	2	valid		0.075863	20.4	3	yes	yes	9	0	1	0	56	28	fix_record,working_memory_note
+pytest-dev__pytest-pr15224	pytest-dev/pytest	14	N	2	valid		0.078490	28.6	5	yes	yes							
+pytest-dev__pytest-pr15224	pytest-dev/pytest	14	L	2	valid		0.085119	23.9	5	yes	yes	10	0	1	0	58	30	fix_record,working_memory_note
+pytest-dev__pytest-15436	pytest-dev/pytest	15	N	2	valid		0.074541	26.2	5	yes	yes							
+pytest-dev__pytest-15436	pytest-dev/pytest	15	L	2	valid		0.076908	20.9	3	yes	yes	11	0	1	0	62	32	fix_record,working_memory_note
+pytest-dev__pytest-15410	pytest-dev/pytest	16	N	2	valid		0.073417	15.0	5	yes	no							
+pytest-dev__pytest-15410	pytest-dev/pytest	16	L	2	valid		0.086365	25.4	4	yes	no	12	0	1	0	64	35	fix_record,working_memory_note
+pytest-dev__pytest-15432	pytest-dev/pytest	17	N	2	valid		0.051914	4.2	2	yes	no							
+pytest-dev__pytest-15432	pytest-dev/pytest	17	L	2	valid		0.062168	7.9	2	yes	no	12	0	1	0	67	37	fix_record,working_memory_note
+pytest-dev__pytest-15412	pytest-dev/pytest	18	N	2	valid		0.079707	18.7	6	yes	yes							
+pytest-dev__pytest-15412	pytest-dev/pytest	18	L	2	valid		0.091063	24.7	6	yes	yes	12	0	1	0	68	39	fix_record,working_memory_note
+python__mypy-20512	python/mypy	1	N	2	valid		0.083204	36.7	7	yes	yes							
+python__mypy-20512	python/mypy	1	L	2	valid		0.079367	24.2	5	yes	yes	0	0	0	0	0	0	
+python__mypy-20606	python/mypy	2	N	2	valid		0.135405	176.9	12	yes	no							
+python__mypy-20606	python/mypy	2	L	2	valid		0.154881	188.0	15	yes	no	0	0	1	0	4	2	working_memory_note,own_records
+python__mypy-20608	python/mypy	3	N	2	valid		0.268931	225.1	29	yes	yes							
+python__mypy-20608	python/mypy	3	L	2	valid		0.379377	221.6	34	yes	yes	0	2	1	0	17	6	repository,working_memory_note,own_records
+python__mypy-11455	python/mypy	4	N	2	valid		0.097449	34.7	7	yes	no							
+python__mypy-11455	python/mypy	4	L	2	valid		0.084002	26.4	4	yes	no	1	3	1	0	50	9	fix_record,repository,working_memory_note,own_records
+python__mypy-20936	python/mypy	5	N	2	valid		0.066153	10.4	5	yes	no							
+python__mypy-20936	python/mypy	5	L	2	valid		0.082739	17.0	6	yes	no	1	3	1	0	54	11	fix_record,repository,working_memory_note,own_records
+python__mypy-21273	python/mypy	6	N	2	valid		0.323487	288.8	32	yes	yes							
+python__mypy-21273	python/mypy	6	L	2	valid		0.200723	125.0	18	yes	yes	1	3	1	0	58	13	fix_record,repository,working_memory_note,own_records
+python__mypy-19110	python/mypy	7	N	2	valid		0.259225	134.6	28	yes	no							
+python__mypy-19110	python/mypy	7	L	2	valid		0.152129	71.8	14	yes	no	2	3	1	0	75	15	fix_record,repository,working_memory_note,own_records
+python__mypy-21528	python/mypy	8	N	2	valid		0.258235	245.6	29	yes	yes							
+python__mypy-21528	python/mypy	8	L	2	valid		0.319224	695.6	26	yes	yes	3	3	1	0	88	18	fix_record,repository,working_memory_note
+python__mypy-21102	python/mypy	9	N	2	valid		0.348868	542.2	33	yes	yes							
+python__mypy-21102	python/mypy	9	L	2	valid		0.166285	79.1	12	yes	yes	4	3	1	0	113	21	fix_record,repository,working_memory_note
+python__mypy-12776	python/mypy	10	N	2	valid		0.172632	434.4	16	yes	yes							
+python__mypy-12776	python/mypy	10	L	2	valid		0.126689	206.7	11	yes	yes	5	3	1	0	124	24	fix_record,repository,working_memory_note
+python__mypy-21866	python/mypy	11	N	2	valid		0.424332	927.8	49	yes	no							
+python__mypy-21866	python/mypy	11	L	2	valid		0.258437	282.8	25	yes	no	6	3	1	0	133	28	fix_record,repository,working_memory_note
+python__mypy-21515	python/mypy	12	N	2	valid		0.109418	23.5	8	yes	no							
+python__mypy-21515	python/mypy	12	L	2	valid		0.114800	27.9	7	yes	no	7	3	1	0	157	31	fix_record,repository,working_memory_note
+python__mypy-21477	python/mypy	13	N	2	valid		0.081392	34.2	6	yes	no							
+python__mypy-21477	python/mypy	13	L	2	valid		0.094391	31.8	6	yes	no	7	3	1	0	164	34	fix_record,repository,working_memory_note
+python__mypy-21348	python/mypy	14	N	2	valid		0.158730	405.8	15	yes	no							
+python__mypy-21348	python/mypy	14	L	2	valid		0.169370	92.7	10	yes	no	7	3	1	0	169	36	fix_record,repository,working_memory_note
+python__mypy-11347	python/mypy	15	N	2	valid		0.127834	187.5	11	yes	no							
+python__mypy-11347	python/mypy	15	L	2	valid		0.116949	53.5	8	yes	no	7	3	1	0	178	39	fix_record,repository,working_memory_note
+python__mypy-12358	python/mypy	16	N	2	valid		0.164510	66.0	15	no								
+python__mypy-12358	python/mypy	16	L	2	valid		0.212545	87.7	19	no		8	3	1	0	185	41	fix_record,repository,working_memory_note
+psf__black-3157	psf/black	1	N	2	valid		0.076198	17.1	5	yes	no							
+psf__black-3157	psf/black	1	L	2	valid		0.084419	24.0	6	yes	no	0	0	0	0	0	0	
+psf__black-2943	psf/black	2	N	2	valid		0.085490	76.6	5	yes	no							
+psf__black-2943	psf/black	2	L	2	valid		0.115615	60.2	7	yes	no	0	0	1	0	5	2	working_memory_note,own_records
+psf__black-3926	psf/black	3	N	2	valid		0.257440	255.7	19	yes	no							
+psf__black-3926	psf/black	3	L	2	valid		0.173404	77.8	14	yes	no	0	0	1	0	11	5	working_memory_note,own_records
+psf__black-3855	psf/black	4	N	2	valid		0.311046	159.9	29	yes	no							
+psf__black-3855	psf/black	4	L	2	valid		0.168240	106.1	14	yes	no	0	0	1	0	24	8	working_memory_note,own_records
+psf__black-3526	psf/black	5	N	2	valid		0.072326	9.5	3	yes	no							
+psf__black-3526	psf/black	5	L	2	valid		0.087757	16.6	3	yes	no	1	0	1	0	37	11	fix_record,working_memory_note,own_records
+psf__black-5174	psf/black	6	N	2	valid		0.083051	16.5	5	yes	no							
+psf__black-5174	psf/black	6	L	2	valid		0.102733	29.9	6	yes	no	1	0	1	0	42	13	fix_record,working_memory_note,own_records
+psf__black-3681	psf/black	7	N	2	valid		0.105747	52.9	7	yes	yes							
+psf__black-3681	psf/black	7	L	2	valid		0.141943	70.0	10	yes	yes	2	0	1	0	48	16	fix_record,working_memory_note,own_records
+psf__black-260	psf/black	8	N	2	valid		0.116288	63.1	8	yes	no							
+psf__black-260	psf/black	8	L	2	valid		0.187883	146.3	16	yes	no	3	0	1	0	56	18	fix_record,working_memory_note
+psf__black-1145	psf/black	9	N	2	valid		0.078765	23.5	6	yes	yes							
+psf__black-1145	psf/black	9	L	2	valid		0.097242	57.7	7	yes	yes	4	0	1	0	70	21	fix_record,working_memory_note,own_records
+psf__black-608	psf/black	10	N	2	valid		0.074784	15.5	7	yes	no							
+psf__black-608	psf/black	10	L	2	valid		0.091796	23.1	5	yes	no	5	0	1	0	75	23	fix_record,working_memory_note
+psf__black-4523	psf/black	11	N	2	valid		0.106626	27.6	8	yes	no							
+psf__black-4523	psf/black	11	L	2	valid		0.094727	53.8	6	yes	no	5	0	1	0	79	25	fix_record,working_memory_note
+psf__black-4231	psf/black	12	N	2	valid		0.194401	257.5	22	yes	no							
+psf__black-4231	psf/black	12	L	2	valid		0.148071	145.8	11	yes	no	6	0	1	0	84	27	fix_record,working_memory_note
+psf__black-2581	psf/black	13	N	2	valid		0.131682	67.2	9	yes	no							
+psf__black-2581	psf/black	13	L	2	valid		0.124360	65.8	7	yes	no	7	0	1	0	95	29	fix_record,working_memory_note
+astropy__astropy-11148	astropy/astropy	1	N	2	valid		0.072155	13.3	5	yes	no							
+astropy__astropy-11148	astropy/astropy	1	L	2	valid		0.080437	18.2	4	yes	no	0	0	0	0	0	0	
+astropy__astropy-20036	astropy/astropy	2	N	2	valid		0.076125	19.9	5	yes	yes							
+astropy__astropy-20036	astropy/astropy	2	L	2	valid		0.088492	26.5	4	yes	yes	0	0	1	0	3	3	working_memory_note,own_records
+astropy__astropy-20173	astropy/astropy	3	N	2	valid		0.085518	43.6	5	yes	yes							
+astropy__astropy-20173	astropy/astropy	3	L	2	valid		0.097492	50.0	7	yes	no	1	0	1	0	7	5	fix_record,working_memory_note,own_records
+astropy__astropy-17963	astropy/astropy	4	N	2	valid		0.071787	28.4	4	yes	no							
+astropy__astropy-17963	astropy/astropy	4	L	2	valid		0.086167	48.6	5	yes	no	2	0	1	0	13	7	fix_record,working_memory_note,own_records
+astropy__astropy-20487	astropy/astropy	5	N	2	valid		0.058147	6.9	3	yes	no							
+astropy__astropy-20487	astropy/astropy	5	L	2	valid		0.074991	15.4	3	yes	no	3	0	1	0	17	9	fix_record,working_memory_note
+astropy__astropy-8946	astropy/astropy	6	N	2	valid		0.140793	266.7	12	yes	no							
+astropy__astropy-8946	astropy/astropy	6	L	2	valid		0.106703	24.2	6	yes	no	4	0	1	0	20	11	fix_record,working_memory_note
+astropy__astropy-18914	astropy/astropy	7	N	2	valid		0.214634	80.6	16	no								
+astropy__astropy-18914	astropy/astropy	7	L	2	valid		0.184227	82.7	12	no		4	0	1	0	25	13	fix_record,working_memory_note
+astropy__astropy-20892	astropy/astropy	8	N	2	valid		0.159748	69.3	10	yes	no							
+astropy__astropy-20892	astropy/astropy	8	L	2	valid		0.147927	53.3	7	yes	yes	4	0	1	0	36	15	fix_record,working_memory_note
+astropy__astropy-7655	astropy/astropy	9	N	2	valid		0.093121	40.4	5	yes	no							
+astropy__astropy-7655	astropy/astropy	9	L	2	valid		0.095620	38.0	5	yes	no	5	0	1	0	42	17	fix_record,working_memory_note

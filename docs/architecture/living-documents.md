@@ -100,9 +100,9 @@ resolves from it, so its anchors are stored refused (`resolvable = 0`,
 A default the namespace's administrator set resolves for a write without a principal as
 well (`anchoring.worker_reads`), since the administrator chose it for every document
 there. A document source's `repo` setting tags its copies `repo:<id>`; a changed setting
-retags the live copies over the next sync turns (`source_retag`), their text untouched,
-and a retag left unfinished is taken up by the next turn whatever the setting says by
-then.
+retags the live copies over the next governance passes, their text untouched, through
+the catalogue leg that brings every copy to its card's tags
+([card tags](source-governance.md#card-tags)).
 
 ### Automatic anchors and where they are turned off
 
@@ -320,23 +320,35 @@ columns of `FollowRow` (`server/code/domain/anchor_rows.py`) with these names an
 The engine asks it for:
 
 - the rows to recheck: every row of a code namespace, the rows on some paths, the rows
-  last checked at some commits, the rows lost for some days, and a page of the rows no
-  pass has covered;
+  last checked at some commits, the rows that became lost at most some days ago, and a
+  page of the rows no pass has covered;
 - what each file anchor reads at the head (`FileRead`): the fingerprint of the lines
   that hold a name its subject cites, and the definitions that replace it;
 - the moves still current: a move of a row its writer replaced since the engine read it
   is dropped;
 - the writes: one new version per moved row, and the rows found unchanged written
-  covered.
+  covered. A lost row found unchanged keeps the time it was lost at, so the days it is
+  looked for in other files count from its loss, not from a full recheck.
 
 A subject keeps its own version arithmetic and decides what a move writes beyond the
 follow columns. `anchor_follow.former_of`, `baseline_moved`, `checked_at` and `anchored`
-compute the follow columns of a moved row the same way for every subject.
+compute the follow columns of a moved row, and `check_time` the `checked_at` time of a
+covered one, the same way for every subject. So do the baseline helpers:
+`baseline_prints` gives the print columns of a row baselined on a definition,
+`resolve_at` the one definition a name names at a commit among the files the index
+places that name in, and `rehashed_prints` a row's baseline and last-checked definitions
+hashed again under this build's rules. Documents' anchors take their owed baselines
+through them (`server/knowledge/app/anchor_baselines.py`).
 
 Memories' code links are the subject `code_link_recheck.MEMORY_LINKS` over
 `loom.memory_code_links`. `LinkRow` adds the memory's columns to `FollowRow`. Documents'
 anchors are the subject `anchor_subject.DocumentAnchors` over `loom.document_anchors`,
-one per repository pass; it writes a move's marks before its anchor rows.
+one per repository pass; it writes a move's marks before its anchor rows. Team
+vocabulary refs are the subject `ontology_refs_follow.OntologyRefs` over
+`loom.ontology_code_refs`, one per repository slice, followed by their own worker under
+the lease `ontology-refs:{org}:{code namespace}`; it takes its owed baselines through
+the same helpers and flags a change only when it is material
+([team vocabulary internals](team-vocabulary.md#the-follow)).
 
 ### Passes and cursors
 
@@ -347,9 +359,30 @@ A pass calls the engine once per repository, under that repository's lease:
   so every head is followed in turn; one whose head a history rewrite took restarts in
   full, as after a force-push.
 - `retry_unparsed` rechecks the anchors on paths whose file did not parse, each from
-  the commit it was last checked at.
+  the commit it was last checked at. It reads their rows once, as `follow` does, so an
+  anchor one chunk moves onto a later chunk's path is not rechecked twice, and rechecks
+  and writes them 50 paths at a time in path order. A row hashed under another build's
+  rules stays parked, not compared, until its re-hash: no commit is diffed for such
+  rows alone.
 - `catch_up` covers the anchors an older build inserted, `batch` of them a call, in key
   order.
+
+`follow_to` and `retry_unparsed` take an optional deadline, `until` (a
+`time.monotonic()` value), so a pass can bound how long it holds a repository's lease.
+Each checks it between two chunks of 50 paths and stops once it has passed. A chunk
+always completes, so a call that starts past its deadline still makes progress, and one
+chunk is the most a call runs over. `follow_to` returns True when it recorded the
+indexed head before its deadline and False once the deadline has passed, so a pass that
+chains another step stops at False. A follow cut with paths left records no head, and
+the next call resumes after the last path the progress cursor holds. A follow whose last
+chunk passed the deadline, to the indexed head or to the head a pass was cut at, records
+that head, and the next call follows on from it. A cut `retry_unparsed` leaves the
+paths of the chunks it did not reach parked, with those that still do not parse, and
+records the last path it reached; the next call starts after that path and wraps round,
+so paths that stay parked at the front of the order do not take every call's time.
+Memories' links and documents' anchors pass no deadline: each call runs to the end.
+Vocabulary refs pass the end of a 20-second slice, so a writer waiting on the
+repository's lease gets it between two slices.
 
 Each subject names the `loom.code_index_state` namespace of its cursors and the state key
 of its checked head, so two subjects never share a cursor:
@@ -357,27 +390,32 @@ of its checked head, so two subjects never share a cursor:
 - `recheck/{org}/{code namespace}`: the head being followed and the last path done,
   written every 50 paths, so a cut pass resumes;
 - `unparsed/{org}/{code namespace}`: the paths owed a recheck;
+- `unparsed_after/{org}/{code namespace}`: the last of them a retry cut at its deadline
+  reached, cleared once a retry reaches them all;
 - `seen/{org}/{code namespace}`: where the catch-up resumes;
 - the checked head, in the code namespace's own state row under the subject's mark.
 
 Memories' links keep their cursors under the namespace `memory_code_links` and their
 checked head under `memory_links_checked`; documents' anchors under `code_doc_anchors`
-and `doc_anchors_checked`.
+and `doc_anchors_checked`; vocabulary refs under `ontology_code_refs` and
+`ontology_refs_checked`.
 
 ### Repository reads
 
 `RepoReads` (`server/code/app/anchor_reads.py`) makes each git read of a pass once:
 files parsed at a commit, ranges, ancestry, the files a range touched, and the
-successors a search found. A pass makes its own, so no cache crosses passes or
-subjects. The cache of the commit at which a name left its file is shared: it holds
-facts of the repository's history alone.
+successors a search found, so the chunks of a `retry_unparsed` diff a commit they share
+once. A pass makes its own, so no cache crosses passes or subjects. The cache of the
+commit at which a name left its file is shared: it holds facts of the repository's
+history alone.
 
 Its mirror searches are bounded by the subject's `MirrorLimits`: how many files a range
 may change for the mirror to be searched, and how many files may name a lost name for
 the mirror's answer to be used. Memories' links read
 `LOOM_MEMORY_CODE_LINKS_MIRROR_CHANGED_FILES` and
-`LOOM_MEMORY_CODE_LINKS_MIRROR_NAMING_FILES` when their pass starts. The log lines of
-`RepoReads` start with its subject's label (`memory links`).
+`LOOM_MEMORY_CODE_LINKS_MIRROR_NAMING_FILES` when their pass starts; vocabulary refs
+keep those settings' defaults as fixed limits (`ontology_refs_follow.MIRROR_LIMITS`). The
+log lines of `RepoReads` start with its subject's label (`memory links`).
 
 ## Marks: episodes, states and the fetch unit
 
@@ -472,7 +510,9 @@ reconcile backlog never delays the follow:
   org's trunk code namespaces first. This is the upgrade backfill, the catch-up of writes
   no effects followed (a previous build's, or one a crash cut), and the effect of a rules
   change. An erasure and the Postgres delivery worker ask for documents to be parsed early
-  through focus items (`anchor_reconcile.focus`). A setter asks for its namespace's or
+  through focus items (`anchor_reconcile.focus`); an erasure's and a decision purge's
+  items also settle the pages' decision marks (`settle`, written with the switch off too;
+  see [resting on decisions](#resting-on-decisions)). A setter asks for its namespace's or
   repository's documents, a page per turn read with sequential consistency, since a
   replica that has the item may not yet have the rules stored before it. An item of a
   kind the build does not know is left for the build that wrote it.
@@ -535,9 +575,13 @@ A text write runs in two parts (`server/knowledge/app/writes.py`):
    the claim.
 2. **Under the claim** (`commit_text`): it reads the head again with sequential
    consistency (`heads_under_claim`: one read of every source's version, without its
-   text, and the whole row only for a source whose version moved), plans again over a
-   head that moved, then inserts the chunk rows and the document row, stamped with a
-   version past the head and the revision one past it.
+   text, and the whole row only for a source whose version moved or whose row, as read
+   before the claim, names a person as its publisher, protector or hidden-text
+   reviewer), plans again over a head that moved, then inserts the chunk rows and the
+   document row, stamped with a version past the head and the revision one past it. A
+   user erasure writes `<erased>` over such a name in place, which moves no version, so
+   the row read again is what gives the new version the names the source holds under the
+   claim; the write plans nothing again for it.
 
 `knowledge.bulk_add` does the same for its entries (`_store_bulk_under_claim`): one
 claim hold over every source it writes, one insert of every chunk and one of every row.
@@ -603,8 +647,10 @@ claim, on the head read there:
    (which folds whitespace and compatibility characters), stores nothing and answers
    `unchanged` with the live revision, whatever revision it names. So the repeat of a
    guarded write whose answer was lost gets the revision it stored. An unguarded write
-   that sends the same text is stored again: a reindex, a rechunk and a new embedding send
-   it on purpose. For `knowledge.update_metadata`, an edit that changes nothing and asks
+   that sends the same text is stored again: a reindex and a rechunk send it on purpose. A
+   window whose embedding input is unchanged keeps its stored vector, so only a new
+   embedding model embeds it again ([vector cost](failure-and-recovery.md#vector-cost)).
+   For `knowledge.update_metadata`, an edit that changes nothing and asks
    no `reindex`; with `replace`, a `knowledge.bulk_add` entry the live document holds,
    whose live chunks are that version's alone; an unguarded entry compares only the
    fields an entry can send, whatever original the document keeps.
@@ -657,9 +703,9 @@ to null on the wire, so an SDK decodes the answer of a build that predates them:
 | `knowledge.update_metadata`         | `updated` when the title, description or tags changed or `reindex` rewrote the chunks; else `unchanged`; with a guard, `conflict`                                       |
 | each `knowledge.bulk_add` entry     | `published`; `unchanged` for an entry `replace` skipped or a guarded one the document holds; `conflict`; `refused` (with `refused.code`) for one a required suite holds |
 
-### From the Library
+### From the Documents page
 
-The dashboard guards every Library write of one document through one helper,
+The dashboard guards every write of one document on the Documents page through one helper,
 `frontend/src/lib/guardedWrite.ts`, and shows every conflict with one component,
 `frontend/src/components/WriteConflictNotice.tsx`:
 
@@ -710,11 +756,12 @@ stores the document without one.
 The SDKs tell such an answer by the field only a build that applied the guard sends.
 `server/operations/applied_fields.py` names, per op, the request fields a client checks
 and each one's proof field (`outcome`; `outcomes` for a field of each bulk entry, which no
-`ignored_args` names); the SDK generators copy it into `loom.ops.APPLIED_FIELDS` and each
-TypeScript `OpSpec.appliedFields`, and the Python and TypeScript transports check every
-2xx answer against it. A guarded write answered without its proof, or with the field in
-`ignored_args`, raises `OlderReplicaError`; the write was stored, so the caller reads the
-document back instead of sending it again.
+`ignored_args` names); the SDK generators copy it into each generated SDK's op table, and
+the Python, TypeScript, Ruby, Rust and Go transports check every 2xx answer against it. A
+guarded write answered without its proof, or with the field in `ignored_args`, raises
+`OlderReplicaError` in Python and TypeScript and the not-applied error with `stored` set
+in Ruby, Rust and Go; the write was stored, so the caller reads the document back instead
+of sending it again.
 
 ### Cost
 
@@ -722,7 +769,8 @@ One claim is three statements of the lease table (a read and an insert to take i
 delete to release it), one key each, and the head read under it reads five narrow columns
 of each source by key. A write of many sources takes the same three statements per wave
 of 100 keys and one head read for all of them; the whole row is read again only for a
-source that moved. On a single-node ClickHouse a claim and the head read under it take
+source that moved and for one that names a person as its publisher, protector or
+hidden-text reviewer. On a single-node ClickHouse a claim and the head read under it take
 about 30 ms, 65 ms at the 99th percentile (`tests/integration/test_source_claim_cost.py`
 prints them), which the budgets of `knowledge.add`, `knowledge.upsert` and
 `knowledge.delete` include. The embedding, which the claim does not cover, takes longer
@@ -775,8 +823,11 @@ caller who cannot read a part's trunk code namespace, its commits, author, place
 former place are emptied and `change_readable` is false. A mark's first and latest
 commit and author are served only when the caller reads every repository of its parts,
 since they may name either one. A repository is named to such a caller as the document
-declares it (its `loom-repo:` value or tag), else as "a repository you cannot read",
-never by its stored id (`declared_label`). A non-reader's check views are built only for
+declares it (its `loom-repo:` value or tag); under the default of a namespace, by the
+name the administrator used for it when the code registry holds that name for the
+repository (`repo_scope.shown_reference`), else as "this namespace's default repository";
+and in every other case as "a repository you cannot read", never by its stored id
+(`declared_label`). A non-reader's check views are built only for
 the repositories the document's open code marks or tracking sections name, so a
 repository named only by the parse record's scope is not disclosed
 (`test_non_reader_check_views_only_for_marked_or_tracked_repositories`). A decision part
@@ -914,7 +965,13 @@ Only the judge reads that list; the parse still links them.
 text write carries them from the row it replaces (`carry_sticky`), a metadata edit
 rewrites the whole row, and a delete keeps them on the deleted version, so a restore or a
 new document at the address is judged as protected. A move carries the moved document's,
-or, when it has none, those of the deleted document it lands on. Only `update_metadata`
+or, when it has none, those of the deleted document it lands on. No document moves from
+or to an address an erasure waits on
+([erasures and legal holds](legal-holds.md#erasures-and-legal-holds)), so a move carries
+no name the release leg still rewrites. A repository file
+written under a new repository id carries its former document's sticky columns the same
+way, unless the former document was under legal hold when the pass read the
+namespace's holds, or an erasure still waits on it. Only `update_metadata`
 `protected` changes them (`protection.protection_fields`), as a person over HTTP;
 removing takes the protector or an administrator of the namespace.
 
@@ -1115,7 +1172,32 @@ documents other people wrote that name the user as `published_by`, `protected_by
 `hidden_visible_by` (`PERSON_COLUMNS`, predicate `DOCUMENT_PERSON`): `<erased>` stands
 in for the person on every version, in the Postgres authority's heads and owed rows
 first, so the document stays protected, its revision still reads as published from a
-draft and its reviewed hidden passages stay served. A note names no one for `<erased>`
+draft and its reviewed hidden passages stay served. The rewrite takes no claim and moves
+no version, so a write that read a name under its claim before the rewrite may store it
+after. The step therefore reads the addresses it rewrites (`documents_naming`, with the
+heads Postgres locked), waits for the writes that held the claim of one of them when the
+rewrite ended (until a read finds the claims free, and at most the claim's 60 seconds
+and a margin, since a claim is never renewed and one live after that was taken by a write
+that reads the rewritten row), then looks again and rewrites again until a read finds no
+version that names the user. The rewrite counts the versions it rewrites with sequential
+consistency, as the address read does. While a document still names the user after three
+rewrites the step fails: the erasure stops there, runs no later step in that attempt, is
+retried by `erasure_recovery` and ends abandoned after 5 attempts, and the server log
+names how many addresses still name the user and their namespaces. A run of the step
+that finds no name waits for no write, a resumed one too: where the run before it
+stopped during a rewrite or the wait after it, and the resume comes within the claim's
+60 seconds and the margin of that rewrite's end, a write the stopped run met can store
+the name after the erasure, and `loom erasure-re-verify --completed-since … --resume`
+rewrites it. A write reads the
+rewritten row with sequential consistency under the ClickHouse authority; under the
+Postgres authority the head, rewritten first, answers for the name, and a source with no
+head or with a row newer than its head is read again with sequential consistency
+([storage authority](storage-authority.md#knowledge-documents)). `knowledge.move` writes
+its copy and its tombstone, and `knowledge.restore` the row it brings back, from the rows
+read under their claims. A write that replaces a live document under another address (a
+repository file's document under a new repository id) holds the claim of that address
+with its own, from its read of the former document to its insert, so the step waits for
+it too. A note names no one for `<erased>`
 (`mark_notes.actor_label`): an agent's refusal says only that the document is protected,
 and only an admin of the namespace removes the protection. Both predicates read a
 principal column (`actor`, `decided_by` and the `PERSON_COLUMNS`) as the user under any
@@ -1141,7 +1223,7 @@ the reminder's `document_drafts_pending` and `namespace.list_mine`'s
 `open_document_drafts` count the same set (`drafts.waiting_counts`), and like
 `knowledge.list` leave out the drafts at a copy of an assigned source nobody verified
 within the bound (`copy_freshness.withheld`).
-Over MCP, `knowledge.draft_decide` answers that a person decides drafts in the Library;
+Over MCP, `knowledge.draft_decide` answers that a person decides drafts on the Documents page;
 a person also decides one with `loom docs publish | reject`
 ([feature](../features/living-documents.md#reviewing-drafts)).
 
@@ -1583,7 +1665,8 @@ statement binds is cut to what one form field carries.
 
 **Keeping a document out.** `knowledge.update_metadata check: false` stores
 `loom.documents.check_off`, a sticky column every text write, mirror pass and sync
-carries from the row it replaces (`documents.carry_sticky`); `loom-check: false`
+carries from the row it replaces (`documents.carry_sticky`), and a repository file
+written under a new repository id from its former document; `loom-check: false`
 frontmatter is the record's `fm_check = 0`. The three content rules leave out a document
 with either; the anchor and link rules never do.
 
@@ -2059,9 +2142,9 @@ built and before the budget counts it, so a heading, a title, a note quoting a c
 or the agent writer a row's line names reaches the agent with each character that renders
 as nothing written as `⟨U+XXXX⟩` (`server/core/invisible_chars.py`, the rule
 `skill_format` checks skill packages by, exported to `tests/fixtures/invisible_chars.json`).
-A value quoted into a ready-to-run call (`json_literal`) carries those characters, and the
-line and paragraph separators, as JSON `\uXXXX` escapes instead, so the call stays valid
-and the line escape finds nothing in it.
+A value quoted into a ready-to-run call (`json_literal`) carries those characters, DEL and
+the C1 controls (NEL among them) and the line and paragraph separators as JSON `\uXXXX`
+escapes instead, so the call stays one valid line and the line escape finds nothing in it.
 
 **Off repositories.** While a repository's Markdown files are not documents, the answer
 carries `repository_documents`: the person's notice (`mark_notes.documents_off_notice`,
@@ -2090,6 +2173,19 @@ table `loom.document_link_targets`, sorted by target, is written only by
 `document_links FINAL`, matching the exact address, so a stale reverse row or a key
 collision names nothing. `document_links.insert` sends
 `ch_writes.mirrored_insert_settings()`, so a retried block still reaches the view.
+
+**Bounds.** A write names at most `knowledge_derived_from_max` sources and
+`knowledge_replaces_max` replaced documents. `link_targets.resolve` refuses a longer list
+(`derived_from_limit`, `replaces_limit`, naming the count and the setting) before any
+source or replaced document is read, for every entry of a bulk call. The wire bound of
+each field is its setting's ceiling (`DERIVED_FROM_CEILING`, `REPLACES_CEILING` in
+`server/settings/catalog.py`), so raising a setting changes no published schema. A
+document holds at most `DERIVED_FROM_CEILING` derived_from edges, twice
+`REPLACES_CEILING` replaces edges (the field and the frontmatter each name up to the
+setting, and `plan_replaces` keeps both, by address) and `DECISIONS_MAX` rests_on edges.
+The edge read of a document (`document_links.of_documents`) takes up to that sum, never
+the current settings, so a lowered setting hides no edge stored under a higher one, and
+the next write's diff does not end it.
 
 **Writes.** `link_targets.resolve` checks a write's sources before anything is
 embedded, with reads shared by every entry of a bulk call: one permission check per
@@ -2166,8 +2262,10 @@ the address blank and the key 0, read through the reverse table), then deletes b
 tables' rows the scope declares or names; a user scope also deletes, whole, each edge
 the user wrote a version of and each whose newest version still names the user's
 document (an ended one, which the scrub leaves), so an older live version naming another
-owner never serves again. The scrubbed pages become reconcile focus items, so the links
-leg marks them `gone`. The links cursor is reset when it names an erased document, and
+owner never serves again. A namespace scope also rewrites the addresses of its decisions
+in the decision marks of the pages resting on them, before the deletes
+([resting on decisions](#resting-on-decisions)). The scrubbed pages become reconcile
+focus items, so the links leg marks them `gone`. The links cursor is reset when it names an erased document, and
 the tombstone purge pages both tables.
 
 ## Replaces
@@ -2342,13 +2440,116 @@ and digest now, its `target_user_id` from `document_links.edge_user`, so a user 
 deletes the edges to that user's decisions and never another writer's. Of two entries
 that name one part, the first closes it and the second answers `not_open`.
 
+**The decision-link pass.** The `doc_decision_links` worker
+(`server/knowledge/app/decision_link_pass.py`, every
+`LOOM_CODE_DOC_DECISION_LINKS_INTERVAL_SECONDS`, 20 by default, with
+`LOOM_CODE_DOC_ANCHORS_ENABLED`) marks a document when a decision it rests on changes. It
+is a worker of its own because its unit is a decision namespace, not a repository or an
+org's documents, and a reconcile backlog must not delay a mark. It returns at once while
+`decision_gate.links_open` reads closed ([rolling upgrades](./rolling-upgrades.md), rule
+400). Each pass reads, a few orgs at a time, one link
+probe per org (`document_links.link_probes`: per target namespace, the newest `rests_on`
+version of the reverse table, which only an edge write moves, never a merge) and the
+namespaces' write marks over the `memory` and `record` planes
+(`namespace_write_marks.raised_marks(planes=...)`, raised to the org-wide restart mark).
+The orgs come from `document_links.rests_on_namespaces`, read again every ten minutes; a
+new target namespace of a known org is in the next probe. A namespace whose mark, probe,
+retry set and next lapse are as its last check left them, and whose last head read was
+not cut, is quiet: the pass moves its cursors and reads nothing more.
+
+A due namespace is checked under its lease (`cluster_lease`, 120 s), with a room of
+`CHANGED_MAX` (2,000) keys: first its retry keys, then the keys whose `valid_to` lapsed
+since its lapse cursor (`decision_targets.lapsed_since`, kept only when an edge names them:
+`document_links.linked_among`, a prefix read of the reverse table), then the keys changed
+since its head cursor (`decision_targets.changed_since`, rows and records on one shared
+frontier). The head cursor goes back `DELTA_OVERLAP_NS` (ten minutes) each pass, so a
+version that reaches ClickHouse late within that window is read; a key read again in the
+overlap is planned only when its `key_states` fingerprint or its live edge count moved,
+which plans a late lower version and a late edge on the next due pass. No pass holds the
+linked keys of a namespace in memory. `_plan_keys` reads every live edge of the planned
+keys (`document_links.naming` with no limit, through the reverse table's prefix: a key
+planned with some of its documents left out would be kept planned), plans each document
+(`decision_marks.plan_document`) and claims only the documents whose plan writes; a
+document another claim holds goes to the retry set, and so does a key whose state lags
+(Postgres replication). A head read cut by its limit, or not made because retries and
+lapses took the room, keeps the namespace due (`cut`) and its covered position at the
+frontier, so the versions past it are read with no new write.
+
+A cold start (no entry for the namespace) reads its head from ten minutes back, then, in a
+second phase after every due namespace's head, backfills from the low-water mark less ten
+minutes (`backfill_step`) up to where the head began; the first pass of a deployment
+starts from the namespace's oldest live edge (`document_links.oldest_live_version`). The
+low-water mark `w` is the least `through` of the targets: what every target has read or
+holds for retry, leaving out the targets of refused orgs and a target whose check failed
+for `FAILING_PASSES` (30) passes in a row. A namespace lease another process holds is no
+failure: the target stays in `w`, since a cold start after that process stops reads from
+`w`. An org whose probe fails is left out of the pass's checks but not of `w`: a failed
+probe shows no namespace gone, so the org's targets keep their bounds, the namespaces the
+process holds nothing for keep `w` at no more than the previous mark, and each counts
+toward `FAILING_PASSES`. A rolling sweep (`sweep_step`) reads the reverse table in key order
+(`document_links.linked_slice`, `SWEEP_KEYS` a pass) once a day and plans what the deltas
+missed: a version that reached ClickHouse more than ten minutes after its stamp waits for
+it. The worker's cursor is one compact JSON value
+(`{"a": ..., "s": {"n", "b", "d"}, "w": ...}`, at most 160 bytes) naming the ring's last
+target, the sweep's position and cycle times, and `w`, by index and an eight-hex tag of
+`(org, namespace)`, so a change in the target list keeps its place. A pass's status counts
+the links checked, the marks opened and updated, the parts closed, the namespaces checked,
+skipped quiet and behind, the oldest unchecked change, the failing targets and the
+low-water mark's age.
+
+`decision_marks.classify` maps a decision's state now (`Now`) against the edge's seen state
+(`Seen`) to a change kind: `revised` (its claims moved), `outcome_recorded` (its outcome
+moved; `worked` from the recorded success), `superseded` (with its successor's address),
+`retired`, `expired` (a lapse) or none; a tag edit, a pin, a verification, the same text
+recorded again and a proposal decided with the same text move no claim or outcome and
+mark nothing. A part whose decision returns to the state the edge saw closes
+`decision_returned`; an edge's seen version and digest change only through a write or a
+confirm. An edge version is written only when its state or `target_user_id` changes. A
+pass that wrote what it planned plans nothing on the next.
+
+**Erasure and purge.** A decision's address is a key, not text, but it names the
+decision's namespace, so no mark row of another namespace keeps it once the decision holds
+no row. A namespace erasure's `living_documents.delete` step finds the pages of other
+namespaces resting on the erased namespaces from the `rests_on` link rows and from the
+`decision` mark rows themselves (`steps_living_documents.resting_pages_by_namespace`,
+every version, closed episodes included), and before it deletes the edges rewrites every
+address in the erased namespaces, in those pages' open-marks rows (a tombstoned one keeps
+its `tombstoned_at`) and episodes, to `erased:<i>` (`scrub_namespace_addresses`, through
+`marks.scrub_parts`; a successor in them becomes `''`). It does so whatever the anchors
+switch reads. A user erasure's step finds the pages whose `rests_on` edges it deletes
+(`resting_pages_by_user`: an edge the user wrote, or naming a decision of the user). Both
+steps queue those pages as `settle` focus items (`anchor_reconcile.focus(...,
+settle=True)`) before any write: once the scrub and the deletes land no row names them, so
+a step that fails after them and runs again still leaves them queued. Both queue them again
+after their deletes, with the pages those touched (the user's documents, the pages whose
+edges the namespace step scrubbed): an item served while the deletes run reads an edge they
+then delete or scrub, and nothing else queues the page. `purge_decisions`
+does the same once a group is confirmed (`resting_documents.focus_resting`, which adds the
+pages whose mark rows name a purged address, `document_marks.pages_naming`). The items are
+written whatever the anchors switch reads. The
+reconcile serves a `settle` item with `decision_link_pass.settle_documents`, the only focus
+items that read decisions: it reads the pages' open marks, live edges and decision
+episodes before any claim, the state of every address they name once a namespace, and
+claims only the pages a write is owed for. Under the claim it closes every open decision
+part with no live edge, or whose decision holds no row, `decision_gone`, plans the live
+edges as the pass does, and rewrites every address whose decision holds no row to
+`erased:<i>` in the page's open-marks rows and episodes. A page another claim holds is
+queued again. One residue remains: after a user erasure, a page whose edge to the user's
+only decision was purged before it keeps the address. `loom erasure-re-verify` counts,
+for a namespace saga, the `decision` mark rows of other namespaces whose newest version
+names an address in the erased namespaces whose decision holds no row, whatever that
+version's time (`resting_documents.erased_residue`), and `--resume` rewrites exactly those
+addresses (`steps_living_documents.scrub_decision_addresses`), queuing the pages to settle
+first, so a step run by an older build leaves nothing and a reference to a decision
+recorded since in a namespace of the same name stays.
+
 **Reads.** `knowledge.list` narrows a stale list by `cause` (one predicate on the open
 marks) and lists the documents that rest on one decision with `rests_on`
 (`document_links.resting_term`, a prefix read of the reverse table by
 `(org, target_namespace, target_key, kind)`). Marks and edges hold keys, change kinds
 and versions only: a decision's text is read when it is served, in the reader's scope
 (`decision_mark_reads`, over `decision_targets.reader_view`), so an erasure has no
-scenario to scrub in mark rows. A part carries `decision` (`DecisionPartOut`) and no
+scenario to scrub in mark rows, only addresses. A part carries `decision` (`DecisionPartOut`) and no
 repository; the mark is `change_readable` only when the reader reads the decision of
 every open part. `mark_notes.decision_note` words the readable parts (two by their lead
 sentence, the rest counted, one fix by text owner); a mark with none readable carries the
@@ -2476,8 +2677,8 @@ not be read.
 - `server/knowledge/app/list_directory.py`: `list_directory`, the folder listing and its
   cursor; `server/knowledge/store/documents.py`: `directory_entries`, `list_rows_at`.
 - `server/knowledge/domain/list_filters.py`: `DELIMITER_EXCLUSIVE`, the filters that refuse
-  `delimiter`; `server/knowledge/domain/doc_lines.py`: `split_lines`, `select_lines`,
-  `LineIndex`.
+  `delimiter`; `server/knowledge/domain/doc_lines.py`: `split_lines`, `line_span`,
+  `LineIndex`; `server/knowledge/domain/fetch_page.py`: `plan_page`, one page of a read.
 - `server/knowledge/app/grep.py`: `handle_knowledge_grep`, the page and its bounds;
   `server/knowledge/domain/grep_match.py`: `build`, `candidate_lines`, `scan_rows`;
   `server/knowledge/store/document_grep.py`: `grep_keys`, `grep_rows`, `grep_texts`.

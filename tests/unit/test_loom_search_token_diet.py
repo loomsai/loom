@@ -10,6 +10,12 @@ import pytest
 
 from server.memory.app.loom_search import fanout as loom_search_fanout
 from server.transport import mcp_tools
+from server.transport.mcp_runs import CallerSession, caller_session
+
+
+def _session(session_id: str) -> CallerSession:
+    """The session `session_id` names for the caller with no token."""
+    return caller_session(None, session_id)
 
 
 @pytest.fixture(autouse=True)
@@ -19,27 +25,38 @@ def _clean():
     mcp_tools._INSTRUCTED.clear()
 
 
+def _due_then_sent(session: CallerSession) -> bool:
+    """Whether the rule is due for `session`, which is then marked as having it."""
+    due = mcp_tools.reading_rule_due(session)
+    mcp_tools.reading_rule_sent(session)
+    return due
+
+
 def test_the_rule_is_due_once_per_session_and_always_without_a_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [100.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
-    assert mcp_tools._instructions_due("s1") is True
+    assert mcp_tools.reading_rule_due(_session("s1")) is True
+    assert mcp_tools.reading_rule_due(_session("s1")) is True, "asking marks nothing"
+    mcp_tools.reading_rule_sent(_session("s1"))
     now[0] = 101.0
-    assert mcp_tools._instructions_due("s1") is False
-    assert mcp_tools._instructions_due("s2") is True
-    assert mcp_tools._instructions_due("") is True and mcp_tools._instructions_due("") is True
+    assert mcp_tools.reading_rule_due(_session("s1")) is False
+    assert mcp_tools.reading_rule_due(_session("s2")) is True
+    for _ in range(2):
+        assert _due_then_sent(_session("")) is True
     now[0] = 100.0 + mcp_tools._INSTRUCTED.ttl_s
-    assert mcp_tools._instructions_due("s1") is True, "expired: due again"
+    assert mcp_tools.reading_rule_due(_session("s1")) is True, "expired: due again"
 
 
 def test_the_cap_drops_the_least_recently_read_session(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mcp_tools._INSTRUCTED, "_maxsize", 3)
     for sid in ("s0", "s1", "s2"):
-        mcp_tools._instructions_due(sid)
-    assert mcp_tools._instructions_due("s0") is False  # read again, so s1 is the one to go
-    assert mcp_tools._instructions_due("new") is True
-    assert len(mcp_tools._INSTRUCTED) == 3 and "s1" not in mcp_tools._INSTRUCTED
+        _due_then_sent(_session(sid))
+    # Read again, so s1 is the one to go.
+    assert _due_then_sent(_session("s0")) is False
+    assert _due_then_sent(_session("new")) is True
+    assert len(mcp_tools._INSTRUCTED) == 3 and _session("s1") not in mcp_tools._INSTRUCTED
 
 
 def test_second_response_carries_the_pointer_not_the_rule() -> None:
@@ -65,9 +82,9 @@ def test_the_tool_drops_sub_floor_padding(monkeypatch: pytest.MonkeyPatch) -> No
     assert loom_search_fanout.floor_mode() == "drop", "an unknown value falls back to drop"
     monkeypatch.setattr(settings, "mcp_loom_search_floor_mode", "ids_only")
     assert loom_search_fanout.floor_mode() == "ids_only"
-    assert "floor_mode=floor_mode()," in inspect.getsource(loom_search_fanout.search_sections)
+    assert "floor_mode=floor_mode()," in inspect.getsource(loom_search_fanout._memory_input)
     src = inspect.getsource(mcp_tools.search_answer)
-    assert "instructions=_due" in src and "_instructions_due(mcp_session_id)" in src
+    assert "instructions=instructions" in src and "_INSTRUCTED" not in src
     MemorySearchInput(org="o", namespace="n", agent="*", query="q", floor_mode="drop")
 
 

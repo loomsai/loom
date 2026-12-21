@@ -26,6 +26,7 @@ from loom_extractor import ExtractionError, Options, decode, detect_format, extr
 from loom_extractor.artifact import Artifact, Block, Coverage, Locator
 from server.knowledge.domain.extract import InvalidArtifact, parse_artifact, structural
 from tests.unit.code_fixtures import assert_linear, untraced
+from tests.unit.embedder_tokens import window_spec
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "knowledge"
 
@@ -35,8 +36,11 @@ def _read(a: Artifact) -> Any:
     return parse_artifact(a.to_json(), fmt=a.format, max_bytes=1 << 30)
 
 
-def chunk_artifact(a: Artifact, *, size: int, stride: int) -> list[structural.StructuralChunk]:
-    return structural.chunk_artifact(_read(a), size=size, stride=stride)
+def chunk_artifact(
+    a: Artifact, budget: int, share: float = 0.82
+) -> list[structural.StructuralChunk]:
+    """`a`'s chunks in windows of `budget` tokens by a `TokenEmbedder`'s count."""
+    return structural.chunk_artifact(_read(a), spec=window_spec(budget, share))
 
 
 def _fixture(name: str, options: Options | None = None) -> Artifact:
@@ -339,13 +343,13 @@ def test_coverage_is_complete_only_with_every_unit_and_no_loss() -> None:
 
 def test_each_sql_statement_is_its_own_chunk_with_its_names_as_keys() -> None:
     a = _fixture("retention.clickhouse.sql")
-    chunks = chunk_artifact(a, size=2000, stride=1500)
+    chunks = chunk_artifact(a, 2000)
     assert [c.block_ids for c in chunks] == [("b0",), ("b1",), ("b2",), ("b3",)]
     assert chunks[1].locator.line_start == 12 and "analytics.events_daily" in chunks[1].keys
 
 
 def test_a_toml_table_packs_with_its_keys_and_the_chunk_spans_their_lines() -> None:
-    chunks = chunk_artifact(_fixture("service.toml"), size=2000, stride=1500)
+    chunks = chunk_artifact(_fixture("service.toml"), 2000)
     limits = next(c for c in chunks if c.section_path == ("server", "limits"))
     assert limits.block_ids == ("b5", "b6", "b7", "b8")
     assert (limits.locator.line_start, limits.locator.line_end) == (12, 16)
@@ -355,7 +359,7 @@ def test_a_toml_table_packs_with_its_keys_and_the_chunk_spans_their_lines() -> N
 
 
 def test_headings_are_not_chunk_text_and_sections_do_not_mix() -> None:
-    chunks = chunk_artifact(_fixture("runbook.md"), size=2000, stride=1500)
+    chunks = chunk_artifact(_fixture("runbook.md"), 2000)
     assert [c.section_path for c in chunks] == [
         ("Runbook",),
         ("Runbook", "Rollback"),
@@ -368,29 +372,52 @@ def test_an_oversized_block_is_windowed_and_each_window_cites_its_own_lines() ->
     body = "\n".join(f"line {i:03d} of the long section" for i in range(1, 41))
     text = f"# Long\n\n{body}\n"
     a = extract(text.encode(), "long.md")
-    chunks = chunk_artifact(a, size=300, stride=250)
+    chunks = chunk_artifact(a, 64)
     assert len(chunks) > 1 and all(c.section_path == ("Long",) for c in chunks)
     source = text.split("\n")
     for c in chunks:
         assert text[c.locator.char_start : c.locator.char_end] == c.text
         cited = "\n".join(source[c.locator.line_start - 1 : c.locator.line_end])
-        assert c.text in cited
+        assert c.text.rstrip("\n") in cited  # a window ends past the line end it steps back to
 
 
-def test_blocks_of_one_section_pack_up_to_the_size() -> None:
+def test_blocks_of_one_section_pack_while_they_fit_the_window() -> None:
     blocks = tuple(
         Block(
             id=f"b{i}",
             type="paragraph",
-            text="x" * 40,
+            text=" ".join(["word"] * 12),  # 14 tokens, 16 with its separator
             locator=Locator(line_start=i + 1, line_end=i + 1),
         )
         for i in range(5)
     )
     a = Artifact("text", "t", "1", blocks, Coverage("lines", 5, 5))
-    chunks = chunk_artifact(a, size=100, stride=80)
+    chunks = chunk_artifact(a, 40)
     assert [c.block_ids for c in chunks] == [("b0", "b1"), ("b2", "b3"), ("b4",)]
     assert (chunks[0].locator.line_start, chunks[0].locator.line_end) == (1, 2)
+    assert [c.tokens for c in chunks] == [26, 26, 14]
+
+
+def test_packing_stops_at_the_first_chunk_past_the_most() -> None:
+    """A caller that refuses an artifact past a chunk count packs only one chunk past it,
+    whether its chunks are blocks or the windows of one long block."""
+    spec = window_spec(64)
+    statements = tuple(
+        Block(
+            id=f"b{i}",
+            type="sql_statement",
+            text=f"SELECT {i};",
+            locator=Locator(line_start=i + 1, line_end=i + 1),
+        )
+        for i in range(30)
+    )
+    sql = _read(Artifact("sql", "q", "1", statements, Coverage("statements", 30, 30)))
+    body = "\n".join(f"line {i:03d} of the long section" for i in range(1, 200))
+    long = _read(extract(f"# Long\n\n{body}\n".encode(), "long.md"))
+    for a in (sql, long):
+        whole = structural.chunk_artifact(a, spec=spec)
+        assert len(whole) > 10
+        assert structural.chunk_artifact(a, spec=spec, max_chunks=3) == whole[:4]
 
 
 # ---- implied end tags, fences, quoted keys, comment attribution --------------
@@ -849,7 +876,7 @@ def test_a_long_fence_records_its_language_and_plain_text_has_no_headings() -> N
 def test_windows_of_an_oversized_code_block_cite_their_own_lines_and_chars() -> None:
     body = "\n".join(f"step_{i:03d}()  # one line of a long script" for i in range(40))
     text = f"# Script\n\n```bash\n{body}\n```\n"
-    chunks = chunk_artifact(extract(text.encode(), "s.md"), size=300, stride=250)
+    chunks = chunk_artifact(extract(text.encode(), "s.md"), 64)
     assert len(chunks) > 1
     source = text.split("\n")
     for c in chunks:
@@ -957,7 +984,7 @@ def test_a_toml_block_cites_the_comment_lines_its_text_holds() -> None:
 
 
 def test_a_heading_with_nothing_under_it_is_a_chunk_of_its_own() -> None:
-    chunks = chunk_artifact(extract(b"# A\n## B\n\nbody\n# C\n# D\n", "h.md"), size=500, stride=400)
+    chunks = chunk_artifact(extract(b"# A\n## B\n\nbody\n# C\n# D\n", "h.md"), 500)
     assert [(c.block_type, c.text) for c in chunks] == [
         ("paragraph", "body"),
         ("heading", "C"),
@@ -1015,14 +1042,10 @@ def test_merged_and_windowed_locators_keep_an_agreed_key_path() -> None:
     blocks = tuple(
         Block(id=f"b{i}", type="paragraph", text="x" * 40, locator=one) for i in range(2)
     )
-    (merged,) = chunk_artifact(
-        Artifact("text", "t", "1", blocks, Coverage("lines", 2, 2)), size=200, stride=150
-    )
+    (merged,) = chunk_artifact(Artifact("text", "t", "1", blocks, Coverage("lines", 2, 2)), 200)
     assert merged.locator.key_path == "a.b"
-    long = Block(id="b0", type="paragraph", text="y" * 500, locator=replace(one, char_end=500))
-    windows = chunk_artifact(
-        Artifact("text", "t", "1", (long,), Coverage("lines", 1, 1)), size=200, stride=150
-    )
+    long = Block(id="b0", type="paragraph", text="y " * 250, locator=replace(one, char_end=500))
+    windows = chunk_artifact(Artifact("text", "t", "1", (long,), Coverage("lines", 1, 1)), 64)
     assert len(windows) > 1 and all(w.locator.key_path == "a.b" for w in windows)
 
 
@@ -1102,10 +1125,10 @@ def test_a_failure_after_a_comment_block_names_its_own_block() -> None:
     assert (a.coverage.total, a.coverage.extracted) == (2, 1)
 
 
-def test_a_stride_past_the_size_leaves_no_text_between_windows() -> None:
-    a = extract(("z" * 1000).encode(), "a.txt")
-    chunks = chunk_artifact(a, size=300, stride=500)
-    assert "".join(c.text for c in chunks).count("z") >= 1000
+def test_windows_with_no_overlap_leave_no_text_between_them() -> None:
+    a = extract(("z " * 1000).encode(), "a.txt")
+    chunks = chunk_artifact(a, 64, share=1.0)
+    assert len(chunks) > 1 and "".join(c.text for c in chunks).count("z") == 1000
 
 
 @pytest.mark.parametrize(
@@ -1247,7 +1270,7 @@ def test_a_rule_ends_the_paragraph_or_list_above_it() -> None:
 
 def test_a_chunk_of_blocks_of_different_types_is_mixed() -> None:
     a = extract(b"# A\n\ntext\n\n- item\n\n# B\n\nonly\n", "a.md")
-    assert [c.block_type for c in chunk_artifact(a, size=500, stride=400)] == ["mixed", "paragraph"]
+    assert [c.block_type for c in chunk_artifact(a, 500)] == ["mixed", "paragraph"]
 
 
 def test_html_summary_and_rule_separate_text() -> None:
@@ -1315,7 +1338,7 @@ def test_a_parser_bug_on_hostile_sql_is_an_unparsed_statement(
 def test_a_spaced_thematic_break_is_markup_not_a_list_item() -> None:
     a = extract(b"intro\n\n- - -\n\n* * *\n\n- item\n", "a.md")
     assert [(b.type, b.text) for b in a.blocks] == [("paragraph", "intro"), ("list", "- item")]
-    chunks = chunk_artifact(a, size=500, stride=400)
+    chunks = chunk_artifact(a, 500)
     assert all("- - -" not in c.text and "* * *" not in c.text for c in chunks)
 
 
@@ -1430,9 +1453,9 @@ def test_empty_front_matter_makes_no_block() -> None:
 def test_a_long_heading_is_windowed_and_its_path_carries_a_bounded_title() -> None:
     long = "word " * 400 + "tail"
     a = extract(f"{long}\n---\n\nbody\n".encode(), "a.md")
-    chunks = chunk_artifact(a, size=300, stride=250)
+    chunks = chunk_artifact(a, 64)
     heading_chunks = [c for c in chunks if c.block_type == "heading"]
-    assert len(heading_chunks) > 1 and all(len(c.text) <= 300 for c in heading_chunks)
+    assert len(heading_chunks) > 1 and all(c.tokens <= 64 for c in heading_chunks)
     assert heading_chunks[-1].text.endswith("tail"), "no word of the heading is dropped"
     (body,) = [c for c in chunks if c.text == "body"]
     assert len(body.section_path[0]) == 500
@@ -1445,7 +1468,7 @@ def test_a_window_of_a_long_heading_cites_the_headings_whole_span() -> None:
     ):
         a = extract(text.encode(), "a.md")
         (h,) = [b for b in a.blocks if b.type == "heading"]
-        windows = [c for c in chunk_artifact(a, size=300, stride=250) if c.block_type == "heading"]
+        windows = [c for c in chunk_artifact(a, 64) if c.block_type == "heading"]
         assert len(windows) > 1 and all(c.locator.to_dict() == h.locator.to_dict() for c in windows)
         assert text[h.locator.char_start : h.locator.char_end].count("\n") == (
             h.locator.line_end - h.locator.line_start
@@ -1732,7 +1755,7 @@ def test_a_quote_of_several_lines_is_one_block_whose_chunk_is_the_source() -> No
     a = extract(text.encode(), "a.md")
     quote = a.blocks[0]
     assert (quote.text, quote.locator.line_start, quote.locator.line_end) == ("> a\n> b", 1, 2)
-    assert chunk_artifact(a, size=1500, stride=1200)[0].text.startswith("> a\n> b")
+    assert chunk_artifact(a, 400)[0].text.startswith("> a\n> b")
 
 
 def test_use_names_a_database_and_reads_no_table() -> None:

@@ -217,7 +217,12 @@ Every memory the server stores from them carries `source_class` `imported` and t
 `source:<client>` and `import-batch:<batch id>`. While the session's folder is still on
 this machine, they also carry the tags the plugins stamp in their default project scope:
 `project:<name>`, the name of the folder's checkout (or of the folder outside one), and,
-when the checkout has a remote, `repo:<id>` from that remote. `LOOM_PROJECT_NAME` and
+when the checkout's remote has a repository identity
+([how Loom reads a repository reference](../features/code-index/repositories.md#how-loom-reads-a-repository-reference)),
+`repo:<id>` from that remote: the id the plugins stamp from it. The plugins name no
+repository for a remote of more than 1,024 characters once read (its user info is not
+counted), a bound the import does not have.
+`LOOM_PROJECT_NAME` and
 `LOOM_REPO_REMOTE` in the shell that runs the import apply to the checkout it runs in
 alone, not to a repository nested in it, as the plugin applies them to the session it runs
 in. The import does not know the branch a session ran on or its line of work, so it sends
@@ -265,10 +270,11 @@ error or on Ctrl-C keeps its own exit code and prints the same line.
 
 An import that wrote a turn ends with its `undo:` line, and so does one that stops on a
 turn the server may have stored (no answer, an error, or an answer that ignored `ts` or
-`source_class`) or that Ctrl-C stops after it sent a turn. The line names the server the
-import wrote to, the `--profile` it was given and the `--org`, when it is not the
-token's or when the import was given a `--token` that names an org, so the command
-reaches the batch from any shell. It carries no token: run it
+`source_class`) or that Ctrl-C stops after it sent a turn. A run that stops because no
+request could be built from the server's address prints no `undo:` line. The line names
+the server the import wrote to, the `--profile` it was given and the `--org`, when it is
+not the token's or when the import was given a `--token` that names an org, so the
+command reaches the batch from any shell. It carries no token: run it
 signed in as you were for the import. `--undo` with the batch id removes the turns that
 run wrote. Alone it counts them and the sessions it changes, which include up to 10 that
 a stopped `--apply` emptied but left titled; `--apply` removes them and blanks every such
@@ -314,10 +320,12 @@ A session is skipped whole, with its reason on its line, when:
 - its record cannot be read (`its off-the-record record under ~/.loom/state cannot be read (<reason>)`);
 - the plugin could not write a span durably (`Loom could not record its off-the-record span durably`);
 - a run ledger marks it off and this machine holds no span record for it;
-- a run ledger cannot be read (`the run ledger could not be read to check for off-the-record marks`).
+- a run ledger cannot be read (`the run ledger of namespace '<namespace>' could not be read to check for off-the-record marks`), naming the first one that could not be read;
+- the plugin names its ledger after the session's project folder and the session records no folder (`the plugin names its run ledger after the session's project folder, which the session does not record, so its off-the-record marks could not be checked`).
 
 The ledgers read are those of the target namespace and of the namespace the plugin records
-to. Without a token, a dry run checks the local record only and its summary ends
+to; where the plugin names that namespace after the project folder, also the one of the
+folder's name as given, where an older plugin recorded. Without a token, a dry run checks the local record only and its summary ends
 `; run ledger not checked without a token`.
 
 ### How a store is read

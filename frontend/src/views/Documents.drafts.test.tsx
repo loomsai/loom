@@ -2,17 +2,25 @@
 // Has draft filter; a server a release behind ignores the filter, which is then dropped and
 // said; a review link (`?doc=&draft=`) and the Review queue open the draft's review over
 // its document's preview, and a link to a new document's draft opens its review alone.
+import userEvent from "@testing-library/user-event";
 import { act, cleanup, fireEvent, render, screen, within } from "../test/rtl";
+import { filterChoice, inForce } from "../test/libraryFilters";
 import { afterEach, expect, it, vi } from "vitest";
 import { ageSince, reviewQuery } from "../api/documentDrafts";
 import { docsText } from "../lib/docsText";
 import { useStore } from "../lib/state";
+import { confirmAction } from "../components/ConfirmDialog";
 import { toast } from "../components/Toast";
 import { Documents } from "./Documents";
 
 vi.mock("../components/Toast", async (original) => ({
   ...(await original<typeof import("../components/Toast")>()),
   toast: vi.fn(),
+}));
+// A publish asks first: the person answers Publish unless a test says otherwise.
+vi.mock("../components/ConfirmDialog", async (original) => ({
+  ...(await original<typeof import("../components/ConfirmDialog")>()),
+  confirmAction: vi.fn(async () => true),
 }));
 
 const WAITING = { draft_id: "d1", author: "process:ci-bot", author_kind: "agent", age_s: 7200, clears_marks: [] };
@@ -131,9 +139,9 @@ it("badges the document a draft waits on and lists only those under the filter",
   open();
   await settle();
   expect(screen.getAllByText(docsText("ui.review.draft_waiting"))).toHaveLength(1);
-  const filter = screen.getAllByRole("button", { name: docsText("ui.review.has_draft") })[0];
-  expect(filter).toHaveAttribute("aria-pressed", "false");
-  fireEvent.click(filter);
+  const filter = await filterChoice(docsText("ui.review.has_draft"));
+  expect(filter).toHaveAttribute("aria-checked", "false");
+  await userEvent.click(filter);
   await settle();
   expect(lists.at(-1)).toMatchObject({ has_open_draft: true });
   expect(lists[0]).not.toHaveProperty("has_open_draft");
@@ -143,7 +151,7 @@ it("badges the document a draft waits on and lists only those under the filter",
 // Fails if a viewer, whose list the server never gives drafts, is offered the filter, or a
 // link's filter still empties their list.
 it("offers a viewer of the namespace no Has draft filter, even from a link", async () => {
-  window.history.replaceState(null, "", "/library?has_draft=1");
+  window.history.replaceState(null, "", "/documents?has_draft=1");
   open(() =>
     useStore.setState({
       whoami: { authenticated: true, subject: "v", org: "acme", roles: ["VIEWER"], namespaces: ["team"] },
@@ -151,7 +159,9 @@ it("offers a viewer of the namespace no Has draft filter, even from a link", asy
     }),
   );
   await settle();
-  expect(screen.queryByRole("button", { name: docsText("ui.review.has_draft") })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Filters" }));
+  const menu = await screen.findByRole("menu", { name: "Filters" });
+  expect(within(menu).queryByRole("menuitemcheckbox", { name: docsText("ui.review.has_draft") })).toBeNull();
   expect(lists.length).toBeGreaterThan(0);
   expect(lists.some((sent) => "has_open_draft" in sent)).toBe(false);
   expect(screen.getByText("Notes B")).toBeInTheDocument();
@@ -161,19 +171,16 @@ it("drops the filter and says why when the server ignores it", async () => {
   open();
   await settle();
   ignored = ["has_open_draft"];
-  fireEvent.click(screen.getAllByRole("button", { name: docsText("ui.review.has_draft") })[0]);
+  await userEvent.click(await filterChoice(docsText("ui.review.has_draft")));
   await settle();
   expect(toast).toHaveBeenCalledWith(docsText("ui.review.has_draft_ignored"), "info");
-  expect(screen.getAllByRole("button", { name: docsText("ui.review.has_draft") })[0]).toHaveAttribute(
-    "aria-pressed",
-    "false",
-  );
+  expect(inForce()).toBe(false);
 });
 
 // Fails if the review opens without its document's preview or under it (the preview's
 // layer hides it then), or closing it closes the preview or leaves the draft in the address.
 it("opens a review link's draft over its document's preview, which closing it leaves open", async () => {
-  window.history.replaceState(null, "", `/library?doc=${encodeURIComponent(URI)}&draft=d1`);
+  window.history.replaceState(null, "", `/documents?doc=${encodeURIComponent(URI)}&draft=d1`);
   open(() => useStore.getState().bootView("knowledge"));
   await settle();
   const review = await reviewOverPreview();
@@ -204,7 +211,7 @@ it("opens a draft from its document's preview", async () => {
 // a publish.
 it("reads the preview under the review again after a publish", async () => {
   held = HELD;
-  window.history.replaceState(null, "", `/library?doc=${encodeURIComponent(URI)}&draft=d1`);
+  window.history.replaceState(null, "", `/documents?doc=${encodeURIComponent(URI)}&draft=d1`);
   open(() => useStore.getState().bootView("knowledge"));
   await settle();
   const review = await reviewOverPreview();
@@ -218,6 +225,22 @@ it("reads the preview under the review again after a publish", async () => {
   expect(within(preview).getByText(new RegExp(`: ${state}$`))).toBeInTheDocument();
 });
 
+// Fails if a stray click on Publish publishes: the person is asked first, and Cancel sends
+// nothing.
+it("asks before a publish, and Cancel publishes nothing", async () => {
+  held = HELD;
+  vi.mocked(confirmAction).mockResolvedValueOnce(false);
+  window.history.replaceState(null, "", `/library?doc=${encodeURIComponent(URI)}&draft=d1`);
+  open(() => useStore.getState().bootView("knowledge"));
+  await settle();
+  const review = await reviewOverPreview();
+  fireEvent.click(await within(review).findByRole("button", { name: docsText("ui.review.publish") }));
+  await settle();
+  expect(confirmAction).toHaveBeenCalledWith(expect.objectContaining({ title: docsText("ui.review.publish_confirm") }));
+  expect(published).toBe(false);
+  expect(within(review).getByRole("button", { name: docsText("ui.review.publish") })).toBeInTheDocument();
+});
+
 it("opens the Review queue's draft over its document's preview", async () => {
   open(() => useStore.getState().navigate("knowledge", { query: reviewQuery("team", URI, "d1") }));
   await settle();
@@ -228,7 +251,7 @@ it("opens the Review queue's draft over its document's preview", async () => {
 // review or opens it over a preview, or if closing it leaves the address in the URL.
 it("opens a review link's draft of a new document alone, which closing it leaves", async () => {
   held = { ...HELD, source_uri: NEW, base_revision: 0, creates: true, replaces: [URI] };
-  window.history.replaceState(null, "", `/library?doc=${encodeURIComponent(NEW)}&draft=d1`);
+  window.history.replaceState(null, "", `/documents?doc=${encodeURIComponent(NEW)}&draft=d1`);
   open(() => useStore.getState().bootView("knowledge"));
   await settle();
   const review = await screen.findByRole("dialog", { name: docsText("ui.review.title", { uri: NEW }) });
@@ -262,7 +285,7 @@ const CODE_NEW = {
 it("lists a new document under the filter, whose draft opens its review alone", async () => {
   listedDrafts = [CODE_NEW];
   held = CODE_NEW;
-  window.history.replaceState(null, "", "/library?has_draft=1");
+  window.history.replaceState(null, "", "/documents?has_draft=1");
   open(() => useStore.getState().bootView("knowledge"));
   await settle();
   expect(screen.getByText(docsText("ui.review.new_document"))).toBeInTheDocument();
@@ -280,10 +303,10 @@ it("lists a new document under the filter, whose draft opens its review alone", 
 // tag, which hides the line saying nothing matches, or if words its address holds hide it.
 it("lists a new document only under words its title or address holds", async () => {
   listedDrafts = [CODE_NEW];
-  window.history.replaceState(null, "", "/library?has_draft=1");
+  window.history.replaceState(null, "", "/documents?has_draft=1");
   open(() => useStore.getState().bootView("knowledge"));
   await settle();
-  const search = screen.getByLabelText("Search library");
+  const search = screen.getByLabelText("Search documents");
   fireEvent.change(search, { target: { value: "billing" } });
   await settle();
   expect(screen.queryByText(docsText("ui.review.new_document"))).toBeNull();

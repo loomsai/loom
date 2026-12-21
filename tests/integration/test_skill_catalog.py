@@ -62,6 +62,7 @@ MISSING = {
     "history": [],
     # Filled for a draft alone.
     "no_publisher": "",
+    "self_publish": False,
     # Filled for a revision that is a fork.
     "forked": False,
     "forked_from": None,
@@ -101,6 +102,13 @@ def _ok(base: str, token: str, op: str, **fields: Any) -> dict[str, Any]:
     return answer
 
 
+def _searched(answer: dict[str, Any]) -> dict[str, Any]:
+    """The list answer without its coverage, which names one `skills` leg read in full."""
+    coverage = answer.pop("coverage")
+    assert [(leg["leg"], leg["state"]) for leg in coverage["legs"]] == [("skills", "searched")]
+    return answer
+
+
 def _on_disk(name: str, path: str) -> bytes:
     return (ROOT / FOLDERS[name] / path).read_bytes()
 
@@ -111,11 +119,11 @@ def test_the_list_answers_the_three_built_in_skills(control_plane_url: str, view
         assert [s["name"] for s in answer["skills"]] == BUILTINS
         assert {(s["namespace"], s["kind"]) for s in answer["skills"]} == {("", "builtin")}
         assert (answer["total"], answer["next_cursor"]) == (3, "")
-    assert _ok(control_plane_url, viewer, "skill.list", kind="team") == {
+    team = _ok(control_plane_url, viewer, "skill.list", kind="team")
+    assert _searched(team) == {
         "skills": [],
         "total": 0,
         "next_cursor": "",
-        "namespaces_skipped": [],
         "namespaces_not_listed": [],
     }
 
@@ -125,11 +133,10 @@ def test_a_query_a_count_and_a_page_agree_on_the_total(control_plane_url: str, v
     assert [s["name"] for s in matched["skills"]] == ["loom-code", "loom-memory"]
     assert matched["total"] == 2
     counted = _ok(control_plane_url, viewer, "skill.list", query="LOOM-", count_only=True)
-    assert counted == {
+    assert _searched(counted) == {
         "skills": [],
         "total": 2,
         "next_cursor": "",
-        "namespaces_skipped": [],
         "namespaces_not_listed": [],
     }
     first = _ok(control_plane_url, viewer, "skill.list", limit=2)

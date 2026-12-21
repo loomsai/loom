@@ -89,6 +89,7 @@ const SAVED: SkillSaveResponse = {
 };
 
 const TEAM = { org: "dev", namespace: "team" };
+const FILL_IN = "Fill in name and description. The text is checked as you type.";
 const field = () => screen.getByLabelText("SKILL.md") as HTMLTextAreaElement;
 const saveButton = () => screen.getByRole("button", { name: "Send for review" });
 const type = (text: string) => fireEvent.change(field(), { target: { value: text } });
@@ -612,6 +613,23 @@ describe("The skill editor", () => {
     expect(vi.mocked(saveSkill).mock.calls[0]).toEqual([TEAM, [{ path: "SKILL.md", text: TEXT }], 0]);
   });
 
+  // Fails if a new skill's untouched starter text is checked and its refusals shown before
+  // anything is typed, if Save gives another reason then, or if a typed text is not checked.
+  it("asks for the name and the description before it checks a new skill", async () => {
+    render(<SkillEditor namespace="team" name={null} onClose={vi.fn()} />);
+    const dialog = await screen.findByRole("dialog", { name: "New skill" });
+    expect(within(dialog).getByText(FILL_IN, { selector: "p" })).toBeVisible();
+    expect(saveButton()).toHaveAttribute("aria-disabled", "true");
+    expect(saveButton()).toHaveAccessibleDescription(FILL_IN);
+    expect(within(dialog).queryByText("Blocks saving")).toBeNull();
+    expect(within(dialog).queryByText("Checking the text")).toBeNull();
+    expect(vi.mocked(checkSkill)).not.toHaveBeenCalled();
+    type(TEXT);
+    await live();
+    expect(vi.mocked(checkSkill)).toHaveBeenCalledTimes(1);
+    expect(within(dialog).queryAllByText(FILL_IN)).toEqual([]);
+  });
+
   // Fails if a save the server refuses closes the editor, reads as saved, hides the
   // server's reason or drops the text.
   it("keeps the text and shows the reason when the server refuses a save", async () => {
@@ -835,7 +853,7 @@ describe("The skill editor", () => {
     await waitFor(() => expect(field().value).toBe(TEXT));
     await live();
     await userEvent.click(saveButton());
-    expect(await screen.findByText("Saved revision 3 of deploy-notes as a draft")).toBeInTheDocument();
+    expect(await screen.findByText("Saved revision 3 of deploy-notes as a draft, not served yet.")).toBeInTheDocument();
     expect(screen.queryByText(/did not record its evidence/)).toBeNull();
   });
 

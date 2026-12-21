@@ -16,6 +16,7 @@ records of the redacted versions by their stamps and their text.
 from __future__ import annotations
 
 import json
+from bisect import bisect_right
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
@@ -124,6 +125,47 @@ def records_of_versions(
         if (written_with or states_redacted) and r.record_id not in out:
             out.append(r.record_id)
     return out
+
+
+def versions_of_records(
+    history: Sequence[Version], records: Sequence[RecordStamp]
+) -> dict[str, tuple[int, ...]]:
+    """The memory versions of a kind's key and writer that hold each record's text, by
+    `records_of_versions`' two rules read the other way: every version whose content hash
+    is the record's statement (a pin, a touch or a delete copies the head's text), and the
+    version a record was written with, when no record's statement is that version's text
+    (the first record stamped at or after it and before the key's next version; one call
+    stamps the row, then the record, so a record stamped later in the span, a version
+    written apart from its row, has none by this rule). A version holding a record's text
+    goes to every record that states that text, and never by its stamp to another record:
+    a copy belongs to the records whose statement it holds, not to a record stamped after
+    it. Each record's versions ascend; a record that holds none maps to ()."""
+    seen: dict[int, str] = {}
+    for held in history:
+        seen.setdefault(held.version, held.content_sha256)
+    ordered = sorted(seen)
+    by_hash: dict[str, list[int]] = {}
+    for v in ordered:
+        if is_content_hash(seen[v]):
+            by_hash.setdefault(seen[v], []).append(v)
+    stated = {r.record_id: _statement_hashes(r.record_json, r.schema) for r in records}
+    claimed = set().union(*stated.values())
+    # Each version no record states goes to its first record: the earliest stamped in
+    # its span.
+    first: dict[int, RecordStamp] = {}
+    for r in records:
+        at = bisect_right(ordered, r.first_version) - 1
+        if at < 0 or seen[ordered[at]] in claimed:
+            continue
+        if ordered[at] not in first or r.first_version < first[ordered[at]].first_version:
+            first[ordered[at]] = r
+    out: dict[str, set[int]] = {r.record_id: set() for r in records}
+    for v, r in first.items():
+        out[r.record_id].add(v)
+    for r in records:
+        for h in stated[r.record_id]:
+            out[r.record_id].update(by_hash.get(h, ()))
+    return {rid: tuple(sorted(vs)) for rid, vs in out.items()}
 
 
 def _run_start(ordered: Sequence[int], hashes: dict[int, str], live: int | None) -> int | None:

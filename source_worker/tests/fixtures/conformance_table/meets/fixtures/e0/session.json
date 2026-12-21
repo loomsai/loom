@@ -1,0 +1,15 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/",
+    "query": {},
+    "body": "SELECT toString(getSetting('readonly')) AS readonly FORMAT JSON"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"meta\":[],\"data\":[{\"readonly\":\"2\"}],\"rows\":1}"
+  }
+}

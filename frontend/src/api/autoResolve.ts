@@ -16,6 +16,7 @@ export const AUTO_RESOLVE_REASON_TEXT: Record<AutoResolveReason, string> = {
   newest_wins_contradiction: "Replaced by a newer write (namespace policy)",
   value_update: "Replaced by an updated value",
   kept_in_review: "Replaced by a session memory kept in review",
+  decision_supersedes: "Replaced by a decision that supersedes it",
 };
 
 /** The reason's wording; null for an unknown reason. */

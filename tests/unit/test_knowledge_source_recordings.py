@@ -18,7 +18,7 @@ from urllib.parse import unquote
 import httpx
 import pytest
 
-from server.clients import recording
+from server.clients import _http, recording
 from server.core.errors import BadConfigError
 from server.core.secrets_at_rest import seal
 from server.knowledge.app import discussion_hits, source_probes, source_sync, source_sync_recording
@@ -27,8 +27,20 @@ from server.knowledge.domain import sources as domain
 from server.knowledge.domain.discussion import CitedSpan, ItemMeta, offset_text
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource
 from server.knowledge.domain.transcripts import Entry, parse_vtt, transcript_markdown
+from server.knowledge.store import sources as source_store
 from server.settings import settings
-from tests.unit.test_knowledge_source_sync import NS, ORG, _detail, _World, world  # noqa: F401
+from tests.unit.test_knowledge_source_sync import (  # noqa: F401
+    NS,
+    ORG,
+    _detail,
+    _World,
+    rules_in_force,
+    world,
+)
+from tests.unit.upstream_budget_fake import FakeBudgets
+
+# A kind's calls outside a whole sync turn run in the draw scope its turn opens.
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 MEET_KEY = json.dumps(
     {"type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "r"}
@@ -319,6 +331,62 @@ def test_a_transcript_download_goes_only_to_the_store_s_hosts() -> None:
     assert recording.zoom_download_allowed("https://zoom.us/rec/download/a")
     for url in ("http://zoom.us/a", "https://zoom.us.example.com/a", "https://example.com/zoom.us"):
         assert not recording.zoom_download_allowed(url)
+
+
+_LINK = "https://zoom.us/rec/download/a"
+_FILES = "https://files.zoom.us/rec/a.vtt"
+
+
+def _moved(hops: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    """Makes the recording client's `get_client` a client of the shared factory whose
+    transport answers an address in `hops` a 302 to its value and any other address a
+    transcript; returns the requests it is sent."""
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        to = hops.get(str(request.url))
+        if to:
+            return httpx.Response(302, headers={"Location": to})
+        return httpx.Response(200, text="WEBVTT\n\nhello")
+
+    client = _http._build(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(recording, "get_client", lambda: client)
+    return seen
+
+
+def test_a_link_that_redirects_within_the_store_is_read_there_without_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a transcript link that answers a redirect to another of the store's
+    hosts is not read there, or the read there carries the token."""
+    seen = _moved({_LINK: _FILES}, monkeypatch)
+    text = asyncio.run(recording.zoom_download("tok", _LINK, max_bytes=1000))
+    assert text == "WEBVTT\n\nhello"
+    assert [str(r.url) for r in seen] == [_LINK, _FILES]
+    assert seen[0].headers["Authorization"] == "Bearer tok"
+    assert "Authorization" not in seen[1].headers
+
+
+def test_a_link_that_redirects_off_the_store_is_not_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a transcript link that answers a redirect to a host that is not the
+    store's gets a request there, or the error names that host."""
+    seen = _moved({_LINK: "https://elsewhere.example/a.vtt"}, monkeypatch)
+    with pytest.raises(recording.VendorError, match="^transcript download: http_302$") as error:
+        asyncio.run(recording.zoom_download("tok", _LINK, max_bytes=1000))
+    assert [str(r.url) for r in seen] == [_LINK]
+    assert error.value.status == 302 and not error.value.refused
+
+
+def test_a_second_redirect_of_a_link_is_not_followed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when the address a transcript link redirects to redirects once more to
+    another host, and that host gets a request."""
+    seen = _moved({_LINK: _FILES, _FILES: "https://cdn.zoom.us/a.vtt"}, monkeypatch)
+    with pytest.raises(recording.VendorError, match="^transcript download: http_302$"):
+        asyncio.run(recording.zoom_download("tok", _LINK, max_bytes=1000))
+    assert [str(r.url) for r in seen] == [_LINK, _FILES]
 
 
 def test_a_refused_account_token_is_a_refused_credential(stores: _Stores) -> None:
@@ -833,6 +901,25 @@ def test_a_quiet_turn_sends_the_stated_number_of_requests(
     assert len(stores.requests) == by_name("recording").requests
 
 
+def test_a_turn_whose_budget_store_is_down_sends_nothing(
+    world: _World,  # noqa: F811
+    stores: _Stores,
+    upstream_budgets: FakeBudgets,
+) -> None:
+    """The store-down case of each kind's turn lives beside its fixture, as its quiet turn
+    does: only the token exchange, which draws nothing, goes out."""
+    world.sources = [_source("zoom", [MEETING], ZOOM_KEY)]
+    stores.instances = [{"uuid": "rec1", "start_time": _ago(100)}]
+    stores.recordings = {"rec1": _zoom_recording()}
+    upstream_budgets.down = True
+    asyncio.run(source_sync.run_sync())
+    assert [r.url.path for r in stores.requests] == ["/oauth/token"]
+    assert world.upserts == []
+    detail = _detail(world, "calls")
+    assert (detail["status"], detail["paused_until"]) == (domain.BUDGET_UNAVAILABLE, "")
+    assert detail["status"] in source_store.PASSED_STATUSES  # the failing-sources read skips it
+
+
 # every transcript file, the topic, the participants and the share link
 
 FIRST = "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nAna Lima: We keep the hash join.\n"
@@ -1183,6 +1270,73 @@ def test_participants_with_no_answer_for_three_passes_are_given_up_never_written
     assert [p.email for p in world.turn_maps[inp.source_uri].participants] == ["ana@x.io"]
 
 
+# exclusion rules judged on what describe answers
+
+
+def _described(stores: _Stores, uuid: str, topic: str, emails: tuple[str, ...] = ()) -> None:
+    """An instance with a transcript at its own download URL, its topic and attendees."""
+    stores.instances.append({"uuid": uuid, "start_time": _ago(len(stores.instances) + 5)})
+    url = f"https://files.zoom.us/rec/download/{uuid}"
+    stores.recordings[uuid] = {**_zoom_recording(download_url=url), "topic": topic}
+    stores.participants[uuid] = [[{"id": e, "name": e, "user_email": e} for e in emails]]
+
+
+def _downloads(stores: _Stores) -> list[str]:
+    return [r.url.path.rsplit("/", 1)[-1] for r in stores.requests if r.url.host == "files.zoom.us"]
+
+
+def test_a_rule_matching_what_describe_answers_downloads_nothing_and_the_next_listing_skips(
+    world: _World,  # noqa: F811
+    stores: _Stores,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an instance a title or attendee rule matches is downloaded, or when a
+    later listing describes it again."""
+    kept = rules_in_force(
+        monkeypatch,
+        "recording",
+        ("title_contains", {"text": "1:1"}),
+        ("participant", {"email": "ana@example.com"}),
+    )
+    world.sources = [_source("zoom", [MEETING], ZOOM_KEY)]
+    stores.scopes["zoom.us"] = f"{ZOOM_SCOPES} {PARTICIPANTS_SCOPE}"
+    _described(stores, "rec1", "1:1 Ana and Ben", ("ben@example.com",))
+    _described(stores, "rec2", "Board sync", ("ben@example.com",))
+    _described(stores, "rec3", "Planning", ("ana@example.com", "ben@example.com"))
+    asyncio.run(source_sync.run_sync())
+    assert [i.source_uri for i, _ in world.upserts] == [
+        "https://api.zoom.us/v2/meetings/rec2/recordings"
+    ]
+    assert _downloads(stores) == ["rec2"]
+    assert sorted((r["item_id"], r["reason"]) for r in kept) == [("rec1", "r_1"), ("rec3", "r_2")]
+    assert {r: sorted(ids) for r, ids in _detail(world, "calls")["kept_out"].items()} == {
+        "r_1": ["rec1"],
+        "r_2": ["rec3"],
+    }
+    stores.requests.clear()
+    asyncio.run(source_sync.run_sync(full=True))
+    described = {
+        r.url.path.split("/")[3] for r in stores.requests if r.url.path.startswith("/v2/meetings/")
+    }
+    assert described.isdisjoint({"rec1", "rec3"}) and _downloads(stores) == []
+    assert len(world.upserts) == 1
+
+
+def test_an_instance_with_no_attendee_data_is_written_and_counted_unchecked(
+    world: _World,  # noqa: F811
+    stores: _Stores,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kept = rules_in_force(monkeypatch, "recording", ("participant", {"email": "ana@example.com"}))
+    world.sources = [_source("zoom", [MEETING], ZOOM_KEY)]  # no participants scope
+    _described(stores, "rec1", "Planning", ("ana@example.com",))
+    asyncio.run(source_sync.run_sync())
+    assert [i.source_uri for i, _ in world.upserts] == [
+        "https://api.zoom.us/v2/meetings/rec1/recordings"
+    ]
+    assert kept == [] and _detail(world, "calls")["kept_unchecked"] == {"r_1": 1}
+
+
 def test_a_share_link_keeps_its_path_on_a_store_host_and_nothing_else() -> None:
     assert (
         recording.zoom_share_link("https://zoom.us/rec/share/AbC.123?pwd=s3cret#frag")
@@ -1249,3 +1403,70 @@ def test_a_stored_address_gives_back_its_instance_uuid(uuid: str) -> None:
     address = f"https://api.zoom.us/v2/meetings/{recording.uuid_path(uuid)}/recordings"
     assert source_sync_recording._uuid_of(address) == uuid
     assert source_sync_recording._uuid_of("https://api.zoom.us/v2/meetings/x/other") is None
+
+
+# the store check's question
+
+
+def test_a_recordings_state_is_its_transcript_file_or_the_stores_404(stores: _Stores) -> None:
+    stores.recordings = {
+        "rec1": _zoom_recording(),
+        "rec2": {"recording_files": [{"id": "m1", "file_type": "MP4"}]},
+        "rec3": _zoom_recording(status="processing"),
+    }
+    stores.recording_status = {"rec5": 403, "rec6": 429, "rec7": 502}
+
+    def state(uuid: str) -> str:
+        return asyncio.run(recording.recording_state("tok", uuid))
+
+    assert state("rec1") == "present"
+    assert state("rec2") == "no_transcript"
+    assert state("rec3") == "no_transcript"
+    assert state("rec4") == "not_found"
+    with pytest.raises(recording.CredentialRefused):
+        state("rec5")
+    with pytest.raises(recording.RateLimited):
+        state("rec6")
+    with pytest.raises(recording.VendorError):
+        state("rec7")
+
+
+def test_a_check_slice_asks_once_per_transcript_and_downloads_nothing(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.knowledge.app import document_removals
+    from server.knowledge.app import store_check as app
+    from server.knowledge.domain import store_check as check
+    from server.knowledge.store import store_check as check_store
+    from server.knowledge.store.store_check import Transcript
+
+    src = _source("zoom", [MEETING], ZOOM_KEY)
+    stores.instances = [{"uuid": f"rec{i}", "start_time": _ago(400)} for i in (1, 2, 3)]
+    stores.recordings = {"rec1": _zoom_recording(), "rec3": _zoom_recording()}
+    copies = [
+        Transcript(f"https://api.zoom.us/v2/meetings/rec{i}/recordings", "", f"rec{i}", "", None)
+        for i in (1, 2, 3)
+    ]
+    recorded: list[list[str]] = []
+
+    async def stored(*_: Any, after: str, **__: Any) -> list[Transcript]:
+        return [t for t in copies if t.uri > after]
+
+    async def record(org: str, ns: str, uris: Any, **kw: Any) -> int:
+        recorded.append(list(uris))
+        return len(uris)
+
+    async def nap(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(check_store, "stored_transcripts", stored)
+    monkeypatch.setattr(document_removals, "record_candidates", record)
+    monkeypatch.setattr(app, "_sleep", nap)
+    running = check.CheckState(state="running", check_id="sc_1", total=3)
+    lane = app.Lane()
+    state, tally = asyncio.run(app.check_slice(src, running, lane, app._clock() + 60))
+    asked = [r for r in stores.requests if r.url.path.endswith("/recordings")]
+    assert len(asked) == 3
+    assert not any(r.url.host == "files.zoom.us" for r in stores.requests)
+    assert recorded == [["https://api.zoom.us/v2/meetings/rec2/recordings"]]
+    assert (state.state, state.checked, state.missing_at_store, tally.missing) == ("done", 3, 1, 1)

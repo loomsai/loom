@@ -229,7 +229,8 @@ def parse_cases(document: str) -> list[Case]:
 
 
 def parse_case(content: str) -> Case:
-    """The case of a stored draft."""
+    """One case stored as its own JSON: a draft's, or a revision's pinned case as its id
+    and pins alone."""
     case: Case = json.loads(content)
     return case
 

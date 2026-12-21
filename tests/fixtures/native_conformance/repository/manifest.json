@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "transport": "mcp",
+  "expect": {
+    "ids": [
+      "README.md",
+      "docs/expenses.md",
+      "docs/onboarding.md",
+      "docs/travel.md"
+    ],
+    "edited": "docs/expenses.md",
+    "unchanged": [
+      "README.md",
+      "docs/onboarding.md"
+    ],
+    "deleted": "docs/travel.md"
+  }
+}

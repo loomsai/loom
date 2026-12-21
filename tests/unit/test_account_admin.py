@@ -210,9 +210,10 @@ def test_a_bot_moved_to_another_org_after_its_disable_was_admitted_is_left(world
     asyncio.run(account_admin.create_bot(_bot(["triage=writer"]), by="ops", replace=False))
     admitted: list[str] = []
 
-    async def admit(org: str) -> None:
+    async def admit(org: str) -> bool:
         admitted.append(org)
         world["bots"]["triage"] = {**world["bots"]["triage"], "org": "beta"}
+        return True
 
     with pytest.raises(GrantBusyError, match="moved to another org") as busy:
         asyncio.run(account_admin.disable_bot("triage", by="ops", admit=admit))
@@ -232,9 +233,10 @@ def test_a_bot_moved_after_its_create_was_admitted_is_left(world) -> None:
     )
     admitted: list[str] = []
 
-    async def admit(org: str) -> None:
+    async def admit(org: str) -> bool:
         admitted.append(org)
         world["bots"]["triage"] = {**world["bots"]["triage"], "org": "gamma"}
+        return True
 
     async def create() -> None:
         orgs = await account_admin.admit_bot_move("triage", "acme", admit)
@@ -283,8 +285,8 @@ def test_a_create_that_moves_a_bot_is_audited_in_both_orgs(
     async def waiting(cutoff: Any) -> None:
         order.append("wait")
 
-    async def admit(org: str) -> None:
-        return None
+    async def admit(org: str) -> bool:
+        return True
 
     async def create() -> None:
         orgs = await account_admin.admit_bot_move("triage", "acme", admit)
@@ -596,8 +598,8 @@ def test_a_replace_cancelled_again_and_again_once_saved_cuts_off_and_audits(
     releasing = _bot_claim_released_slowly(monkeypatch) if cancelled_in == "release" else None
     rows: list[tuple[str, str]] = []
 
-    async def admit(org: str) -> None:
-        return None
+    async def admit(org: str) -> bool:
+        return True
 
     async def create() -> None:
         orgs = await account_admin.admit_bot_move("triage", "acme", admit)
@@ -741,9 +743,10 @@ def test_a_trust_changed_after_it_was_read_provisions_no_agent(
     def save_the_change() -> None:
         world["bots"]["fleet"] = {**world["bots"]["fleet"], **change}
 
-    async def admit(org: str) -> None:
+    async def admit(org: str) -> bool:
         if when == "admit":
             save_the_change()
+        return True
 
     claim = agents.account_change
 
@@ -771,8 +774,9 @@ def test_a_malformed_agent_name_is_refused_before_the_trust_is_read(world, monke
     world["bots"]["fleet"] = _agent_trust()
     admitted: list[str] = []
 
-    async def admit(org: str) -> None:
+    async def admit(org: str) -> bool:
         admitted.append(org)
+        return True
 
     async def get(name: str, **kw: Any) -> Any:
         raise AssertionError("the trust was read")
@@ -1237,11 +1241,11 @@ def test_an_operator_can_leave_a_bots_account_out_of_adoption(monkeypatch) -> No
             for e, ns in (("lee@acme.io", "lee"), ("CI-Bot@acme.io", "ci-bot"))
         ]
 
-    async def on_sso(emails: list[str]) -> set[str]:
-        return set()
+    async def reaches_now(emails: list[str]) -> dict[str, bool]:
+        return {}
 
     monkeypatch.setattr(account_admin.sso_links, "unlinked_in_domain", unlinked)
-    monkeypatch.setattr(account_admin.sso_links, "reached_by_sso", on_sso)
+    monkeypatch.setattr(account_admin.sso_links, "reached_by_sso", reaches_now)
     plan = asyncio.run(account_admin.adopt_plan("acme.io", skip=["ci-bot@acme.io"]))
     assert {a["namespace"]: a["skip"] for a in plan} == {
         "lee": "",
@@ -1251,6 +1255,36 @@ def test_an_operator_can_leave_a_bots_account_out_of_adoption(monkeypatch) -> No
         asyncio.run(account_admin.adopt_plan("acme.io", skip=["ci-bot@acme.co"]))
     with pytest.raises(ValueError, match="needs an email"):
         asyncio.run(account_admin.adopt_plan("acme.io", skip=[" "]))
+
+
+def test_an_address_only_an_orgs_connection_reaches_is_not_sent_to_a_password_link(
+    monkeypatch,
+) -> None:
+    # Only an org's own connection reaches dave: a password link through the deployment's
+    # IdP would leave that IdP reaching two accounts for him once the connection is off.
+    async def unlinked(domain: str, org: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "contact_email": e,
+                "org": "beta",
+                "namespace": ns,
+                "owner_email": ns,
+                "created_at": "",
+            }
+            for e, ns in (("dave@a.io", "dave"), ("lee@a.io", "lee"), ("kim@a.io", "kim"))
+        ]
+
+    async def reaches_now(emails: list[str]) -> dict[str, bool]:
+        return {"dave@a.io": False, "lee@a.io": True}
+
+    monkeypatch.setattr(account_admin.sso_links, "unlinked_in_domain", unlinked)
+    monkeypatch.setattr(account_admin.sso_links, "reached_by_sso", reaches_now)
+    plan = asyncio.run(account_admin.adopt_plan("a.io"))
+    assert {a["namespace"]: a["skip"] for a in plan} == {
+        "dave": "already signs in with SSO through an org's own connection",
+        "lee": "already signs in with SSO; link by its password instead",
+        "kim": "",
+    }
 
 
 def test_the_cli_refuses_an_adoption_whose_skip_matches_nothing(monkeypatch, capsys) -> None:
@@ -1318,9 +1352,18 @@ def test_the_maximum_floor_matches_the_physical_migration() -> None:
     ("linked", "advice"),
     [
         # A linked old address's grants admit the person: carry them to the subject.
-        ([("acme", "lee")], "grant them to lee and revoke them first"),
+        (
+            [("acme", "lee")],
+            "lee@home.io holds grants of its own: team (writer); grant them to lee and "
+            "revoke them first",
+        ),
         # An unlinked password account's address was never verified: they admit no one.
-        ([], "they admit no one"),
+        (
+            [],
+            "lee@home.io holds grants of its own: team (writer); they admit no one (the "
+            "address was never verified): grant them to lee if they were meant for this "
+            "account, and revoke them first",
+        ),
     ],
 )
 def test_a_link_refuses_an_old_address_with_live_grants(
@@ -1349,8 +1392,9 @@ def test_a_link_refuses_an_old_address_with_live_grants(
     monkeypatch.setattr(namespaces, "fetch_row", _row)
     monkeypatch.setattr(ch_mod, "get_client", lambda: _CH())
     monkeypatch.setattr(account_admin.sso_links, "linked", _linked)
-    with pytest.raises(ValueError, match=advice):
+    with pytest.raises(ValueError) as refused:
         asyncio.run(account_admin.link_plan("lee@corp.io", "acme", "lee"))
+    assert str(refused.value) == advice
 
 
 @pytest.mark.parametrize("status", ["active", "pending", "revoked", "none"])
@@ -1398,7 +1442,199 @@ def test_a_link_leaves_an_old_address_another_account_holds_verified(
     assert [g["namespace"] for g in plan["revoked"]] == ([] if status == "none" else ["team"])
 
 
-_ELSEWHERE = "is another account's verified email: its grants stay theirs"
+# An end user's revocation key of org `acme`, a group's grant subject and a personal
+# token's subject: each a string with an at sign.
+_USER_KEY = "acme/user:u-1@acme.example"
+_GROUP = "group:eng@corp.example"
+_TOKEN = "sa:ci@corp.example-0a1b2c"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        _USER_KEY,
+        "Acme/User:u-1@acme.example",
+        "user:u-1@acme.example",
+        "a/group:eng@x.example",
+        "agent:x@y.example",
+        "lee\x00@acme.example",
+        "lee@corp.example/Everyone",
+        _TOKEN,
+        "SA:ci@corp.example-0a1b2c",
+    ],
+)
+def test_a_link_refuses_an_address_that_spells_another_subject(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    """`link_plan` refuses an address that spells a grant principal, an end user's
+    revocation key or a service account's subject, with the text of an address that has
+    no `@`, before it reads the directory."""
+
+    async def _row(org: str, namespace: str) -> dict[str, Any]:
+        raise AssertionError("the directory is read for an address the link refuses")
+
+    monkeypatch.setattr(account_admin.settings, "oauth_login_provider", "oidc")
+    monkeypatch.setattr(namespaces, "fetch_row", _row)
+    with pytest.raises(ValueError) as refused:
+        asyncio.run(account_admin.link_plan(address, "acme", "lee"))
+    assert str(refused.value) == f"{address.lower()!r} is not an email address"
+
+
+def _grant_row(namespace: str, subject: str, status: str = "active") -> dict[str, Any]:
+    row = {"org": "acme", "namespace": namespace, "subject": subject, "role": "writer"}
+    return row | {"status": status, "revoked_at": None}
+
+
+def _link_over(
+    monkeypatch: pytest.MonkeyPatch,
+    row: dict[str, Any],
+    grants: list[dict[str, Any]] | None = None,
+    *,
+    linked: bool = False,
+) -> None:
+    """The directory `link_plan` reads: the account `row`, linked to the address it
+    stores or not, an address no other account names or holds verified, and the grant
+    rows `grants` under their subjects."""
+    import server.core.ch as ch_mod
+
+    class _CH:
+        async def query_one(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            assert "FROM loom.namespace_grants FINAL" in sql
+            subject = str(params.get("was") or params["owner"]).lower()
+            names = params.get("names")
+            return [
+                g
+                for g in grants or []
+                if g["subject"].lower() == subject and (names is None or g["namespace"] in names)
+            ]
+
+        async def insert(self, table: str, rows: list[dict[str, Any]]) -> None:
+            assert table == "loom.namespaces"  # the account's row, and no other
+
+    async def _row(org: str, namespace: str) -> dict[str, Any]:
+        return row
+
+    async def _linked(email: str) -> list[tuple[str, str]]:
+        return [("acme", "lee")] if linked and email == row["contact_email"] else []
+
+    async def _unheld(org: str, namespace: str, email: str) -> bool:
+        return False
+
+    monkeypatch.setattr(account_admin.settings, "oauth_login_provider", "oidc")
+    monkeypatch.setattr(namespaces, "fetch_row", _row)
+    monkeypatch.setattr(ch_mod, "get_client", lambda: _CH())
+    monkeypatch.setattr(account_admin.sso_links, "linked", _linked)
+    monkeypatch.setattr(account_admin, "_verified_elsewhere", _unheld)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "lee@acme.example",
+        "first/last@corp.example",
+        "everyone@corp.example",
+        '"lee smith"@corp.example',  # a quoted local part
+        "lee@localhost",  # a dotless domain
+        "acme/sa:ci@corp.example",  # `sa:` after a `/` is no service account's subject
+    ],
+)
+def test_a_link_takes_an_address_that_only_holds_a_principals_word(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    """A `/` or the word `everyone` inside an address refuses nothing: only a whole
+    spelling of a grant principal, of an end user's key or of a service account's
+    subject is refused. A quoted local part and a dotless domain, which a provider may
+    verify, are taken too."""
+    row = {"active": True, "password_hash": "h", "contact_email": "lee@home.io"}
+    _link_over(monkeypatch, row | {"owner_email": "lee", "org": "acme", "namespace": "lee"})
+    plan = asyncio.run(account_admin.link_plan(address, "acme", "lee"))
+    assert (plan["was"], plan["revoked"], plan["elsewhere"]) == ("lee@home.io", [], False)
+
+
+def test_a_link_replaces_a_stored_address_that_spells_a_subject_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The link gives a password account that stores such an address its owner's, and
+    does not take an account a sign-in made, which has no password."""
+    row = {"owner_email": "lee", "org": "acme", "namespace": "lee", "active": True}
+    _link_over(monkeypatch, row | {"password_hash": "h", "contact_email": _USER_KEY})
+    plan = asyncio.run(account_admin.link_plan("lee@corp.io", "acme", "lee"))
+    assert (plan["was"], plan["revoked"], plan["elsewhere"]) == (_USER_KEY, [], True)
+
+    _link_over(monkeypatch, row | {"password_hash": "", "contact_email": _USER_KEY})
+    with pytest.raises(ValueError, match="acme/lee is not an active password account"):
+        asyncio.run(account_admin.link_plan("lee@corp.io", "acme", "lee"))
+
+
+@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("stored", [_GROUP, _TOKEN])
+def test_a_link_leaves_the_grants_of_the_principal_a_stored_address_spells(
+    monkeypatch: pytest.MonkeyPatch, stored: str, linked: bool
+) -> None:
+    """A stored address that spells another subject names that principal, and its grants
+    and requests in the org are that principal's. The link takes the account, linked to
+    the address or not, writes no row under the address, and carries each row to the
+    owner revoked where the owner holds no row of its own."""
+    from server.auth import grant_claims, identity_index
+    from server.core import leases
+    from server.identity.store import grants as grants_store
+
+    row = {"org": "acme", "namespace": "lee", "owner_email": "lee", "contact_email": stored}
+    row |= {"active": True, "password_hash": "h", "updated_at": datetime(2026, 1, 1)}
+    held = [
+        _grant_row("team", stored),
+        _grant_row("docs", stored, "pending"),
+        _grant_row("wiki", stored),
+        _grant_row("wiki", "lee"),  # the owner's own row
+    ]
+    _link_over(monkeypatch, row, held, linked=linked)
+    plan = asyncio.run(account_admin.link_plan("lee@corp.io", "acme", "lee"))
+    assert (plan["was"], plan["elsewhere"]) == (stored, True)
+    assert sorted(g["namespace"] for g in plan["revoked"]) == ["docs", "team"]
+
+    wrote: list[dict[str, Any]] = []
+    audited: list[dict[str, Any]] = []
+
+    @contextlib.asynccontextmanager
+    async def claimed(*_a: Any, **_k: Any) -> Any:
+        yield True
+
+    async def insert_rows(rows: list[dict[str, Any]]) -> None:
+        wrote.extend(rows)
+
+    async def nothing(*_a: Any, **_k: Any) -> None:
+        return None
+
+    async def emit(event_type: str, **kw: Any) -> str:
+        audited.append(kw["subject"])
+        return ""
+
+    monkeypatch.setattr(account_admin, "account_change", claimed)
+    monkeypatch.setattr(leases, "holding", claimed)
+    monkeypatch.setattr(grant_claims, "grant_change", claimed)
+    monkeypatch.setattr(grants_store, "insert_rows", insert_rows)
+    monkeypatch.setattr(account_admin.sso_links, "link", nothing)
+    monkeypatch.setattr(account_admin.sso_links, "unlink", nothing)
+    monkeypatch.setattr(identity_index, "account_added", nothing)
+    monkeypatch.setattr(identity_index, "account_gone", nothing)
+    monkeypatch.setattr(account_admin.audit, "emit", emit)
+    answer = asyncio.run(account_admin.link_account("lee@corp.io", "acme", "lee", by="op"))
+    assert answer == (stored, ["docs", "team"], True)
+    # One revoked row for the owner on each namespace it holds none on, none under the address.
+    assert sorted((g["namespace"], g["subject"], g["granted_by"]) for g in wrote) == [
+        ("docs", "lee", "op"),
+        ("team", "lee", "op"),
+    ]
+    assert all(g["revoked_at"] is not None for g in wrote)
+    assert [(a["was"], a["carried_revoked"], a["elsewhere"]) for a in audited] == [
+        (stored, ["docs", "team"], True)
+    ]
+
+
+_ELSEWHERE = "names another account or another principal: its grants stay theirs"
 
 
 @pytest.mark.parametrize(

@@ -260,12 +260,13 @@ _CLIENT_MODULES = {
     "server/core/schema/preflight.py",
     "server/observability/otel_exporters.py",
 }
-# Clients that never name Loom's tables: the reader-login probe, the SQL surface
-# users' login probe, an external source.
+# Clients that name no Loom table, or name one with its database: the reader-login probe,
+# the login of a SQL user of the surface (its login check, and the probe user that reads the
+# surface's views), an external source.
 _UNWRAPPED = {
     "server/cli/ch_setup.py",
-    "server/cli/sql_access.py",
     "server/core/remote_ch.py",
+    "server/insights/store/sql_access.py",
 }
 # Builds the embedded engine's connections (Loom Lite), which each module above wraps.
 _WRAPPED_BY_CALLERS = {"server/core/chdb.py"}

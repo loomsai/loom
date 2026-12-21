@@ -22,7 +22,7 @@ interface Window {
   /** The org of the org host the page is on; '' on the deployment's own host. */
   __LOOM_HOST_ORG?: string;
   __LOOM_DEFAULT_NAMESPACE?: string;
-  /** With auth off: the single user's subject and org, the ones every call without a token acts as. */
+  /** With auth off: the single user's subject and org (`authOffWhoami`). */
   __LOOM_AUTH_OFF_SUBJECT?: string;
   __LOOM_AUTH_OFF_ORG?: string;
   /** Whether a page of Loom's own origin asked for this load (`Sec-Fetch-Site`, else the `Referer`). */

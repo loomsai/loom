@@ -785,7 +785,7 @@ describe("Conversations: answers follow the current thread and namespace", () =>
   });
 });
 
-describe("Conversations: search by words, an exact phrase or meaning", () => {
+describe("Conversations: one search box, a phrase in quotes, and Only mine", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useStore.setState({
@@ -815,108 +815,179 @@ describe("Conversations: search by words, an exact phrase or meaning", () => {
     return { query: call[1], opts: call[2] };
   };
 
-  it("sends Words, Exact phrase and Meaning as the server reads them, and Mine as mine", async () => {
+  // Fails when the box asks how to search, or sends a mode, instead of the server's default
+  // that ranks by words and meaning together.
+  it("searches the box by words and meaning, a quoted part as the phrase, and Only mine as mine", async () => {
     const user = userEvent.setup();
     render(<Conversations />);
-    const mode = screen.getByRole("group", { name: "Search by" });
-    // Ticked with no search on screen, Mine says it narrows the search, not the threads.
-    const mine = screen.getByRole("checkbox", { name: "Mine" });
+    expect(screen.queryByRole("group", { name: "Search by" })).toBeNull();
+    expect(screen.getByLabelText("Search conversation transcripts")).toHaveAccessibleDescription(
+      'Put a phrase in "quotes" to match it exactly.',
+    );
+    // Ticked with no search on screen, Only mine says it narrows the search, not the threads.
+    const mine = screen.getByRole("checkbox", { name: "Only mine" });
     await user.click(mine);
     expect(mine).toHaveAccessibleDescription("Applies to the search.");
     expect(searchConversations).not.toHaveBeenCalled();
     await user.click(mine);
     expect(screen.queryByText("Applies to the search.")).toBeNull();
-    expect(within(mode).getByRole("button", { name: "Words" })).toHaveAttribute("aria-pressed", "true");
+
     search("retry budget");
     await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(1));
-    expect(lastSearch()).toEqual({
-      query: "retry budget",
-      opts: expect.objectContaining({ search_mode: "lexical", mine: false }),
-    });
+    expect(lastSearch()).toEqual({ query: "retry budget", opts: expect.objectContaining({ mine: false }) });
+    expect(lastSearch().opts.phrase).toBeUndefined();
+    expect(lastSearch().opts).not.toHaveProperty("search_mode");
+
+    search('"retry budget" timeout');
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(2));
+    expect(lastSearch()).toEqual({ query: "timeout", opts: expect.objectContaining({ phrase: "retry budget" }) });
+
+    // Curly quotes, as a pasted line carries them; the phrase alone reads newest first.
+    search("\u201cretry budget\u201d");
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(3));
+    expect(lastSearch()).toEqual({ query: "", opts: expect.objectContaining({ phrase: "retry budget" }) });
+
+    // Only mine searches the text on screen again.
+    await user.click(mine);
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(4));
+    expect(lastSearch()).toEqual({ query: "", opts: expect.objectContaining({ phrase: "retry budget", mine: true }) });
+
+    // Empty quotes are no phrase, and their marks are no words.
+    search('"  " retry');
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(5));
+    expect(lastSearch().opts.phrase).toBeUndefined();
+    expect(lastSearch().query).toBe("retry");
+
+    // A blank quoted part before a real one leaves the real one the phrase, with or without
+    // words between them: marks pair left to right.
+    search('"" "retry budget"');
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(6));
+    expect(lastSearch()).toEqual({ query: "", opts: expect.objectContaining({ phrase: "retry budget" }) });
+    search('"" retry "budget"');
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(7));
+    expect(lastSearch()).toEqual({ query: "retry", opts: expect.objectContaining({ phrase: "budget" }) });
+
+    // A closing curly mark opens a part too, as some quoting conventions do.
+    search("\u201dretry budget\u201d");
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(8));
+    expect(lastSearch()).toEqual({ query: "", opts: expect.objectContaining({ phrase: "retry budget" }) });
+
+    // An unclosed quote is no phrase, and its mark is no word.
+    search('"retry budget');
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(9));
+    expect(lastSearch().query).toBe("retry budget");
     expect(lastSearch().opts.phrase).toBeUndefined();
 
-    // Each pick searches the text on screen again.
-    await user.click(within(mode).getByRole("button", { name: "Exact phrase" }));
-    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(2));
-    expect(lastSearch()).toEqual({
-      query: "",
-      opts: expect.objectContaining({ phrase: "retry budget", search_mode: "lexical" }),
-    });
+    // A low mark opens a part, closed by a curly one.
+    search("\u201eretry budget\u201c");
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(10));
+    expect(lastSearch()).toEqual({ query: "", opts: expect.objectContaining({ phrase: "retry budget" }) });
 
-    await user.click(within(mode).getByRole("button", { name: "Meaning" }));
-    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(3));
-    expect(lastSearch()).toEqual({ query: "retry budget", opts: expect.objectContaining({ search_mode: "semantic" }) });
-
-    await user.click(screen.getByRole("checkbox", { name: "Mine" }));
-    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(4));
-    expect(lastSearch().opts).toMatchObject({ search_mode: "semantic", mine: true });
-
-    // Pressing the way already picked searches nothing again.
-    await user.click(within(mode).getByRole("button", { name: "Meaning" }));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    expect(searchConversations).toHaveBeenCalledTimes(4);
+    // A box of marks alone is sent as typed: an empty query would be refused.
+    search('"');
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(11));
+    expect(lastSearch().query).toBe('"');
+    expect(lastSearch().opts.phrase).toBeUndefined();
   });
 
-  // Fails when Meaning is held back where this namespace's recording is off: the search also
-  // reads the caller's other namespaces, and the sessions recorded before recording was
-  // turned off, so Meaning can still find turns.
-  it("with recording off, keeps Meaning and says it finds recorded sessions only", async () => {
-    const user = userEvent.setup();
-    getNamespace.mockResolvedValue({ conversation_logging_enabled: false });
+  // Fails when a hit line bolds the box's text with its quote marks, which match no word, or
+  // the empty search's line quotes a quoted search again.
+  it("bolds a quoted phrase's words in the hits, and names a quoted search as typed", async () => {
+    searchConversations.mockResolvedValueOnce({ hits: [hit("thread-a", "the retry budget ran out at the timeout")] });
     render(<Conversations />);
-    const mode = screen.getByRole("group", { name: "Search by" });
-    const meaning = within(mode).getByRole("button", { name: "Meaning" });
+    search('"retry budget" timeout');
+    await screen.findAllByText(/ran out at the/);
+    const bold = Array.from(document.querySelectorAll("strong")).map((b) => b.textContent);
+    expect(bold).toEqual(expect.arrayContaining(["retry", "budget", "timeout"]));
+
+    // An unclosed quote bolds its words, not the word with the mark.
+    searchConversations.mockResolvedValueOnce({ hits: [hit("thread-b", "a retry budget again")] });
+    search('"retry budget');
+    await screen.findAllByText(/again/);
+    const unclosed = Array.from(document.querySelectorAll("strong")).map((b) => b.textContent);
+    expect(unclosed).toEqual(expect.arrayContaining(["retry", "budget"]));
+
+    searchConversations.mockResolvedValueOnce({ hits: [] });
+    search("\u201cretry budget\u201d");
     await waitFor(() =>
-      expect(meaning).toHaveAccessibleDescription("Recording is off here; Meaning finds recorded sessions only."),
+      expect(screen.getByText(/No conversations match/).textContent).toBe(
+        "No conversations match \u201cretry budget\u201d",
+      ),
     );
-    expect(meaning).not.toHaveAttribute("aria-disabled");
-    search("retry");
-    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(1));
-    await user.click(meaning);
-    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(2));
-    expect(meaning).toHaveAttribute("aria-pressed", "true");
-    expect(lastSearch()).toEqual({ query: "retry", opts: expect.objectContaining({ search_mode: "semantic" }) });
+
+    searchConversations.mockResolvedValueOnce({ hits: [] });
+    search("\u201eretry budget");
+    await waitFor(() =>
+      expect(screen.getByText(/No conversations match/).textContent).toBe("No conversations match \u201eretry budget"),
+    );
+
+    searchConversations.mockResolvedValueOnce({ hits: [] });
+    search("retry budget");
+    await waitFor(() =>
+      expect(screen.getByText(/No conversations match/).textContent).toBe('No conversations match "retry budget"'),
+    );
   });
 
-  it("cuts an exact phrase longer than the server takes after its last whole word", async () => {
-    const user = userEvent.setup();
+  it("cuts a quoted phrase longer than the server takes at its last space", async () => {
     render(<Conversations />);
-    await user.click(
-      within(screen.getByRole("group", { name: "Search by" })).getByRole("button", { name: "Exact phrase" }),
-    );
-    // 269 characters; the 200th falls inside "word30".
-    const words = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
-    search(words);
+    // 271 characters; the 200th and 201st fall inside "word29", so the cut backs up to the
+    // space before it.
+    const words = `a ${Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ")}`;
+    search(`"${words}"`);
     await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(1));
     const phrase = String(lastSearch().opts.phrase);
-    expect(phrase).toHaveLength(199);
-    expect(phrase.endsWith(" word29")).toBe(true);
-    expect(words.startsWith(`${phrase} word30`)).toBe(true);
+    expect(phrase).toHaveLength(194);
+    expect(phrase.endsWith(" word28")).toBe(true);
+    expect(words.startsWith(`${phrase} word29`)).toBe(true);
+    // The text past the cut is ranked by as words.
+    expect(lastSearch().query).toBe(words.slice(195));
+
+    // With no space in reach, a cut would end inside a token no turn holds: the text is
+    // searched as words.
+    const url = `https://logs.example.com/${Array.from({ length: 30 }, (_, i) => `segment${i}`).join("/")}`;
+    search(`"${url}"`);
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(2));
+    expect(lastSearch().query).toBe(url);
+    expect(lastSearch().opts.phrase).toBeUndefined();
+
+    // A letter outside ASCII or an emoji at the limit is no place to cut: the server's word
+    // index keeps it inside its token, so the cut backs up to the space before.
+    const accented = `${"a ".repeat(99)}f\u00fcr mehr`;
+    search(`"${accented}"`);
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(3));
+    expect(lastSearch().opts.phrase).toBe(accented.slice(0, 197));
+    const emoji = `${"a ".repeat(99)}b\u{1f600} tail`;
+    search(`"${emoji}"`);
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(4));
+    expect(lastSearch().opts.phrase).toBe(emoji.slice(0, 197));
+
+    // A space just past the limit keeps all 200 characters.
+    const exact = `${"ab ".repeat(66)}ab tail`;
+    search(`"${exact}"`);
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(5));
+    expect(lastSearch()).toEqual({ query: "tail", opts: expect.objectContaining({ phrase: exact.slice(0, 200) }) });
+
+    // A short start keeps the long rest searched: the phrase filters, the rest ranks.
+    search(`"see ${url}"`);
+    await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(6));
+    expect(lastSearch()).toEqual({ query: url, opts: expect.objectContaining({ phrase: "see" }) });
   });
 
-  // Fails when a previous build's answer is shown: it ignores the phrase and Mine, so its
+  // Fails when a previous build's answer is shown: it ignores the phrase and Only mine, so its
   // turns need not hold the phrase or be the caller's.
-  it("says the search is not served yet when the server ignores the phrase or Mine", async () => {
+  it("says the search is not served yet when the server ignores the phrase or Only mine", async () => {
     const user = userEvent.setup();
-    searchConversations.mockResolvedValue({
-      hits: [hit("thread-x", "an unrelated turn")],
-      ignored_args: ["phrase", "search_mode"],
-    });
+    searchConversations.mockResolvedValue({ hits: [hit("thread-x", "an unrelated turn")], ignored_args: ["phrase"] });
     render(<Conversations />);
-    await user.click(
-      within(screen.getByRole("group", { name: "Search by" })).getByRole("button", { name: "Exact phrase" }),
-    );
-    search("retry budget");
+    search('"retry budget"');
     expect(
       await screen.findByText("This server does not support this search yet; try again shortly."),
     ).toBeInTheDocument();
     expect(screen.queryByText("an unrelated turn")).toBeNull();
 
     searchConversations.mockResolvedValue({ hits: [hit("thread-x", "another turn")], ignored_args: ["mine"] });
-    await user.click(within(screen.getByRole("group", { name: "Search by" })).getByRole("button", { name: "Words" }));
-    await user.click(screen.getByRole("checkbox", { name: "Mine" }));
+    search("retry budget");
+    await user.click(screen.getByRole("checkbox", { name: "Only mine" }));
     await waitFor(() => expect(searchConversations).toHaveBeenCalledTimes(3));
     expect(
       await screen.findByText("This server does not support this search yet; try again shortly."),

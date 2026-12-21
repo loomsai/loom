@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from server.core import request_work
 from server.core.errors import ValidationError, register_exception_handler
+from server.core.listed_names import names_fit
 from server.operations import registry
 from server.operations.registry import ALL_OPERATIONS, OPERATIONS_BY_NAME
 from server.transport import arg_check
@@ -534,8 +535,8 @@ def test_names_fit_counts_the_longer_of_a_names_json_and_header_forms(
     a control character and a 2-byte or 4-byte character as a JSON escape), when the two
     bytes a name adds are not counted, or when an empty name or one UTF-8 cannot encode
     is accepted."""
-    assert arg_check.names_fit(names) is fit
-    assert arg_check.names_fit(name for name in names) is fit
+    assert names_fit(names) is fit
+    assert names_fit(name for name in names) is fit
 
 
 def test_the_longest_name_of_each_character_is_counted_by_its_longer_form() -> None:
@@ -606,6 +607,7 @@ _ECHO_SITES: dict[str, str] = {
     "transport/arg_feedback.py::_walk_guesses": "checks `names_fit` at each level",
     "transport/arg_feedback.py::feedback": "reads what `_walk_guesses` kept",
     "transport/gates.py::with_single_user_identity": "HTTP calls it after `_checked_body`",
+    "transport/http.py::_validate_payload": "a dict body passed `_checked_body`; another reads none",
     "transport/lean_results.py::_with_ignored_args": "a served call passed the check",
     "transport/mcp_outcome.py::_search_answer": "a served call passed the check",
 }
@@ -655,8 +657,8 @@ def test_every_field_name_of_the_registry_can_be_listed() -> None:
     """Fails when an op gains a field whose name alone cannot be listed, or when the 55
     longest field names no longer fit together."""
     names = {name for op in ALL_OPERATIONS for name in op.input_model.model_fields}
-    assert [name for name in sorted(names) if not arg_check.names_fit([name])] == []
-    assert arg_check.names_fit(sorted(names, key=len, reverse=True)[:55])
+    assert [name for name in sorted(names) if not names_fit([name])] == []
+    assert names_fit(sorted(names, key=len, reverse=True)[:55])
 
 
 @pytest.mark.parametrize(
@@ -674,4 +676,4 @@ def test_a_whole_answer_sent_back_as_arguments_can_be_listed(answer: str, sent_t
     does not read must fit the bound."""
     fields = dict.fromkeys(OPERATIONS_BY_NAME[answer].output_model.model_fields, 1)
     unread = arg_check.unknown_args(OPERATIONS_BY_NAME[sent_to].input_model, fields)
-    assert unread and arg_check.names_fit(unread)
+    assert unread and names_fit(unread)

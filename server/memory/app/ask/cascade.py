@@ -12,7 +12,7 @@ from typing import Any
 from server.core.background import create_deferred_task
 from server.core.diagnostics import codes_only
 from server.knowledge.app.source_corpus import LostCorpus
-from server.memory.app.ask.identifiers import _technical_identifiers
+from server.llm import endpoint_posture
 from server.memory.app.ask.pool import _AskRun
 from server.memory.app.ask.reader import _AskReader
 from server.memory.app.ask.result import _keys_cited, _keys_of
@@ -21,6 +21,7 @@ from server.memory.app.ask.source_context import cancel_and_drain
 from server.memory.app.ask.state import _LAST_SYNTH_MODEL, _retain_task_result
 from server.memory.app.ask.synthesis import _not_recorded_second, _synthesize
 from server.memory.domain.ask_definitions import evidence_rows, holds_definitions_of_one_name
+from server.memory.domain.query_planner import technical_identifiers
 from server.observability import degradations
 
 
@@ -92,7 +93,7 @@ def _route_tier(
                 retrieval_risk=str(getattr(run.retrieval, "retrieval_risk", "") or ""),
                 route_agreement=float(getattr(run.retrieval, "route_agreement", 0.0) or 0.0),
                 hedged=bool(hedge_ident),
-                has_identifier=bool(run.idents) or bool(_technical_identifiers(run.query_text)),
+                has_identifier=bool(run.idents) or bool(technical_identifiers(run.query_text)),
                 evidence_tokens=sum(
                     len(str(getattr(m, "content_excerpt", "") or "")) for m in run.memories
                 )
@@ -162,11 +163,7 @@ async def _prepare_synthesis(
     # first: the cascade may hand the deep pass an escalated client.
     ans.deep_task = None
     ans.deep_task_key = None
-    _deep_upfront = (
-        "requested"
-        if str(depth or "auto") == "raw"
-        else ("temporal" if str(depth or "auto") == "auto" and temporal_question else "")
-    )
+    _deep_upfront = deep_reason(depth, temporal_question)
     # The selector runs on its own tier (the cheap client when
     # the cascade has one), not on whichever client synthesizes.
     ans.select_client = _deep_select_client(ans.client, llm_cheap, _settings)
@@ -311,16 +308,19 @@ def _deep_trigger(ans: _AskAnswer, *, depth: str, temporal_question: bool) -> st
     ans.deep_reason = ""
     ans.deep_keys = []
     ans.deep_chars = 0
-    depth_mode = str(depth or "auto")
-    deep_trigger = ""
     ans.deep_selector_used = ""
     ans.deep_block_served = ""
     ans.deep_extra = []
+    return deep_reason(depth, temporal_question)
+
+
+def deep_reason(depth: str, temporal_question: bool) -> str:
+    """Why the deep-evidence pass runs: "requested" on the caller's depth="raw",
+    "temporal" on a temporal question under depth="auto", "" when it does not."""
+    depth_mode = str(depth or "auto")
     if depth_mode == "raw":
-        deep_trigger = "requested"
-    elif depth_mode == "auto" and temporal_question:
-        deep_trigger = "temporal"
-    return deep_trigger
+        return "requested"
+    return "temporal" if depth_mode == "auto" and temporal_question else ""
 
 
 async def _deep_answer(
@@ -534,11 +534,14 @@ async def _audit_answer(
     premise: Any,
     precedent_key: str,
     precedent_shape: str,
+    carried: set[str | tuple[str, str]],
 ) -> tuple[Any, str, str, Any]:
     """After the answer is final: the answer-vs-citation judge (inline or
     deferred), the citation fallback, the premise and contradiction notes,
     and the precedent store. Returns (verdict,
-    consistency note, premise note, the deferred judge run or None)."""
+    consistency note, premise note, the deferred judge run or None). The deferred
+    judge runs after the response, so it carries the answer's namespaces, `carried`,
+    itself (`endpoint_posture.carrying`)."""
     from server.core import request_work as _rw
     from server.memory.domain import synth_policy as _policy
 
@@ -571,7 +574,8 @@ async def _audit_answer(
         )
 
         async def _deferred_judge() -> Any:
-            return await _ac.check(_judge, _q, _a, _rows)
+            with endpoint_posture.carrying(carried):
+                return await _ac.check(_judge, _q, _a, _rows)
 
     elif bool(_settings.memory_ask_consistency_check) and _cons_mode != "deferred":
         judge = llm_cheap if llm_cheap is not None else llm

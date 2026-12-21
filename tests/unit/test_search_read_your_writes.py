@@ -284,8 +284,8 @@ def test_a_served_retry_carries_its_mark_to_the_pass(monkeypatch) -> None:
     assert out is not None and not keepable and notes == []
 
 
-# Under the Postgres authority the barrier decides read-your-writes
-# (tests/unit/test_search_barrier.py): no write key, no fresh-hit re-read.
+# Under the Postgres authority the search's gap read decides read-your-writes
+# (tests/unit/test_search_overlay.py): no write key, no fresh-hit re-read.
 
 
 def _reread_under_postgres(

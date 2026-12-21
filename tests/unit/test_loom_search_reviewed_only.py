@@ -15,13 +15,16 @@ import server.memory.app.loom_search.fanout as fanout
 import server.memory.app.loom_search.repo_decisions as repo_decisions
 from server.auth.fanout import Fanout
 from server.core.errors import ValidationError
+from server.core.read_envelope import Coverage
 from server.knowledge.app import gaps as gaps_app
 from server.knowledge.app import repo_docs
 from server.memory.api.models_loom_search import SearchInput
 from server.memory.api.models_search import MemorySearchInput, MemorySearchOutput, _MemorySearchHit
 from server.memory.app.loom_search import handler
+from server.memory.app.loom_search.sections import SearchPlan
 from server.memory.app.search_tag_filter import stamp_row_tags
 from server.settings import settings
+from tests.unit._search_plan import NO_DEADLINE, answered, plan_of, search_plan
 
 SKIPPED = {"results": [], "skipped": "reviewed_only"}
 
@@ -84,7 +87,7 @@ def legs(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory_leg)
     monkeypatch.setattr(repo_docs, "resolve_repo_search", recorded("knowledge_scope"))
     monkeypatch.setattr(repo_docs, "run_repo_search", recorded("knowledge"))
-    monkeypatch.setattr(fanout, "prepare", recorded("knowledge_scope"))
+    monkeypatch.setattr("server.memory.app.loom_search.plan.prepare", recorded("knowledge_scope"))
     monkeypatch.setattr(fanout, "search_profile", recorded("profile"))
     monkeypatch.setattr(fanout, "_conversation_leg", recorded("conversations"))
     monkeypatch.setattr(fanout, "tracker_leg", recorded("tracker"))
@@ -96,25 +99,17 @@ def legs(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
 
 
 async def _sections(**kw: Any) -> dict[str, Any]:
-    return await fanout.search_sections(
-        **{
-            "org": "acme",
-            "namespace": "team",
-            "agent": "a",
-            "query": "when do we deploy",
-            "top_k": 5,
-            "tags": [],
-            "kinds_first": [],
-            "namespace_scope": "this",
-            "recipe": "",
-            "bodies": "excerpt",
-            "page": "",
-            "explain": False,
-            "repo_namespace": "",
-            "tracker_plan": None,
-            **kw,
-        }
-    )
+    fields = {
+        "org": "acme",
+        "namespace": "team",
+        "agent": "a",
+        "query": "when do we deploy",
+        "top_k": 5,
+        "namespace_scope": "this",
+        **kw,
+    }
+    payload, _ = await fanout.search_sections(await search_plan(**fields), NO_DEADLINE)
+    return payload
 
 
 def test_only_the_memory_section_answers_and_the_rest_say_skipped(
@@ -161,12 +156,14 @@ def _http(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, dict[str, list[A
 
     seen: dict[str, list[Any]] = {"sections": [], "tracker_plan": [], "live": [], "fanout": []}
 
-    async def sections(**kw: Any) -> dict[str, Any]:
-        seen["sections"].append(kw)
-        return {
-            "memory": {"results": [{"memory_key": "reviewed/a"}]},
-            **{name: dict(SKIPPED) for name in ("knowledge", "profile", "conversations")},
-        }
+    async def sections(plan: SearchPlan, deadline: Any) -> tuple[dict[str, Any], Coverage]:
+        seen["sections"].append(plan)
+        return answered(
+            {
+                "memory": {"results": [{"memory_key": "reviewed/a"}]},
+                **{name: dict(SKIPPED) for name in ("knowledge", "profile", "conversations")},
+            }
+        )
 
     async def tracker_plan(*a: Any, **k: Any) -> Any:
         seen["tracker_plan"].append((a, k))
@@ -181,8 +178,8 @@ def _http(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, dict[str, list[A
         return Fanout(org=org, namespaces=("n",), cap=32)
 
     monkeypatch.setattr(handler, "search_sections", sections)
-    monkeypatch.setattr(handler, "prepare_tracker_search", tracker_plan)
-    monkeypatch.setattr(handler.live_search, "search", live)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.prepare_tracker_search", tracker_plan)
+    monkeypatch.setattr(fanout.live_search, "search", live)
     monkeypatch.setattr("server.auth.fanout.resolve_fanout", resolve_fanout)
     monkeypatch.setattr(settings, "auth_required", False)
     app = FastAPI()
@@ -202,8 +199,9 @@ def test_the_tracker_and_live_legs_are_not_started(monkeypatch: pytest.MonkeyPat
     body = r.json()
     assert "tracker" not in body and "live" not in body
     assert seen["tracker_plan"] == [] and seen["live"] == []
-    (call,) = seen["sections"]
-    assert call["reviewed_only"] is True and call["tracker_plan"] is None
+    (plan,) = seen["sections"]
+    assert plan.input.reviewed_only is True and plan.tracker is None
+    assert "live" not in plan.sections
     for name in ("knowledge", "profile", "conversations"):
         assert body[name] == SKIPPED, name
 
@@ -269,7 +267,7 @@ def test_a_filtered_search_that_finds_nothing_records_no_gap(
 
     def record(**extra: Any) -> None:
         q = SearchInput(org="o", namespace="ns", query="what is arr", **extra)
-        handler._record_gap_miss(q, empty, "")
+        handler._record_gap_miss(plan_of(q), empty, Coverage(complete=True, summary=""))
 
     record(reviewed_only=True)
     assert misses == []

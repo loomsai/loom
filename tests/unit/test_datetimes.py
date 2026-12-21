@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from server.core.datetimes import parse_iso_dt
+from server.core.datetimes import parse_iso_aware, parse_iso_dt
 
 
 def test_date_only_becomes_midnight() -> None:
@@ -76,3 +76,11 @@ def test_chronological_ordering_is_not_lexical() -> None:
     c = parse_iso_dt("2024-12-31T23:59:59Z")  # later
     assert a is not None and b is not None and c is not None
     assert a < b < c
+
+
+def test_an_aware_parse_converts_the_offset_and_refuses_a_naive_time() -> None:
+    assert parse_iso_aware("2024-03-01T12:30:45+02:00") == datetime(
+        2024, 3, 1, 10, 30, 45, tzinfo=UTC
+    )
+    assert parse_iso_aware("2024-03-01T12:30:45") is None
+    assert parse_iso_aware(None) is None and parse_iso_aware("soon") is None

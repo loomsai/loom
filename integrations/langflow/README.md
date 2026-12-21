@@ -4,6 +4,8 @@ Save and search Loom memory and search knowledge documents through the Python SD
 The component adds no data store. Its namespace and user inputs scope memory calls;
 knowledge search reads documents shared within the configured namespace.
 
+> **This is not an officially supported ClickHouse product.** [Details](https://github.com/ClickHouse/loom/blob/main/README.md#support)
+
 ## Build an extension wheel
 
 The extension package targets LFX 1.13.3 and Python 3.11 through 3.14. Build it from

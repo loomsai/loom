@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
@@ -15,6 +15,8 @@ from server.code.api.models_common import (
     _ResultLessons,
 )
 from server.code.domain.units import CodeUnit
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 # ============================================================
 # code.outline (one file's declarations with line spans)
@@ -45,7 +47,7 @@ OUTLINE_DEFAULT_KINDS: tuple[str, ...] = (
 )
 
 
-class CodeOutlineInput(_CodeIdentity, _ResultLessons):
+class CodeOutlineInput(_CodeIdentity, _ResultLessons, ReplyChars):
     """ "What is in this file?" — the question a whole-file read answers at
     the price of the whole file. The outline answers it from the symbol
     table: every declaration in source order with its line span, so the
@@ -72,9 +74,9 @@ class CodeOutlineOutput(_LessonsOut):
         return _drop_empty_lessons(data)
 
     # The repo-relative path read, normalised from the request.
-    path: str
+    path: Annotated[str, CONTENT]
     # source order: {kind, qualified_name, signature, start_line, end_line, tier}
-    entries: list[dict[str, Any]]
+    entries: Annotated[list[dict[str, Any]], CONTENT]
     total: int  # declarations found for the requested kinds
     # Entries in `entries`.
     returned: int
@@ -100,7 +102,7 @@ class CodeOutlineOutput(_LessonsOut):
     # A reference fixture (lang `reference`) declares nothing; its indexed head (first
     # 4,000 chars) is returned here instead, with `head_truncated` when the file is
     # longer. Absent for every other file.
-    head: str = ""
+    head: Annotated[str, CONTENT] = ""
     # True when the fixture is longer than the `head` returned; omitted with `head`.
     head_truncated: bool = False
     # Provenance + freshness: branch, commit, indexed_at, lag_commits (int, -1
@@ -115,7 +117,7 @@ class CodeOutlineOutput(_LessonsOut):
 # ============================================================
 
 
-class CodeEnclosingInput(_CodeIdentity, _ResultLessons):
+class CodeEnclosingInput(_CodeIdentity, _ResultLessons, ReplyChars):
     """Batched `path:line` -> enclosing function. Built for the grep shim:
     real grep stays exact, then ONE round-trip names the function every hit
     sits in — the "which function is this line in?" question that otherwise
@@ -176,7 +178,7 @@ class CodeEnclosingOutput(_LessonsOut):
     # With include_body, resolved entries add {body, body_elided, next}:
     # body is the whole unit ("" when elided for budget), next is the
     # lookup that fetches it.
-    results: list[dict[str, Any]]
+    results: Annotated[list[dict[str, Any]], CONTENT]
     # Locations that landed inside a function, type, or document section.
     resolved: int
     paths_indexed: int  # distinct input paths that have any symbol rows
@@ -198,7 +200,7 @@ class CodeEnclosingOutput(_LessonsOut):
     # callers: [qualified names], callees: [...], tests: [paths], epistemic,
     # causes}. Rows keep symbol_id, so a consumer joins a hit to its entry.
     # Type fallbacks (class/struct bodies) carry no call edges and get none.
-    neighbours: list[dict[str, Any]] = Field(default_factory=list)
+    neighbours: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     anchors: int = 0  # distinct enclosing functions the block covers
     anchors_capped: bool = False  # more resolved functions than the 20 cap
     # Tokens of the neighbours block alone; 0 when `neighbours` is off.
@@ -210,7 +212,7 @@ class CodeEnclosingOutput(_LessonsOut):
 # ============================================================
 
 
-class CodeTraceInput(_CodeIdentity):
+class CodeTraceInput(_CodeIdentity, ReplyChars):
     """Paste a stack trace / backtrace; get each frame resolved to its
     definition in one call — the incident-workflow entry point. Frames the
     index can't resolve are returned unresolved, never dropped: the frame
@@ -231,7 +233,7 @@ class CodeTraceOutput(BaseModel):
     # One entry per recognized frame, trace order: {frame, qualified_name, path, line,
     # symbol_id, resolved}; `frame` is the frame as read (a Python frame as
     # `dir/file.py:N in name`), the other fields its definition's.
-    frames: list[dict[str, Any]]
+    frames: Annotated[list[dict[str, Any]], CONTENT]
     # The resolved definitions, whole units within `token_budget`.
     definitions: list[CodeUnit]
     # Estimated tokens of `definitions`.
@@ -245,7 +247,7 @@ class CodeTraceOutput(BaseModel):
 # ============================================================
 
 
-class CodeExamplesInput(_CodeIdentity):
+class CodeExamplesInput(_CodeIdentity, ReplyChars):
     # The symbol: a qualified name or a `path:line` inside it; ignored when `symbol_id` is set.
     name: str = ""
     # The symbol's id from an earlier code.* answer; wins over `name`.
@@ -257,6 +259,6 @@ class CodeExamplesInput(_CodeIdentity):
 class CodeExamplesOutput(BaseModel):
     # Call sites, test-covered callers first: {caller, path, line, tier, test_covered, body},
     # body = the smallest chunk around the line (up to 4,000 chars, '' when none).
-    examples: list[dict[str, Any]]
+    examples: Annotated[list[dict[str, Any]], CONTENT]
     # Id of this call's trace row; pass it to `code.outcome`.
     trace_run_id: str = ""

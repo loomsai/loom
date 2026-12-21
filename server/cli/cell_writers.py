@@ -39,6 +39,8 @@ from server.core.cell_ch import (
     per_host,
 )
 from server.core.ch import query_tag
+from server.core.ch_names import database
+from server.insights.domain import sql_surface_pg as surface_pg
 from server.insights.store import cell_catalog
 
 # Grants that write the configured databases or hand that right on: a user holding one on
@@ -420,7 +422,18 @@ def _inside_problem(
         return f"a table of engine {engine}, which writes by itself"
     if engine.endswith("MergeTree") or engine in _LOCAL_ENGINES:
         return ""
+    if engine == "PostgreSQL" and _sql_surface_table(r):
+        return ""
     return f"a table of engine {engine}, which reads outside the configured databases"
+
+
+def _sql_surface_table(r: Mapping[str, Any]) -> bool:
+    """One of the SQL surface's tables under the Postgres authority: it reads the Postgres
+    view of its own name, over this deployment's collection, for the surface's views
+    (server/insights/app/sql_surface_pg.py). Its rows come from Postgres tables the scan
+    lists itself, and its role reads views alone, so nothing is written through it."""
+    name = surface_pg.collection(database())
+    return surface_pg.own_table(name, str(r["name"]), str(r.get("engine_full") or ""))
 
 
 # -- the check ---------------------------------------------------------------------------

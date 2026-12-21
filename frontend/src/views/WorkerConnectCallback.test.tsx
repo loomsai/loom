@@ -104,7 +104,7 @@ describe("the return from a worker profile's authorization server", () => {
 
   // Fails when a word is dropped or changed on the way, or the Sources section is not opened.
   it.each(["connected", "declined", "unavailable"])(
-    "each answer word goes to the Library with that word: %s",
+    "each answer word goes to Documents with that word: %s",
     async (word) => {
       finish = () => json({ status: word, namespace: "team docs" });
       arrive("?state=st-1&code=c-1");
@@ -115,12 +115,12 @@ describe("the return from a worker profile's authorization server", () => {
     },
   );
 
-  it("expired stays on the page with a link to the Library", async () => {
+  it("expired stays on the page with a link to Documents", async () => {
     arrive("?state=st-1&code=c-1");
     expect(await screen.findByText("That attempt expired: connect again.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open the Library" })).toHaveAttribute("href", "/library");
+    expect(screen.getByRole("link", { name: "Open Documents" })).toHaveAttribute("href", "/library");
     expect(replacePage).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("link", { name: "Open the Library" }));
+    await userEvent.click(screen.getByRole("link", { name: "Open Documents" }));
     expect(useStore.getState().view).toBe("knowledge");
   });
 
@@ -133,7 +133,7 @@ describe("the return from a worker profile's authorization server", () => {
     finish = answer;
     arrive("?state=st-1&code=c-1");
     expect(await screen.findByText("The account could not be connected.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open the Library" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open Documents" })).toBeInTheDocument();
     expect(replacePage).not.toHaveBeenCalled();
   });
 
@@ -182,7 +182,7 @@ describe("the return from a worker profile's authorization server", () => {
   ])("no state shows nothing to finish: %s", async (_name, query) => {
     arrive(query);
     expect(await screen.findByText("Nothing to finish")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open the Library" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open Documents" })).toBeInTheDocument();
     await act(() => new Promise((r) => setTimeout(r, 50)));
     expect(sent).toEqual([]);
   });

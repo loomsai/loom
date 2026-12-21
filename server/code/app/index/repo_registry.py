@@ -8,7 +8,8 @@ it does), and the ingest worker clones and indexes it.
 ``config_entries()`` (authorization) and ``configured_repos()`` (every other
 reader) stay synchronous, so this module keeps an in-process snapshot refreshed by
 ``refresh_db_repos`` (boot and every ``code_repos_refresh_seconds`` on every process,
-every ingest pass, every code.repos call, and at once after an add).
+every ingest pass, every code.repos call, and at once after an add). Under the Postgres
+authority each read after a process's first re-reads only the orgs whose entries changed.
 
 A private remote's token is stored encrypted (Fernet keyed from the JWT
 secret with a domain separator) and never returned over the wire.
@@ -17,23 +18,27 @@ secret with a domain separator) and never returned over the wire.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from server.code.domain.index.remote import parse_remote
+from server.code.domain.index.remote import parse_remote, repo_key
 from server.code.domain.index.repos import (
     WHOLE_TREE,
     RepoConfig,
     registry_repos,
     registry_unread,
+    replace_registry_orgs,
     set_registry_repos,
 )
 from server.code.domain.index.repos import reset_for_tests as reset_snapshot_for_tests
-from server.core import readiness
+from server.core import governance_journal, pg, readiness
+from server.core.listed_names import quoted_name
 from server.core.secrets_at_rest import seal, unseal
 from server.observability import degradations
 from server.settings import settings
@@ -43,6 +48,9 @@ logger = logging.getLogger("loom.code_index.repo_registry")
 _LOADED_AT: float = -1e12
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,120}$")
 _NS_MAX = 63
+# The length the readable part of a mirror's directory name is cut to.
+# not a setting: a change renames every registry mirror, which each host then clones again.
+_MIRROR_NAME_MAX = 40
 
 
 def valid_repo(repo: str) -> bool:
@@ -76,18 +84,42 @@ def namespace_for(repo: str, branch: str) -> str:
     return ns[:_NS_MAX].rstrip("-")
 
 
-def git_dir_for(repo: str) -> str:
-    """One bare mirror per repository, shared by its branches."""
-    parts = repo.split("/")
-    key = "__".join(_slug(part) for part in parts)
-    return os.path.join(settings.code_repos_root, f"{key}.git")
+def _named(readable: str, *identity: str) -> str:
+    """`<readable>_<digest>`, the digest the first 32 hex characters of sha256 over the
+    JSON list of `identity`. The digest decides the name; `readable` is for the person
+    who lists the directory. A namespace and a slug of a repository's name hold no
+    underscore, so neither `checkout-<namespace>` nor the slugs of a name spell it."""
+    digest = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    return f"{readable}_{digest[:32]}"
 
 
-def checkout_dir_for(namespace: str) -> str:
-    """The entry's own compiler-tier working tree, beside the mirrors. An entry
+def git_dir_for(org: str, repo: str, git_remote: str) -> str:
+    """One bare mirror per org and repository, shared by the repository's branches in
+    that org: `<name>_<digest>.git`, the digest over the org and `repo_key` of the name
+    and the remote the entry is fetched from, the name the key's last path part."""
+    key = repo_key(repo, git_remote)
+    name = _slug(key.rsplit("/", 1)[-1])[:_MIRROR_NAME_MAX].rstrip("-") or "repo"
+    return os.path.join(settings.code_repos_root, f"{_named(name, org, key)}.git")
+
+
+def _row_remote(r: Mapping[str, Any], repo: str) -> str:
+    """The remote a registry row's entry is fetched from: the row's own, or the one its
+    name gives for a row that holds none."""
+    return str(r.get("git_remote") or remote_for(repo))
+
+
+def row_git_dir(r: Mapping[str, Any]) -> str:
+    """`git_dir_for` of a registry row, with the remote its entry is fetched from."""
+    repo = str(r.get("repo") or "")
+    return git_dir_for(str(r.get("org") or ""), repo, _row_remote(r, repo))
+
+
+def checkout_dir_for(org: str, namespace: str) -> str:
+    """The entry's own compiler-tier working tree, beside the mirrors, one per org and
+    namespace: `checkout-<namespace>_<digest>`, the digest over the two. An entry
     without one would fall back to `code_scip_checkout_dir`, the operator entry's
     checkout, and a tier pass would check this repository out over it."""
-    return os.path.join(settings.code_repos_root, f"checkout-{namespace}")
+    return os.path.join(settings.code_repos_root, _named(f"checkout-{namespace}", org, namespace))
 
 
 def remote_for(repo: str) -> str:
@@ -154,14 +186,15 @@ def row_to_config(r: dict[str, Any]) -> RepoConfig:
     classification = str(r.get("classification") or "standard")
     restricted = classification == "restricted"
     policy = str(r.get("join_policy") or ("approval" if restricted else "open"))
+    org = str(r.get("org") or "")
     repo = str(r.get("repo") or "")
     namespace = str(r.get("namespace") or "")
     return RepoConfig(
-        org=str(r.get("org") or ""),
+        org=org,
         namespace=namespace,
         repo=repo,
-        git_dir=git_dir_for(repo),
-        git_remote=str(r.get("git_remote") or remote_for(repo)),
+        git_dir=row_git_dir(r),
+        git_remote=_row_remote(r, repo),
         git_branch=str(r.get("git_branch") or "master"),
         # A row with no prefixes (or only the empty one) is the whole tree, as an operator entry
         # is: `()` would keep no path where a consumer tests `startswith(prefixes)`.
@@ -169,7 +202,7 @@ def row_to_config(r: dict[str, Any]) -> RepoConfig:
         github_token=decrypt_token(str(r.get("github_token_enc") or "")),
         git_proxy_identity=str(r.get("git_proxy_identity") or ""),
         org_readable=False,
-        scip_checkout_dir=checkout_dir_for(namespace),
+        scip_checkout_dir=checkout_dir_for(org, namespace),
         exclude=_strings(r.get("exclude")),
         classification=classification,
         public=(policy == "open") and not restricted,
@@ -195,6 +228,55 @@ async def refresh_db_repos(*, force: bool = False, ch: Any | None = None) -> lis
     return registry_repos()
 
 
+def _snapshot(rows: list[dict[str, Any]]) -> tuple[list[RepoConfig], frozenset[tuple[str, str]]]:
+    """The entries of the active rows, and the (org, namespace) of the page rows."""
+    page = frozenset(
+        (str(r["org"]), str(r["namespace"])) for r in rows if r.get("row_kind") == "page"
+    )
+    active = [r for r in rows if r.get("active") and r.get("namespace") and r.get("repo")]
+    return [row_to_config(r) for r in active], page
+
+
+# Under the Postgres authority: the largest change seq this process's snapshot holds, None
+# before its first whole read (`_read_changes`).
+_cursor: int | None = None
+_reading: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
+
+
+def _one_read() -> asyncio.Lock:
+    """One registry read at a time (per event loop: a lock binds to one), so a read applies
+    only after the one that started before it."""
+    global _reading
+    loop = asyncio.get_running_loop()
+    if _reading is None or _reading[0] is not loop:
+        _reading = (loop, asyncio.Lock())
+    return _reading[1]
+
+
+async def _read_changes() -> None:
+    """The registry under the Postgres authority: the whole head on the process's first
+    read, its cursor taken before it, then only the orgs whose rows changed past the
+    cursor, whose entries and page namespaces replace theirs in the snapshot. Every write
+    marks its org in its own transaction (`pg_code_repos.mark`), so a read after a write
+    sees it as a whole read would."""
+    global _cursor
+    from server.core import pg_code_repos
+
+    async with _one_read():
+        if _cursor is None:
+            cursor = await pg_code_repos.change_cursor()
+            set_registry_repos(*_snapshot(await pg_code_repos.registry_rows()))
+            _cursor = cursor
+            return
+        changed = await pg_code_repos.changes_after(_cursor)
+        if not changed:
+            return
+        orgs = [org for org, _ in changed]
+        entries, page = _snapshot(await pg_code_repos.registry_rows(orgs))
+        replace_registry_orgs(frozenset(orgs), entries, page)
+        _cursor = changed[-1][1]
+
+
 async def read_registry(ch: Any | None = None) -> bool:
     """Read loom.code_repos into the snapshot now. False when that read failed
     and the last snapshot was kept, noted; True with self-service off."""
@@ -202,14 +284,12 @@ async def read_registry(ch: Any | None = None) -> bool:
     if not settings.code_self_service_enabled:
         return True
     try:
-        from server.code.store.index import CodeRepo
+        if pg.enabled():
+            await _read_changes()
+        else:
+            from server.code.store.index import CodeRepo
 
-        rows = await CodeRepo(ch).registry_rows()
-        page = frozenset(
-            (str(r["org"]), str(r["namespace"])) for r in rows if r.get("row_kind") == "page"
-        )
-        active = [r for r in rows if r.get("active") and r.get("namespace") and r.get("repo")]
-        set_registry_repos([row_to_config(r) for r in active], page)
+            set_registry_repos(*_snapshot(await CodeRepo(ch).registry_rows()))
         _LOADED_AT = time.monotonic()
         return True
     except Exception as e:  # noqa: BLE001 — keep the last snapshot, which answers stale
@@ -285,15 +365,23 @@ async def start_refresher(ch: Any | None = None) -> asyncio.Task[None]:
 
 
 def reset_for_tests() -> None:
-    global _LOADED_AT
+    global _LOADED_AT, _cursor, _reading
     reset_snapshot_for_tests()
     _LOADED_AT = -1e12
+    _cursor, _reading = None, None
 
 
 async def active_count(org: str, ch: Any | None = None) -> int:
     from server.code.store.index import CodeRepo
 
     return await CodeRepo(ch).active_code_repo_count(org)
+
+
+async def active_counts(orgs: Sequence[str], ch: Any | None = None) -> dict[str, int]:
+    """`active_count` of each of `orgs`, in one statement; no read for no org."""
+    from server.code.store.index import CodeRepo
+
+    return await CodeRepo(ch).active_code_repo_counts(orgs)
 
 
 async def insert_entry(
@@ -356,13 +444,18 @@ async def retire_operator_entry(cfg: RepoConfig, *, retired_by: str, ch: Any | N
     namespace the page owns and lists no operator entry for it (`repos._with_registry`),
     so no replica indexes or serves the entry while the configuration still lists it. An
     add from the page whose derived namespace (`namespace_for`) is this one writes the row
-    active again."""
+    active again. The row keeps the access row's join policy, so the governance journal
+    records the retirement alone, not a policy change."""
     from datetime import UTC, datetime
 
     from server.code.store.index import CodeRepo
+    from server.core.ch import sequential_reads
 
+    repo = CodeRepo(ch)
+    with sequential_reads():
+        access = await repo.code_repo_row(cfg.org, cfg.namespace)
     now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
-    await CodeRepo(ch).insert_code_repo_row(
+    await repo.insert_code_repo_row(
         {
             "org": cfg.org,
             "namespace": cfg.namespace,
@@ -370,6 +463,7 @@ async def retire_operator_entry(cfg: RepoConfig, *, retired_by: str, ch: Any | N
             "git_remote": cfg.git_remote or remote_for(cfg.repo),
             "git_branch": cfg.git_branch,
             "classification": cfg.classification,
+            **({"join_policy": access["join_policy"]} if access else {}),
             "row_kind": "page",
             "created_by": retired_by,
             "active": False,
@@ -380,12 +474,13 @@ async def retire_operator_entry(cfg: RepoConfig, *, retired_by: str, ch: Any | N
     )
 
 
-async def registered(org: str, namespace: str) -> bool:
+async def registered(org: str, namespace: str, *, self_service_off_too: bool = False) -> bool:
     """Whether (org, namespace) holds an active registry row that is not a maintainer's
     access row, read at the call: a repository another replica added is one before this
     process's snapshot reads it. False with self-service off, where the snapshot reads no
-    registry either."""
-    if not settings.code_self_service_enabled:
+    registry either, unless `self_service_off_too`: an org admin's reach leaves out a
+    namespace the registry holds whether or not self-service is on (`authz.org_reach`)."""
+    if not (settings.code_self_service_enabled or self_service_off_too):
         return False
     from server.code.store.index import CodeRepo
     from server.core.ch import sequential_reads
@@ -394,10 +489,11 @@ async def registered(org: str, namespace: str) -> bool:
         return await CodeRepo().is_registered_repository(org, namespace)
 
 
-async def registered_namespaces(org: str) -> frozenset[str]:
+async def registered_namespaces(org: str, *, self_service_off_too: bool = False) -> frozenset[str]:
     """The namespaces of `org` that `registered` answers True for, in one read at the
-    call: for a check over many namespaces of one org. Empty with self-service off."""
-    if not settings.code_self_service_enabled:
+    call: for a check over many namespaces of one org. Empty with self-service off unless
+    `self_service_off_too`, as `registered`."""
+    if not (settings.code_self_service_enabled or self_service_off_too):
         return frozenset()
     from server.code.store.index import CodeRepo
     from server.core.ch import sequential_reads
@@ -445,11 +541,40 @@ async def upsert_access(
     including ones added by later migrations) with only those two fields, `created_by`
     and the stamps changed, so a member's add stays one. An operator entry with no
     active row gets an access row built from the repository as configured, which
-    `_with_registry` lets win over the entry."""
+    `_with_registry` lets win over the entry. Under the Postgres authority a current row is
+    changed in place, so a column written since `live_row` read it (a resealed token) stays."""
     from datetime import UTC, datetime
 
     from server.code.store.index import CodeRepo
+    from server.core import pg_code_repos
 
+    if current and pg.enabled():
+        # Before governed_write records a narrowing that never commits.
+        pg_code_repos.refuse_access(
+            cfg.org,
+            cfg.namespace,
+            classification=classification,
+            join_policy=join_policy,
+            created_by=created_by,
+        )
+        changed = await governance_journal.governed_write(
+            "loom.code_repos",
+            [current],
+            lambda: pg_code_repos.change_access(
+                cfg.org,
+                cfg.namespace,
+                classification=classification,
+                join_policy=join_policy,
+                created_by=created_by,
+            ),
+            sets={
+                "classification": classification,
+                "join_policy": join_policy,
+                "created_by": created_by,
+            },
+        )
+        if changed:
+            return
     repo = CodeRepo(ch)
     now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
     if current:
@@ -522,6 +647,20 @@ def parse_ls_remote(text: str) -> dict[str, Any]:
     return {"default_branch": default, "branches": branches}
 
 
+def _path_unread(repo: str, remote: str, returncode: int, said: str) -> ValueError:
+    """A failed read of the repository at a path on this host. git's words name the path,
+    which the operator configured and the caller did not name, so they go to the server
+    log, the operator's, and the sentence says whom to ask. No token and no proxy
+    password reaches the read of a path, so the words hold neither."""
+    logger.warning(
+        "git ls-remote of %s at %s exited %s: %s", repo, remote, returncode, said.strip()[-600:]
+    )
+    return ValueError(
+        f"could not read the repository {quoted_name(repo)} at its path (the server log "
+        "has git's reason); ask the operator who configured it"
+    )
+
+
 async def _ls_remote(
     repo: str,
     token: str,
@@ -534,16 +673,31 @@ async def _ls_remote(
     """`git ls-remote <flag> <remote> <refs>` against the repository's remote: its
     stdout, or ValueError with a sentence a person can act on. Authenticates through the
     environment (the token never reaches argv); the child never outlives the call.
-    `proxy_identity` names the repository to an operator's git proxy: no row holds it yet."""
+    `proxy_identity` names the repository to an operator's git proxy: no row holds it yet.
+    A remote that is a path on this host (an operator entry's, or the copy of it a
+    branch's row holds) is named as the clone and the fetch name it (`job_remote`,
+    `upload_pack_args`), so the three read one repository."""
     from server.code.app.index.git_proxy import GitProxyRefused, refused_by_proxy
-    from server.code.app.index.gitrepo import auth_env, remote_access
+    from server.code.app.index.gitrepo import (
+        auth_env,
+        is_local_remote,
+        job_remote,
+        remote_access,
+        upload_pack_args,
+    )
     from server.code.app.index.sandbox import run_job
 
-    remote = git_remote or remote_for(repo)
-    provider = parse_remote(remote).provider
+    remote = job_remote(git_remote or remote_for(repo))
+    local = is_local_remote(remote)
+    # A path has no provider to name. Any other remote is parsed here for the provider
+    # the sentences below name. `code.repo.add_branch` asked this parse of the same text
+    # before it called. `code.repo.add` and `code.repo.remote_branches` pass the URL
+    # their own parse built, which this one refuses where the host is a bracketed IPv6
+    # address: the built URL has no brackets.
+    provider = "git" if local else parse_remote(remote).provider
     try:
         done = await run_job(
-            ["git", "ls-remote", flag, remote, *refs],
+            ["git", "ls-remote", *upload_pack_args(remote), flag, remote, *refs],
             env=auth_env(token, remote),
             timeout_s=timeout_s,
             keep_stdout=True,
@@ -556,6 +710,8 @@ async def _ls_remote(
     out, err = done.stdout, done.stderr
     if done.returncode != 0:
         said = err.decode(errors="replace")
+        if local:
+            raise _path_unread(repo, remote, done.returncode, said)
         # An add's first contact with the remote: the operator's git proxy is named when
         # it is what refused.
         if refused := refused_by_proxy(said):

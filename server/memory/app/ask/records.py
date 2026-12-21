@@ -6,7 +6,9 @@ from __future__ import annotations
 import logging
 from typing import Any, cast
 
+from server.llm import endpoint_posture
 from server.memory.app.ask.result import MemoryAskResult
+from server.memory.domain import ask_record_keys
 from server.observability import degradations
 
 logger = logging.getLogger(__name__)
@@ -29,11 +31,13 @@ async def _append_tracker_facts(
 
         tracker_ns = await authorized_tracker_namespace(code_org, code_ns, hides_answer=False)
         facts = await tracker_facts_for_numbers(code_org, tracker_ns, numbers) if tracker_ns else {}
-        for num in numbers:
-            line = tracker_fact_line(num, facts.get(num) or {})
-            if line:
-                lines.append(line)
-                keys.append(f"tracker_item:{tracker_ns}:{num}")
+        found = [(n, line) for n in numbers if (line := tracker_fact_line(n, facts.get(n) or {}))]
+        if found:
+            # the answer quotes the tracker's records, noted before the first line is added
+            endpoint_posture.note_quoted(code_org, tracker_ns, records="tracker")
+        for num, line in found:
+            lines.append(line)
+            keys.append(ask_record_keys.record_key(ask_record_keys.TRACKER_ITEM, tracker_ns, num))
     except Exception as e:  # noqa: BLE001 — additive: the answer stands without the facts
         degradations.partial("memory.ask", "tracker_facts_dropped", e)
         logger.debug("memory.ask qa facts skipped: %s", e)
@@ -104,7 +108,7 @@ async def _gh_items_fallback_answer(
             text = describe_pr(num, pr)
             if text:
                 lines.append(text)
-                keys.append(f"code_pr:{code_ns}:{num}")
+                keys.append(ask_record_keys.record_key(ask_record_keys.CODE_PR, code_ns, num))
                 continue
         row = items.get(num)
         if not row:
@@ -116,9 +120,11 @@ async def _gh_items_fallback_answer(
         if title:
             text = f"{text} Title: {title}."
         lines.append(text)
-        keys.append(f"gh_item:{code_ns}:{num}")
+        keys.append(ask_record_keys.record_key(ask_record_keys.CODE_ITEM, code_ns, num))
     if not lines:
         return None
+    # The answer quotes the code namespace's items and PRs (`endpoint_posture.note_quoted`).
+    endpoint_posture.note_quoted(code_org, code_ns, records="code")
     await _append_tracker_facts(lines, keys, code_org, code_ns, numbers)
     return MemoryAskResult(
         answer="\n".join(lines),

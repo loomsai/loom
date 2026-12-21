@@ -18,7 +18,12 @@ import httpx
 import pytest
 
 from tests.integration._eventually import wait_until
-from tests.integration._resources import past_rate_limit, past_rate_limit_sync, unique_org
+from tests.integration._resources import (
+    past_rate_limit,
+    past_rate_limit_sync,
+    seed_namespaces,
+    unique_org,
+)
 from tests.integration._sources import seed_source
 
 WORKER = "sa:fleet:scout"
@@ -33,6 +38,7 @@ def _row(org: str, source_id: str = "11111111-2222-4333-8444-555555555555") -> A
         AssignedSourceConfig,
         encode_assigned_source,
     )
+    from server.knowledge.domain.sources import NAMESPACE_ACCESS
 
     return encode_assigned_source(
         org=org,
@@ -41,6 +47,7 @@ def _row(org: str, source_id: str = "11111111-2222-4333-8444-555555555555") -> A
         source_id=source_id,
         worker_subject=WORKER,
         registrant=HOST,
+        access=NAMESPACE_ACCESS,
         config=AssignedSourceConfig(
             version=1,
             reader="pages",
@@ -185,10 +192,9 @@ def test_an_administrator_assigns_a_source_and_a_reader_is_shown_it(
     org = worker_source_org(unique_org("assigned-op"))
     # The agent's home as its first exchange leaves it (`provision_account`): the
     # directory row and the agent's own admin grant.
-    ch_client.insert(
-        "loom.namespaces",
-        [[org, HOME, WORKER, ["machine:fleet"]]],
-        column_names=["org", "namespace", "owner_email", "tags"],
+    seed_namespaces(
+        ch_client,
+        [{"org": org, "namespace": HOME, "owner_email": WORKER, "tags": ["machine:fleet"]}],
     )
     ch_client.insert(
         "loom.namespace_grants",
@@ -300,10 +306,12 @@ def test_a_namespace_claimed_at_sign_up_is_refused_as_a_persons_own_place(
     claimed = "agent-quill"
     # An agent's home as its trust leaves it, and a namespace as agent sign-up and its
     # claim leave it: its own owner, carrying the claim's mark.
-    ch_client.insert(
-        "loom.namespaces",
-        [[org, HOME, WORKER, ["machine:fleet"]], [org, claimed, claimed, [CLAIMED_TAG]]],
-        column_names=["org", "namespace", "owner_email", "tags"],
+    seed_namespaces(
+        ch_client,
+        [
+            {"org": org, "namespace": HOME, "owner_email": WORKER, "tags": ["machine:fleet"]},
+            {"org": org, "namespace": claimed, "owner_email": claimed, "tags": [CLAIMED_TAG]},
+        ],
     )
     host = mint_test_token(org=org, namespaces=[HOME, claimed], roles=["admin"], subject=HOST)
     body = {
@@ -331,10 +339,9 @@ def test_a_namespace_claimed_at_sign_up_is_refused_as_a_persons_own_place(
 def _agent_home(ch_client: Any, org: str) -> None:
     """The agent's home as its first exchange leaves it: the directory row and the
     agent's own admin grant."""
-    ch_client.insert(
-        "loom.namespaces",
-        [[org, HOME, WORKER, ["machine:fleet"]]],
-        column_names=["org", "namespace", "owner_email", "tags"],
+    seed_namespaces(
+        ch_client,
+        [{"org": org, "namespace": HOME, "owner_email": WORKER, "tags": ["machine:fleet"]}],
     )
     ch_client.insert(
         "loom.namespace_grants",
@@ -470,6 +477,8 @@ async def test_removal_leaves_no_live_copy_and_no_hit(
             "documents_pending": 0,
             "documents_on_hold": 0,
             "copies": "retiring",
+            "documents_withheld": False,
+            "change_id": "",
         }
         # No read answers a copy once the call returned; the member's document stays.
         assert not set(copies) & hits() and not any(held(uri) for uri in copies)
@@ -817,7 +826,11 @@ def test_a_preview_writes_no_row_no_state_and_no_audit_entry(
 
     stored = wait_until(audited, description="the assignment's and the sync's audit rows")
     assert [row[0] for row in stored["registry"]] == ["notes"]
-    assert stored["state"] and stored["replay"] == [("knowledge.source.sync_now",)]
+    # Both keyed writes leave a replay row: the assignment's and the sync's.
+    assert stored["state"] and stored["replay"] == [
+        ("knowledge.source.sync_now",),
+        (ASSIGN,),
+    ]
     assert (ASSIGN, f"as-{run}") in stored["audit"]
 
     change = {**body, "items": [{"id": "page-0"}, {"id": "page-9"}]}
@@ -832,11 +845,13 @@ def test_a_preview_writes_no_row_no_state_and_no_audit_entry(
 
     # Every statement of the three previews is a read, and none names the lease table;
     # the assignment's statements do, so a preview that took the lease would show here.
+    # The keyed assignment takes two leases: its key's in-progress claim and the sources
+    # lease.
     previews = _statements(ch_client, PREVIEW, f"pv-{run}-")
     assert previews and {kind for kind, _tables in previews} == {"Select"}, previews
     assert not [tables for _kind, tables in previews if LOCK_TABLE in tables]
     assigned = _statements(ch_client, ASSIGN, f"as-{run}")
-    assert _inserts(assigned, LOCK_TABLE) == 1, assigned
+    assert _inserts(assigned, LOCK_TABLE) == 2, assigned
     assert _inserts(assigned, "loom.knowledge_sources") == 1, assigned
 
 
@@ -913,7 +928,8 @@ def test_a_preview_of_a_change_says_what_would_change(
 def test_the_assignment_answer_is_unchanged(
     control_plane_url: str, mint_test_token: Any, ch_client: Any, worker_source_org: Any
 ) -> None:
-    """Fails when the assignment's answer gains one of the preview's fields."""
+    """Fails when the assignment's answer gains one of the preview's fields other than
+    `switch`, which says what the call did."""
     org = worker_source_org(unique_org("assigned-answer"))
     _agent_home(ch_client, org)
     host = mint_test_token(org=org, namespaces=[HOME], roles=["admin"], subject=HOST)
@@ -921,8 +937,9 @@ def test_the_assignment_answer_is_unchanged(
         made = _send(control_plane_url, host, ASSIGN, _assignment(org))
         assert made.status_code == 200, made.text[:300]
         answer = made.json()
-        assert set(answer) == {"name", "source_id", "created", "changed"}
+        assert set(answer) == {"name", "source_id", "created", "changed", "switch"}
         assert (answer["name"], answer["created"], answer["changed"]) == ("notes", created, created)
+        assert answer["switch"] == ""
 
 
 @dataclasses.dataclass

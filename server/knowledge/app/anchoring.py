@@ -49,7 +49,7 @@ from server.code.domain.anchor import Definition, bare_name, names_symbol, resol
 from server.code.domain.anchor_globs import stored_name
 from server.code.domain.declaration import CONTAINER_KINDS
 from server.code.domain.index.remote import repo_id_of
-from server.code.domain.index.repo_documents import repo_path_of
+from server.code.domain.index.repo_documents import placed, repo_path_of
 from server.core.ch import sequential_reads
 from server.core.datetimes import utc_now
 from server.core.tombstone_purge import TOMBSTONE_DAYS
@@ -261,6 +261,7 @@ class _ScopeInputs:
                 frontmatter_repo_id=self.frontmatter_repo_id,
                 document_repo=self.rules.document_repo,
                 document_repo_ref=self.rules.document_repo_ref,
+                placed=placed(row.namespace, row.source_uri, row.tags, row.actor),
             )
         )
 
@@ -320,19 +321,29 @@ class _Setting:
         )
 
 
+def _default_unknown(w: AnchorWarning) -> bool:
+    """Whether `w` is the `repository_unknown` warning of a namespace's default repository."""
+    return w.code == "repository_unknown" and w.detail == "default"
+
+
 def decode_warnings(text: str) -> list[AnchorWarning]:
-    """The warnings a parse record stores."""
-    return [AnchorWarning(**w) for w in json.loads(text or "[]")]
+    """The warnings a parse record stores. The warning of a default repository is read
+    with no reference: a record can hold one, and its text names the default."""
+    stored = [AnchorWarning(**w) for w in json.loads(text or "[]")]
+    return [replace(w, declared="") if _default_unknown(w) else w for w in stored]
 
 
 def _unknown_now_readable(org: str, rec: ParseRow, readable: Collection[str]) -> bool:
     """Whether a repository a stored `repository_unknown` warning names is one the writer
     reads now (`readable`, repo ids): the record then holds refused rows this writer can
-    resolve."""
+    resolve. The warning of a default repository names the record's own repositories."""
     return any(
         w.code == "repository_unknown"
-        and bool(w.declared)
-        and frontmatter_repo_id(org, w.declared) in readable
+        and (
+            any(rid in readable for rid in rec["repo_ids"])
+            if _default_unknown(w)
+            else bool(w.declared) and frontmatter_repo_id(org, w.declared) in readable
+        )
         for w in decode_warnings(rec["anchor_warnings"])
     )
 
@@ -765,6 +776,7 @@ async def _parse(
         "previous_sections": previous,
         "previous_text": prior.content if same_text and prior is not None else "",
         "hidden": hidden,
+        "placed": placed(row.namespace, row.source_uri, row.tags, row.actor),
     }
     owner = text_owner_of(row, uri=row.source_uri)
 
@@ -1689,8 +1701,13 @@ def _unread(scope: RepoScope, readable: Collection[str]) -> list[str]:
 
 
 def _unknown_references(scope: RepoScope, refused: Sequence[str]) -> list[AnchorWarning]:
-    if scope.via in ("frontmatter", "default"):
-        return [AnchorWarning("repository_unknown", scope.ref, detail=scope.via)]
+    """One `repository_unknown` per reference of `scope` the writer could not resolve: a
+    `loom-repo:` value as the document writes it, each refused tag, and the namespace's
+    default with no reference, which its text names as the default."""
+    if scope.via == "default":
+        return [AnchorWarning("repository_unknown", detail="default")]
+    if scope.via == "frontmatter":
+        return [AnchorWarning("repository_unknown", scope.ref, detail="frontmatter")]
     if scope.via == "tag":
         return [AnchorWarning("repository_unknown", f"repo:{rid}", detail="tag") for rid in refused]
     return []

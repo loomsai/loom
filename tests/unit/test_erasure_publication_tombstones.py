@@ -5,14 +5,19 @@ from datetime import datetime
 
 import pytest
 
-from server.core import pg_lease
+from server.core import content_deliveries, pg_lease
 from server.core.errors import BackendUnavailableError, ValidationError
 from server.core.hashing import sha256_value
+from server.core.vectors.index import state as index_state
 from server.memory.domain.refusals import fingerprint
+from server.memory.domain.vector_index import MEMORY_INDEX
 from server.memory.store import refusals
 from server.memory.store.inserts import insert_embedding_rows, insert_memory_versions
 from server.memory.store.rows import build_embedding_row, build_memory_version_row
 from tests.unit.test_memory_verify import _row
+
+# The memory vector index's request to drop the copies of deleted rows.
+PURGE = index_state.sql(MEMORY_INDEX).write_purge
 
 
 class CH:
@@ -23,6 +28,7 @@ class CH:
         self.failure = failure
         self.inserts = []
         self.deletes = []
+        self.purges = []
         self.patterns = set(fingerprint("retired copper lark"))
 
     async def query_all(self, sql, params=None):
@@ -43,6 +49,13 @@ class CH:
         self.inserts.extend(rows)
 
     async def execute(self, sql, params=None, *, settings=None):
+        if sql == PURGE:
+            # Asked after a delete, for the deleted rows' namespace.
+            assert len(self.purges) < len(self.deletes)
+            deleted = self.deletes[-1]
+            assert (params["org"], params["ns"]) == (deleted["org"], deleted["namespace"])
+            self.purges.append(params)
+            return
         assert sql.startswith("DELETE FROM loom.memory_embeddings")
         assert "created_at" not in sql
         assert settings == {"lightweight_deletes_sync": 2}
@@ -119,11 +132,9 @@ async def test_canonical_tombstone_preserves_point_history_but_cannot_republish_
 async def test_native_committed_history_delivers_after_point_deletion_but_not_erasure(
     monkeypatch, scope
 ):
-    import json
     from contextlib import asynccontextmanager
 
     from server.core import pg
-    from server.memory.app import extraction_queue
 
     class Connection:
         async def execute(self, *args):
@@ -148,8 +159,14 @@ async def test_native_committed_history_delivers_after_point_deletion_but_not_er
     async def transaction():
         yield conn
 
+    autocommitted: list[str] = []
+
+    async def execute(sql, *args):
+        autocommitted.append(sql.split(" (")[0])
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(pg, "execute", execute)
     rows = [build_memory_version_row(_row(value="retired copper lark"))]
 
     async def publish():
@@ -167,29 +184,22 @@ async def test_native_committed_history_delivers_after_point_deletion_but_not_er
     if scope:
         with pytest.raises(ValidationError, match="refused"):
             await refusals.check_postgres(conn, rows)
-        with pytest.raises(ValidationError, match="refused"):
-            async with refusals.publication(CH(None), rows):
-                pytest.fail("Uncommitted content bypassed its refusal")
-        raw = {
-            **rows[0],
-            "content": "retired copper lark",
-            "payload": json.dumps(
-                {"messages": [{"role": "user", "content": "retired copper lark"}]}
-            ),
-        }
+        raw = {**rows[0], "content": "retired copper lark"}
         # A user correction holds the refused text in its claim alone.
         event = {**rows[0], "claim": "retired copper lark"}
         tables = ("loom.memory_evidence", "loom.memory_chunks", "loom.memory_user_corrections")
-        for table in (*tables, "queue"):
+        for table in tables:
             ch = CH(None)
             with pytest.raises(ValidationError, match="refused"):
-                if table == "queue":
-                    await extraction_queue._insert_rows(ch, [raw], skip_refused=False, create=True)
-                elif table == "loom.memory_user_corrections":
+                if table == "loom.memory_user_corrections":
                     await refusals.insert_content_rows(ch, table, [event])
                 else:
                     await refusals.insert_content_rows(ch, table, [raw])
             assert ch.inserts == []
+        # Each refused content send opened its content delivery row and discarded it.
+        opened = "INSERT INTO loom.content_deliveries"
+        discarded = "DELETE FROM loom.content_deliveries WHERE"
+        assert autocommitted == [opened, discarded] * len(tables)
     else:
         await refusals.check_postgres(conn, rows)
 
@@ -242,7 +252,8 @@ async def test_orphan_cleanup_preserves_newer_vectors_and_removes_older_months(s
 
         async def execute(self, sql, params=None, *, settings=None):
             await super().execute(sql, params, settings=settings)
-            self.rows = [r for r in self.rows if r["version"] >= params["version"]]
+            if sql != PURGE:
+                self.rows = [r for r in self.rows if r["version"] >= params["version"]]
 
     ch = State()
     await insert_embedding_rows([requested], ch=ch)
@@ -299,14 +310,23 @@ async def test_native_retirement_rechecks_on_its_only_connection(
         finally:
             borrowed = False
 
+    autocommitted = []
+
+    async def execute(sql, *args):
+        # The content delivery row opens on a connection of its own, never beside it.
+        assert not borrowed
+        autocommitted.append(sql)
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(pg, "execute", execute)
     monkeypatch.setattr(pg_memory, "heads_by_keys", durable)
     monkeypatch.setattr(pg_memory, "heads_on_connection", current)
     ch = CH(None)
     acknowledged = await insert_embedding_rows([vector(head)], ch=ch)
     assert not ch.inserts
     assert len(acknowledged) == len(ch.deletes) == int(not durable_present and not current_present)
+    assert autocommitted == [content_deliveries._OPEN]
 
 
 async def test_a_recalled_heads_embedding_is_published(monkeypatch):
@@ -343,8 +363,12 @@ async def test_a_recalled_heads_embedding_is_published(monkeypatch):
     async def current(*args, **kwargs):
         return {key: {**stored, "evidence_count": 2, "recall_count": 5}}
 
+    async def execute(*args):
+        return None
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(pg, "execute", execute)
     monkeypatch.setattr(pg_memory, "heads_by_keys", durable)
     monkeypatch.setattr(pg_memory, "heads_on_connection", current)
     row = {
@@ -374,11 +398,8 @@ async def test_a_purged_queue_source_is_not_recreated_by_a_state_transition():
 
 @pytest.mark.parametrize("scope", ["", "identity", "namespace", "user_id", "erased_identity"])
 @pytest.mark.parametrize("present", [False, True])
-@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("user", ["alice", "alice/team", ""])
-async def test_shared_canonical_retirement_cannot_recreate_erased_plaintext(
-    monkeypatch, scope, present, native, user
-):
+async def test_shared_canonical_retirement_cannot_recreate_erased_plaintext(scope, present, user):
     from server.memory.store import shared
 
     head = _row(value="retired copper lark", user_id=user)
@@ -414,50 +435,69 @@ async def test_shared_canonical_retirement_cannot_recreate_erased_plaintext(
             assert settings == {"lightweight_deletes_sync": 2}
             self.deletes.append(params)
 
-    if native:
-        from contextlib import asynccontextmanager
-
-        from server.core import pg
-
-        borrowed = False
-
-        class Connection:
-            async def execute(self, *args):
-                assert borrowed
-
-            async def fetch(self, sql, *args):
-                assert borrowed
-                if "AS found" in sql:
-                    # A match wherever the probe binds a fingerprint ($3-$14).
-                    return [{"found": True}] if any(args[2:14]) else []
-                # The policy read: `scope` holds a deleted value of the row's user ($3).
-                if not scope or args[2] != [user or "-"]:
-                    return []
-                holder = "" if scope == "namespace" else user or "-"
-                return [{"held_kind": scope, "holder": holder, "kind": "value", "units": 0}]
-
-            async def fetchval(self, sql, *args):
-                assert borrowed
-                return "pg_try_advisory" in sql
-
-        @asynccontextmanager
-        async def transaction():
-            nonlocal borrowed
-            assert not borrowed
-            borrowed = True
-            try:
-                yield Connection()
-            finally:
-                borrowed = False
-
-        monkeypatch.setattr(pg, "enabled", lambda: True)
-        monkeypatch.setattr(pg, "transaction", transaction)
-
     ch = SharedCH(head, scope)
     await shared.insert_shared_row(row, ch=ch)
     purged = not present or scope in {"namespace", "user_id", "erased_identity"}
     assert bool(ch.deletes) == purged
     assert ch.inserts == ([] if purged else [row])
+
+
+@pytest.mark.parametrize("scope", ["", "identity", "namespace", "user_id", "erased_identity"])
+@pytest.mark.parametrize("user", ["alice", "alice/team", ""])
+async def test_a_postgres_demote_keeps_no_value_an_erasure_refuses(scope, user):
+    """Under Postgres a demote decides in its transaction whether its tombstone keeps the
+    value (`refusals.retirement_keeps_value`): not when an erasure of a source user, of the
+    namespace or of an erased identity holds it, whichever user an ambiguous entry names."""
+    from server.memory.store import refusals, shared
+
+    head = _row(value="retired copper lark", user_id=user)
+    row = {
+        **dict.fromkeys(shared.SHARED_PERSISTED_COLS),
+        "org": head.org,
+        "namespace": head.namespace,
+        "memory_key": head.memory_key,
+        "value": '"retired copper lark"',
+        "version": 200,
+        "tombstoned_at": None,
+        "promoted_from": [
+            "/".join(
+                str(getattr(head, c))
+                for c in ("org", "namespace", "agent", "user_id", "session_id", "memory_key")
+            )
+        ],
+    }
+
+    class Connection:
+        async def fetch(self, sql, *args):
+            if "AS found" in sql:
+                # A match wherever the probe binds a fingerprint ($3-$14).
+                return [{"found": True}] if any(args[2:14]) else []
+            # The policy read: `scope` holds a deleted value of the row's user ($3).
+            if not scope or args[2] != [user or "-"]:
+                return []
+            holder = "" if scope == "namespace" else user or "-"
+            return [{"held_kind": scope, "holder": holder, "kind": "value", "units": 0}]
+
+    refused = scope in {"namespace", "user_id", "erased_identity"}
+    assert await refusals.retirement_keeps_value(Connection(), row) is not refused
+
+
+async def test_a_postgres_demote_of_a_copy_with_no_provable_source_keeps_no_value():
+    from server.memory.store import refusals, shared
+
+    class Connection:
+        async def fetch(self, sql, *args):
+            raise AssertionError("no proof to check against the policy")
+
+    row = {
+        **dict.fromkeys(shared.SHARED_PERSISTED_COLS),
+        "org": "o",
+        "namespace": "n",
+        "memory_key": "k",
+        "value": '"retired copper lark"',
+        "promoted_from": ["other/n/a/alice/s/k"],
+    }
+    assert await refusals.retirement_keeps_value(Connection(), row) is False
 
 
 async def test_shared_repair_cannot_borrow_an_ambiguous_neighbors_point_consent():

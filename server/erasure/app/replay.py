@@ -23,10 +23,26 @@ Postgres in `loom.erasure_ledger`, ClickHouse in `loom.erasure_requests`.
   ClickHouse's row and audit trail are as they were. The promoted node of a failover may
   hold writes the deployment committed on it before it stopped: the reconcile refuses when
   one is in the scope of an erasure it would run again and was committed after that erasure
-  completed (`later_writes`), since running it again would delete what no writer asked to
-  delete. Either way the replay answers' step runs too: it drops the org's whole cache, in
-  both stores, as in any erasure. A step that fails is reported, and the reconcile is run
-  again; the next run selects the erasure again from the other store.
+  completed, or when the journal dropped a memory write of that scope committed then, which
+  it can no longer count (`later_writes`), since running it again would delete what no
+  writer asked to delete. Either way the replay answers' step runs too: it drops the org's
+  whole cache, in both stores, as in any erasure. So does a user erasure's
+  `namespaces.forget_optout_adder`: the registry row that holds an attribution opt-out
+  list is a Postgres head, and the step marks nothing in the ledger row, so it runs
+  whenever the erasure does. A replay names the second the erasure completed in
+  (`completed_scope`), and the step takes the user off the entries they added by then
+  alone: an entry they added in a later second is a new write, which keeps its adder
+  (`later_writes` counts no entry of a list, only the registry row that holds one, where
+  that row is the user's own collection). The step's rewrite takes a second above the row
+  and never the clock, so a row it rewrites that still names another erased user as its
+  owner is no later write to that user's erasure when the reconcile is run again. After a
+  ClickHouse restore the step runs against the same head, which that restore left as it
+  was: it finds an entry only where the user added one after the saga's step ran and by
+  the second the erasure completed in. That write waits for a sender in its step, so with
+  every process stopped it fails that erasure's run (PUBLICATION_PENDING, the head
+  committed), and the next run, whose first mirror rebuild lands the row, finds nothing.
+  A step that fails is reported, and the reconcile is run again; the next run selects the
+  erasure again from the other store.
 - An erasure with no terminal state is left to the recovery worker (`requeue`): after a
   ClickHouse restore its checkpoint is written again with every step to run but the
   Postgres ones the ledger records as committed (when the restored row shows it ended,
@@ -42,19 +58,24 @@ Postgres in `loom.erasure_ledger`, ClickHouse in `loom.erasure_requests`.
   erasure-re-verify` owns it.
 
 External backends are not restored, so their steps are never run again. Every step is
-idempotent, so a reconcile cut off is run again whole.
+idempotent, so a reconcile cut off is run again whole. A user erasure's
+`chunk_vectors.drop` is not run again after a Postgres restore, though its two resets of
+the document vector index are Postgres rows: the reconcile's reset of every index is
+written over the pending one the restore may bring back.
 """
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
-from server.core import pg
+from server.core import pg, pg_lease, pg_registry
 from server.core.datetimes import as_aware_utc, to_naive_utc
 from server.core.naming import is_mirror_name
 from server.erasure.api.erasure import ErasureRequestInput
+from server.erasure.app import speaker_saga
 from server.erasure.app.saga import (
     RECOVERY_WORKER_ACTOR,
     audit_actor,
@@ -67,6 +88,7 @@ from server.erasure.app.saga_steps import (
     PG_AUTHORITY_STEPS,
     PG_ONLY_STEPS,
     ErasureStepError,
+    census_spellings,
     erased_scope,
     steps_for,
 )
@@ -99,9 +121,16 @@ async def still_open(restored: Restored) -> list[dict[str, Any]]:
     return await erasure_ledger.still_open()
 
 
-# The steps with a Postgres side: the authority's own, and the replay answers' (a cache
-# with a Postgres copy), which a Postgres restore undoes.
-PG_STEPS = PG_ONLY_STEPS | {"idempotency.delete"}
+# The steps with a Postgres side: the authority's own, the replay answers' (a cache with
+# a Postgres copy) and the attribution opt-out adder's (the registry row it rewrites is a
+# head), which a Postgres restore undoes, and a speaker saga's that write through the
+# memory and knowledge funnels (`speaker.suppress` is ClickHouse only). A saga of either
+# authority runs the two named here, and neither marks the ledger row.
+PG_STEPS = (
+    PG_ONLY_STEPS
+    | {"idempotency.delete", "namespaces.forget_optout_adder"}
+    | speaker_saga.SPEAKER_PG_STEPS
+)
 
 # The refusal captures. Under the Postgres authority their rows are Postgres rows, one
 # transaction a page, so a Postgres restore can undo some while ClickHouse's checkpoint
@@ -132,38 +161,54 @@ async def copy_refusals(entries: Sequence[Mapping[str, Any]], point: datetime) -
 def _replayed(scope_type: str, restored: Restored) -> list[tuple[str, Any]]:
     """The Loom steps a replay runs on the restored store, in saga order (the external
     backends and the census are never among them). Of a session saga's steps, a Postgres
-    restore replays the deletion of its thread head alone."""
+    restore replays the deletion of its extraction jobs, its thread head and its message
+    heads alone."""
     steps = steps_for(scope_type)
+    if scope_type == "speaker":  # none is an authority's own: a ClickHouse restore runs all
+        return [(n, step) for n, step in steps if restored == "clickhouse" or n in PG_STEPS]
     if restored == "clickhouse":
         left_out = PG_AUTHORITY_STEPS | CH_AUTHORITY_STEPS
         return [(n, step) for n, step in steps if n not in left_out]
     return [(n, step) for n, step in steps if n in PG_STEPS]
 
 
-async def later_writes(point: datetime) -> list[tuple[dict[str, Any], int]]:
+async def later_writes(point: datetime) -> list[tuple[dict[str, Any], int | None]]:
     """The erasures completed after `point` whose Postgres steps, run again on Postgres
     restored to `point`, would delete writes committed after the erasure completed, each
-    with how many. A restore holds none of them; the promoted node of a failover holds what
-    the deployment committed on it before it stopped."""
-    found: list[tuple[dict[str, Any], int]] = []
+    with how many, or None when the journal dropped some (`steps_pg.pg_written_after`). A
+    restore holds none of them; the promoted node of a failover holds what the deployment
+    committed on it before it stopped."""
+    found: list[tuple[dict[str, Any], int | None]] = []
     for entry in await completed_since("postgres", point):
-        if count := await _written_after(entry):
+        count = await _written_after(entry)
+        if count != 0:
             found.append((entry, count))
     return found
 
 
-async def _written_after(entry: Mapping[str, Any]) -> int:
+async def _written_after(entry: Mapping[str, Any]) -> int | None:
     """The writes in erasure `entry`'s scope committed after it completed that the steps the
-    restored ledger row does not record would delete. From the second after its
-    completion's, as the ledger keeps whole seconds."""
+    restored ledger row does not record would delete, or None when the journal dropped some.
+    From the second after its completion's, as the ledger keeps whole seconds."""
     org, scope_type, value = entry["org"], entry["scope_type"], entry["scope_value"]
     marked = await pg_ledger.pg_steps(org, str(entry["id"]))
     steps = {n for n, _ in _replayed(scope_type, "postgres") if n in PG_ONLY_STEPS} - marked
     if not steps:
         return 0
     after = as_aware_utc(entry["completed_at"]) + timedelta(seconds=1)
+    if scope_type == "session":
+        session = parse_session_scope(value)
+        return await steps_pg.pg_session_written_after(
+            org, session.namespace, session.session_id, after, steps
+        )
     if scope_type == "user_id":
-        return await steps_pg.pg_written_after(org, "user_id", value, after, steps)
+        # A step that finds the user's rows by a name they hold needs the user's spellings.
+        spellings: list[str] = []
+        if steps & steps_pg.SPELLING_STEPS:
+            spellings = await census_spellings(org, "user_id", value)
+        return await steps_pg.pg_written_after(
+            org, "user_id", value, after, steps, spellings=spellings
+        )
     scope = parse_namespace_list(value) if scope_type == "namespace_list" else value
     async with erased_scope(org, "namespace", scope) as expanded:
         names = sorted(set(erasure_mutations.namespaces_of(expanded)))
@@ -179,6 +224,7 @@ def _request(
         scope_value=entry["scope_value"],
         requester=str(entry.get("requester") or REPLAY_ACTOR),
         urgency="urgent" if entry.get("urgency") == "urgent" else "normal",
+        reference=str(entry.get("reference") or ""),
     )
     row = request_row_template(
         erasure_id=str(entry["id"]),
@@ -187,6 +233,9 @@ def _request(
         requested_at=to_naive_utc(entry["requested_at"]),
         attempts=1,
         mirror_marked=bool(entry.get("mirror_marked")),
+        # A Postgres ledger entry holds neither: ''.
+        reference=str(entry.get("reference") or ""),
+        detail=str(entry.get("detail") or ""),
     )
     return input, row
 
@@ -220,7 +269,8 @@ async def replay(entry: Mapping[str, Any], restored: Restored, point: datetime) 
         # run again, it would delete what the user wrote after it.
         marked = await pg_ledger.pg_steps(input.org, erasure_id)
         steps = [s for s in _replayed(input.scope_type, restored) if s[0] not in marked]
-        await _run_steps(input, erasure_id, steps, row)
+        with erasure_mutations.completed_scope(completed_at):
+            await _run_postgres_steps(input, erasure_id, steps, row)
         await pg_ledger.complete(input.org, erasure_id, completed_at)
         return "completed"
     # What the restored ledger says, from a row checkpointed before the point (its steps'
@@ -244,7 +294,8 @@ async def replay(entry: Mapping[str, Any], restored: Restored, point: datetime) 
         failure_reason=REPLAY_PENDING_REASON,
     )
     steps = [s for s in _replayed(input.scope_type, restored) if s[0] not in done]
-    await _run_steps(input, erasure_id, steps, row)
+    with erasure_mutations.completed_scope(completed_at):
+        await _run_steps(input, erasure_id, steps, row)
     names = [n for n, _ in steps_for(input.scope_type)]
     await checkpoint(
         row=row,
@@ -270,6 +321,22 @@ async def replay(entry: Mapping[str, Any], restored: Restored, point: datetime) 
     return "completed"
 
 
+async def _run_postgres_steps(
+    input: ErasureRequestInput, erasure_id: str, steps: list[tuple[str, Any]], row: RequestRow
+) -> None:
+    """`_run_steps` on a restored Postgres. A step that writes a registry row whole (the
+    opt-out adder's) answers once a sender landed the row's mirror delivery, and a
+    reconcile of a stopped deployment runs beside no sender. The deliveries' wait is left
+    to the end of the steps, and one that runs out fails nothing: the heads are committed,
+    and the reconcile rebuilds the mirror from them once the erasures ran
+    (`server.cli.restore`). A step's own failure leaves as an `ErasureStepError`. The
+    replay after a ClickHouse restore runs its steps outside this block: the rebuild that
+    meets an owed delivery follows the erasures of a Postgres restore alone."""
+    with contextlib.suppress(pg_lease.PublicationPending):
+        async with pg_registry.landing():
+            await _run_steps(input, erasure_id, steps, row)
+
+
 async def _run_steps(
     input: ErasureRequestInput, erasure_id: str, steps: list[tuple[str, Any]], row: RequestRow
 ) -> None:
@@ -277,6 +344,9 @@ async def _run_steps(
     name in the mutation tag, its failure an `ErasureStepError` naming it."""
     from server.core import namespace_write_marks as marks
 
+    if input.scope_type == "speaker":
+        await speaker_saga.replay_steps(input.org, erasure_id, input.scope_value, row, steps)
+        return
     # As `run_saga` sets them.
     scope: str | list[str] = input.scope_value
     if input.scope_type == "namespace_list":

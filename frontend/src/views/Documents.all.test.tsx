@@ -108,7 +108,7 @@ describe("All documents", () => {
       view: "knowledge",
       pendingDocSourceUri: null,
     });
-    at("/library?place=all");
+    at("/documents?place=all");
   });
   afterEach(() => {
     cleanup();
@@ -139,7 +139,7 @@ describe("All documents", () => {
     await userEvent.click(screen.getByRole("button", { name: "Actions for Services agreement" }));
     const menu = await screen.findByRole("menu", { name: "Actions for Services agreement" });
     expect(within(menu).getByRole("menuitem", { name: "Delete" })).toHaveAttribute("aria-disabled", "true");
-    expect(within(menu).getByRole("menuitem", { name: "Add to collection…" })).toHaveAttribute("aria-disabled", "true");
+    expect(within(menu).getByRole("menuitem", { name: "Move to…" })).toHaveAttribute("aria-disabled", "true");
     expect(menu).toHaveTextContent("Legal");
   });
 
@@ -152,9 +152,6 @@ describe("All documents", () => {
     const move = within(bar).getByRole("button", { name: "Move to…" });
     expect(move).toHaveAttribute("aria-disabled", "true");
     expect(move).toHaveAccessibleDescription("Move to… takes documents from one place at a time.");
-    const add = within(bar).getByRole("button", { name: "Add to collection…" });
-    expect(add).toHaveAttribute("aria-disabled", "true");
-    expect(add).toHaveAccessibleDescription("Add to collection… takes documents from one place at a time.");
     await userEvent.click(within(bar).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(api.bulkDeleteKnowledge).toHaveBeenCalledTimes(2));
     expect(api.bulkDeleteKnowledge).toHaveBeenCalledWith({ org: "acme", namespace: "team" }, ["notes/plan.md"]);
@@ -179,8 +176,7 @@ describe("All documents", () => {
     const mine = await screen.findByText("My files", { selector: ".collection-depth" });
     const list = mine.closest("[role=dialog]") as HTMLElement;
     const offered = [...list.querySelectorAll(".collection-depth")].map((o) => o.textContent);
-    expect(offered).toContain("My files");
-    expect(offered).not.toContain("Engineering");
+    expect(offered).toEqual(["Namespace team", "My files"]);
     await userEvent.keyboard("{Escape}");
     await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -190,17 +186,17 @@ describe("All documents", () => {
     expect(within(own).getByText("From Namespace team")).toBeInTheDocument();
   });
 
-  it("offers writable collections for a row and leaves its source intact when Add to collection is cancelled", async () => {
+  it("offers a row's writable places and leaves its source intact when the move is cancelled", async () => {
     render(<Documents />);
     await screen.findByText("Drain a lane");
     await userEvent.click(screen.getByRole("button", { name: "Actions for Drain a lane" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Add to collection…" }));
-    const dialog = await screen.findByRole("dialog", { name: "Add 1 document to a collection" });
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Move to…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Move 1 document" });
     expect(within(dialog).getByText("From Engineering")).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /To/ }));
     const mine = await screen.findByText("My files", { selector: ".collection-depth" });
     const offered = [...mine.closest("[role=dialog]")!.querySelectorAll(".collection-depth")].map((o) => o.textContent);
-    expect(offered).toEqual(["My files"]);
+    expect(offered).toEqual(["Namespace team", "My files"]);
     await userEvent.click(mine);
     await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -213,7 +209,7 @@ describe("All documents", () => {
     ).toBeInTheDocument();
   });
 
-  it("adds a bulk selection from its source collection in All documents, and Move still offers the header namespace", async () => {
+  it("moves a bulk selection from its source collection in All documents, and offers the header namespace", async () => {
     const more = [...EVERY, doc("col-eng", "runbooks/fill.md", "Fill a lane")];
     api.listKnowledge.mockImplementation(async (id: { namespace: string }, opts: ListOpts) => ({
       rows: more.filter((r) => [id.namespace, ...(opts.namespaces ?? [])].includes(r.namespace)),
@@ -229,12 +225,9 @@ describe("All documents", () => {
     await userEvent.click(screen.getByRole("checkbox", { name: "Select Drain a lane" }));
     await userEvent.click(screen.getByRole("checkbox", { name: "Select Fill a lane" }));
     await userEvent.click(
-      within(screen.getByLabelText("Search and filters")).getByRole("button", { name: "Add to collection…" }),
+      within(screen.getByLabelText("Search and filters")).getByRole("button", { name: "Move to…" }),
     );
-    const dialog = await screen.findByRole("dialog", { name: "Add 2 documents to a collection" });
-    expect(
-      within(dialog).getByText("Adding moves 2 documents out of Engineering. Each document lives in one place."),
-    ).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "Move 2 documents" });
     await userEvent.click(within(dialog).getByRole("button", { name: /To/ }));
     await userEvent.click(await screen.findByText("My files", { selector: ".collection-depth" }));
     await userEvent.click(within(dialog).getByRole("button", { name: "Move" }));
@@ -439,7 +432,7 @@ describe("All documents", () => {
     expect(api.listCollections.mock.calls.length).toBeGreaterThanOrEqual(2);
     // Then left out while that answer stands: one read, of the places it can read.
     const before = api.listKnowledge.mock.calls.length;
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:two" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:two" } });
     await waitFor(() => expect(api.listKnowledge.mock.calls.length).toBe(before + 1));
     await settle();
     const last = api.listKnowledge.mock.calls.at(-1) as unknown[];
@@ -475,7 +468,7 @@ describe("All documents", () => {
     await screen.findByText("Drain a lane");
     await settle();
     // Found under the answer the read started with: not kept, and the next read asks again.
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:one" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:one" } });
     await waitFor(() =>
       expect(
         api.listKnowledge.mock.calls.some(
@@ -530,7 +523,7 @@ describe("All documents", () => {
     await settle();
     // Then the reads land on a replica that reads one place per call.
     older = true;
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:one" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:one" } });
     expect(
       await screen.findByText(
         "Only Namespace team is shown: this server lists one place per read, so 2 other places are not.",
@@ -558,7 +551,7 @@ describe("All documents", () => {
     expect(collectionPlaces.invalidate).toHaveBeenCalledTimes(2);
     // Revoked again: its refusal reads the collections again.
     refuse = true;
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:two" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:two" } });
     await waitFor(() => expect(collectionPlaces.invalidate).toHaveBeenCalledTimes(3));
   });
 
@@ -616,7 +609,7 @@ describe("All documents", () => {
     });
     render(<Documents />);
     await screen.findByText("Drain a lane");
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "zzz" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "zzz" } });
     expect(await screen.findByText(/in the places read/)).toHaveTextContent(
       "No documents match zzz in the places read",
     );
@@ -671,7 +664,7 @@ describe("All documents", () => {
     await settle();
     const before = api.listKnowledge.mock.calls.length;
     act(() => {
-      history.pushState(null, "", "/library?collection=col-legal");
+      history.pushState(null, "", "/documents?collection=col-legal");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     // The collection's own read asks the server, not the refusal kept for All documents.
@@ -696,7 +689,7 @@ describe("All documents", () => {
       myNamespaces: [{ namespace: "all", role: "writer", status: "active", kind: "memory" } as never],
       identity: { org: "acme", namespace: "all", agent: "loom-ui" },
     });
-    at("/library");
+    at("/documents");
     api.listKnowledge.mockResolvedValue({ rows: [doc("all", "notes/a.md", "A note")], next_cursor: null });
     render(<Documents />);
     await screen.findByText("A note");
@@ -736,7 +729,7 @@ describe("The Library's search scope", () => {
       view: "knowledge",
       pendingDocSourceUri: null,
     });
-    at("/library?collection=col-eng");
+    at("/documents?collection=col-eng");
   });
   afterEach(() => {
     cleanup();
@@ -750,7 +743,7 @@ describe("The Library's search scope", () => {
     await screen.findByText("Drain a lane");
     // Offered once something is searched.
     expect(screen.queryByRole("group", { name: "Search in" })).toBeNull();
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
     await settle();
     const scope = screen.getByRole("group", { name: "Search in" });
     // The option picked is said, not only drawn.
@@ -766,7 +759,7 @@ describe("The Library's search scope", () => {
     const row = screen.getByText("Team plan").closest("[data-doc-row]") as HTMLElement;
     expect(within(row).getByRole("link", { name: "Namespace team" })).toBeInTheDocument();
     // An empty search lists the place shown again.
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "" } });
     await waitFor(() => expect(screen.queryByText("Team plan")).toBeNull());
   });
 
@@ -788,34 +781,34 @@ describe("The Library's search scope", () => {
     });
     render(<Documents />);
     expect(await screen.findByText(/Anything added here is shared with them/)).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
     await settle();
     fireEvent.click(
       within(screen.getByRole("group", { name: "Search in" })).getByRole("button", { name: "Everywhere" }),
     );
     await screen.findByText(/Couldn't read Engineering/);
     expect(screen.queryByText(/Anything added here is shared with them/)).toBeNull();
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "" } });
     expect(await screen.findByText(/Anything added here is shared with them/)).toBeInTheDocument();
   });
 
   it("starts each visit to a place here, also a return to one searched everywhere", async () => {
     render(<Documents />);
     await screen.findByText("Drain a lane");
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
     await settle();
     fireEvent.click(
       within(screen.getByRole("group", { name: "Search in" })).getByRole("button", { name: "Everywhere" }),
     );
     await screen.findByText("Team plan");
-    for (const path of ["/library?collection=col-me", "/library?collection=col-eng"]) {
+    for (const path of ["/documents?collection=col-me", "/documents?collection=col-eng"]) {
       act(() => {
         history.pushState(null, "", path);
         window.dispatchEvent(new PopStateEvent("popstate"));
       });
       await settle();
     }
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
     await settle();
     const scope = screen.getByRole("group", { name: "Search in" });
     expect(within(scope).getByRole("button", { name: "This collection" })).toHaveAttribute("aria-pressed", "true");
@@ -855,7 +848,7 @@ describe("The Library's search scope", () => {
       fireEvent.change(screen.getByLabelText("Passage to find"), { target: { value: "drain" } });
       fireEvent.click(screen.getByRole("button", { name: "Find" }));
       await screen.findByRole("list", { name: "Passages found" });
-      fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+      fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
       await settle();
       fireEvent.click(
         within(screen.getByRole("group", { name: "Search in" })).getByRole("button", { name: "Everywhere" }),
@@ -876,8 +869,9 @@ describe("The Library's search scope", () => {
     render(<Documents />);
     await screen.findByText("Drain a lane");
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
-    expect(screen.getByText(/Searches every document in this library/)).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+    // The place shown is a collection with none inside: its search reads it alone.
+    expect(screen.getByText(/Searches every document in this place,/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
     await settle();
     fireEvent.click(
       within(screen.getByRole("group", { name: "Search in" })).getByRole("button", { name: "Everywhere" }),
@@ -891,7 +885,7 @@ describe("The Library's search scope", () => {
     useStore.setState({ myNamespaces: null });
     render(<Documents />);
     await screen.findByText("Drain a lane");
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
     await settle();
     fireEvent.click(
       within(screen.getByRole("group", { name: "Search in" })).getByRole("button", { name: "Everywhere" }),
@@ -902,7 +896,7 @@ describe("The Library's search scope", () => {
     await userEvent.click(screen.getByRole("button", { name: "Actions for Team plan" }));
     const menu = await screen.findByRole("menu", { name: "Actions for Team plan" });
     expect(within(menu).getByRole("menuitem", { name: "Delete" })).toHaveAttribute("aria-disabled", "true");
-    expect(within(menu).getByRole("menuitem", { name: "Add to collection…" })).toHaveAttribute("aria-disabled", "true");
+    expect(within(menu).getByRole("menuitem", { name: "Move to…" })).toHaveAttribute("aria-disabled", "true");
     expect(menu).toHaveTextContent("Your role on this namespace is still loading.");
   });
 
@@ -915,7 +909,7 @@ describe("The Library's search scope", () => {
     render(<Documents />);
     await screen.findByText("Drain a lane");
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
     await settle();
     fireEvent.click(
       within(screen.getByRole("group", { name: "Search in" })).getByRole("button", { name: "Everywhere" }),
@@ -940,7 +934,7 @@ describe("The Library's search scope", () => {
     fireEvent.click(screen.getByRole("button", { name: "Find" }));
     await screen.findByRole("list", { name: "Passages found" });
     expect((api.searchKnowledge.mock.calls[0][3] as ListOpts).namespaces).toEqual([]);
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "a" } });
     await settle();
     fireEvent.click(
       within(screen.getByRole("group", { name: "Search in" })).getByRole("button", { name: "Everywhere" }),
@@ -952,5 +946,40 @@ describe("The Library's search scope", () => {
     const [id, , , opts] = api.searchKnowledge.mock.calls[1] as [{ namespace: string }, string, number, ListOpts];
     expect([id.namespace, ...(opts.namespaces ?? [])]).toEqual(["team", "col-me", "col-eng", "col-legal"]);
     expect(screen.getByRole("list", { name: "Passages found" })).toBeInTheDocument();
+  });
+
+  // Fails when a passage search of a collection names places the browser read from its list
+  // (the server reads the collections inside it), or a hit of one of them does not say where
+  // it is.
+  it("a passage search of a collection sends the collection alone and names the place of each hit", async () => {
+    const inside = { namespace: "col-db", parent: "col-eng", personal: false, role: "viewer", description: "" };
+    api.listCollections.mockResolvedValue({
+      collections: [...COLLECTIONS, { ...inside, title: "Database" }],
+      next_cursor: null,
+    });
+    api.searchKnowledge.mockResolvedValue({
+      results: [
+        {
+          source_uri: "deploy.md",
+          namespace: "col-db",
+          chunk_idx: 0,
+          content: "Ship the canary first.",
+          section: "",
+          score: 1,
+        },
+      ],
+    });
+    render(<Documents />);
+    await screen.findByText("Drain a lane");
+    fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
+    expect(
+      await screen.findByText(/Searches every document in this collection and the collections inside it/),
+    ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Passage to find"), { target: { value: "canary" } });
+    fireEvent.click(screen.getByRole("button", { name: "Find" }));
+    const found = await screen.findByRole("list", { name: "Passages found" });
+    const [id, , , opts] = api.searchKnowledge.mock.calls.at(-1) as [{ namespace: string }, string, number, ListOpts];
+    expect([id.namespace, ...(opts.namespaces ?? [])]).toEqual(["col-eng"]);
+    expect(within(found).getByText("in Database")).toBeInTheDocument();
   });
 });

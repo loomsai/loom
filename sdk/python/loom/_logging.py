@@ -6,7 +6,9 @@ final failure at ERROR, request headers at DEBUG. The logger carries a
 ``NullHandler`` (the application decides where lines go) and a
 ``SensitiveHeadersFilter`` that rewrites any bearer token or credential
 header value that reaches a record, so a header dict logged verbatim by
-mistake still cannot leak the key. ``LOOM_LOG_LEVEL`` (a stdlib level name,
+mistake still cannot leak the key. A header is a credential by the end of
+its name, and one whose name is not an HTTP token is a credential too
+(``is_credential_header``). ``LOOM_LOG_LEVEL`` (a stdlib level name,
 or off) sets the logger's level when the application has not; unset leaves
 it to the root configuration.
 """
@@ -16,25 +18,32 @@ from __future__ import annotations
 import logging
 import os
 import re
+import string
 import warnings
 from collections.abc import Mapping
 
 logger = logging.getLogger("loom")
 
-#: Credential headers: at most the last four characters of the last word of the value
-#: survive, and for the two authorization headers a scheme word of `SCHEMES`.
-CREDENTIAL_HEADERS: frozenset[str] = frozenset(
-    {"authorization", "proxy-authorization", "x-api-key", "cookie", "set-cookie"}
-)
+#: A credential header is one whose name, in lower case, ends in one of these words
+#: (`X-Api-Key`, `Proxy-Authorization`, `X-Auth-Token`, `apikey`), or whose name is not an
+#: HTTP token (`is_header_name`): at most the last four characters of the last word of its
+#: value survive, and for a name that ends in `authorization` a scheme word of `SCHEMES`.
+#: A name is read as given: its ends are not trimmed, so a name with a space at an end is
+#: not a token.
+CREDENTIAL_SUFFIXES: tuple[str, ...] = ("authorization", "cookie", "key", "secret", "token")
 
-#: The credential headers whose value starts with a scheme word. A key or a cookie has none.
-SCHEME_HEADERS: frozenset[str] = frozenset({"authorization", "proxy-authorization"})
+#: The one name that ends in such a word and is shown: a replay label, read to tell which
+#: send a retry repeats.
+NOT_A_CREDENTIAL = "idempotency-key"
 
 #: The scheme words a line keeps, in lower case, in a header and in free text. Any other
 #: first word of a header is part of the secret.
 SCHEMES: tuple[str, ...] = ("bearer", "basic", "token")
 
 _BEARER_RE = re.compile(rf"(?i)\b({'|'.join(SCHEMES)})\s+([A-Za-z0-9._~+/=-]{{8,}})")
+
+# The characters of an HTTP token, which is what a header name is made of.
+_TOKEN_CHARS = "!#$%&'*+-.^_`|~" + string.digits + string.ascii_letters
 
 
 def redact_secret(secret: str) -> str:
@@ -48,16 +57,43 @@ def _after_scheme(scheme: str, secret: str) -> str:
     return f"{scheme} …" if scheme.lower() == "basic" else f"{scheme} {redact_secret(secret)}"
 
 
+def is_header_name(name: object) -> bool:
+    """Whether `name` is a header name a request can carry: text of one or more HTTP token
+    characters. A `bytes` name is read one character a byte."""
+    if isinstance(name, bytes):
+        name = name.decode("latin-1")
+    return isinstance(name, str) and name != "" and not name.strip(_TOKEN_CHARS)
+
+
+def is_credential_header(name: object) -> bool:
+    """Whether a header of this name may hold a credential. A name that is not `str`
+    (httpx sends a `bytes` name), or that is not an HTTP token, is one: what cannot be
+    read as a header name is not shown."""
+    if not isinstance(name, str) or not is_header_name(name):
+        return True
+    lower = name.lower()
+    return lower != NOT_A_CREDENTIAL and lower.endswith(CREDENTIAL_SUFFIXES)
+
+
 def redact_header_value(name: str, value: str) -> str:
-    """The value of header `name` as it may appear in a log line."""
-    lower = name.strip().lower()
-    if lower not in CREDENTIAL_HEADERS:
+    """The value of header `name` as it may appear in a log line. No name and no value
+    makes it raise, whatever their types: a caller can pass a header httpx carries as
+    `bytes`, or a value httpx refuses."""
+    if not is_credential_header(name):
         return value
+    # A credential that is not text is never converted: no character of it is shown.
+    if not isinstance(name, str) or not isinstance(value, str):
+        return "…"
     # The eight characters are counted on the last word, so a short one shows no character.
     words = value.split()
     if not words:
         return "…"
-    if len(words) > 1 and lower in SCHEME_HEADERS and words[0].lower() in SCHEMES:
+    keeps_scheme = name.lower().endswith("authorization") and words[0].lower() in SCHEMES
+    # A Basic credential decodes to a user name and a password: it shows no character under
+    # any credential header, and its scheme word only where a name keeps one.
+    if len(words) > 1 and words[0].lower() == "basic" and not keeps_scheme:
+        return "…"
+    if len(words) > 1 and keeps_scheme:
         return _after_scheme(words[0], words[-1])
     return redact_secret(words[-1])
 

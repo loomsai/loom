@@ -43,6 +43,10 @@ function loadsAtBoot(id: string, getModuleInfo: Rollup.GetModuleInfo, seen = new
   return info.importers.some((importer) => loadsAtBoot(importer, getModuleInfo, seen));
 }
 
+// The chunks manualChunks names below. The entry imports both, so they are loaded before
+// any lazy import runs.
+const BOOT_CHUNK = /^assets\/(vendor|clickui)-/;
+
 // Served at the server root, so HTML and asset URLs are absolute under /.
 // In dev (`npm run dev`), proxy API calls to the Loom server on :7777.
 export default defineConfig({
@@ -85,7 +89,13 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     target: "es2020",
-    // Views split by React.lazy in App.tsx.
+    // A lazy import preloads the chunks it needs, listed in the chunk that imports it: the
+    // entry lists every view's. A boot chunk is loaded already, so no list names it.
+    modulePreload: {
+      resolveDependencies: (_file, deps, { hostType }) =>
+        hostType === "js" ? deps.filter((dep) => !BOOT_CHUNK.test(dep)) : deps,
+    },
+    // Each view is a chunk of its own: one import() per view in src/views/registry.ts.
     rollupOptions: {
       output: {
         // A shared module only lazy views use (fieldError, Stat, TabTrigger, ...) would be a

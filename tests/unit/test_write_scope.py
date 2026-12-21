@@ -1275,7 +1275,7 @@ def test_a_postgres_sets_verdict_reads_its_peers_rows_from_the_heads(
 
 
 class _NoLivePeers(_SqlCH):
-    """Every vector is close, and none has a live row: stage A widens to `_PEER_MAX_K`."""
+    """Every vector is close, and none has a live row."""
 
     async def query_all(self, sql, params=None):
         await super().query_all(sql, params)
@@ -1285,15 +1285,20 @@ class _NoLivePeers(_SqlCH):
         return [{**vector, "memory_key": f"x{j}"} for j in range((params or {})["k"])]
 
 
-def test_each_bulk_fact_past_the_widest_stage_a_reads_the_joined_fallback_once(
-    monkeypatch,
-) -> None:
+def test_each_bulk_fact_with_no_live_peer_reads_its_candidates_once(monkeypatch) -> None:
+    """One read of the candidates' vectors and one of their rows per fact: no second
+    stage A and no join over the scope."""
+    from server.settings import settings
+
     ch = _NoLivePeers()
     _bulk_verdicts(monkeypatch, ch, None, user_id="-")
+    k = settings.memory_conflict_candidates_max
     for key in ("k0", "k1"):
-        stage_a = [p["k"] for s, p in _peer_statements(ch, key) if "LIMIT {k:UInt32}" in s]
-        joined = [s for s, _ in _peer_statements(ch, key) if "JOIN loom.memory_embeddings" in s]
-        assert stage_a == [32, 128, 512, 2048] and len(joined) == 1
+        read = _peer_statements(ch, key)
+        stage_a = [p["k"] for s, p in read if "LIMIT {k:UInt32}" in s]
+        stage_b = [len(p["ids"]) for s, p in read if "IN {ids:" in s]
+        assert stage_a == [k] and stage_b == [k]
+        assert not [s for s, _ in read if "JOIN loom.memory_embeddings" in s]
     assert not [s for s, _ in ch.sql if "qidx" in s]
 
 

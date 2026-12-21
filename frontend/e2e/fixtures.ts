@@ -30,6 +30,16 @@ export async function pickOption(scope: Page | Locator, name: string | RegExp, v
   await page.locator(`[cui-select-item][data-value="${value}"]`).click();
 }
 
+/** Resolves once the element's own animations end. Click UI's dialog opens with a 150 ms
+ *  scale, so a size read during it is short of the drawn one. Radix makes the dialog the
+ *  top layer, the one Escape closes, a render after the focus enters it: the wait covers
+ *  that render because the animation outlasts it, which reduced motion would not. */
+export async function settled(l: Locator): Promise<void> {
+  await l.evaluate(async (el) => {
+    await Promise.allSettled(el.getAnimations().map((a) => a.finished));
+  });
+}
+
 /** The locator's bounding box; an element with no box fails the test by name
  *  instead of a TypeError on `null`. */
 export async function boxOf(l: Locator): Promise<NonNullable<Awaited<ReturnType<Locator["boundingBox"]>>>> {
@@ -466,6 +476,8 @@ export interface RecordedCalls {
   audit: Record<string, unknown>[];
   /** Every `namespace.browse` body — a search over a full page goes to the server. */
   browse: Record<string, unknown>[];
+  /** Every `knowledge.access.explain` body — a source's Explain access sends one per press. */
+  explain: Record<string, unknown>[];
   other: string[];
 }
 
@@ -603,11 +615,17 @@ export interface CodeRepoFixture {
   primary_namespace?: string;
 }
 
-// `knowledge.formats` as a server answers it with the reference extractor (every format
-// available): each known format sorted by name, with the extensions and media types that
-// name it (`server/core/document_formats.py`).
+// `knowledge.formats` as a server answers it with the reference extractor and a transcriber
+// (every format available): each known format sorted by name, with the extensions and media
+// types that name it (`server/core/document_formats.py`).
 const KNOWLEDGE_FORMATS = {
   formats: [
+    {
+      format: "audio",
+      extensions: ["aac", "flac", "m4a", "mp3", "oga", "ogg", "opus", "wav", "weba"],
+      media_types: ["audio/flac", "audio/mp4", "audio/mpeg", "audio/ogg", "audio/wav", "audio/webm", "audio/x-m4a"],
+      available: true,
+    },
     {
       format: "csv",
       extensions: ["csv", "tsv"],
@@ -638,6 +656,12 @@ const KNOWLEDGE_FORMATS = {
     { format: "sql", extensions: ["sql"], media_types: ["application/sql"], available: true },
     { format: "text", extensions: ["log", "rst", "text", "txt"], media_types: ["text/plain"], available: true },
     { format: "toml", extensions: ["toml"], media_types: ["application/toml"], available: true },
+    {
+      format: "video",
+      extensions: ["m4v", "mov", "mp4", "webm"],
+      media_types: ["video/mp4", "video/quicktime", "video/webm"],
+      available: true,
+    },
     {
       format: "xlsx",
       extensions: ["xlsx"],
@@ -987,8 +1011,22 @@ export function repoGroupsFixture(): Record<string, unknown>[] {
   ];
 }
 
-/** One document source on the trunk's namespace, as `knowledge.source.list` writes it:
- *  its last turn synced and left one file unconverted. */
+/** A source's upstream budget as `knowledge.source.list` answers it to a namespace admin. */
+export function sourceRateFixture(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    state: "ok",
+    declared_rps: 3,
+    learned_rps: null,
+    rate_rps: 3,
+    paused_until: "",
+    rate_limited_24h: 0,
+    ...over,
+  };
+}
+
+/** One document source on the trunk's namespace, as `knowledge.source.list` writes it to a
+ *  namespace admin: its last turn synced and left one file unconverted, and its upstream
+ *  budget runs at 3 requests a second. */
 export function knowledgeSourcesFixture(): Record<string, unknown>[] {
   return [
     {
@@ -1019,6 +1057,7 @@ export function knowledgeSourcesFixture(): Record<string, unknown>[] {
         skipped: 0,
         error: "",
       },
+      rate: sourceRateFixture(),
     },
   ];
 }
@@ -1238,8 +1277,8 @@ const INCIDENT_ROWS = [
     top_function: "src/Storages/MergeTree/MergeTreeData.cpp",
   },
 ];
-// The `duplicates` template's rows for 119601: 116490 and 116481 are `related_to`
-// (direction "out": the seed relates to them), not `duplicate_of` — the picture must say
+// The `duplicates` template's rows for 119601: 116490 and 116481 are `references`
+// (direction "out": the seed references them), not `duplicate_of` — the picture must say
 // so.
 const DUPLICATE_ROWS: Record<number, Record<string, unknown>[]> = {
   119601: [
@@ -1254,7 +1293,7 @@ const DUPLICATE_ROWS: Record<number, Record<string, unknown>[]> = {
       closed_at: null,
       open: true,
       has_test: null,
-      rel_type: "related_to",
+      rel_type: "references",
       direction: "out",
       state_reason: "",
     },
@@ -1269,7 +1308,7 @@ const DUPLICATE_ROWS: Record<number, Record<string, unknown>[]> = {
       closed_at: null,
       open: true,
       has_test: null,
-      rel_type: "related_to",
+      rel_type: "references",
       direction: "out",
       state_reason: "",
     },
@@ -1539,6 +1578,14 @@ export interface InstallOptions {
    *  sections, each short enough to fit the list's preview (`value_truncated: false`), so
    *  the page has no row to read after the list. Default: the empty list. */
   profileRows?: number;
+  /** A server a release behind, per op ("knowledge.source.update"): the request fields it
+   *  names in `ignored_args`, merged into the op's answer when the request sent them. */
+  ignoring?: Partial<Record<string, string[]>>;
+  /** Ops a server a release behind does not serve: answered 404 `UNKNOWN_OP`. */
+  absentOps?: string[];
+  /** Answer `knowledge.access.explain` with this (default: the answer for an item the
+   *  namespace does not hold). */
+  accessExplain?: { reads: boolean; codes: string[] };
 }
 
 /** A token that names only a code index and a tracker namespace — a QA team's or a
@@ -1586,6 +1633,7 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
     knowledge: [],
     audit: [],
     browse: [],
+    explain: [],
     other: [],
   };
   // The tracker sources and the caller's standing on each namespace; a join, a withdrawal
@@ -1634,8 +1682,25 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
     } catch {
       /* not JSON */
     }
+    const op = url.pathname.replace(/^\/v1\//, "");
+    if (options.absentOps?.includes(op))
+      return route.fulfill({
+        status: 404,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "UNKNOWN_OP", message: "unknown operation" }),
+      });
+    // The fields an older server names as ignored: those of its list the request sent.
+    const ignored = (options.ignoring?.[op] ?? []).filter((field) => field in body);
     const json = (b: unknown) =>
-      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(b) });
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(
+          ignored.length && isRecord(b)
+            ? { ...b, ignored_args: [...(Array.isArray(b.ignored_args) ? b.ignored_args : []), ...ignored] }
+            : b,
+        ),
+      });
     const ns = String(body.namespace ?? "");
     if (url.pathname.startsWith("/v1/memory.")) calls.memory.push(url.pathname);
     switch (url.pathname) {
@@ -1651,6 +1716,32 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
             connect_url: `/settings/connected-accounts?kind=${kind}`,
           })),
         });
+      // Well-shaped empties for the four reads of Health's namespace section, which its Is it
+      // good tab opens with every other section of that tab; the default answer's bare rows
+      // would make them throw.
+      case "/v1/memory.health":
+        return json({
+          live: 0,
+          recalled_ever: 0,
+          silent: 0,
+          silent_older: 0,
+          silent_share: 0,
+          silent_after_days: Number(body.silent_after_days ?? 30),
+          staleness: { expiring_7d: 0 },
+        });
+      case "/v1/calibration.get":
+        return json({
+          source: "scalar",
+          embedder_model: "",
+          noise_floor: 0,
+          abstain_threshold: 0,
+          conflict_threshold: 0,
+          duplicate_threshold: 0,
+        });
+      case "/v1/memory.extraction_status":
+        return json({ batches: [], pending: 0, failed: 0 });
+      case "/v1/memory.user_corrections.list":
+        return json({ counting: true, shown: "own", events: [] });
       // Well-shaped empties for the two summaries the Sharing and Usage views read fields
       // of; the default answer's bare rows/entries would make them throw.
       case "/v1/me/sharing-summary":
@@ -1807,6 +1898,22 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
         return json(taskHistoryFixture(String(body.task_id ?? "")));
       case "/v1/code.repos":
         return json({ repos: projectRows(codeRepos, body, CODE_REPOS_ALWAYS) });
+      case "/v1/code.index_status": {
+        const row = codeRow(ns);
+        if (!row) return route.fulfill({ status: 404, json: { detail: "Repository not found" } });
+        const { indexed_at: _indexedAt, ...repo } = row;
+        return json({
+          ...repo,
+          scip_commit: "",
+          scip_commit_py: "",
+          compiler_tiers: [],
+          pr_cursor: "",
+          last_refresh_detail: "",
+          path_prefixes: [],
+          state: {},
+          workers: {},
+        });
+      }
       case "/v1/code.repo_group.list":
         return json({ groups: options.repoGroups ?? [] });
       case "/v1/code.agent_use":
@@ -1891,6 +1998,11 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
           });
         }
         return json({ sources: options.knowledgeSources ?? [], enabled: options.knowledgeSources !== undefined });
+      case "/v1/knowledge.source.list_org":
+        return json(orgSourcesPage(body));
+      case "/v1/knowledge.access.explain":
+        calls.explain.push(body);
+        return json(options.accessExplain ?? { reads: false, codes: ["item_not_found"] });
       case "/v1/knowledge.source.worker_accounts":
         // No worker is set up here, so the Sources list shows no "Worker accounts" entry.
         return json({ status: "unavailable", profiles: [] });
@@ -2081,6 +2193,46 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
     return json({ rows: [], entries: [], total: 0, today: 0, truncated: false });
   });
   return calls;
+}
+
+/** A synced source's last error, past the 120 characters Health → Sources shows before Show all. */
+export const ORG_SOURCE_ERROR =
+  "The provider refused the folder listing: the credential's scope no longer covers the shared drive. Reconnect the account with read access to that drive, then sync again.";
+
+/** `knowledge.source.list_org` as the server answers an org admin: one page of a synced
+ *  source that failed and one that is current, and a live source whose breaker opened. */
+function orgSourcesPage(body: Record<string, unknown>): Record<string, unknown> {
+  if (body.rows === "live")
+    return {
+      sources: [],
+      live: [
+        {
+          namespace: NAMESPACE,
+          name: "warehouse",
+          engine: "clickhouse",
+          breaker: "open",
+          opened_at: "2026-09-19T10:00:00Z",
+          outcomes_24h: { searched: 40, "unavailable:timeout": 6, "unavailable:breaker_open": 3 },
+          org_cap: 4,
+        },
+      ],
+      next: null,
+    };
+  const row = { namespace: NAMESPACE, kind: "gdrive", lag_bound_s: 10_800, rate: null, can_retry: true };
+  return {
+    sources: [
+      {
+        ...row,
+        name: "handbook",
+        state: "not_syncing",
+        last_synced_at: "2026-09-19T09:00:00Z",
+        detail: ORG_SOURCE_ERROR,
+      },
+      { ...row, name: "runbooks", state: "current", last_synced_at: "2026-09-19T10:00:00Z", detail: "" },
+    ],
+    live: [],
+    next: null,
+  };
 }
 
 /** namespace.inventory as the server sends it, for a namespace with one user and one agent. */
@@ -2380,7 +2532,6 @@ function runGetFixture(runs: Record<string, unknown>[], runId: string): Record<s
       run: null,
       recalled: -1,
       recalled_keys: [],
-      memories_written: [],
       observations: 0,
       turns: 0,
       unpriced_turns: 0,
@@ -2394,7 +2545,6 @@ function runGetFixture(runs: Record<string, unknown>[], runId: string): Record<s
     run,
     recalled: 2,
     recalled_keys: [...(run.memories_used as string[]), "runbooks/ingest-lag"],
-    memories_written: run.memories_written,
     observations: 1,
     turns: 4,
     unpriced_turns: 1,
@@ -2895,7 +3045,7 @@ export const ROUTES = [
   "/repositories",
   "/repositories?session=sess-e2e",
   "/flow",
-  "/library",
+  "/documents",
   "/skills",
   "/conversations",
   "/graph",
@@ -2906,12 +3056,13 @@ export const ROUTES = [
   "/tasks",
   "/admin/review_queue",
   "/admin/health",
+  "/admin/health?tab=sources",
   "/admin/guardrails",
   "/admin/policies",
   "/admin/suites",
   "/admin/activity",
   "/admin/usage",
-  "/admin/agents",
+  "/admin/usage?tab=clients",
   "/admin/users",
 ];
 
@@ -2921,7 +3072,11 @@ export const ROUTES = [
 function runListFixture(all: Record<string, unknown>[], body: Record<string, unknown>): Record<string, unknown> {
   const q = String(body.q ?? "").toLowerCase();
   const used = (r: Record<string, unknown>) => (r.memories_used as string[]).length;
-  const active = (r: Record<string, unknown>) => used(r) + (r.memories_written as string[]).length > 0;
+  // An open run's lists are written at its close, so `with` keeps it, as an off-the-record one.
+  const active = (r: Record<string, unknown>) =>
+    r.status === "active" ||
+    (r.metadata as { off_record?: unknown } | undefined)?.off_record === true ||
+    used(r) + (r.memories_written as string[]).length > 0;
   const kept = all.filter(
     (r) =>
       (!body.status || r.status === body.status) &&

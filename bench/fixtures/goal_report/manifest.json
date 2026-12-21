@@ -1,0 +1,75 @@
+{
+  "baseline_report": {
+    "path": "baseline/report.json",
+    "sha256": "aa466963c7f5ad6b2e82cecc7452a608f89312b3e69dd6e893f91b90f6823394"
+  },
+  "components": {
+    "path": "components.json",
+    "sha256": "dd3d2847b5c6bbdd17a1cba60add765cf8d80d1ab0c6fd6e08fdb6515106020d"
+  },
+  "cutovers": [
+    {
+      "at": "2026-03-09T00:00:00Z",
+      "cohort": "cohort-a"
+    }
+  ],
+  "held_back": {
+    "cohort-a": {
+      "arms": {
+        "a0": "cohort-a-a0",
+        "b": "cohort-a-b"
+      },
+      "questions": {
+        "path": "held_back/questions.jsonl",
+        "sha256": "04309520b38acc213e9a9191ed0a3d21ff586d848e6476308c751989252c9875"
+      }
+    }
+  },
+  "live_legs": {
+    "legs": {
+      "ran:error": 10,
+      "ran:ok": 170,
+      "skipped:budget": 10,
+      "skipped:identity": 10
+    },
+    "window_end": "2026-03-15T23:59:59Z",
+    "window_start": "2026-03-02T00:00:00Z"
+  },
+  "replay_classes": {
+    "path": "replay_classes.json",
+    "sha256": "e278fbc263e94a89db00ddf09c54ece3c08690c09e874f381c8a7b7367fca550"
+  },
+  "rollup": {
+    "path": "rollup.json",
+    "sha256": "248bc25e64302b40ce2e20882dc8734b3abbb9f5d479ab0740eb297248c3f4ee"
+  },
+  "run": {
+    "folder": "run",
+    "sha256": {
+      "aa_rows.jsonl": "8b3d56197b57917dca7e3820090655b4889ff9498bdc8733c844052c7715fda0",
+      "calibration.json": "17fcb7e95454c844bf8b68a27b7f85eb7f95fde9b964f1b3df087936c085b5a5",
+      "ledger.jsonl": "593a0d5867739bd8a67c267be04843bd2a89cda692aea5028e7a0573e787b0dd",
+      "plan.json": "f42581110bccbf3133f84e9b4b4dee1538d92e6d61ec6f3b9ac45fdc65ebe3dd",
+      "proofs.json": "6cf26f726fd5628885ebb383c94c0d3bcb0523b65ac0c32adc11c8b780c98b64",
+      "rows.jsonl": "c05ece3a548bf52b390c110e29d2fdc1f08ee80956e3fb4e7f4beb64c2713884"
+    }
+  },
+  "stale_hits": {
+    "sampled": 60,
+    "stale": 3,
+    "window_end": "2026-03-15T23:59:59Z",
+    "window_start": "2026-03-02T00:00:00Z"
+  },
+  "step": {
+    "kind": "after_cutover",
+    "name": "cutover-week-2",
+    "started_at": "2026-03-20T00:00:00Z"
+  },
+  "worker_cost": {
+    "basis": "measured",
+    "questions": 1200,
+    "usd": 1.2,
+    "window_end": "2026-03-15T23:59:59Z",
+    "window_start": "2026-03-02T00:00:00Z"
+  }
+}

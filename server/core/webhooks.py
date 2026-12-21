@@ -28,7 +28,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from server.core.hosts import vet_host
+from server.core.hosts import egress_client, vet_host
 from server.core.webhook_secrets import webhook_secret_ref_ok
 from server.settings.catalog import ascii_host
 
@@ -181,9 +181,7 @@ async def post(
             extra_headers = {"Host": host_header} if host_header else {}
             extensions = {"sni_hostname": server_name} if server_name else {}
             async with (
-                httpx.AsyncClient(
-                    transport=transport, follow_redirects=False, verify=tls()
-                ) as client,
+                egress_client(transport=transport, follow_redirects=False, verify=tls()) as client,
                 client.stream(
                     "POST",
                     pinned,

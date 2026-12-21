@@ -35,9 +35,10 @@ class Pool:
     def __init__(self):
         # As asyncpg's pool and the driver's session do: the loop stays alive with them.
         self.loop = asyncio.get_running_loop()
+        self.closed = False
 
     async def close(self):
-        pass
+        self.closed = True
 
     def terminate(self):
         pass
@@ -74,12 +75,18 @@ def clickhouse(monkeypatch):
 
 
 async def test_leaves_a_pool_and_the_client_on_the_shared_loop(postgres, clickhouse):
-    await pg._pool_for_loop()
+    global shared_pool
+    shared_pool = await pg._pool_for_loop()
     await ch.get_client().connect()
 
 
-async def test_finds_both_still_open_on_the_shared_loop():
-    assert asyncio.get_running_loop() in pg._pools
+async def test_shared_loop_state_after_teardown():
+    assert shared_pool.loop is asyncio.get_running_loop()
+    assert shared_pool.closed is CLOSE_SHARED_POOL
+    if CLOSE_SHARED_POOL:
+        assert not pg._pools and not pg._closing
+    else:
+        assert pg._pools[shared_pool.loop] is shared_pool
     assert ch.get_client().connected
     await ch.get_client().disconnect()
     await pg.close_pool()
@@ -119,6 +126,7 @@ def test_the_integration_guard_fails_the_test_that_leaves_a_pool_or_the_client(
         ")"
     )
     tests = """
+CLOSE_SHARED_POOL = True
 
 def test_leaves_the_clickhouse_client_on_its_own_loop(clickhouse):
     asyncio.run(ch.get_client().connect())
@@ -169,8 +177,8 @@ async def test_closes_the_pool_of_the_shared_loop_after_them(postgres):
     assert not pg._pools and not pg._closing
 """
     result = _run(pytester, monkeypatch, guard, tests)
-    # State left on the shared loop stays. Each test that leaves it on another loop
-    # errors at teardown, beside its own failure if it has one, and the next one passes.
+    # Integration teardown closes the shared pool and keeps the ClickHouse client.
+    # State on another loop still causes a teardown error beside any test failure.
     result.assert_outcomes(passed=10, failed=1, errors=6)
     result.stdout.fnmatch_lines(
         [
@@ -195,6 +203,7 @@ def test_the_unit_guard_fails_the_test_that_leaves_a_pool_on_any_other_loop(
 ) -> None:
     guard = "from tests.unit.conftest import _pg_state_on_the_shared_loop  # noqa: F401"
     tests = """
+CLOSE_SHARED_POOL = False
 
 @pytest.mark.asyncio(loop_scope="function")
 async def test_leaves_a_pool_on_its_function_loop(postgres):

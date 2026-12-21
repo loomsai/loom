@@ -14,7 +14,7 @@ spec:
       {{- include "loom.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: web
 {{- end }}
-{{- if and .Values.workers.enabled (gt (int .Values.workers.replicaCount) 1) }}
+{{- if and .Values.workers.enabled (gt (add (int .Values.workers.replicaCount) (include "loom.groupPods" . | int)) 1) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

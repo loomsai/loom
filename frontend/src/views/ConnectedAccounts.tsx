@@ -9,6 +9,7 @@ import {
   type ConnectionEntry,
   type ConnectionKind,
 } from "../api/connections";
+import { aliasConfirmTicket, listMyAliases, type AliasOrigin, type PersonAlias } from "../api/aliases";
 import { confirmAction } from "../components/ConfirmDialog";
 import { toast, toastError } from "../components/Toast";
 import { Loading, PageHeader } from "../components/ui";
@@ -18,10 +19,12 @@ import { SectionHeading } from "../components/ui/SectionHeading";
 import { Unavailable } from "../components/ui/Unavailable";
 import { PageContainer } from "../layout/PageContainer";
 import { useAbortableEffect, useMounted } from "../lib/hooks";
+import { goToAliasProof } from "../lib/aliasProof";
+import { isOpAbsent } from "../lib/opAbsent";
 import { goToConnectionConsent } from "../lib/navigation";
 import { urlParam, useStore } from "../lib/state";
 import { PROVIDER_LABELS } from "../lib/connections";
-import { canCallOwnConnections } from "../lib/ownConnections";
+import { canCallOwnConnections, isOwnPerson } from "../lib/ownConnections";
 import { isAuthDisabled } from "../api";
 
 export function ConnectedAccounts() {
@@ -30,7 +33,8 @@ export function ConnectedAccounts() {
   const authed = useStore((s) => s.authed);
   const expired = useStore((s) => s.sessionExpired);
   const setView = useStore((s) => s.setView);
-  const available = authed && !expired && canCallOwnConnections(whoami) && whoami?.org === org;
+  const person = authed && !expired && isOwnPerson(whoami) && whoami?.org === org;
+  const available = person && canCallOwnConnections(whoami);
 
   return (
     <PageContainer>
@@ -53,6 +57,9 @@ export function ConnectedAccounts() {
             ? "Sign-in is off on this server. Connected accounts need it (LOOM_AUTH_REQUIRED=true)."
             : "Sign in with a personal account to manage connected accounts."}
         </p>
+      )}
+      {person && whoami?.subject && (
+        <OwnAliases key={JSON.stringify(["aliases", org, whoami.subject])} org={org} subject={whoami.subject} />
       )}
     </PageContainer>
   );
@@ -251,6 +258,97 @@ function OwnConnections({ org, subject }: { org: string; subject: string }) {
               </li>
             );
           })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+const ORIGIN_LABELS: Record<AliasOrigin, string> = {
+  directory: "from your directory",
+  admin: "entered by an admin",
+};
+
+/** The caller's own email aliases. A pending one admits nothing until the person confirms it
+ *  by signing in with it at the identity provider: Confirm asks for a ticket and posts it to
+ *  the server's proof page, which leaves for the provider. */
+function OwnAliases({ org, subject }: { org: string; subject: string }) {
+  const [aliases, setAliases] = useState<PersonAlias[] | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [reload, setReload] = useState(0);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useAbortableEffect(
+    async (signal, live) => {
+      setError(null);
+      try {
+        const result = await listMyAliases({ signal });
+        if (live()) setAliases(result.aliases);
+      } catch (e) {
+        if (!live()) return;
+        // A replica a release behind serves no alias list, and no alias is written until
+        // every replica reads them: the person holds none yet.
+        if (isOpAbsent(e)) setAliases([]);
+        else setError(e);
+      }
+    },
+    [org, subject, reload],
+  );
+
+  const confirm = async (alias: PersonAlias) => {
+    if (busy !== null) return;
+    setBusy(alias.alias_id);
+    try {
+      const { ticket } = await aliasConfirmTicket(org, alias.alias_id);
+      goToAliasProof(ticket);
+    } catch (e) {
+      toastError("Couldn't start the confirmation", e);
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section aria-labelledby="email-aliases" className="mt-8">
+      <SectionHeading id="email-aliases" label="Your email aliases" level={2} />
+      <p className="max-w-2xl text-sm text-text-muted mb-3">
+        Other addresses of yours that an admin or your directory added. Once you confirm one, a document shared with
+        that address is shared with you.
+      </p>
+      {!!error && (
+        <ListState kind="error" things="email aliases" error={error} onRetry={() => setReload((n) => n + 1)} />
+      )}
+      {!error && aliases === null && <Loading label="Loading email aliases" />}
+      {!error && aliases?.length === 0 && <p className="text-sm text-text-muted">You have no email aliases.</p>}
+      {!error && !!aliases?.length && (
+        <ul className="divide-y divide-border">
+          {aliases.map((alias) => (
+            <li key={alias.alias_id} className="flex flex-wrap items-center gap-3 py-3">
+              <div className="min-w-0 flex-1 basis-40">
+                <p className="m-0 break-all text-sm">{alias.address}</p>
+                <Badge
+                  text={alias.state === "verified" ? "Confirmed" : "Waiting for you to confirm"}
+                  state={alias.state === "verified" ? "success" : "neutral"}
+                  size="sm"
+                />
+                <p className="m-0 mt-1 text-sm text-text-muted">{ORIGIN_LABELS[alias.origin]}</p>
+              </div>
+              {alias.state === "pending" && (
+                <div className="flex flex-col items-end gap-1">
+                  <Button
+                    type="secondary"
+                    htmlType="button"
+                    disabled={busy !== null}
+                    loading={busy === alias.alias_id}
+                    aria-label={`Confirm ${alias.address}`}
+                    onClick={() => void confirm(alias)}
+                  >
+                    Confirm
+                  </Button>
+                  <p className="m-0 text-sm text-text-muted">Sign in with this address as its own account</p>
+                </div>
+              )}
+            </li>
+          ))}
         </ul>
       )}
     </section>

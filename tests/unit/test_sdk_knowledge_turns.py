@@ -29,7 +29,8 @@ def server(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         past = "known_as_of" in body or "revision" in body
         # A read at a past time answers what it covered.
         return httpx.Response(
-            200, json={**state["answer"], **({"history_coverage": {}} if past else {})}
+            200,
+            json={**state["answer"], **({"history_coverage": {"clock": "record"}} if past else {})},
         )
 
     monkeypatch.setattr(

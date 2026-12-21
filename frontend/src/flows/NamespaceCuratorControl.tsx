@@ -5,6 +5,7 @@ import type { NamespaceInfo, NamespaceRegisterFields } from "../api";
 import { curatorStatus, type CuratorStatus } from "../api/curator";
 import { UnmetSetup, curatorAllowance } from "../components/CuratorSetup";
 import { useAbortableEffect } from "../lib/hooks";
+import { NAMESPACE_FIELD_LABELS } from "../lib/namespaceFields";
 import { isOwnPlace } from "../lib/namespace";
 import { oneOf } from "../lib/oneOf";
 import { useOpReason } from "../lib/useOpReason";
@@ -13,7 +14,7 @@ interface Props {
   org: string;
   namespace: NamespaceInfo;
   locked: boolean;
-  save: (patch: Partial<NamespaceRegisterFields>) => Promise<void>;
+  save: (patch: Partial<NamespaceRegisterFields>) => Promise<unknown>;
 }
 
 // The modes this dashboard sets, with the words the control shows for each.
@@ -133,7 +134,7 @@ export function NamespaceCuratorControl({ org, namespace, locked, save }: Props)
       {/* A Select, as the dialog's other single choices are: a pick that sends nothing to a
           model saves. */}
       <Select
-        label="Curator"
+        label={NAMESPACE_FIELD_LABELS.curator_mode}
         value={shown}
         disabled={locked || personal}
         triggerProps={{ "aria-describedby": "ns-curator-hint" }}

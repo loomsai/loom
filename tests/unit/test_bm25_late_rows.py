@@ -223,7 +223,7 @@ async def test_the_bulk_insert_and_the_worker_fill_index_their_late_rows(monkeyp
         order.append("index")
         return 0
 
-    async def _embed(_e: Any, texts: list[str], out: list[Any]) -> None:
+    async def _embed(_e: Any, texts: list[str], out: list[Any], _outage: Any) -> None:
         out.extend(([0.1, 0.2, 0.3], "") for _ in texts)
 
     class _Embedder:

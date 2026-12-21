@@ -140,10 +140,11 @@ describe("CoversPanel", () => {
     vi.mocked(setAutoAnchors).mockResolvedValueOnce({ outcome: "unchanged", ignored_args: ["auto_anchors"] });
     await userEvent.click(screen.getByRole("switch", { name: SWITCH }));
     await waitFor(() =>
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        "This server does not support auto_anchors; nothing was changed.",
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Not applied by this server: Automatic anchors for this document. Try again after the upgrade.",
       ),
     );
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(documentAnchors).toHaveBeenCalledTimes(1);
   });
 

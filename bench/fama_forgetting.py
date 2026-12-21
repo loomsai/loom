@@ -7,11 +7,11 @@ validity interval, assert that retrieval at a later event-time NEVER
 surfaces the invalidated memory — while a query *inside* the interval
 still does.
 
-It exercises the triple/facts plane, where Loom keeps a true
-`(valid_from, valid_to)` interval and `facts.list(as_of=…)` filters on
-it (server/memory/app/facts.py handle_facts_list). The memory plane's
-as-of is lower-bound only, so "invalidated never resurfaces" is a
-triple-plane invariant — see bench/temporal_assertions.py.
+It exercises the triple/facts plane, where Loom keeps a true half-open
+`[valid_from, valid_to)` interval and `facts.list(as_of=…)` filters on it
+(server/memory/app/facts.py handle_facts_list). The memory plane reads the
+same interval from `valid_at` / `valid_to` plus a record time; the oracle
+for both is in bench/temporal_assertions.py.
 
 Write path is deterministic and LLM-FREE: we drive memory.bulk_set
 with explicit `relations` + `valid_at` / `valid_to`, which lands typed

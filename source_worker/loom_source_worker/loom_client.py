@@ -1,4 +1,4 @@
-"""The four turn ops of a Loom server, as the sync engine calls them.
+"""The turn ops of a Loom server, as the sync engine calls them.
 
 `ToolCallerLoom` reaches them through the server's generic op tool, so a worker beside
 an account host needs no other route to Loom than the host's tool channel. `HttpLoom`
@@ -18,6 +18,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from .budget import WANT_FLOOR
 from .sync_types import ReaderError, ToolResult
 
 _OPS = "knowledge.source.worker."
@@ -57,8 +58,9 @@ class RateLimited(LoomError):
 
 _RAISED: dict[str, type[LoomError]] = {"CLAIM_LOST": ClaimLost, "UNKNOWN_OP": OpsUnavailable}
 # The answers that ask the caller to wait `retry_after_s`: the op's rate class is
-# spent, or the model gateway paces the embedding call of a put.
-_WAIT = frozenset({"RATE_LIMITED", "MODEL_CALL_DEFERRED"})
+# spent, the server process sheds the worker protocol to keep room for interactive
+# requests, or the model gateway paces the embedding call of a put.
+_WAIT = frozenset({"RATE_LIMITED", "SERVER_BUSY", "MODEL_CALL_DEFERRED"})
 # The code of an HTTP refusal whose body names none: a limiter or a request cap in
 # front of the server, and the transport's own check of a request body.
 _UNCODED = {429: "RATE_LIMITED", 413: "PAYLOAD_TOO_LARGE", 422: "VALIDATION_FAILED"}
@@ -80,9 +82,9 @@ def _wait_asked(refusal: dict[str, Any], waited: bool) -> int:
 
 
 class LoomOps(Protocol):
-    """The turn ops. `stored`, `put` and `commit` take the op's arguments without `org`,
-    which is the client's, and every method answers the op's output, which may leave
-    out an empty string or list. A failed op raises `LoomError`."""
+    """The turn ops. `stored`, `put`, `commit` and `renew` take the op's arguments
+    without `org`, which is the client's, and every method answers the op's output,
+    which may leave out an empty string or list. A failed op raises `LoomError`."""
 
     @property
     def org(self) -> str: ...
@@ -95,9 +97,11 @@ class LoomOps(Protocol):
 
     async def commit(self, arguments: dict[str, Any]) -> dict[str, Any]: ...
 
+    async def renew(self, arguments: dict[str, Any]) -> dict[str, Any]: ...
+
 
 class _Ops(ABC):
-    """The four ops over `_send`, which sends one request. An answer that asks the
+    """The turn ops over `_send`, which sends one request. An answer that asks the
     caller to wait is waited out with `sleep` and the op is sent again, once an op."""
 
     def __init__(self, org: str, sleep: Callable[[float], Awaitable[None]]) -> None:
@@ -123,7 +127,10 @@ class _Ops(ABC):
             await self._sleep(wait)
 
     async def claim(self, readers: list[str], digests: list[str]) -> dict[str, Any]:
-        return await self._call("claim", {"readers": readers, "profile_digests": digests})
+        # The source, and with it whether its reader is paced, comes with the answer: a
+        # claim asks for the least share, and a server without shares ignores the field.
+        arguments = {"readers": readers, "profile_digests": digests, "budget_want_rps": WANT_FLOOR}
+        return await self._call("claim", arguments)
 
     async def stored(self, arguments: dict[str, Any]) -> dict[str, Any]:
         return await self._call("stored", arguments)
@@ -133,6 +140,9 @@ class _Ops(ABC):
 
     async def commit(self, arguments: dict[str, Any]) -> dict[str, Any]:
         return await self._call("commit", arguments)
+
+    async def renew(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        return await self._call("renew", arguments)
 
 
 class ToolCallerLoom(_Ops):

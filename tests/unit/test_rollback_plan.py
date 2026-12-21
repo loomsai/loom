@@ -191,6 +191,52 @@ async def test_apply_reinstates_the_historical_row_and_tombstones_the_newborn(
     assert {s["memory_key"]: s["embedding_dim"] for s in stubs} == {"old": 0, "new": 0}
 
 
+def test_a_reinstated_decision_that_changes_its_set_aside_state_carries_the_prefix() -> None:
+    """A decision's set-aside state changes only on a version carrying memory.set_aside's
+    prefix, so a rollback across a set-aside or a restore stamps it on the version it
+    writes. One that keeps the state, and a hypothesis, whose every version shows its
+    state, carry the writer's trace alone."""
+    import server.memory.store as store
+    from server.memory.app.namespace_rollback import _reinstate_row
+    from server.memory.domain.delete_marks import set_aside_trace
+
+    trace, aside = "run:1", ("set-aside:priority", "set-aside-on:2026-12-15")
+
+    def _row(
+        version: int, *tags: str, kind: str = "decision", prefixed: bool = False
+    ) -> store.MemoryRow:
+        return store.MemoryRow(
+            memory_id="11111111-1111-1111-1111-111111111111",
+            org="o",
+            namespace="n",
+            agent="a",
+            user_id="-",
+            session_id="-",
+            memory_key="k",
+            memory_type=kind,
+            value="v",
+            confidence=0.9,
+            version=version,
+            pinned=False,
+            created_at=datetime(2026, 1, 1),
+            expires_at=None,
+            tags=list(tags),
+            source_trace=set_aside_trace(trace) if prefixed else trace,
+        )
+
+    def written(historical: store.MemoryRow, head: store.MemoryRow) -> str:
+        return str(_reinstate_row(historical, head, datetime(2026, 2, 1))["source_trace"])
+
+    # Back to before a set-aside, and back to a set-aside a restore took off since.
+    assert written(_row(200), _row(300, *aside, prefixed=True)) == set_aside_trace(trace)
+    assert written(_row(250, *aside, prefixed=True), _row(300)) == set_aside_trace(trace)
+    # The state the head holds already.
+    assert written(_row(250, *aside, prefixed=True), _row(300, *aside, "ops")) == trace
+    assert written(_row(200, "ops"), _row(300)) == trace
+    hypothesis = _row(200, kind="hypothesis")
+    assert written(hypothesis, _row(300, *aside, kind="hypothesis", prefixed=True)) == trace
+
+
 async def test_the_answer_counts_what_was_applied(monkeypatch: pytest.MonkeyPatch) -> None:
     """A key erased between the plan and the apply is reported skipped, not reinstated,
     in the answer and the audit row."""

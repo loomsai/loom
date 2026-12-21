@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,7 +14,8 @@ from server.memory.app import blacklist_sweep as bs
 
 def test_sweep_where_mirrors_the_in_process_matcher() -> None:
     where, params = bs.sweep_where("substring", "namespace", "personal")
-    assert "position(value, {pat:String}) > 0" in where and params == {"ns": "personal"}
+    assert "positionCaseInsensitiveUTF8(value, {pat:String}) > 0" in where
+    assert params == {"ns": "personal"}
     assert "namespace = {ns:String}" in where and "tombstoned_at IS NULL" in where
     where_re, params_re = bs.sweep_where("regex", "org", "personal")
     assert "match(value, {pat:String})" in where_re and "namespace" not in where_re
@@ -141,6 +144,63 @@ async def test_sweep_reports_truncation_and_a_failed_regex(monkeypatch) -> None:
     assert down.matched == 0 and down.error == "the match query failed (RuntimeError)"
 
 
+@pytest.mark.parametrize(
+    ("pattern", "recorded"),
+    [
+        ("secret", {"pattern": "secret"}),
+        # 4096 characters of four bytes each: named by its hash, which keeps the record
+        # under the body bound
+        (
+            "\U0001f600" * 4096,
+            {
+                "pattern_sha256": hashlib.sha256(("\U0001f600" * 4096).encode()).hexdigest(),
+                "pattern_length": 4096,
+            },
+        ),
+    ],
+)
+async def test_the_sweep_records_its_pattern_within_the_body_bound(
+    monkeypatch, pattern: str, recorded: dict[str, Any]
+) -> None:
+    from server.core.store import governance_outbox
+    from server.settings import settings
+
+    async def fake_cascade(org, ids, *, when, namespace, update=None, ch=None, skip=None):
+        return [{"memory_id": mid, "version": 7} for mid in ids]
+
+    written: list[dict[str, Any]] = []
+
+    async def insert_ch(rows, *, ch=None):
+        written.extend(rows)
+
+    async def announce(changes):
+        return None
+
+    monkeypatch.setattr(settings, "document_object_store", "s3")  # a journal store
+    monkeypatch.setattr(governance_outbox, "insert_ch", insert_ch)
+    monkeypatch.setattr("server.memory.store.tombstone_cascade_by_ids", fake_cascade)
+    monkeypatch.setattr("server.memory.app.webhooks.announce", announce)
+    monkeypatch.setattr("server.memory.app.drops.record_drop", lambda *a, **k: None)
+    res = await bs.sweep_pattern(
+        org="o",
+        namespace="a",
+        pattern_id="p1",
+        pattern=pattern,
+        pattern_type="substring",
+        scope="namespace",
+        ch=_CH([{"memory_id": "m1", "namespace": "a"}]),
+    )
+    assert res.tombstoned == 1 and res.error == ""
+    (row,) = written
+    assert row["kind"] == "blacklist.sweep"
+    assert json.loads(row["body"]) == {
+        "pattern_id": "p1",
+        **recorded,
+        "pattern_type": "substring",
+        "scope": "namespace",
+    }
+
+
 async def test_add_with_sweep_reports_the_swept_count(monkeypatch) -> None:
     import server.memory.app.blacklist as h
     from server.memory.api.models_blacklist import BlacklistAddInput
@@ -158,7 +218,7 @@ async def test_add_with_sweep_reports_the_swept_count(monkeypatch) -> None:
 
     monkeypatch.setattr(h.blacklist_repo, "insert_row", fake_insert)
     monkeypatch.setattr(h, "_bump_version", fake_bump)
-    monkeypatch.setattr(h, "invalidate_cache", lambda: None)
+    monkeypatch.setattr(h, "invalidate_cache", lambda org: None)
     monkeypatch.setattr("server.memory.app.blacklist_sweep.sweep_pattern", fake_sweep)
     out = await h.handle_blacklist_add(
         BlacklistAddInput(org="o", namespace="a", pattern="secret", sweep=True)

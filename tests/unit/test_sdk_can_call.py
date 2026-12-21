@@ -12,7 +12,9 @@ from typing import Any
 
 import httpx
 import loom
-from loom import Agent, Capabilities, SyncAgent
+import pytest
+from loom import Agent, Capabilities, NotAppliedError, SyncAgent
+from loom.capabilities import read_every_op
 from loom.token import ROLE_RANK, decode_token_claims, role_on, role_satisfies
 
 
@@ -123,6 +125,72 @@ async def test_capabilities_answer_can_call_and_cache() -> None:
     assert len(calls) == 1
     await a.capabilities(max_age_s=0)
     assert len(calls) == 2
+    await a.close()
+
+
+def _paged(pages: dict[str | None, dict[str, Any]]) -> tuple[Agent, list[str | None]]:
+    """An Agent whose `ops.capabilities` answers the page of each sent `cursor`, and the
+    cursors it was sent."""
+    sent: list[str | None] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        cursor = json.loads(req.content).get("cursor")
+        sent.append(cursor)
+        return httpx.Response(200, json=pages[cursor])
+
+    a = Agent(org="acme", namespace="support", agent="bot", api_key=WRITER, base_url="http://x")
+    a.transport._client = httpx.AsyncClient(
+        base_url="http://x", transport=httpx.MockTransport(handler)
+    )
+    return a, sent
+
+
+CUT = {"truncated": True, "cut": {"reason": "reply_budget", "dropped": 4}}
+
+
+async def test_capabilities_read_every_page_of_a_catalogue_cut_to_its_budget() -> None:
+    """A catalogue cut to its budget names the cursor that lists the ops after it: every
+    page is read, and a page whose cursor does not read on ends the walk."""
+    ops = CAPS["ops"]
+    a, sent = _paged(
+        {
+            None: {**CAPS, **CUT, "ops": ops[:2], "next_cursor": ops[1]["name"]},
+            ops[1]["name"]: {**CAPS, "ops": ops[2:], "next_cursor": ops[1]["name"]},
+        }
+    )
+    caps = await a.capabilities()
+    assert list(caps.ops) == [o["name"] for o in ops] and caps.build_commit == "abc1234"
+    assert sent == [None, "memory.set"]
+    await a.close()
+
+
+async def test_a_catalogue_read_to_its_end_carries_no_cut() -> None:
+    """The walk answers every op with the last reply's other fields: the first reply's cut
+    does not describe the whole catalogue."""
+    ops = CAPS["ops"]
+    pages = {
+        None: {**CAPS, **CUT, "ops": ops[:2], "next_cursor": ops[1]["name"]},
+        ops[1]["name"]: {**CAPS, "ops": ops[2:], "next_cursor": None},
+    }
+
+    async def read(body: dict[str, Any]) -> dict[str, Any]:
+        return pages[body.get("cursor")]
+
+    assert await read_every_op(read) == {**CAPS, "next_cursor": None}
+
+
+async def test_an_older_replica_that_ignores_the_cursor_raises_not_applied() -> None:
+    """A server a release behind lists the first ops again for `cursor` and names it in
+    `ignored_args`: the SDK raises rather than read the first ops twice."""
+    ops = CAPS["ops"]
+    a, _sent = _paged(
+        {
+            None: {**CAPS, **CUT, "ops": ops[:2], "next_cursor": ops[1]["name"]},
+            ops[1]["name"]: {**CAPS, **CUT, "ops": ops[:2], "ignored_args": ["cursor"]},
+        }
+    )
+    with pytest.raises(NotAppliedError):
+        await a.capabilities()
     await a.close()
 
 

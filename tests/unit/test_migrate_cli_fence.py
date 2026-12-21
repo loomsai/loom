@@ -113,6 +113,8 @@ def _migrate_args(**flags: object) -> argparse.Namespace:
 @pytest.fixture
 def postgres_step(monkeypatch: pytest.MonkeyPatch):
     from server.core.schema import pg_migrate
+    from server.insights.app import sql_surface_pg
+    from server.memory.store import pg_journal
 
     client = AsyncMock()
     monkeypatch.setattr(core_ch, "get_client", lambda: client)
@@ -126,15 +128,27 @@ def postgres_step(monkeypatch: pytest.MonkeyPatch):
         order.append("applied")
         return ["046_more.sql"]
 
+    async def start(*, migrating: bool) -> None:
+        order.append(f"journal migrating={migrating}")
+
+    async def point(ch, *, rotate: bool) -> sql_surface_pg.Verdict:
+        assert ch is client and rotate
+        order.append("pointed")
+        return sql_surface_pg.Verdict()
+
     monkeypatch.setattr(pg_profile, "check_recorded_deployment", check)
     monkeypatch.setattr(pg_migrate, "migrate", apply)
+    monkeypatch.setattr(pg_journal, "start", start)
+    monkeypatch.setattr(sql_surface_pg, "point", point)
     return client, order
 
 
 def test_the_postgres_step_checks_the_deployment_before_its_files(postgres_step, capsys) -> None:
+    """The journal is readied after the files, as a boot that migrates readies it, so a
+    server that boots without migrating finds a delivery's commit time required."""
     client, order = postgres_step
     assert _ch.run_postgres_migrations() == 0
-    assert order == ["checked", "applied"]
+    assert order == ["checked", "applied", "journal migrating=True"]
     assert "Postgres: 1 migration(s) applied" in capsys.readouterr().out
     client.disconnect.assert_awaited_once()
 
@@ -160,9 +174,109 @@ def test_the_postgres_step_on_another_deployment_applies_nothing(
 def test_a_failed_postgres_file_says_so(postgres_step, monkeypatch, capsys) -> None:
     from server.core.schema import pg_migrate
 
+    _, order = postgres_step
     monkeypatch.setattr(pg_migrate, "migrate", AsyncMock(side_effect=OSError("refused")))
     assert _ch.run_postgres_migrations() == 1
     assert "the Postgres migrations failed: refused" in capsys.readouterr().err
+    assert order == ["checked"]  # the journal is not readied on a failed file
+
+
+@pytest.mark.parametrize("one_time_steps", [True, False])
+def test_the_copies_share_one_client_and_one_deployment_check(
+    postgres_step, monkeypatch, capsys, one_time_steps
+) -> None:
+    """The document source sync states and the SQL surface pointed at Postgres, then, with
+    `one_time_steps`, the whole copies of the conversation threads and the saved messages
+    and the first Postgres boot's one-time steps, all on the client the deployment check
+    read."""
+    from server import boot
+    from server.knowledge.app import saved_boot, source_states_boot, threads_boot
+
+    client, order = postgres_step
+
+    async def states(ch) -> int:
+        assert ch is client
+        order.append("states")
+        return 2
+
+    async def threads(ch, *, say) -> threads_boot.Copied:
+        assert ch is client
+        order.append("threads")
+        say(threads_boot.Copied(pages=199, rows=995_000))
+        say(threads_boot.Copied(pages=200, rows=1_000_000))
+        return threads_boot.Copied(pages=201, rows=1_000_003, skipped=1)
+
+    async def saved(ch, *, say) -> saved_boot.Copied:
+        assert ch is client
+        order.append("saved")
+        say(saved_boot.Copied(pages=199, heads=995_000))
+        say(saved_boot.Copied(pages=200, heads=1_000_000))
+        return saved_boot.Copied(pages=201, heads=1_000_002, headless=1, left_out=2)
+
+    async def steps(ch) -> list[str]:
+        assert ch is client
+        order.append("steps")
+        return ["table_copied:auth_attempts"]
+
+    monkeypatch.setattr(source_states_boot, "copy_at_boot", states)
+    monkeypatch.setattr(threads_boot, "walk", threads)
+    monkeypatch.setattr(saved_boot, "walk", saved)
+    monkeypatch.setattr(boot, "carry_moved_queues", steps)
+    assert _ch.run_postgres_copies(one_time_steps=one_time_steps) == 0
+    copies = ["threads", "saved", "steps"] if one_time_steps else []
+    assert order == ["checked", "states", "pointed", *copies]
+    out = capsys.readouterr().out
+    assert "2 document source sync state(s) copied" in out
+    assert "995000 conversation thread" not in out
+    assert ("1000000 conversation thread row(s) copied so far" in out) is one_time_steps
+    assert ("1000003 conversation thread row(s) copied, 1 left" in out) is one_time_steps
+    assert "995000 saved" not in out
+    assert ("1000000 saved conversation message(s) copied so far" in out) is one_time_steps
+    copied = "1000002 saved conversation message(s) copied, 1 kept in ClickHouse alone"
+    assert (copied in out) is one_time_steps
+    assert ("2 left out for an erasure not completed" in out) is one_time_steps
+    assert ("one-time steps run: table_copied:auth_attempts" in out) is one_time_steps
+    client.connect.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+
+
+def test_a_failed_one_time_step_says_which_step_after_the_states_line(
+    postgres_step, monkeypatch, capsys
+) -> None:
+    """The states line prints once its copy ends, and the error names the step that failed,
+    whose error text rarely does."""
+    from server.core import mode_steps, pg
+    from server.erasure.store import pg_ledger
+    from server.knowledge.app import saved_boot, source_states_boot, threads_boot
+
+    step = "table_copied:auth_attempts"
+    monkeypatch.setattr(source_states_boot, "copy_at_boot", AsyncMock(return_value=2))
+    monkeypatch.setattr(threads_boot, "walk", AsyncMock(return_value=threads_boot.Copied()))
+    monkeypatch.setattr(saved_boot, "walk", AsyncMock(return_value=saved_boot.Copied()))
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(mode_steps, "open_steps", AsyncMock(return_value=[step]))
+    monkeypatch.setattr(pg_ledger, "uncompleted_scopes", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mode_steps, "run_once", AsyncMock(side_effect=OSError("refused")))
+    assert _ch.run_postgres_copies(one_time_steps=True) == 1
+    out, err = capsys.readouterr()
+    assert "2 document source sync state(s) copied" in out
+    assert f"the one-time step {step} failed: refused" in err
+
+    monkeypatch.setattr(mode_steps, "open_steps", AsyncMock(side_effect=OSError("down")))
+    assert _ch.run_postgres_copies(one_time_steps=True) == 1
+    assert "the first Postgres boot's one-time steps failed: down" in capsys.readouterr().err
+
+    monkeypatch.setattr(saved_boot, "walk", AsyncMock(side_effect=OSError("held")))
+    assert _ch.run_postgres_copies(one_time_steps=True) == 1
+    assert "the copy of the saved conversation messages failed: held" in capsys.readouterr().err
+
+    monkeypatch.setattr(threads_boot, "walk", AsyncMock(side_effect=OSError("cut")))
+    assert _ch.run_postgres_copies(one_time_steps=True) == 1
+    assert "the copy of the conversation threads failed: cut" in capsys.readouterr().err
+
+    monkeypatch.setattr(source_states_boot, "copy_at_boot", AsyncMock(side_effect=OSError("no")))
+    assert _ch.run_postgres_copies(one_time_steps=True) == 1
+    assert "the copy of the document source sync states failed: no" in capsys.readouterr().err
 
 
 def test_a_database_before_provider_configuration_takes_no_lock(fence) -> None:
@@ -223,6 +337,8 @@ def runner(monkeypatch: pytest.MonkeyPatch, tmp_path):
     applied: dict[str, str] = {}
     monkeypatch.setattr(migrate, "applied_migrations", lambda ch: applied)
     monkeypatch.setattr(migrate, "_apply_pending", Mock(return_value=0))
+    # the table holds the wanted merge exclusion (test_chunks_text_index_merges.py)
+    monkeypatch.setattr(migrate.chunks_text_index_merges, "pending", lambda ch: None)
 
     def files(*args: object) -> int:
         order.append("files")
@@ -272,8 +388,9 @@ def test_loom_migrate_applies_postgres_files_after_the_clickhouse_preflight(
 ) -> None:
     """After the preflight, which creates a missing database and refuses a server the
     files cannot run on; whether a ClickHouse file is pending or not, as a release may
-    add a Postgres file alone. The copy of the document source sync states runs once
-    every file applied. ClickHouse-only has no Postgres step."""
+    add a Postgres file alone. The copy of the document source sync states, then the first
+    Postgres boot's one-time steps, run once every file applied.
+    ClickHouse-only has no Postgres step."""
     from server.core import pg
 
     mig_dir, applied, _, order = runner
@@ -284,25 +401,26 @@ def test_loom_migrate_applies_postgres_files_after_the_clickhouse_preflight(
         order.append("postgres")
         return 0
 
-    def copy() -> int:
-        order.append("copy")
-        return 0
-
     def fenced(apply, **_) -> int:
         order.append("fence")
         return apply()
 
+    def copies(*, one_time_steps: bool) -> int:
+        assert one_time_steps
+        order.append("copies")
+        return 0
+
     monkeypatch.setattr(pg, "enabled", lambda: postgres)
     monkeypatch.setattr(_ch, "run_postgres_migrations", postgres_files)
     monkeypatch.setattr(_ch, "run_fenced_migrations", fenced)
-    monkeypatch.setattr(_ch, "run_source_states_copy", copy)
+    monkeypatch.setattr(_ch, "run_postgres_copies", copies)
     assert serve._cmd_migrate(_migrate_args(migrations_dir=str(mig_dir))) == 0
     assert order == [
         "preflight",
         "client",
         *(["postgres"] if postgres else []),
         *(["fence", "files"] if pending else []),
-        *(["copy"] if postgres else []),
+        *(["copies"] if postgres else []),
     ]
 
 
@@ -313,7 +431,28 @@ def test_a_read_only_loom_migrate_applies_no_postgres_file(runner, monkeypatch, 
     mig_dir, _, _, _ = runner
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(_ch, "run_postgres_migrations", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(_ch, "run_postgres_copies", Mock(side_effect=AssertionError))
     assert serve._cmd_migrate(_migrate_args(migrations_dir=str(mig_dir), **{flag: True})) == 0
+
+
+def test_a_failed_clickhouse_file_or_a_target_leaves_the_one_time_steps_to_the_boot(
+    runner, monkeypatch
+) -> None:
+    """The copies run only once every file applied: a failed fence copies nothing, and a
+    migration to a target version copies the document source sync states alone."""
+    from server.core import pg
+
+    mig_dir, _, _, _ = runner
+    copies = Mock(return_value=0)
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(_ch, "run_postgres_migrations", lambda: 0)
+    monkeypatch.setattr(_ch, "run_postgres_copies", copies)
+    monkeypatch.setattr(_ch, "run_fenced_migrations", lambda apply, **_: 1)
+    assert serve._cmd_migrate(_migrate_args(migrations_dir=str(mig_dir))) == 1
+    copies.assert_not_called()
+    monkeypatch.setattr(_ch, "run_fenced_migrations", lambda apply, **_: apply())
+    assert serve._cmd_migrate(_migrate_args(migrations_dir=str(mig_dir), target=1)) == 0
+    copies.assert_called_once_with(one_time_steps=False)
 
 
 def test_a_failed_postgres_step_applies_no_clickhouse_file(runner, monkeypatch) -> None:

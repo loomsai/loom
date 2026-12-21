@@ -6,10 +6,12 @@ that hold public dataset text and are asked their questions once.
 Registration. A harness registers each namespace before its first write with
 `traffic_class = "bench"`, `kind = "bench"` and `capture_generation_io = True`:
 
-* `traffic_class = "bench"` makes the namespace's requests resolve to the bench
-  traffic class (bench rate buckets, bench ClickHouse priority, not the
+* `traffic_class = "bench"` makes the namespace's requests with a token resolve to
+  the bench traffic class (bench rate buckets, bench ClickHouse priority, not the
   production cost ledger). A row registered without it or a bench kind is
-  production traffic.
+  production traffic. A request without a token is classed by its hint alone
+  (`server.observability.traffic_class`, step 3): a bench-prefixed name, a
+  `traffic_class` field or tag, or a `consumer` that names a bench.
 * `kind = "bench"` makes the namespace a candidate for the idle-namespace gc,
   which purges it after `namespace_gc_idle_hours` without a write. A run that
   keeps its namespaces for a later run (`keep=True`) registers `kind = "memory"`

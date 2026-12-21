@@ -339,14 +339,18 @@ def _check_content(path: str, text: str, notes: _Notes) -> None:
             notes.find(code, path, _line_of(text, m.start()), rule)
 
 
+# A namespace's name is often a word of the text too ("team"): the rule matches the word,
+# and the reader judges whether the line means the namespace.
 _LITERAL_NAMESPACE_RULE = (
     f"the checked namespace's own name; `{NAMESPACE_TOKEN}` in its place names "
-    "the namespace that holds the skill, in a copy saved elsewhere too"
+    "the namespace that holds the skill, in a copy saved elsewhere too. Where the word "
+    "on this line is not the namespace, nothing needs to change"
 )
 _ORIGINAL_NAMESPACE_RULE = (
     "the name of the namespace the skill was forked from, which a session of this "
     f"namespace would be told to use; `{NAMESPACE_TOKEN}` in its place names the "
-    "namespace that holds the skill"
+    "namespace that holds the skill. Where the word on this line is not the namespace "
+    "it was forked from, nothing needs to change"
 )
 
 
@@ -448,8 +452,9 @@ _CONTROL_RULE = (
     "feed, or half of a surrogate pair"
 )
 _HIDDEN_RULE = (
-    "a character that hides or reorders text: a tag character, an explicit bidirectional "
-    "control, or a variation selector that follows no CJK ideograph"
+    "a character that hides or reorders text: a tag character outside the England, "
+    "Scotland or Wales flag, an explicit bidirectional control, or a variation selector "
+    "that follows no CJK ideograph"
 )
 
 
@@ -469,6 +474,11 @@ def _scalars(root: yaml.Node) -> Iterator[yaml.ScalarNode]:
 def _value_fault(key: str, value: Any, node: yaml.Node) -> str:
     """Why the value of an allowed key is refused, '' when it is not."""
     if key in _STRING_KEYS:
+        # A key written with nothing after it loads as None: it holds no value, which is
+        # no mistyped one. `license: ""` is a string and is accepted; a blank `name` is
+        # refused by the name rule (`name_invalid`), a blank `description` here.
+        if value is None:
+            return "is empty"
         if not isinstance(value, str):
             return "is not a string; quote the value"
         if key == "description" and not value.strip():

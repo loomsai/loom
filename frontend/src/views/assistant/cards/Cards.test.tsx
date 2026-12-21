@@ -1284,13 +1284,13 @@ describe("Assistant: relationships", () => {
   });
 
   it("names the page under the panel for the graph's way back, not the assistant", async () => {
-    window.history.replaceState(null, "", "/library");
+    window.history.replaceState(null, "", "/documents");
     useStore.setState({ view: "knowledge" });
     render(<InsightsHarness />);
     await userEvent.click(await screen.findByRole("button", { name: "How are an entity and its neighbours related?" }));
     await userEvent.click(screen.getByRole("button", { name: "Show relationships" }));
     await userEvent.click(within(cardOf("graph")).getByRole("button", { name: "Open the graph" }));
-    expect(history.state).toMatchObject({ loomBack: "Library" });
+    expect(history.state).toMatchObject({ loomBack: "Documents" });
   });
 
   it("opens the graph from an entity typed in", async () => {
@@ -1563,7 +1563,7 @@ describe("Assistant: review changes", () => {
     expect(within(review).queryByTestId("tune-sample")).toBeNull();
   });
 
-  it("shows a guide draft's revision and arguments, and says when the writers could not be read", async () => {
+  it("shows a guide draft's revision and arguments, and says when the writers were not read", async () => {
     await renderCards();
     await userEvent.click(screen.getByRole("button", { name: "What could be improved here?" }));
     const review = await screen.findByTestId("assistant-review");
@@ -1571,7 +1571,7 @@ describe("Assistant: review changes", () => {
     expect(within(card).getByText(/Current \(revision 2\)/)).toBeInTheDocument();
     expect(within(card).getByText(/^Evidence: 12 supporting$/)).toBeInTheDocument();
     expect(within(card).getByTestId("proposal-args")).toHaveTextContent('"expected_revision": 2');
-    expect(within(card).getByText(/the namespace's writers could not be read/)).toBeInTheDocument();
+    expect(within(card).getByText(/the namespace's writers were not read/)).toBeInTheDocument();
   });
 
   it("captions a guide with no revision yet without a revision", async () => {
@@ -2289,18 +2289,18 @@ describe("Assistant: documents", () => {
   });
 });
 
-const STATS = (size: number, stride: number, chunks: number, cut: number, tokens: number) => ({
-  size,
-  stride,
+const STATS = (window: number, chunks: number, cut: number, tokens: number) => ({
+  content_class: "prose",
+  window_tokens: window,
+  stride_share: 0.82,
   chunks,
   min_chars: 40,
-  median_chars: Math.round(size * 0.8),
-  p90_chars: size,
-  max_chars: size,
+  median_chars: window * 3,
+  p90_chars: window * 4,
+  max_chars: window * 4,
   sections: 40,
   sections_cut: cut,
   max_input_tokens: tokens,
-  over_input_limit: 0,
 });
 
 // server/knowledge/app/tune.py, word for word where the draft carries the server's text.
@@ -2312,18 +2312,18 @@ const DECISIONS_SKIPPED =
   "decision_extraction: no instruction is drafted: decision extraction and a source sync's decision mining build their prompt from fixed text, and no request, namespace or org setting carries instructions for them";
 const SAMPLED = Array.from({ length: 30 }, (_, i) => `https://example.com/handbook/${String(i).padStart(2, "0")}.md`);
 
-// The sections-cut rule: 30 sampled documents, 18 of 40 sections cut at size 1000 (more
-// than a quarter), and 1500 still cutting too many, so 2000 is drafted with the stride's
-// ratio kept. 12 documents have a cut section; the draft cites the first sample_limit (5).
+// The sections-cut rule: 30 sampled prose documents, 18 of 40 sections cut at a window of
+// 400 tokens (more than a quarter), and 592 still cutting too many, so 800 is drafted. 12
+// documents have a cut section; the draft cites the first sample_limit (5).
 const CHUNKING: TuneProposal = {
   id: "9c0d3a71e5b24f68",
   target: "settings.knowledge_chunking",
   scope: TUNE_SCOPE,
-  title: "Cut documents into chunks of 2000 characters",
+  title: "Cut prose documents into windows of 800 tokens",
   rationale:
-    "Of 30 documents of dev/team cut again at the current values, the size cuts 18 of 40 sampled sections into more chunks than their structure makes, so a search hit returns part of a section. At size 2000 and stride 1600 the same sample makes 64 chunks (now 120), cuts 2 of 40 sections (now 18) and its largest embedding input is 560 tokens (now 300). The stride keeps its ratio to the size.",
-  current: "knowledge_chunk_size=1000, knowledge_chunk_stride=800",
-  proposed: "knowledge_chunk_size=2000, knowledge_chunk_stride=1600",
+    "Of 30 documents of dev/team cut again at the current values, 30 are prose, and the window cuts 18 of 40 sampled sections of prose documents into more windows than the largest window text-embedding-3-small allows would, so a search hit returns part of a section. At 800 tokens the same documents make 64 windows (now 120), cut 2 of 40 sections (now 18) and the largest window holds 790 tokens (now 398).",
+  current: "knowledge_window_tokens_prose=400",
+  proposed: "knowledge_window_tokens_prose=800",
   current_revision: null,
   evidence: {
     finding_codes: [],
@@ -2336,37 +2336,27 @@ const CHUNKING: TuneProposal = {
   affected_agents_total: 1,
   effect: "future",
   historical:
-    "Documents already stored keep their chunks. A text document is cut again by the rechunk command; an ingested one only by downloading its original, uploading it again and ingesting it (the rechunk command would turn it into a text document). Each is a separate action with its own approval.",
+    "Documents already stored keep their chunks. A text document is cut again by the rechunk command; an ingested one only by downloading its original, uploading it again and ingesting it (the rechunk command skips it). Each is a separate action with its own approval.",
   refs: [
     "loom rechunk --org <org> --namespace <namespace> --apply",
     "GET /v1/knowledge.download",
     "POST /v1/knowledge.upload",
     "knowledge.ingest",
-    "settings.set knowledge_chunk_size",
-    "settings.set knowledge_chunk_stride",
     "expected",
+    "settings.set knowledge_window_tokens_prose",
   ],
   apply: {
     op: "settings.set",
     via: "admin_route",
-    args: { name: "knowledge_chunk_size", value: 2000, expected: 1000 },
+    args: { name: "knowledge_window_tokens_prose", value: 800, expected: 400 },
     args_complete: true,
     required_role: "platform_admin",
     guard: SETTING_GUARD,
   },
-  apply_also: [
-    {
-      op: "settings.set",
-      via: "admin_route",
-      args: { name: "knowledge_chunk_stride", value: 1600, expected: 800 },
-      args_complete: true,
-      required_role: "platform_admin",
-      guard: SETTING_GUARD,
-    },
-  ],
-  preview: { before: STATS(1000, 800, 120, 18, 300), after: STATS(2000, 1600, 64, 2, 560) },
+  apply_also: [],
+  preview: { before: STATS(400, 120, 18, 398), after: STATS(800, 64, 2, 790) },
   limits:
-    "The settings are the deployment's: every namespace's next writes are cut at them, and the evidence is this namespace's sample. A longer chunk keeps more of a section in one vector and a shorter one less; what either does to search quality is not measured here, which a paired search benchmark shows. Until both settings are set, a write uses a stride of at most the size.",
+    "The setting is the deployment's: every namespace's next documents of the class are windowed at it, and the evidence is this namespace's sample. A longer window keeps more of a section in one vector and a shorter one less; what either does to search quality is not measured here, which a paired search benchmark shows.",
 };
 
 const ROUTE_SERVICE = 'LOOM_DOCUMENT_EXTRACTORS_JSON["docx"]';
@@ -2426,10 +2416,11 @@ const SAMPLE = {
   population: 30,
   documents: 30,
   unread: 0,
-  load_cap: 8 * 1024 * 1024,
+  load_cap: 1024 * 1024,
   embedder_model: "text-embedding-3-small",
   input_token_limit: 8191,
-  current: STATS(1000, 800, 120, 18, 300),
+  classes: { prose: 30 },
+  current: STATS(400, 120, 18, 398),
 };
 
 describe("Assistant: document drafts", () => {
@@ -2444,22 +2435,28 @@ describe("Assistant: document drafts", () => {
     await userEvent.click(screen.getByRole("button", { name: "What could be improved here?" }));
     const review = await screen.findByTestId("assistant-review");
     expect(within(review).getByTestId("tune-sample")).toHaveTextContent(
-      "Document sample: 30 of 30 live documents re-chunked at the current values (cap 50",
+      "Document sample: 30 of 30 live documents classed (cap 50",
+    );
+    expect(within(review).getByTestId("tune-sample")).toHaveTextContent(
+      "by content class: prose 30, the class with the most re-chunked at its current window",
     );
     expect(within(review).getByTestId("tune-sample")).toHaveTextContent("input limit 8,191 tokens");
-    const card = within(review).getByRole("listitem", { name: /Cut documents into chunks of 2000/ });
-    expect(within(card).getByText("Chunk size and stride (deployment setting)", { exact: false })).toBeInTheDocument();
+    const card = within(review).getByRole("listitem", { name: /Cut prose documents into windows of 800/ });
+    expect(within(card).getByText("Document window (deployment setting)", { exact: false })).toBeInTheDocument();
     const preview = within(card).getByRole("table", { name: /Before and after/ });
-    const cut = within(preview).getByText("Sections cut by size").closest("tr") as HTMLElement;
+    const cut = within(preview).getByText("Sections cut by the window").closest("tr") as HTMLElement;
     expect(cut).toHaveTextContent("18 of 40");
     expect(cut).toHaveTextContent("2 of 40");
+    const windowRow = within(preview).getByText("Window (tokens) / stride share").closest("tr") as HTMLElement;
+    expect(windowRow).toHaveTextContent("400 / 0.82");
+    expect(windowRow).toHaveTextContent("800 / 0.82");
     expect(within(card).getByText(/12 supporting · 18 sampled documents it does not flag/)).toBeInTheDocument();
     const cited = within(card).getByRole("list", { name: /Documents cited for/ });
     expect(within(cited).getAllByRole("listitem")).toHaveLength(5);
     expect(cited).toHaveTextContent(SAMPLED[4]);
-    expect(within(card).getAllByText("POST /v1/admin/settings.set")).toHaveLength(2);
-    expect(within(card).getByTestId("proposal-args")).toHaveTextContent('"name": "knowledge_chunk_size"');
-    expect(within(card).getByTestId("proposal-also-args")).toHaveTextContent('"name": "knowledge_chunk_stride"');
+    expect(within(card).getAllByText("POST /v1/admin/settings.set")).toHaveLength(1);
+    expect(within(card).getByTestId("proposal-args")).toHaveTextContent('"name": "knowledge_window_tokens_prose"');
+    expect(within(card).queryByTestId("proposal-also")).toBeNull();
     expect(within(card).getByText(/Applies to documents written after the change/)).toBeInTheDocument();
     expect(within(card).getByTestId("how-to-apply")).toHaveTextContent(
       "How to apply: A platform admin sends the admin request below.",
@@ -2469,20 +2466,43 @@ describe("Assistant: document drafts", () => {
     expect(await axeViolations(container)).toEqual([]);
   });
 
-  it("shows the sample's own measures when the sample drafts no chunk size", async () => {
-    // 6 of 40 sections cut is at most a quarter, so no rule drafts a size and no line is skipped.
+  it("shows the sample's own measures when the sample drafts no window", async () => {
+    // 6 of 40 sections cut is at most a quarter, so the rule drafts no window and no line is skipped.
     tuneNamespace.mockResolvedValueOnce({
       ...TUNE,
       proposals: [],
-      chunking: { ...SAMPLE, current: STATS(1000, 800, 120, 6, 300) },
+      chunking: { ...SAMPLE, current: STATS(400, 120, 6, 398) },
       skipped: [...TUNE.skipped, DECISIONS_SKIPPED],
     });
     const { container } = await renderCards();
     await userEvent.click(screen.getByRole("button", { name: "What could be improved here?" }));
     const review = await screen.findByTestId("assistant-review");
     const stats = within(review).getByRole("table", { name: "The document sample at the current values" });
-    expect(within(stats).getByText("Sections cut by size").closest("tr")).toHaveTextContent("6 of 40");
+    expect(within(stats).getByText("Sections cut by the window").closest("tr")).toHaveTextContent("6 of 40");
+    expect(within(stats).getByText("Content class").closest("tr")).toHaveTextContent("prose");
     expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("shows a dash for the window measures a server a release behind does not send", async () => {
+    const older = {
+      ...STATS(400, 120, 6, 398),
+      content_class: undefined,
+      window_tokens: undefined,
+      stride_share: undefined,
+    };
+    tuneNamespace.mockResolvedValueOnce({
+      ...TUNE,
+      proposals: [],
+      chunking: { ...SAMPLE, current: older },
+      skipped: [...TUNE.skipped, DECISIONS_SKIPPED],
+    });
+    await renderCards();
+    await userEvent.click(screen.getByRole("button", { name: "What could be improved here?" }));
+    const review = await screen.findByTestId("assistant-review");
+    const stats = within(review).getByRole("table", { name: "The document sample at the current values" });
+    expect(within(stats).getByText("Content class").closest("tr")).toHaveTextContent("—");
+    expect(within(stats).getByText("Window (tokens) / stride share").closest("tr")).toHaveTextContent("— / —");
+    expect(within(stats).getByText("Largest window (tokens)").closest("tr")).toHaveTextContent("398");
   });
 
   it("shows an extractor route set in the environment, with its placeholders to fill in and the restart", async () => {

@@ -94,16 +94,12 @@ def codes_first_mode(raw: Any) -> str:
 async def fact_codes_first(ch: Any, *, settings_obj: Any | None = None, table: str = TABLE) -> bool:
     """Whether the main fact leg reads codes-first now: `on` pins it, `off`
     pins it off, `auto` (default) follows the patch-part probe. In every mode
-    the setting name only ships when the replica probe says the server knows
-    it."""
+    the deployment switch (`vector_search_quantized_codes`) must be on."""
     if settings_obj is None:
         from server.settings import settings as _default_settings
 
         settings_obj = _default_settings
-    from server.core.vectors.quantized_setting import quantized_codes_supported
-
-    deployment_on = bool(settings_obj.vector_search_quantized_codes)
-    if not (deployment_on and quantized_codes_supported()):
+    if not settings_obj.vector_search_quantized_codes:
         return False
     mode = codes_first_mode(settings_obj.memory_search_fact_codes_first)
     if mode == "on":

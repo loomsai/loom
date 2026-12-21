@@ -111,10 +111,11 @@ async def user_file_paths(
 # A decision row (`decision_schema.is_decision`).
 _DECISION_ROW = f"(memory_type = '{SCHEMA_NAME}' OR has(tags, '{DECISION_TAG}'))"
 # The live decision rows of a trunk that a public description may show
-# (`pr_block_select.SHOWABLE_SQL`) and that name a file of a draft's scope: in `files`, the
+# (`pr_block_select.SHOWABLE_SQL`), neither refuted nor set aside
+# (`record_kinds.NOT_CURRENT_SQL`), and that name a file of a draft's scope: in `files`, the
 # scope's path, a path under it or an absolute path ending in either; or by a code link
 # of the trunk. A bare file name names none of a module's files for sure, so it is not
-# read. Both filters sit after FINAL, so they judge each key's merged row.
+# read. Every filter sits after FINAL, so it judges each key's merged row.
 _IN_SCOPE = f"""
 FROM loom.memory FINAL
 WHERE org = {{org:String}} AND namespace = {{ns:String}}
@@ -122,6 +123,7 @@ WHERE org = {{org:String}} AND namespace = {{ns:String}}
   AND status IN ('active', 'conflicted')
   AND {_DECISION_ROW}
   AND {SHOWABLE_SQL}
+  AND NOT {NOT_CURRENT_SQL}
   AND (arrayExists(f -> f = {{path:String}} OR startsWith(f, {{prefix:String}})
                         OR (startsWith(f, '/') AND if({{exact:String}} = '',
                             position(f, concat('/', {{prefix:String}})) > 0,

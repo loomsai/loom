@@ -213,7 +213,7 @@ def test_an_org_switched_off_mid_code_recovery_pass_keeps_its_stubs_and_attempts
     ]
     result = w.CodeEmbedRecoveryResult()
     switch_off("acme")
-    embedded = asyncio.run(
+    embedded, _ = asyncio.run(
         w._embed_rows(
             repo,
             "code_chunks",
@@ -222,6 +222,7 @@ def test_an_org_switched_off_mid_code_recovery_pass_keeps_its_stubs_and_attempts
             text_of=lambda r: r["text"],
             max_attempts=5,
             result=result,
+            calls=w.OrgCalls(),
             refused=[],
         )
     )
@@ -258,7 +259,10 @@ def test_tracker_embedding_leaves_a_switched_off_orgs_cursor_where_it_is(monkeyp
         reached.append(org)
         raise RuntimeError("stop here: the source is all this test needs")
 
-    namespaces = {"t-a": SimpleNamespace(org="acme"), "t-b": SimpleNamespace(org="beta")}
+    namespaces = [
+        SimpleNamespace(org="acme", namespace="t-a"),
+        SimpleNamespace(org="beta", namespace="t-b"),
+    ]
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces", lambda: namespaces
     )
@@ -508,6 +512,7 @@ def test_a_switch_gone_stale_mid_code_recovery_pass_writes_nothing() -> None:
                 text_of=lambda r: r["text"],
                 max_attempts=5,
                 result=result,
+                calls=w.OrgCalls(),
                 refused=[],
             )
         )
@@ -781,10 +786,10 @@ def test_tracker_links_scores_no_namespace_of_a_switched_off_org(monkeypatch) ->
     async def refit(*a: Any, **k: Any) -> None:
         return None
 
-    namespaces = {
-        "t-a": SimpleNamespace(org="acme", restricted=False),
-        "t-b": SimpleNamespace(org="beta", restricted=False),
-    }
+    namespaces = [
+        SimpleNamespace(org="acme", namespace="t-a", restricted=False),
+        SimpleNamespace(org="beta", namespace="t-b", restricted=False),
+    ]
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces", lambda: namespaces
     )
@@ -813,7 +818,14 @@ def test_the_retrieval_judge_drops_a_switched_off_orgs_sample(monkeypatch) -> No
     monkeypatch.setattr(
         "server.observability.langfuse_scores.post_score", lambda **k: scored.append(k["name"])
     )
-    item = {"org": "acme", "namespace": "n", "query": "q", "excerpts": ["x"], "trace_id": "t"}
+    item = {
+        "org": "acme",
+        "namespace": "n",
+        "query": "q",
+        "excerpts": ["x"],
+        "carried": [],
+        "trace_id": "t",
+    }
     switch_off("acme")
     asyncio.run(rj._judge_one(item))  # the refusal drops the sample; nothing raises
     assert sent == [] and scored == []

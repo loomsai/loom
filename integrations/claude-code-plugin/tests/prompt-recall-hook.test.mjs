@@ -7,14 +7,17 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { durablePath, writeDurable } from "../lib/durable-state.mjs";
 import { cachePathFor } from "../lib/repo-scope.mjs";
 import { repoIdentity } from "../lib/loom-client.mjs";
 import { MEMORY_SECTIONS, RECALL_SECTIONS } from "../lib/prompt-recall.mjs";
 import { changeCommit } from "../lib/session-memory.mjs";
+import { newRecord } from "../lib/session-lineage.mjs";
 import { sessionStatePath } from "../lib/tmp-state.mjs";
 import { hostEnv } from "./host-env.mjs";
 
 const HOOK = fileURLToPath(new URL("../hooks/loom-prompt-recall.mjs", import.meta.url));
+const SUBAGENT_HOOK = fileURLToPath(new URL("../hooks/loom-subagent-recall.mjs", import.meta.url));
 const PACK = {
   section_meta: { memories: { abstain: false, retrieval_confidence: 0.8 } },
   blocks: [
@@ -94,6 +97,42 @@ test("first-prompt recall emits an accepted answer once", async (t) => {
   assert.match(JSON.parse(first.out).hookSpecificOutput.additionalContext, /use the unit suite/);
   assert.deepEqual(await run("which test should I run?"), { code: 0, out: "", err: "" });
   assert.equal(requests.length, 1);
+});
+
+test("a recalled memory is printed with what is not drawn escaped", async (t) => {
+  const rendered = "- use the unit suite \u202e\u{e0049} kept";
+  const { run } = await fixture(t, { ...PACK, blocks: [{ ...PACK.blocks[0], rendered }] });
+  const { code, out, err } = await run("why did this test fail?");
+  assert.equal(code, 0, err);
+  const text = JSON.parse(out).hookSpecificOutput.additionalContext;
+  assert.ok(text.includes("- use the unit suite \\u202e\\udb40\\udc49 kept\n"), text);
+  assert.doesNotMatch(text, /[\u202e\u{e0049}]/u);
+});
+
+test("the recall reads the namespaces the user took up and adds a team row where the home namespace abstains", async (t) => {
+  const team = '- [memory:team/deploy-window by=ann date=2026-11-02] "Deploys freeze on Fridays."';
+  const { requests, run } = await fixture(t, {
+    section_meta: {
+      memories: { abstain: true, citations: ["memory:n/k"] },
+      taken_up_memories: { citations: ["memory:team/deploy-window"] },
+    },
+    blocks: [
+      ...PACK.blocks,
+      {
+        section: "taken_up_memories",
+        label: "recall.taken_up_memories",
+        rendered: team,
+        citations: ["memory:team/deploy-window"],
+      },
+    ],
+  });
+  const first = await run("why did this test fail?");
+  assert.equal(first.err, "");
+  assert.equal(requests[0].body.namespace_scope, "taken_up");
+  assert.equal(requests[0].body.namespace, "n");
+  const context = JSON.parse(first.out).hookSpecificOutput.additionalContext;
+  assert.ok(context.includes(team));
+  assert.doesNotMatch(context, /use the unit suite/, "the home memory the search abstained on is not shown");
 });
 
 test("a record of code before a commit in the checkout's history is not recalled", async (t) => {
@@ -682,4 +721,121 @@ test("off asks for nothing, history cue or not", async (t) => {
   const { requests, run } = await fixture(t, packFor, "off");
   assert.deepEqual(await run("why did we drop Redis"), SILENT);
   assert.equal(requests.length, 0);
+});
+
+/** A parent session's transcript in `dir` of these lines. */
+function parentTranscript(dir, lines) {
+  const file = path.join(dir, "parent.jsonl");
+  fs.writeFileSync(file, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+  return file;
+}
+const agentCall = (id, prompt, type) => ({
+  type: "assistant",
+  message: {
+    content: [{ type: "tool_use", id, name: "Agent", input: { prompt, ...(type && { subagent_type: type }) } }],
+  },
+});
+const agentResult = (id) => ({
+  type: "user",
+  message: { content: [{ type: "tool_result", tool_use_id: id, content: "done" }] },
+});
+
+test("a subagent starts with the recall of its pending task, every start, and leaves the prompt's own", async (t) => {
+  const { requests, run, start, tmp } = await fixture(t, PACK);
+  const transcript_path = parentTranscript(tmp, [agentCall("t1", "Find where the canary phrase is kept")]);
+  for (const agent_id of ["a1", "a2"]) {
+    const { code, out, err } = await start(SUBAGENT_HOOK, "SubagentStart", {
+      transcript_path,
+      agent_type: "general-purpose",
+      agent_id,
+    });
+    assert.equal(code, 0, err);
+    assert.equal(err, "");
+    const answer = JSON.parse(out).hookSpecificOutput;
+    assert.equal(answer.hookEventName, "SubagentStart");
+    assert.match(answer.additionalContext, /use the unit suite/);
+  }
+  assert.deepEqual(
+    requests.map((r) => [r.url, r.body.query, r.body.session_id]),
+    Array(2).fill(["/v1/context.pack", "Find where the canary phrase is kept", "session"]),
+  );
+  // The session's first-prompt recall is still to come.
+  assert.match(
+    JSON.parse((await run("why did this test fail?")).out).hookSpecificOutput.additionalContext,
+    /unit suite/,
+  );
+});
+
+test("a subagent asks for nothing with no pending call of its type, off the record, under no-recall or with recall off", async (t) => {
+  const lines = [
+    agentCall("t1", "Review the diff", "loom-reviewer"),
+    agentCall("t2", "Explore the parser"),
+    agentResult("t2"),
+  ];
+  const on = await fixture(t, PACK);
+  const transcript_path = parentTranscript(on.tmp, lines);
+  const ask = (box, payload = {}) =>
+    box.start(SUBAGENT_HOOK, "SubagentStart", { transcript_path, agent_type: "loom-reviewer", ...payload });
+  assert.deepEqual(await ask(on, { agent_type: "general-purpose" }), SILENT);
+  assert.deepEqual(await ask(on, { transcript_path: path.join(on.tmp, "none") }), SILENT);
+  assert.equal(on.requests.length, 0);
+  assert.match(JSON.parse((await ask(on)).out).hookSpecificOutput.additionalContext, /use the unit suite/);
+  // The session record a `loom: off-record` or a `loom: no-recall` prompt wrote.
+  for (const state of [
+    { off: true, ever_off: true, spans: [[1, null]] },
+    { no_recall: { turn: "prompt-1", at_ms: 1 } },
+  ]) {
+    writeDurable(durablePath("sessions", "session", { env: { HOME: on.tmp } }), {
+      ...newRecord({ session_id: "session" }, 1, "claude-code"),
+      ...state,
+    });
+    assert.deepEqual(await ask(on), SILENT, JSON.stringify(state));
+  }
+  assert.equal(on.requests.length, 1);
+  for (const switches of [{ LOOM_PROMPT_RECALL: "off" }, { LOOM_PROMPT_CONTEXT: "off" }]) {
+    const box = await fixture(t, PACK, "first", switches);
+    assert.deepEqual(await ask(box), SILENT, JSON.stringify(switches));
+    assert.equal(box.requests.length, 0);
+  }
+});
+
+test("decisions an abstaining search printed alone reach neither the prompt nor a subagent", async (t) => {
+  const cite = "decision:n/store";
+  const decided = "- [n/store] pick a store → decided: ClickHouse";
+  const { requests, run, start, tmp } = await fixture(t, {
+    section_meta: { decisions: { citations: [cite], abstain: true, retrieval_confidence: 0.1 } },
+    blocks: [{ section: "decisions", label: "governance.decisions", rendered: decided, citations: [cite] }],
+  });
+  assert.deepEqual(await run("why did this test fail?"), SILENT);
+  const transcript_path = parentTranscript(tmp, [agentCall("t1", "Find where the canary phrase is kept")]);
+  const started = { transcript_path, agent_type: "general-purpose", agent_id: "a1" };
+  assert.deepEqual(await start(SUBAGENT_HOOK, "SubagentStart", started), SILENT);
+  assert.equal(requests.length, 2);
+});
+
+test("a record a subagent got whole is not added again at its read of the file; the main thread's read adds it", async (t) => {
+  const { start, tmp } = await checkoutFixture(t);
+  const transcript_path = parentTranscript(tmp, [agentCall("t1", QUESTIONS[0])]);
+  const started = { transcript_path, agent_type: "general-purpose", agent_id: "agent-7" };
+  assert.match(recalled(await start(SUBAGENT_HOOK, "SubagentStart", started)), /dropped the last row of a file/);
+  const read = {
+    tool_name: "Read",
+    tool_input: { file_path: path.join(tmp, "src/loader.py") },
+    tool_response: { type: "text" },
+  };
+  assert.deepEqual(await start(FILE_HOOK, "PostToolUse", { ...read, agent_id: "agent-7" }), SILENT);
+  assert.match(recalled(await start(FILE_HOOK, "PostToolUse", read)), /- k: `load_rows` dropped the last row/);
+});
+
+test("a subagent start that names no agent holds nothing for the main thread", async (t) => {
+  const { start, tmp } = await checkoutFixture(t);
+  const transcript_path = parentTranscript(tmp, [agentCall("t1", QUESTIONS[0])]);
+  const started = { transcript_path, agent_type: "general-purpose" };
+  assert.match(recalled(await start(SUBAGENT_HOOK, "SubagentStart", started)), /dropped the last row of a file/);
+  const read = {
+    tool_name: "Read",
+    tool_input: { file_path: path.join(tmp, "src/loader.py") },
+    tool_response: { type: "text" },
+  };
+  assert.match(recalled(await start(FILE_HOOK, "PostToolUse", read)), /- k: `load_rows` dropped the last row/);
 });

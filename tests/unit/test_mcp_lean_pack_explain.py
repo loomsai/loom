@@ -81,6 +81,62 @@ def test_a_truncated_or_abstaining_pack_says_so() -> None:
     assert out["truncated"] is True and out["abstain"] is True
 
 
+_DECIDED = "- [ns/d1] pick a store → decided: ClickHouse"
+_HIDDEN = "('Acme' is marked not an entity in this namespace)"
+_DECISIONS_BLOCK = {
+    "label": "governance.decisions",
+    "section": "decisions",
+    "rendered": _DECIDED,
+    "citations": ["decision:ns/d1"],
+}
+# The decisions entry of a pack whose memory search abstained.
+_ABSTAINED = {
+    "source_count": 1,
+    "citations": ["decision:ns/d1"],
+    "abstain": True,
+    "retrieval_confidence": 0.1,
+    "retrieval_risk": "abstain",
+}
+
+
+def test_a_pack_whose_every_hit_is_a_decision_says_its_search_abstained() -> None:
+    """With every hit a decision the pack has no memories section, and the decisions
+    entry carries the search's verdict."""
+    pack = {
+        "rendered": f"<decisions>\n{_DECIDED}\n</decisions>",
+        "blocks": [_DECISIONS_BLOCK],
+        "section_meta": {"decisions": _ABSTAINED},
+    }
+    assert lean_pack(pack) == {
+        "rendered": pack["rendered"],
+        "citations": ["decision:ns/d1"],
+        "abstain": True,
+        "retrieval_risk": "abstain",
+    }
+
+
+def test_a_memories_entry_without_a_verdict_leaves_it_to_the_decisions_entry() -> None:
+    """A memories section that prints only the not-an-entity lines carries no verdict:
+    the decisions entry beside it does."""
+    hidden = {
+        "label": "recall.memories",
+        "section": "memories",
+        "rendered": _HIDDEN,
+        "citations": [],
+    }
+    pack = {
+        "rendered": f"<memories>\n{_HIDDEN}\n</memories>\n\n<decisions>\n{_DECIDED}\n</decisions>",
+        "blocks": [hidden, _DECISIONS_BLOCK],
+        "section_meta": {"memories": {"source_count": 0, "citations": []}, "decisions": _ABSTAINED},
+    }
+    assert lean_pack(pack) == {
+        "rendered": pack["rendered"],
+        "citations": ["decision:ns/d1"],
+        "abstain": True,
+        "retrieval_risk": "abstain",
+    }
+
+
 def test_the_mentor_hint_is_not_repeated_when_the_pack_renders_it() -> None:
     hint = ("facts_graph_unused", _MENTOR)
     out = mcp_op_result("context.pack", copy.deepcopy(PACK), {}, hint)

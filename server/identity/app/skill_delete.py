@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from server.core import leases
+from server.core import governance_journal, leases
 from server.core.ch import own_write_reads
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import BackendUnavailableError, OverloadedError
@@ -127,16 +127,24 @@ async def handle_skill_delete(input: SkillDeleteInput) -> SkillDeleteOutput:
         with own_write_reads():
             rows = await repo.skill_acts(*scope)
         plan = skill_delete.planned(fold(rows), input.revision)
-        if plan is not None:
-            await _record(input, plan)
         below = plan.seq if plan is not None else skill_delete.recorded_seq(rows, input.revision)
         removals = skill_delete.removals(rows, input.revision, below)
-        for revision, seq in removals:
-            # One mutation per removal: a repeat that finds it running starts no second.
-            if not await repo.removal_unfinished(*scope, seq, revision=revision):
-                await repo.remove_below(
-                    *scope, seq, revision=revision, acts=skill_delete.REVISION_ACTS
-                )
+        if plan is not None or removals:
+            async with governance_journal.removal(
+                "skill.delete",
+                org=input.org,
+                namespace=input.namespace,
+                body={"skill": input.name, "revision": input.revision},
+                actor=writer_actor(),
+            ):
+                if plan is not None:
+                    await _record(input, plan)
+                for revision, seq in removals:
+                    # One mutation per removal: a repeat that finds it running starts no second.
+                    if not await repo.removal_unfinished(*scope, seq, revision=revision):
+                        await repo.remove_below(
+                            *scope, seq, revision=revision, acts=skill_delete.REVISION_ACTS
+                        )
     return SkillDeleteOutput(
         deleted_revisions=plan.voided if plan is not None else 0,
         archived=plan is not None and plan.unserved is not None,

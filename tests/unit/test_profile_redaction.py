@@ -46,7 +46,11 @@ class _StatefulLocalCH:
         self.executed: list[str] = []
         self.bound: list[str] = []
 
-    async def execute(self, sql: str, params: dict[str, Any] | None = None) -> None:
+    async def execute(
+        self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None
+    ) -> None:
+        # `settings` are a replicated table's (`select_sequential_consistency`): one local
+        # process has no replica to wait for.
         self.setup += [*_set_params(params), sql]
         self.executed.append(sql)
         self.bound += [format_bind_value(v) for v in (params or {}).values()]
@@ -77,6 +81,8 @@ _PROFILE_TABLES = (
     ddl("memory_chunks"),
     ddl("memory_code_links"),
     *SHARED,
+    # the memory index state a purge request writes
+    ddl("memory_vector_state"),
 )
 
 
@@ -253,10 +259,11 @@ def _redact_setup(monkeypatch: pytest.MonkeyPatch) -> _StatefulLocalCH:
     import server.auth.authz as authz
     import server.memory.store as memory_repo
     from server.memory.app import curation
-    from server.memory.store import history, redaction
+    from server.memory.store import history, link_suggestions, redaction
 
     ch = _StatefulLocalCH(
         *_PROFILE_TABLES,
+        ddl("memory_suggestions"),
         ddl("llm_response_cache"),
         ddl("memory_ask_precedents"),
         ddl("code_answers"),
@@ -277,6 +284,7 @@ def _redact_setup(monkeypatch: pytest.MonkeyPatch) -> _StatefulLocalCH:
     )
     monkeypatch.setattr(redaction, "_default_client", lambda: ch)
     monkeypatch.setattr(history, "_default_client", lambda: ch)
+    monkeypatch.setattr(link_suggestions, "_default_client", lambda: ch)
 
     async def in_scope(*_a: Any, **_k: Any) -> bool:
         return True
@@ -536,6 +544,7 @@ async def test_a_redacted_profile_head_leaves_render_and_profile_search(
         when=datetime(2026, 1, 1),
         reason_blob="r|admin",
         head=None,
+        profiles=[(p.session_id, p.memory_key) for p in profiles],
     )
     await curation._scrub_profile_derivatives("o", target, profiles, through=2**63)
 
@@ -596,6 +605,7 @@ async def test_the_later_copies_of_a_redacted_version_are_scrubbed(
         when=datetime(2026, 1, 2),
         reason_blob="pii|t",
         head=None,
+        profiles=[],
         ch=ch,
     )
     assert scrubbed == copies
@@ -660,6 +670,7 @@ async def test_a_redaction_leaves_the_live_head_and_what_was_copied_from_it(
         when=datetime(2026, 1, 2),
         reason_blob="pii|t",
         head=head,
+        profiles=[],
         ch=ch,
     )
     rows = await ch.query_all(

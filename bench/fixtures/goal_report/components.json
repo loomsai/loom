@@ -1,0 +1,345 @@
+{
+  "cohorts": {
+    "cohort-a": {
+      "calls": 360,
+      "components": {
+        "definitions": {
+          "label": "exact",
+          "mean": 2700.0,
+          "tokens": 324000
+        },
+        "history": {
+          "label": "exact",
+          "mean": 2100.0,
+          "tokens": 252000
+        },
+        "output": {
+          "label": "exact",
+          "mean": 350.0,
+          "tokens": 42000
+        },
+        "reasoning": {
+          "label": "exact",
+          "mean": 0.0,
+          "tokens": 0
+        },
+        "system": {
+          "label": "exact",
+          "mean": 100.0,
+          "tokens": 12000
+        },
+        "tool_results": {
+          "label": "exact",
+          "mean": 1750.0,
+          "tokens": 210000
+        },
+        "unsplit_input": {
+          "label": "exact",
+          "mean": 0.0,
+          "tokens": 0
+        }
+      },
+      "dependent_chain_turns": 30,
+      "first_evidence": {
+        "found": 120,
+        "ms": {
+          "mean": 2600.0
+        }
+      },
+      "integrations": {
+        "integration-a": {
+          "2026-03-02": [
+            1,
+            40,
+            0
+          ],
+          "2026-03-09": [
+            0,
+            38,
+            2
+          ]
+        }
+      },
+      "live_query_turns": 240,
+      "models": [
+        [
+          "model-a",
+          "2026-03-02T00:00:00Z",
+          "2026-03-15T23:59:59Z"
+        ]
+      ],
+      "per_question": {
+        "calls": {
+          "mean": 3.0,
+          "total": 360
+        },
+        "tool_calls": {
+          "mean": 4.0,
+          "total": 480
+        },
+        "turns": {
+          "mean": 3.0,
+          "total": 360
+        }
+      },
+      "prompt_versions": [
+        [
+          "prompt-1",
+          "2026-03-02T00:00:00Z",
+          "2026-03-15T23:59:59Z"
+        ]
+      ],
+      "questions": 120,
+      "shares": {
+        "definitions": 0.3857,
+        "history": 0.3,
+        "index_tool_time": 0.25,
+        "output": 0.05,
+        "reasoning": 0.0,
+        "system": 0.0143,
+        "tool_results": 0.25,
+        "tool_time": 0.3,
+        "unsplit_input": 0.0
+      },
+      "spend_share": 0.7,
+      "time": {
+        "wall_ms": {
+          "mean": 6500.0,
+          "total": 780000
+        }
+      },
+      "tokens_basis": "measured",
+      "tool_calls": 480,
+      "tool_calls_by_class": {
+        "consumer_read": 24,
+        "consumer_write": 12,
+        "loom_read": 300,
+        "loom_write": 0,
+        "other": 24
+      },
+      "traffic_share": 0.6667,
+      "turns": 360,
+      "window_end": "2026-03-15T23:59:59Z",
+      "window_start": "2026-03-02T00:00:00Z"
+    },
+    "cohort-b": {
+      "calls": 120,
+      "components": {
+        "definitions": {
+          "label": "exact",
+          "mean": 2700.0,
+          "tokens": 108000
+        },
+        "history": {
+          "label": "exact",
+          "mean": 1950.0,
+          "tokens": 78000
+        },
+        "output": {
+          "label": "exact",
+          "mean": 325.0,
+          "tokens": 13000
+        },
+        "reasoning": {
+          "label": "exact",
+          "mean": 0.0,
+          "tokens": 0
+        },
+        "system": {
+          "label": "exact",
+          "mean": -100.0,
+          "tokens": -4000
+        },
+        "tool_results": {
+          "label": "exact",
+          "mean": 1625.0,
+          "tokens": 65000
+        },
+        "unsplit_input": {
+          "label": "exact",
+          "mean": 0.0,
+          "tokens": 0
+        }
+      },
+      "dependent_chain_turns": null,
+      "first_evidence": {
+        "found": 40,
+        "ms": {
+          "mean": 2600.0
+        }
+      },
+      "integrations": {},
+      "live_query_turns": null,
+      "models": [
+        [
+          "model-a",
+          "2026-03-02T00:00:00Z",
+          "2026-03-15T23:59:59Z"
+        ]
+      ],
+      "per_question": {
+        "calls": {
+          "mean": 3.0,
+          "total": 120
+        },
+        "tool_calls": {
+          "mean": 4.0,
+          "total": 160
+        },
+        "turns": {
+          "mean": 3.0,
+          "total": 120
+        }
+      },
+      "prompt_versions": [
+        [
+          "prompt-1",
+          "2026-03-02T00:00:00Z",
+          "2026-03-15T23:59:59Z"
+        ]
+      ],
+      "questions": 40,
+      "shares": {
+        "definitions": 0.4154,
+        "history": 0.3,
+        "index_tool_time": 0.25,
+        "output": 0.05,
+        "reasoning": 0.0,
+        "system": -0.0154,
+        "tool_results": 0.25,
+        "tool_time": 0.3,
+        "unsplit_input": 0.0
+      },
+      "spend_share": 0.2,
+      "time": {
+        "wall_ms": {
+          "mean": 6500.0,
+          "total": 260000
+        }
+      },
+      "tokens_basis": "measured",
+      "tool_calls": 160,
+      "tool_calls_by_class": {
+        "consumer_read": 8,
+        "consumer_write": 4,
+        "loom_read": 100,
+        "loom_write": 0,
+        "other": 8
+      },
+      "traffic_share": 0.2222,
+      "turns": 120,
+      "window_end": "2026-03-15T23:59:59Z",
+      "window_start": "2026-03-02T00:00:00Z"
+    },
+    "cohort-c": {
+      "calls": 40,
+      "components": {
+        "definitions": {
+          "label": "exact",
+          "mean": 1800.0,
+          "tokens": 36000
+        },
+        "history": {
+          "label": "exact",
+          "mean": 1500.0,
+          "tokens": 30000
+        },
+        "output": {
+          "label": "exact",
+          "mean": 250.0,
+          "tokens": 5000
+        },
+        "reasoning": {
+          "label": "exact",
+          "mean": 0.0,
+          "tokens": 0
+        },
+        "system": {
+          "label": "exact",
+          "mean": 200.0,
+          "tokens": 4000
+        },
+        "tool_results": {
+          "label": "exact",
+          "mean": 1250.0,
+          "tokens": 25000
+        },
+        "unsplit_input": {
+          "label": "exact",
+          "mean": 0.0,
+          "tokens": 0
+        }
+      },
+      "dependent_chain_turns": null,
+      "first_evidence": {
+        "found": 20,
+        "ms": {
+          "mean": 2600.0
+        }
+      },
+      "integrations": null,
+      "live_query_turns": null,
+      "models": [
+        [
+          "model-a",
+          "2026-03-02T00:00:00Z",
+          "2026-03-15T23:59:59Z"
+        ]
+      ],
+      "per_question": {
+        "calls": {
+          "mean": 2.0,
+          "total": 40
+        },
+        "tool_calls": {
+          "mean": 3.0,
+          "total": 60
+        },
+        "turns": {
+          "mean": 2.0,
+          "total": 40
+        }
+      },
+      "prompt_versions": [
+        [
+          "prompt-1",
+          "2026-03-02T00:00:00Z",
+          "2026-03-15T23:59:59Z"
+        ]
+      ],
+      "questions": 20,
+      "shares": {
+        "definitions": 0.36,
+        "history": 0.3,
+        "index_tool_time": 0.25,
+        "output": 0.05,
+        "reasoning": 0.0,
+        "system": 0.04,
+        "tool_results": 0.25,
+        "tool_time": 0.3,
+        "unsplit_input": 0.0
+      },
+      "spend_share": 0.1,
+      "time": {
+        "wall_ms": {
+          "mean": 6500.0,
+          "total": 130000
+        }
+      },
+      "tokens_basis": "measured",
+      "tool_calls": 60,
+      "tool_calls_by_class": {
+        "consumer_read": 4,
+        "consumer_write": 2,
+        "loom_read": 50,
+        "loom_write": 0,
+        "other": 4
+      },
+      "traffic_share": 0.1111,
+      "turns": 40,
+      "window_end": "2026-03-15T23:59:59Z",
+      "window_start": "2026-03-02T00:00:00Z"
+    }
+  },
+  "version": 1
+}

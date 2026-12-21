@@ -53,7 +53,8 @@ async def feed_record(monkeypatch):
                 {"user": user},
             )
         await deployment.execute(
-            f"GRANT CREATE TABLE, CREATE VIEW, SELECT, INSERT ON `{database}`.* TO `{writer}`",
+            "GRANT CREATE TABLE, CREATE VIEW, DROP VIEW, ALTER ADD COLUMN, SELECT, INSERT"
+            f" ON `{database}`.* TO `{writer}`",
             params,
         )
         for table in ("columns", "databases", "tables"):
@@ -160,7 +161,8 @@ async def test_feed_record_roundtrip_visibility_and_recent_comments(feed_record,
     assert row and feed.unseal(domain.SECRET_PURPOSE, row["token_enc"]) == "read-only-fixture"
     await feed._put(record, row | {"is_private": 1}, domain.SECRET_PURPOSE)
     private = await record.query_one("SELECT id, is_private FROM github_issues LIMIT 1")
-    assert private["is_private"] == 1 and private["id"] != public["id"]
+    # no visibility enters an item's id: the item made private keeps it
+    assert private["is_private"] == 1 and private["id"] == public["id"]
     await feed._put(
         record, row | {"visible_until": now - timedelta(seconds=1)}, domain.SECRET_PURPOSE
     )
@@ -264,6 +266,73 @@ async def test_feed_sync_replays_with_scoped_writer_and_readonly_views(feed_reco
     assert await f.readonly.query_one("SELECT count() AS n FROM github_issues") == {"n": 0}
 
 
+async def test_init_upgrades_a_record_written_before_upstream_ids(feed_record, monkeypatch):
+    """A record of the build before item ids followed the node id: its sync writes items
+    without it, and `init` under the writer's grants adds the column and replaces the
+    views. A row written before keeps the `source_id` id until the next sync fetches it,
+    and then follows its node id."""
+    from server.tracker.app import github_feed as feed
+    from server.tracker.domain.item_ids import item_id
+    from server.tracker.store import github_feed as store
+
+    f = feed_record
+
+    def older(statement: str) -> str:
+        """`statement` as the build before upstream ids wrote it."""
+        for view, table in (("github_issues", "feed_issues"), ("github_prs", "feed_prs")):
+            if statement.startswith(f"CREATE TABLE IF NOT EXISTS {table} "):
+                cols = {c: t for c, t in store.item_columns(view).items() if c != "upstream_id"}
+                return store.create_table(table, cols, "org, repository, number")
+            if statement.startswith(f"CREATE OR REPLACE VIEW {view} "):
+                return statement.replace(", i.`upstream_id` AS `upstream_id`", "").replace(
+                    "if(i.upstream_id != '', i.upstream_id, i.source_id)", "i.source_id"
+                )
+        return statement
+
+    statements = [older(s) for s in store.statements() if not s.startswith("ALTER TABLE")]
+    assert not [s for s in statements if "upstream_id" in s]
+    stamp = datetime.now(UTC).replace(microsecond=0).isoformat()
+    issue = dict(number=1, node_id="I_kwAB1", title="Issue", created_at=stamp, updated_at=stamp)
+
+    async def pages(repo, token, stream, since, **kwargs):
+        return feed.provider.Batch([issue] if stream == "items" else [], True)
+
+    monkeypatch.setattr(
+        feed.provider,
+        "metadata",
+        AsyncMock(return_value=dict(id=7, full_name="widgets/repo", private=False)),
+    )
+    monkeypatch.setattr(feed.provider, "pages", pages)
+    options = dict(
+        org=f.org, owner_uuid=f.owner, repo="widgets/repo", allowed_repos={"widgets/repo"}
+    )
+    ids = "SELECT upstream_id, toString(id) AS id FROM github_issues"
+    with monkeypatch.context() as before:
+        before.setattr(feed, "SCHEMA_VERSION", 6)
+        before.setattr(store, "statements", lambda: statements)
+        await feed.initialize(f.record, f.org, f.owner)
+        await feed.configure(
+            f.record, **options, token="read-only-fixture", provider_name="github", open_repos=set()
+        )
+        await feed.sync(f.record, **options)
+    assert (await store.owner(f.record))["schema_version"] == 6
+    columns = "SELECT name FROM system.columns WHERE database = currentDatabase()"
+    assert "upstream_id" not in {
+        r["name"] for r in await f.record.query_all(columns + " AND table = 'feed_issues'")
+    }
+    # this build's sync on the older record writes the item without its node id
+    await feed.sync(f.record, **options)
+    await feed.initialize(f.record, f.org, f.owner)
+    assert (await store.owner(f.record))["schema_version"] == feed.SCHEMA_VERSION == 7
+    assert await f.record.query_all(ids) == [
+        {"upstream_id": "", "id": str(item_id("issue", "widgets/repo#1"))}
+    ]
+    await feed.sync(f.record, **options)
+    assert await f.record.query_all(ids) == [
+        {"upstream_id": "I_kwAB1", "id": str(item_id("issue", "I_kwAB1"))}
+    ]
+
+
 async def test_a_sync_run_is_reported_on_the_sources_list_row(feed_record, monkeypatch):
     """A sync's report is a row of the deployment's store: `tracker.source.list` answers it
     on the source's row, the next run replaces it, and retiring the source empties it."""
@@ -286,7 +355,6 @@ async def test_a_sync_run_is_reported_on_the_sources_list_row(feed_record, monke
         await f.deployment.execute(
             f"GRANT SELECT ON `{f.database}`.`{view}` TO `{f.params['reader']}`"
         )
-    monkeypatch.setattr(settings, "tracker_org", f.org)
     monkeypatch.setattr(settings, "tracker_live_serve", True)
     monkeypatch.setattr(settings, "tracker_self_service_allow_private_hosts", True)
     monkeypatch.setattr(
@@ -302,7 +370,9 @@ async def test_a_sync_run_is_reported_on_the_sources_list_row(feed_record, monke
                         "database": f.database,
                     }
                 },
-                "namespaces": {namespace: {"source": name, "repos": ["widgets/repo"]}},
+                "namespaces": {
+                    namespace: {"org": f.org, "source": name, "repos": ["widgets/repo"]}
+                },
             }
         ),
     )
@@ -394,9 +464,7 @@ async def test_cli_initializes_the_owned_record_using_explicit_writer(feed_recor
         f.params["writer"],
         "--writer-password-env",
         f.password_env,
-        env=dict(
-            os.environ, LOOM_TRACKER_ORG=f.org, LOOM_TRACKER_SELF_SERVICE_ALLOW_PRIVATE_HOSTS="true"
-        ),
+        env=dict(os.environ, LOOM_TRACKER_SELF_SERVICE_ALLOW_PRIVATE_HOSTS="true"),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )

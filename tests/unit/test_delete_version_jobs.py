@@ -23,6 +23,8 @@ import pytest
 
 import server.memory.store as memory_repo
 from server.core import jobs, pg, rmt_carry
+from server.identity.app.request_scope import request_scope
+from server.identity.domain.read_scope import ReadFilters
 from server.memory.api.models_crud import MemoryDeleteVersionInput, MemoryDeleteVersionOutput
 from server.memory.app import handlers
 from server.memory.store import delete_checks, key_write_lock, pg_delete_checks, pg_memory, rows
@@ -429,18 +431,25 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 async def test_a_pass_claims_one_job_at_a_time_and_runs_each_under_its_lease(
     monkeypatch: pytest.MonkeyPatch, worker: list[str]
 ) -> None:
-    queued = [_job(org="a"), _job(_check(memory_key="k2"), org="b"), _job(org="c")]
+    queued = [_job(org="a"), _job(_check(memory_key="k2", user_id="u2"), org="b"), _job(org="c")]
     table = _Jobs(monkeypatch, queued)
     monkeypatch.setattr(settings, "delete_version_check_batch_size", 2)
     monkeypatch.setattr(settings, "pg_projection_wait_ms", 600_000)
     runs: list[tuple[Any, ...]] = []
+    scopes: list[ReadFilters] = []
 
     async def rerun(check: dict[str, Any], **kw: Any) -> Any:
-        runs.append((check["memory_key"], kw["deadline"], rmt_carry._lease_end.get()))
+        runs.append((check["memory_key"], kw["deadline"], rmt_carry.lease_end()))
+        scopes.append(request_scope())
         return STANDS
 
     monkeypatch.setattr(handlers, "rerun_delete_check", rerun)
     assert await delete_version_check.run_pass() == 2
+    # The deleting token's bound is not kept: the restore counts the user the delete named.
+    assert scopes == [
+        ReadFilters(scope="own_user", user_id="u1", session_id=None),
+        ReadFilters(scope="own_user", user_id="u2", session_id=None),
+    ]
     assert [(c["kind"], c["limit"], c["lease_s"], c["after"]) for c in table.claims] == [
         ("delete_version_check", 1, 120.0, None),
         ("delete_version_check", 1, 120.0, "a"),
@@ -554,6 +563,33 @@ async def test_clickhouse_only_reads_its_table_and_claims_no_job(
     ]
 
 
+async def test_clickhouse_only_runs_each_owed_check_under_the_user_it_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owed = [_check(), _check(memory_key="k2", user_id="u2")]
+    scopes: list[ReadFilters] = []
+
+    async def pending(**_: Any) -> list[dict[str, Any]]:
+        return owed
+
+    async def rerun(check: dict[str, Any], **_: Any) -> Any:
+        scopes.append(request_scope())
+        return STANDS
+
+    def hold(*_: str) -> Any:
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(memory_repo, "pending_delete_checks", pending)
+    monkeypatch.setattr(key_write_lock.key_write_locks, "hold", hold)
+    monkeypatch.setattr(handlers, "rerun_delete_check", rerun)
+    assert await delete_version_check.run_pass() == 2
+    # One pass holds the checks of deletes naming two users: each restore counts its own.
+    assert scopes == [
+        ReadFilters(scope="own_user", user_id="u1", session_id=None),
+        ReadFilters(scope="own_user", user_id="u2", session_id=None),
+    ]
+
+
 # -------------------------------------------------------------------- the retention
 
 
@@ -591,4 +627,5 @@ async def test_each_sweeps_backlog_is_read_from_its_cursor(monkeypatch: pytest.M
     after = datetime(2026, 1, 1, tzinfo=UTC)
     assert await pg_delete_checks.finished_age(after) == 0
     assert await pg_delete_checks.expired_age(after) == 0
-    assert sent == [(80.0, after), (30 * 86400.0, after)]
+    finished = list(jobs.FINISHED)
+    assert sent == [(pg_delete_checks.KIND, 80.0, finished, 0.0, after), (30 * 86400.0, after)]

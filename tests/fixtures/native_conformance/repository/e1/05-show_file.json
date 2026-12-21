@@ -1,0 +1,16 @@
+{
+  "name": "show_file",
+  "arguments": {
+    "commit": "7a5b3a54fa4cc16d08eda9ec1a47bc0bed2c955d",
+    "path": "docs/onboarding.md"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "# Onboarding\n\nYour first week, day by day.\n"
+      }
+    ],
+    "isError": false
+  }
+}

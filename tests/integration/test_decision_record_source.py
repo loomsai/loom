@@ -35,6 +35,12 @@ def _memory_row(ch: Any, agent: Any, key: str) -> dict[str, Any]:
     return row
 
 
+async def _seed(agent: Any, key: str) -> dict[str, Any]:
+    """The decision record memory.chain serves for the key."""
+    out: dict[str, Any] = (await agent.client.memory.chain({"memory_key": key}))["seed_decision"]
+    return out
+
+
 @pytest.mark.asyncio
 async def test_decision_row_carries_files_source_and_class(agent, ch_client) -> None:
     out = await agent.decision.record(
@@ -46,7 +52,7 @@ async def test_decision_row_carries_files_source_and_class(agent, ch_client) -> 
         files=FILES,
         source_resource_id=SOURCE,
         source_class="derived",
-        tags=["team:db", "decision:owner:db"],
+        tags=["team:db", "decision:area:db"],
     )
     key = out["memory_key"]
     statement = (
@@ -54,7 +60,7 @@ async def test_decision_row_carries_files_source_and_class(agent, ch_client) -> 
         "Decided spill into sorted runs and merge them because sorted runs reuse the "
         "ORDER BY merge. Rejected: a hash set on disk — rejected: random reads."
     )
-    tags = ["decision", "decision:category:design:spilling", "decision:owner:db", "team:db"]
+    tags = ["decision", "decision:category:design:spilling", "decision:area:db", "team:db"]
     expected = {
         "value": json.dumps(statement),
         "files": FILES,
@@ -237,7 +243,7 @@ async def test_a_proposed_decision_is_tagged_worded_and_served_as_proposed(
     assert _memory_row(ch_client, agent, key) == expected
     found = await agent.decision.precedents("hash join spills by partitions")
     assert {p["memory_key"]: p["stage"] for p in found["precedents"]}.get(key) == "proposed"
-    assert (await agent.decision.chain(key))["seed_decision"]["stage"] == "proposed"
+    assert (await _seed(agent, key))["stage"] == "proposed"
     pack = await agent.transport.post(
         "/v1/context.pack",
         {
@@ -260,7 +266,7 @@ async def test_a_proposed_decision_is_tagged_worded_and_served_as_proposed(
     await agent.decision.record(**body)
     decided = expected | {"value": json.dumps(said.format("Decided")), "tags": sorted(tags)}
     assert _memory_row(ch_client, agent, key) == decided
-    assert (await agent.decision.chain(key))["seed_decision"]["stage"] == "decided"
+    assert (await _seed(agent, key))["stage"] == "decided"
 
     # Proposed again, then an outcome: the decision was acted on, so the stage goes.
     await agent.decision.record(**body, stage="proposed")

@@ -82,6 +82,15 @@ def test_the_reasons_are_the_wire_literal() -> None:
         # 5. a restorable record of its id
         ({"record": record("copy_expired")}, ("copy_expired", "board-calls")),
         ({"record": record("store_retired", source="")}, ("store_retired", "board-calls")),
+        # a sync retirement's own record names its cause over the sync's delete row
+        (
+            {
+                "record": record("copy_expired"),
+                "event_type": "knowledge.delete",
+                "event_actor": SYNC,
+            },
+            ("copy_expired", "board-calls"),
+        ),
         # 6. a retirement row of its source, matched by time
         (
             {"retirement": Retirement("board-calls", "reported", SYNC, AT)},

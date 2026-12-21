@@ -22,6 +22,7 @@ def _codes(age: float | None, *, auth_on: bool = True) -> set[str]:
         "jwt_secret_is_dev_default",
         "llm_provider_inferred",
         "llm_provider_source",
+        "model_endpoints",
     ):
         setattr(cfg, name, getattr(settings, name))
     return {p.code for p in collect_problems(cfg, HealthState(revocation_age_s=age))}

@@ -7,10 +7,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from server.operations.reply_shape import ReplyChars
+
 Audience = Literal["user", "operator"]
 
 
-class HelpSearchInput(BaseModel):
+class HelpSearchInput(ReplyChars):
     """Search this build's documentation."""
 
     org: str = ""
@@ -45,7 +47,7 @@ class HelpSearchOutput(BaseModel):
     hits: list[HelpHit]
 
 
-class HelpGetInput(BaseModel):
+class HelpGetInput(ReplyChars):
     """Read one page of this build's documentation, or one section of it."""
 
     org: str = ""

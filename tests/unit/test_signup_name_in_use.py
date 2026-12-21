@@ -279,7 +279,7 @@ def test_the_lookup_leaves_out_only_the_tables_it_names() -> None:
     read = set(namespace_tables())
     left_out = set(census_tables("namespace")) - read
     assert left_out == {
-        "loom.idempotency",  # counted org-wide: no namespace column
+        "loom.idempotency",  # counted org-wide: it names a namespace only for a replay
         "loom.instance_transfer_orgs",  # counted org-wide: no namespace column
         "loom.memory_code_link_queue",  # a week-long queue, not ordered by org
         "loom.llm_response_cache",  # a week-long cache, not ordered by org
@@ -293,6 +293,11 @@ def test_the_lookup_leaves_out_only_the_tables_it_names() -> None:
         "loom.decision_sources",  # its own predicate: a decision's edges, by either namespace
         "loom.document_links",  # its own predicate: a page's edges, by either namespace
         "loom.document_link_targets",  # the same edges, ordered by their target
+        "loom.decision_proposals",  # its own predicate: proposed versions, by either namespace
+        "loom.ontology_code_refs",  # its own predicate: vocabulary refs, by code namespace
+        "loom.item_link_ends",  # beside loom.item_links rows, ordered by end
+        "loom.address_aliases",  # beside loom.address_alias_owners rows, ordered by alias
+        "loom.link_audit_labels",  # its own predicate: a sample, by either namespace
     }
     assert {"loom.memory", "loom.documents", "loom.chunks", "loom.code_chunks"} <= read
 
@@ -449,15 +454,17 @@ def test_the_in_use_read_is_sequential_for_every_caller(monkeypatch: pytest.Monk
 def test_a_memory_only_postgres_holds_marks_the_name_in_use(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With the Postgres authority, a memory committed but not yet delivered to
-    ClickHouse is in no census table there."""
-    from server.core import pg
+    """With the Postgres authority, a memory or repository entry committed but not yet
+    delivered to ClickHouse is in no census table there."""
+    from server.core import mode_steps, pg, pg_code_repos
     from server.identity.app.directory import IdentityDirectory
 
     asked: list[tuple[Any, ...]] = []
+    statements: list[str] = []
 
     async def _fetchrow(sql: str, *args: Any) -> Any:
         asked.append(args)
+        statements.append(sql)
         return {"?column?": 1} if args == ("dev", "team") else None
 
     async def _ch_finds_nothing(*_a: Any, **_k: Any) -> bool:
@@ -465,10 +472,12 @@ def test_a_memory_only_postgres_holds_marks_the_name_in_use(
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "fetchrow", _fetchrow)
+    monkeypatch.setattr(mode_steps, "_passed", {pg_code_repos.STEP})
     monkeypatch.setattr(namespace_census, "in_use", _ch_finds_nothing)
     assert asyncio.run(IdentityDirectory().in_use("dev", "team"))
     assert not asyncio.run(IdentityDirectory().in_use("dev", "other"))
     assert asked == [("dev", "team"), ("dev", "other")]
+    assert "FROM loom.code_repos WHERE org = $1 AND namespace = $2 AND active" in statements[0]
 
 
 def test_a_collection_name_is_not_signed_up(ch: _CH) -> None:
@@ -531,14 +540,15 @@ def test_a_tracker_source_feeding_the_name_marks_it_in_use() -> None:
 
 @needs_clickhouse
 def test_another_subjects_live_grant_holds_back_the_owners_completion() -> None:
-    """`grants.held_by_another`: the owner's own grant, under any case, and another's
+    """`grants.held_by_others`: the owner's own grant, under any case, and another's
     revoked grant do not count; another's live grant does."""
     from server.identity.store import grants as grants_repo
 
     def _held(*rows: str) -> bool:
         ch = _local_ch(*rows)
         subjects = ["kim", "kim@corp.test"]  # one person's spellings
-        return asyncio.run(grants_repo.held_by_another("dev", "team", subjects, ch=ch))  # type: ignore[arg-type]
+        held = asyncio.run(grants_repo.held_by_others("dev", ["team"], subjects, ch=ch))  # type: ignore[arg-type]
+        return held == {"team"}
 
     assert not _held(_grant("Kim", 1))
     assert not _held(_grant("Kim@Corp.test", 1))

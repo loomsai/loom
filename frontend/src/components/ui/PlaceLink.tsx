@@ -2,11 +2,12 @@ import { forwardRef, type ComponentPropsWithoutRef, type MouseEvent, type ReactN
 import { Link } from "@clickhouse/click-ui/Link";
 import { isModifiedClick } from "../../lib/graphLink";
 import { placeQuery } from "../../lib/libraryPlace";
-import { navigationHref } from "../../lib/state";
+import { loadHref } from "../../lib/state";
 
-/** A link to a place in the Library (a collection, All documents as `ALL_DOCUMENTS`, or null
+/** A link to a place in Documents (a collection, All documents as `ALL_DOCUMENTS`, or null
  *  for the header's namespace): a plain click opens it here, a modified one (a new tab or
- *  window) is the browser's. It takes a ref and other props, so a tooltip can wrap it.
+ *  window) is the browser's, which loads `loadHref`'s address. It takes a ref and other
+ *  props, so a tooltip can wrap it.
  *  `plain`: a bare anchor its class draws (a tree row, a chip), not Click UI's Link. */
 export const PlaceLink = forwardRef<
   HTMLAnchorElement,
@@ -18,7 +19,7 @@ export const PlaceLink = forwardRef<
   const props = {
     ...rest,
     ref,
-    href: navigationHref("knowledge", placeQuery(collection)),
+    href: loadHref("knowledge", placeQuery(collection)),
     onClick: (e: MouseEvent<HTMLAnchorElement>) => {
       // A wrapping tooltip trigger's handler runs first (it closes the tip): it does nothing
       // once the click's default is prevented.

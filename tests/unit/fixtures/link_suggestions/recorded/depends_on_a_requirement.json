@@ -1,0 +1,51 @@
+{
+  "about": "A new decision row that cites a stored requirement rests on it.",
+  "synthetic": true,
+  "negative": false,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "50943de283a4773349e50c657750bbbd532ddbb4a69bdd47a7bff092c4ce9b51",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "dec:integer-cents",
+      "value": "We store amounts as integer cents because billing totals must never drift by rounding.",
+      "tags": [
+        "source_role:user"
+      ],
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "req:no-rounding-drift",
+      "value": "Billing totals must never drift by rounding.",
+      "kind": "requirement"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {
+        "from": "N1",
+        "to": "S1",
+        "quote": "billing totals must never drift by rounding",
+        "reason": "The decision cites the rounding requirement as its reason.",
+        "relation": "depends_on"
+      }
+    ]
+  },
+  "gold": {
+    "kinds": [],
+    "links": [
+      {
+        "from": "N1",
+        "to": "S1",
+        "relation": "depends_on"
+      }
+    ]
+  }
+}

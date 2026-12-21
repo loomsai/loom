@@ -1,0 +1,15 @@
+{
+  "name": "fetch-page",
+  "arguments": {
+    "id": "doc-0001"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "<page id=\"doc-0001\">\n<title>Deploy runbook</title>\n<content>\n# Deploy runbook\n\nRoll one host first and watch its error rate.\n</content>\n</page>"
+      }
+    ],
+    "isError": false
+  }
+}

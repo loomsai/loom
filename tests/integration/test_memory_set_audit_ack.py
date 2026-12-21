@@ -162,8 +162,8 @@ async def test_a_postgres_write_keeps_its_receipt_when_the_audit_emit_fails(
     out = await handle_memory_set(inp)
     assert out.content_sha256 == sha256_value(inp.value)
     rows = await pg.fetch(
-        "SELECT audit->>'event_type' AS kind, audit->>'row_hash' AS hash "
-        "FROM loom.memory_revisions WHERE org=$1 AND namespace=$2 AND content_sha256=$3",
+        "SELECT payload->'audit'->>'event_type' AS kind, payload->'audit'->>'row_hash' AS hash "
+        "FROM loom.memory_journal WHERE org=$1 AND namespace=$2 AND content_sha256=$3",
         inp.org,
         inp.namespace,
         out.content_sha256,

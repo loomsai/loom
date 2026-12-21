@@ -103,7 +103,6 @@ async def tracker_record(ch_client: Any, monkeypatch: pytest.MonkeyPatch) -> Any
                 ],
             )
         target = ch_target()
-        monkeypatch.setattr(settings, "tracker_org", org)
         monkeypatch.setattr(settings, "tracker_live_serve", True)
         monkeypatch.setattr(settings, "tracker_self_service_allow_private_hosts", True)
         monkeypatch.setattr(
@@ -121,9 +120,16 @@ async def tracker_record(ch_client: Any, monkeypatch: pytest.MonkeyPatch) -> Any
                     },
                     "namespaces": {
                         ns: {
+                            "org": org,
                             "source": suffix,
                             "repos": ["Acme/widgets"],
                             "restricted": ns == restricted,
+                            # the private rows of its repository
+                            **(
+                                {"audience": {"containers": ["Acme/widgets"]}}
+                                if ns == restricted
+                                else {}
+                            ),
                         }
                         for ns in (standard, second, restricted)
                     },

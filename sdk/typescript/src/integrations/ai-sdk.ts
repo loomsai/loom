@@ -2,7 +2,7 @@
  * Loom as tools for the AI SDK (`ai`).
  *
  * `loomTools` returns Loom's agent verbs (`loom_remember`, `loom_recall`,
- * `loom_ask`, `loom_offload`, `loom_fetch`, `loom_note`) as an AI SDK
+ * `loom_ask`, `loom_offload`, `loom_read_parked`, `loom_note`) as an AI SDK
  * `ToolSet`, the record `generateText` and `streamText` take as `tools`, so the
  * model keeps and reads long-term memory in Loom during a call:
  *

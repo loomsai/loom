@@ -44,11 +44,12 @@ def test_qa_is_not_a_toolset() -> None:
 
 
 def test_settings_read_only_the_tracker_env_names(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LOOM_TRACKER_ORG", raising=False)
-    monkeypatch.setenv("LOOM_QA_ORG", "acme")
-    assert Settings(_env_file=None).tracker_org != "acme"
-    monkeypatch.setenv("LOOM_TRACKER_ORG", "acme")
-    assert Settings(_env_file=None).tracker_org == "acme"
+    configured = '{"sources": {}}'
+    monkeypatch.delenv("LOOM_TRACKER_SOURCES_JSON", raising=False)
+    monkeypatch.setenv("LOOM_QA_SOURCES_JSON", configured)
+    assert Settings(_env_file=None).tracker_sources_json != configured
+    monkeypatch.setenv("LOOM_TRACKER_SOURCES_JSON", configured)
+    assert Settings(_env_file=None).tracker_sources_json == configured
 
 
 def test_the_sdk_has_no_qa_module_or_attribute() -> None:

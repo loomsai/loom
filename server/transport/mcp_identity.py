@@ -1,8 +1,12 @@
 """MCP transport — caller identity / provenance resolution.
 
-Leaf module: client-name slugification, the session→agent cache, the org the defaults
-fill into a call (`filled_org`, which the fill writes) and the org a call acts in
-(`acting_org`, read by the pre-dispatch screen and the cell pre-check), and the caller's
+Leaf module: client-name slugification, the agent kept for a caller's session (the
+token's org, subject and pinned end user and the session id together,
+`mcp_runs.CallerSession`; the kept agents of the tokens under one root, a person's own
+token and those minted from it or the agents of one workload trust, count toward one
+share), the org
+the defaults fill into a call (`filled_org`, which the fill writes) and the org a call acts
+in (`acting_org`, read by the pre-dispatch screen and the cell pre-check), and the caller's
 default workspace (its namespace from `server.identity.app.caller_home`, which the token
 mint also asks for its `saves_to`).
 No imports back into ``server.transport.mcp``; constants come from ``mcp_config``.
@@ -11,30 +15,45 @@ No imports back into ``server.transport.mcp``; constants come from ``mcp_config`
 from __future__ import annotations
 
 import math
+import operator
 import uuid
 from contextvars import ContextVar
 from typing import Any
 
-from server.auth import tenancy
 from server.auth.authz import acts_in_other_orgs
 from server.auth.context import caller_org
-from server.code.app.common import plane_org_for
+from server.core.listed_names import shown_name
 from server.core.naming import present, slugify
 from server.core.ttl_cache import TtlCache
-from server.identity.app.caller_home import default_and_readable, home_subject
+from server.identity.app.caller_home import (
+    answers_here,
+    default_and_readable,
+    home_subject,
+)
 from server.operations.base import Operation, Role
-from server.transport import access_refusal as ar
 from server.transport import gates
 from server.transport._common import row_takes
-from server.transport.arg_check import shown_name
+from server.transport.arg_check import names_an_org
 from server.transport.assistant_call import assistant_call
 from server.transport.mcp_config import _DEFAULT_MCP_AGENT
+from server.transport.mcp_runs import CallerSession
 
-# Session -> agent, kept while the session is in use. A session the cap drops writes as
-# the agent its id names, or the default agent, until it initializes again.
-_MCP_AGENT_BY_SESSION: TtlCache[str, str] = TtlCache(
+# A caller's session -> agent, kept while the session is in use. A session the cap or its
+# holder's share drops writes as the agent its id names, or the default agent, until it
+# initializes again.
+_MCP_AGENT_BY_SESSION: TtlCache[CallerSession, str] = TtlCache(
     math.inf, name="transport.mcp_agents", maxsize=4096
 )
+# A holder keeps the agents of one part in this many of the cache's cap, a sixty-fourth,
+# and at least one: past that share, a handshake of one of its tokens drops the holder's
+# own least recently used sessions.
+# not a setting: the cache's cap is the knob, and the share is read from it at each handshake
+_HOLDERS_AT_FULL_SHARE = 64
+# The holder of a key, whose sessions count toward one share: the token's org claim, the
+# root of its chain and the end user it is pinned to. A person's own token and every token
+# minted from it, directly or through another minted token, are one; so are a workload
+# trust's own token, the tokens of its agents and every token minted from one of those.
+_holder_of = operator.attrgetter("org", "holder", "pinned_user")
 
 
 # A client whose MCP `clientInfo.name` differs from the agent id its own hooks
@@ -53,15 +72,25 @@ def _client_name_to_agent(client_name: str | None) -> str:
     return _CLIENT_AGENT_ALIASES.get(slug, slug)
 
 
-def _remember_client_for_session(session_id: str | None, client_name: str | None) -> None:
-    """Cache the slugified agent for a session, keyed on the MCP
-    `Mcp-Session-Id` header captured at the `initialize` handshake."""
-    if not session_id or not client_name:
+def _remember_client_for_session(session: CallerSession, client_name: str | None) -> None:
+    """Keep the slugified agent for the caller's session an `initialize` handshake
+    names: the caller and its `Mcp-Session-Id` header together. A holder at its share of
+    the cache (`_HOLDERS_AT_FULL_SHARE`) gives up its own least recently used sessions
+    first, whichever of its tokens opened them; a session already kept is kept again, with
+    the cache not listed and none dropped."""
+    if not session.session_id or not client_name:
         return
     agent = _client_name_to_agent(client_name)
     if agent == _DEFAULT_MCP_AGENT:
         return
-    _MCP_AGENT_BY_SESSION.put(session_id, agent)
+    # The membership test reads the session as used, which the put below does anyway.
+    if session not in _MCP_AGENT_BY_SESSION:
+        share = max(1, _MCP_AGENT_BY_SESSION.maxsize // _HOLDERS_AT_FULL_SHARE)
+        holder = _holder_of(session)
+        own = _MCP_AGENT_BY_SESSION.keys_where(lambda kept: _holder_of(kept) == holder)
+        for kept in own[: max(0, len(own) - (share - 1))]:
+            _MCP_AGENT_BY_SESSION.evict(kept)  # counted, as a drop for the cap is
+    _MCP_AGENT_BY_SESSION.put(session, agent)
 
 
 def new_session_id(client_name: str | None) -> str:
@@ -110,16 +139,16 @@ def client_name_of(payload: Any) -> str | None:
     return name if name is not None and name.strip() else None
 
 
-def _resolve_client_name(payload: Any, session_id: str | None) -> str | None:
+def _resolve_client_name(payload: Any, session: CallerSession) -> str | None:
     """Resolve the MCP client name for a request. Priority: inline
-    `params.clientInfo.name` (`client_name_of`), else the value cached against
-    `Mcp-Session-Id` at handshake time, else the slug the server-assigned id carries (any
+    `params.clientInfo.name` (`client_name_of`), else the value kept for the caller's
+    session at handshake time, else the slug the server-assigned id carries (any
     worker can read it). None when none is available."""
     name = client_name_of(payload)
     if name is not None:
         return name
-    if session_id:
-        return _MCP_AGENT_BY_SESSION.get(session_id) or _agent_from_session_id(session_id)
+    if session.session_id:
+        return _MCP_AGENT_BY_SESSION.get(session) or _agent_from_session_id(session.session_id)
     return None
 
 
@@ -129,35 +158,32 @@ def _resolve_client_name(payload: Any, session_id: str | None) -> str | None:
 _DEFAULT_NOTE: ContextVar[str] = ContextVar("loom_default_namespace_note", default="")
 
 
-def fills_caller_org(op: Operation, auth: Any) -> bool:
+def fills_caller_org(op: Operation) -> bool:
     """Whether a call of `op` naming no org has one filled in (`filled_org`): every op that
-    takes an org but code.* and a tracker op whose org is optional, which act in their
-    plane's org, as over HTTP. A tracker op is filled where its org is required (MCP hides
-    `org`, so the call cannot name one) and on a token's call where no tracker or code org
-    is set (`plane_org_for`), as an org-wide token has no org of its own for the gate."""
-    org = op.input_model.model_fields.get("org")
-    if org is None or op.name.startswith("code."):
-        return False
-    if not ar.is_plane_op(op.name):
-        return True
-    return org.is_required() or (auth is not None and not plane_org_for(op.name))
+    takes an org but code.*, which acts in the code plane's org (`plane_org_for`), as over
+    HTTP. A tracker op is filled as any other is: a tracker namespace belongs to one org,
+    the caller's. Unlike HTTP, a `*` token's call is filled too: the sign-up org is the
+    one whose namespace and agent the connection already fills and its instructions
+    name, and a refusal would answer VALIDATION_FAILED for a field the tool listing
+    hides."""
+    return "org" in op.input_model.model_fields and not op.name.startswith("code.")
 
 
-def filled_org(op: Operation, auth: Any) -> str | None:
-    """The org the defaults fill into a call of `op` naming none, where `fills_caller_org`:
-    the caller's, or with no token the plane's where one is set (tracker sources live in the
-    tracker org). None leaves the org to the op gate, or, where it is required, to
-    validation, as over HTTP."""
-    if not fills_caller_org(op, auth):
+def filled_org(op: Operation, arguments: dict[str, Any], auth: Any) -> str | None:
+    """The org the defaults fill into a call of `op` naming none, where `fills_caller_org`
+    and no other key of `arguments` names an org (`arg_check.names_an_org`): the caller's,
+    with no token the install's (`caller_org`). None leaves the org to the op gate, or,
+    where it is required, to validation, as over HTTP."""
+    if not fills_caller_org(op) or names_an_org(op.input_model, arguments):
         return None
-    return (auth is None and plane_org_for(op.name)) or caller_org(auth) or None
+    return caller_org(auth) or None
 
 
 def acting_org(op: Operation, arguments: dict[str, Any], auth: Any) -> str | None:
     """The org a call acts in: the one it names, else the one the defaults fill in
     (`filled_org`), else the op gate's (a plane's own org, the token's own)."""
     named_org = present(arguments.get("org"))
-    return named_org or filled_org(op, auth) or gates.resolve_org(op, None, auth)
+    return named_org or filled_org(op, arguments, auth) or gates.resolve_org(op, None, auth)
 
 
 def note_default_namespace(filled: bool, namespace: str, auth: Any) -> None:
@@ -199,18 +225,9 @@ async def _caller_defaults(
     org = caller_org(auth)
     if org is None:
         return None
-    # A platform admin or org-wide token places no org: where the cell does not hold its
-    # own org, the cell check refuses it there (WRONG_CELL, or a 503), so it has no default
-    # here and the gate authorizes the org each call acts in. A cell that records new orgs
-    # (`tenancy.records_new_orgs`) records the org instead, at its defaults read as at its
-    # first call; one that cannot read the org's row answers 503.
-    here = (
-        auth is None
-        or tenancy.scoped_to(auth, org)
-        or await tenancy.records_new_orgs()
-        or await tenancy.is_held(org, unread_raises=True)
-    )
     on_assistant = assistant_call() if assistant is None else assistant
+    # The cell check MCP and `GET /v1/me/default-namespace` share.
+    here = await answers_here(auth, org)
     namespace, readable = (
         await default_and_readable(auth, org, assistant=on_assistant) if here else ("", [])
     )
@@ -231,10 +248,14 @@ async def _caller_defaults(
 
 
 def other_orgs_note(defaults: dict[str, Any]) -> str:
-    """The default namespace's limit, for a caller that may act in other orgs."""
+    """The org a call naming none acts in, and the default namespace's limit, for a caller
+    that may act in other orgs."""
     if not defaults.get("crosses_orgs"):
         return ""
-    return f" A call naming an org other than `{defaults['org']}` gets no default namespace."
+    return (
+        f" Calls naming no org act in `{defaults['org']}`; one naming another org gets no "
+        "default namespace."
+    )
 
 
 def no_default_namespace_line(defaults: dict[str, Any]) -> str:

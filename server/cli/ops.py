@@ -5,13 +5,30 @@ sensitivity and integrity repairs. `loom --help` lists them."""
 from __future__ import annotations
 
 import argparse
+import asyncio
+import dataclasses
 import json
+import logging
 import sys
-from collections.abc import Mapping
-from typing import Any
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext, suppress
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 from server.cli._apply import add_apply_flags
 from server.cli._ch import OrgFree, dry_run_orgs, reads, run_connected, writes
+
+if TYPE_CHECKING:
+    from server.embedding import Embedder
+    from server.knowledge.api.models_knowledge import KnowledgeUpsertInput
+    from server.knowledge.domain.chunking import Chunk
+    from server.knowledge.domain.discussion import TurnMap
+    from server.knowledge.store.documents import DocumentRow
+
+log = logging.getLogger(__name__)
 
 
 def _cmd_recalibrate(args: argparse.Namespace) -> int:
@@ -47,124 +64,593 @@ def _cmd_recalibrate(args: argparse.Namespace) -> int:
 
 
 # ----------------------------------------------------------------------
-# loom rechunk — re-ingest stored documents through the current chunker
+# loom rechunk — cut stored documents again under the current windows
 # ----------------------------------------------------------------------
 
+# The run's rows in loom.worker_status, which Health → Workers shows, and its ledger rows.
+RECHUNK_WORKER = "knowledge_rechunk"
+RECHUNK_OPERATION = "cli.rechunk"
+# How often a run writes its progress row.
+PROGRESS_EVERY_S = 60.0  # not a setting: a row a minute shows a long run moving
+# The exit codes besides 0 (done) and 1 (a document failed).
+EXIT_REFUSED = 2  # a bad argument or an unknown source
+EXIT_HELD = 3  # held at the daily spend cap where the documents live
 
-async def rechunk_namespace(
+
+class RechunkRefused(Exception):
+    """The run cannot start; the message is the command's error line."""
+
+
+@dataclass
+class ClassCounts:
+    """The changed documents of one content class: their windows, the inputs sent to the
+    embedder and those a stored vector answered, and the spend, estimated for a dry run
+    (`cost_estimated`)."""
+
+    documents: int = 0
+    windows: int = 0
+    re_embedded: int = 0
+    reused: int = 0
+    cost_usd: float = 0.0
+    cost_estimated: bool = False
+
+
+@dataclass
+class RechunkCounts:
+    """One run of `loom rechunk`. `home` is where the documents live: the namespace, or a
+    mirrored source's mirror. Of the `documents` listed, `unchanged` already have the
+    windows the current settings cut and are left as they are, `skipped_uploads` are the
+    addresses of files `knowledge.ingest` stored, and the rest are `rewritten` or `failed`,
+    an address with no live row among the failed; `classes` counts the changed ones by
+    content class, and `windows_written` the windows of the rewritten ones."""
+
+    org: str
+    namespace: str
+    home: str
+    source: str = ""
+    source_uri: str = ""
+    documents: int = 0
+    unchanged: int = 0
+    skipped_uploads: list[str] = field(default_factory=list)
+    rewritten: int = 0
+    windows_written: int = 0
+    failed: list[str] = field(default_factory=list)
+    classes: dict[str, ClassCounts] = field(default_factory=dict)
+    held_at_cap: bool = False
+    duration_s: float = 0.0
+    dry_run: bool = True
+    model: str = ""
+    priced: bool = True
+
+    def total(self) -> ClassCounts:
+        """Every class's counts summed."""
+        out = ClassCounts()
+        for c in self.classes.values():
+            out.documents += c.documents
+            out.windows += c.windows
+            out.re_embedded += c.re_embedded
+            out.reused += c.reused
+            out.cost_usd += c.cost_usd
+            out.cost_estimated |= c.cost_estimated
+        return out
+
+    def exit_code(self) -> int:
+        if self.held_at_cap:
+            return EXIT_HELD
+        return 1 if self.failed else 0
+
+
+async def _selection(org: str, namespace: str, source: str) -> tuple[str, dict[str, Any] | None]:
+    """Where the run reads and writes, and the listing filter that selects its documents:
+    the namespace and every document, or for `source` its home and the copies it owns, as
+    `source_exclusions._copies` finds them (an assigned source's address prefix, else its
+    tag); None, reading nothing, for a mirrored source whose namespace has no mirror yet.
+    RechunkRefused for a source that is not active, or whose home this build cannot
+    name."""
+    from server.core.tag_sql import TagFilter
+    from server.knowledge.app.mirrors import live_mirror
+    from server.knowledge.domain import sources as domain
+    from server.knowledge.domain.assigned_source import assigned_prefix
+    from server.knowledge.store import sources as sources_repo
+
+    if not source:
+        return namespace, {}
+    name = domain.normalize_name(source)
+    src = await sources_repo.get_source(org, namespace, name)
+    if src is None:
+        raise RechunkRefused(f"no active source named {name} in {org}/{namespace}")
+    if src.access == domain.MIRRORED_ACCESS:
+        mirror = await live_mirror(org, namespace)
+        if not mirror:
+            return namespace, None
+        src = dataclasses.replace(src, mirror=mirror)
+    try:
+        home, tag = domain.home(src)
+    except ValueError as e:
+        raise RechunkRefused(str(e)) from None
+    if domain.is_assigned(src):
+        return home, {"uri_prefixes": [assigned_prefix(src.source_id)]}
+    return home, {"tag_filter": TagFilter((tag,), "exact_any")}
+
+
+def _rewrite_body(row: DocumentRow) -> KnowledgeUpsertInput:
+    """The upsert that sends a stored document's own text again: its address, title,
+    description, tags and metadata as stored."""
+    from server.knowledge.api.models_knowledge import KnowledgeUpsertInput
+    from server.knowledge.domain.sources import json_object
+
+    return KnowledgeUpsertInput(
+        org=row.org,
+        namespace=row.namespace,
+        source_uri=row.source_uri,
+        content=row.content,
+        title=row.title or "",
+        description=row.description or "",
+        tags=list(row.tags or []),
+        metadata=json_object(row.metadata),
+    )
+
+
+class _Rechunk:
+    """A run's state: its counts, the serving embedder, the listing filter and when it
+    last reported its progress."""
+
+    def __init__(
+        self,
+        counts: RechunkCounts,
+        embedder: Embedder,
+        select: dict[str, Any],
+        page_size: int,
+        progress: Callable[[RechunkCounts], Awaitable[None]] | None,
+    ) -> None:
+        from server.core.naming import is_mirror_name
+
+        self.counts = counts
+        self.embedder = embedder
+        self.select = select
+        self.page_size = page_size
+        self.progress = progress
+        self.reported = time.monotonic()
+        # A mirror's work is private: its spend goes to the mirror's own ledger.
+        self.private = is_mirror_name(counts.home)
+
+    async def pages(self) -> None:
+        """The documents newest first, a page at a time. A rewritten document moves above
+        the cursor, so no page reads it again. A write checks the spend cap before the
+        first page and before each page after one that spent, and stops when it holds."""
+        # not served: lists addresses; `_page` reads each row's text to cut it again
+        from server.knowledge.domain import list_order
+        from server.knowledge.store import documents as documents_repo
+
+        c = self.counts
+        if not c.dry_run and await self._over_cap():
+            return
+        if c.source_uri:
+            await self._page([c.source_uri])
+            return
+        cursor: list_order.Position | None = None
+        spent = False
+        while True:
+            page = await documents_repo.live_addresses(
+                c.org, c.home, limit=self.page_size, cursor=cursor, **self.select
+            )
+            if not page or (spent and await self._over_cap()):
+                return
+            last = page[-1]
+            cursor = list_order.position("ingested", last, c.home, str(last["source_uri"]))
+            spent = await self._page([str(d["source_uri"]) for d in page])
+            if len(page) < self.page_size:
+                return
+
+    async def _over_cap(self) -> bool:
+        """Whether the home's daily spend cap holds the run, read uncached once the spend
+        the run emitted is in the ledger; a failed read holds it."""
+        from server.observability import budget
+        from server.observability.events import get_emitter
+
+        await get_emitter().flush_now()
+        c = self.counts
+        c.held_at_cap = await budget.namespace_over_cap(c.org, c.home, fail_open=False)
+        return c.held_at_cap
+
+    async def _page(self, uris: list[str]) -> bool:
+        """Re-chunk the documents at `uris`, reading their rows, their carried turn maps and
+        their live chunks' inputs one statement each. True when a write spent."""
+        # not served: re-chunks the stored text, whose hidden marks the same text keeps
+        from server.knowledge.app import discussion_writes
+        from server.knowledge.domain.sources import json_object
+        from server.knowledge.store import chunks as chunks_repo
+        from server.knowledge.store import documents as documents_repo
+
+        c = self.counts
+        found = {
+            r.source_uri: r for r in await documents_repo.get_many_by_uris(c.org, c.home, uris)
+        }
+        c.documents += len(uris)
+        rows: list[DocumentRow] = []
+        for uri in uris:
+            row = found.get(uri)
+            if row is None:
+                self._failed(uri, "no live document row")
+            elif row.artifact_sha256:
+                # A file knowledge.ingest stored: its windows come from the file, which a
+                # new ingest of it cuts again; its text alone would lose its locators.
+                c.skipped_uploads.append(uri)
+            else:
+                rows.append(row)
+        if not rows:
+            return False
+        maps = await discussion_writes.carried_maps(
+            [(r, r.content, json_object(r.metadata)) for r in rows]
+        )
+        live = await chunks_repo.live_inputs(
+            c.org, c.home, self.embedder.model_name, self.embedder.dim, [r.source_uri for r in rows]
+        )
+        spent = False
+        for row in rows:
+            spent |= await self._document(row, maps.get(row.source_uri), live.get(row.source_uri))
+            if self.progress and time.monotonic() - self.reported >= PROGRESS_EVERY_S:
+                self.reported = time.monotonic()
+                await self.progress(c)
+        return spent
+
+    async def _document(
+        self, row: DocumentRow, turn_map: TurnMap | None, live: list[str] | None
+    ) -> bool:
+        """Plan the windows a rewrite of the document's text cuts. Equal to its live chunks'
+        embedding inputs, the document is unchanged and nothing is sent or written; else a
+        dry run estimates the rewrite and a write rewrites it. True when it spent."""
+        from server.knowledge.app import writes as knowledge_writes
+        from server.knowledge.domain.chunking import embed_input_digest
+
+        body = _rewrite_body(row)
+        try:
+            plan = await asyncio.to_thread(
+                knowledge_writes.rewrite_plan, body, row, turn_map, self.embedder
+            )
+        except Exception as e:  # noqa: BLE001 — one bad document must not stop the run
+            self._failed(row.source_uri, f"{type(e).__name__}: {e}")
+            return False
+        digests = [embed_input_digest(t) for t in knowledge_writes.embedding_texts(plan)]
+        if digests == live:
+            self.counts.unchanged += 1
+            return False
+        counted = self.counts.classes.setdefault(plan[0].content_class, ClassCounts())
+        counted.documents += 1
+        counted.windows += len(plan)
+        if self.counts.dry_run:
+            self._estimate(counted, plan, digests, live or [])
+            return False
+        return await self._rewrite(row, body, turn_map, counted, len(plan))
+
+    def _estimate(
+        self, counted: ClassCounts, plan: list[Chunk], digests: list[str], live: list[str]
+    ) -> None:
+        """A dry run's count of one document: a window whose input its own live chunks hold
+        keeps its vector, and each other distinct input is embedded at the price of its
+        tokens. An upper bound: the write also finds inputs elsewhere in the namespace."""
+        from server.observability.cost_accumulator import embed_cost_usd
+
+        held = set(live)
+        fresh = {d: chunk.tokens for d, chunk in zip(digests, plan, strict=True) if d not in held}
+        counted.reused += sum(d in held for d in digests)
+        counted.re_embedded += len(fresh)
+        counted.cost_usd += embed_cost_usd(self.embedder.model_name, sum(fresh.values()))
+        counted.cost_estimated = True
+
+    async def _rewrite(
+        self,
+        row: DocumentRow,
+        body: KnowledgeUpsertInput,
+        turn_map: TurnMap | None,
+        counted: ClassCounts,
+        windows: int,
+    ) -> bool:
+        """Write the document's `windows` again as a revision under its own access list,
+        author and hidden passages, its unchanged windows keeping their vectors, and book the
+        spend where the namespace cap reads it. True when it spent."""
+        from server.core.pg_lease import PublicationPending
+        from server.knowledge.app import vector_reuse
+        from server.knowledge.app import writes as knowledge_writes
+        from server.knowledge.domain import access_list
+        from server.llm import customer
+        from server.observability import cost_accumulator
+        from server.workers import cost_event
+
+        c = self.counts
+        started = time.monotonic()
+        with (
+            cost_accumulator.isolated_op() as acc,
+            customer.for_org(c.org, namespace=c.home),
+            vector_reuse.tally() as tally,
+        ):
+            try:
+                # PublicationPending: committed, and the delivery worker publishes it.
+                with suppress(PublicationPending):
+                    await knowledge_writes.handle_knowledge_upsert(
+                        body,
+                        # A write of the document since the read refuses this one (HeadMoved).
+                        read_version=row.version,
+                        permissions=access_list.from_json(row.access_json),
+                        review_route="internal:rechunk",
+                        turn_map=turn_map,
+                        embed_path="rechunk",
+                        rewrite=True,  # its source's screen; stored text is never refused
+                    )
+                c.rewritten += 1
+                c.windows_written += windows
+            except Exception as e:  # noqa: BLE001 — one bad document must not stop the run
+                self._failed(row.source_uri, f"{type(e).__name__}: {e}")
+            finally:
+                counted.re_embedded += tally.embedded
+                counted.reused += tally.reused
+                counted.cost_usd += acc.cost_usd
+                counted.cost_estimated |= acc.cost_estimated
+                spent = cost_event.spent(acc)
+                # Both drain `acc` into the document's ledger row and never raise.
+                if self.private:
+                    await cost_event.write_private_cost_event_for(
+                        org=c.org, namespace=c.home, operation=RECHUNK_OPERATION, started=started
+                    )
+                else:
+                    cost_event.emit_worker_cost_event_for(
+                        org=c.org, namespace=c.home, operation=RECHUNK_OPERATION, started=started
+                    )
+        return spent
+
+    def _failed(self, uri: str, error: str) -> None:
+        self.counts.failed.append(f"{uri}: {error}")
+        log.warning(
+            "rechunk of %s/%s: %s failed: %s", self.counts.org, self.counts.home, uri, error
+        )
+
+
+async def rechunk_documents(
     org: str,
     namespace: str,
     *,
+    source: str = "",
     source_uri: str = "",
-    dry_run: bool = False,
-    page_size: int = 100,
-) -> dict[str, Any]:
-    """Re-run every live document in a namespace through knowledge.upsert
-    from its stored content: the current chunker
-    (sections + breadcrumb) and embedder replace the chunks, old chunks are
-    superseded, and the term-frequency views see the new rows. Blobs are
-    carried forward by upsert. Returns counts; `dry_run` only lists."""
-    # not served: re-chunks the stored text, whose hidden marks the same text keeps
-    from server.core.pg_lease import PublicationPending
-    from server.knowledge.api.models_knowledge import KnowledgeUpsertInput
-    from server.knowledge.app.writes import handle_knowledge_upsert
-    from server.knowledge.store import documents as documents_repo
+    dry_run: bool = True,
+    page_size: int = 50,
+    progress: Callable[[RechunkCounts], Awaitable[None]] | None = None,
+) -> RechunkCounts:
+    """Cut a namespace's live documents again from their stored text under the current
+    window settings and the serving embedder: `source`'s alone (in its mirror for a
+    mirrored source), or the one at `source_uri`. A document whose windows equal its live
+    chunks' is left as it is, at no cost. A changed one is written again through
+    `knowledge.upsert` as a new revision with its access list, author and hidden passages,
+    each unchanged window keeping its stored vector, so only the new windows are embedded.
+    `dry_run` writes nothing and estimates the windows and the cost. A write stops when
+    the daily spend cap of the namespace, or of the mirror, holds it (`held_at_cap`),
+    after at most one page's spend past it. `progress` is called with the run's counts
+    as it starts and then about every `PROGRESS_EVERY_S`. RechunkRefused when the run
+    cannot start."""
+    from server.core.ch import query_tag
+    from server.embedding import get_embedder
+    from server.knowledge.app import private_sync
+    from server.knowledge.domain.sources import normalize_name
+    from server.observability.cost_accumulator import is_priced_for
+    from server.observability.events import get_emitter
 
-    docs: list[Mapping[str, Any]] = []
-    cursor: tuple[Any, str, str] | None = None
-    while True:
-        page = await documents_repo.list_with_chunk_counts(
+    started = time.monotonic()
+    with query_tag(RECHUNK_OPERATION):
+        home, select = await _selection(org, namespace, source)
+        embedder = get_embedder()
+        counts = RechunkCounts(
             org,
-            [namespace],
-            include_superseded=False,
-            # One source reads its own prefix of the namespace, not the whole of it.
-            uri_prefixes=[source_uri] if source_uri else None,
-            cursor=cursor,
-            limit=page_size,
+            namespace,
+            home,
+            # As the source is looked up and named in an error.
+            source=normalize_name(source),
+            source_uri=source_uri,
+            dry_run=dry_run,
+            model=embedder.model_name,
+            priced=is_priced_for(embedder.model_name, embedding=True),
         )
-        if not page:
-            break
-        docs.extend(page)
-        last = page[-1]
-        cursor = (last["ingested_at"], namespace, last["source_uri"])
-        if len(page) < page_size:
-            break
-    if source_uri:
-        docs = [d for d in docs if d.get("source_uri") == source_uri]
+        if select is None:
+            return counts
+        run = _Rechunk(counts, embedder, select, page_size, progress)
+        # A mirror's work runs in its private scope, which also keeps its log lines out.
+        with private_sync.scope() if run.private else nullcontext():
+            try:
+                if progress:
+                    await progress(counts)
+                await run.pages()
+            finally:
+                # The last page's spend reaches the ledger before the process exits.
+                await get_emitter().flush_now()
+            counts.duration_s = time.monotonic() - started
+            _log_run(counts)
+    return counts
 
-    out: dict[str, Any] = {
-        "namespace": namespace,
-        "documents": len(docs),
-        "rechunked": 0,
-        "chunks_before": 0,
-        "chunks_after": 0,
-        "failed": [],
-        "dry_run": dry_run,
-    }
-    for d in docs:
-        uri = str(d["source_uri"])
-        out["chunks_before"] += int(d.get("chunk_count") or d.get("chunks") or 0)
-        if dry_run:
-            continue
-        row = await documents_repo.get_one(org, namespace, uri)
-        if row is None:
-            out["failed"].append(f"{uri}: no live document row")
-            continue
+
+def _log_run(c: RechunkCounts) -> None:
+    total = c.total()
+    log.info(
+        "rechunk of %s/%s: %d document(s), %d unchanged, %d rewritten, %d failed, "
+        "%d window(s) re-embedded, %d reused, $%.4f%s",
+        c.org,
+        c.home,
+        c.documents,
+        c.unchanged,
+        c.rewritten,
+        len(c.failed),
+        total.re_embedded,
+        total.reused,
+        total.cost_usd,
+        ", held at the spend cap" if c.held_at_cap else "",
+    )
+
+
+def _rechunk_scope(c: RechunkCounts) -> str:
+    """What a run re-chunked, as its first line names it."""
+    if c.source:
+        where = f" (documents in {c.org}/{c.home})" if c.home != c.namespace else ""
+        return f"source {c.source} of {c.org}/{c.namespace}{where}"
+    if c.source_uri:
+        return f"{c.source_uri} of {c.org}/{c.namespace}"
+    return f"{c.org}/{c.namespace}"
+
+
+def _rechunk_row(name: str, c: ClassCounts) -> str:
+    return (
+        f"{name:<13}{c.documents:>9}{c.windows:>9}{c.re_embedded:>13}{c.reused:>8}"
+        f"{c.cost_usd:>10.4f}"
+    )
+
+
+def rechunk_lines(c: RechunkCounts) -> list[str]:
+    """What `loom rechunk` prints: the documents, a table of the changed ones by content
+    class, the duration and the model, and the notes the counts call for."""
+    verb = "would re-chunk" if c.dry_run else "re-chunked"
+    lines = [
+        f"{verb} {_rechunk_scope(c)}: {c.documents} document(s), {c.unchanged} unchanged, "
+        f"{len(c.skipped_uploads)} uploaded file(s) skipped, {len(c.failed)} failed",
+        f"{'class':<13}{'documents':>9}{'windows':>9}{'re-embedded':>13}{'reused':>8}"
+        f"{'cost_usd':>10}",
+    ]
+    lines += [_rechunk_row(name, counted) for name, counted in c.classes.items()]
+    total = c.total()
+    lines.append(_rechunk_row("total", total))
+    took = f"took {c.duration_s:.1f} s; model {c.model}"
+    if not c.priced:
+        took += " (the model has no price: cost shows 0)"
+    elif total.cost_estimated and not c.dry_run:
+        took += " (cost estimated)"
+    lines.append(took)
+    if c.dry_run:
+        lines.append(
+            "(estimated: at most this many windows re-embedded; run with --apply to re-chunk)"
+        )
+    if c.skipped_uploads:
+        lines.append(
+            "an uploaded file is cut from its original, not its stored text: ingest the "
+            "original again to re-chunk it"
+        )
+        lines += [f"  to ingest again: {u}" for u in c.skipped_uploads]
+    if c.held_at_cap:
+        lines.append(
+            f"held at the daily spend cap of {c.org}/{c.home} after {c.documents} document(s); "
+            "run the command again after the cap resets"
+        )
+    lines += [f"  failed: {f}" for f in c.failed]
+    return lines
+
+
+@dataclass
+class _PassRows:
+    """A run's rows in loom.worker_status, which Health → Workers shows: its progress, then
+    its end. They share the run's pass id and start, and each later finish replaces the row
+    before. A run on a mirror writes only its end, its state with no count, spend or
+    duration, as every private pass does: each of its rows would carry its start as its
+    finish, and the last of them could not be told from the others."""
+
+    namespace: str
+    started: datetime = field(default_factory=lambda: datetime.now(UTC))
+    pass_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    # The run's own counts, which it goes on adding to, from its start (`progress`).
+    counts: RechunkCounts | None = None
+
+    async def progress(self, counts: RechunkCounts) -> None:
+        """A row that shows the run running with its counts so far, at its start and then
+        about every `PROGRESS_EVERY_S`; none on a mirror."""
+        from server.core.naming import is_mirror_name
+
+        self.counts = counts
+        if not is_mirror_name(counts.home):
+            await self.write("partial", "running", counts)
+
+    async def stop(self, error: BaseException) -> None:
+        """End a run that raised: `cancelled` when interrupted, else `failed`, with its
+        counts and spend as they stood when it raised, or its state alone when it raised
+        before it started."""
+        status = "failed" if isinstance(error, Exception) else "cancelled"
+        await self.write(status, f"stopped: {type(error).__name__}", self.counts)
+
+    async def write(self, status: str, state: str, counts: RechunkCounts | None) -> None:
+        """One row: the state with `counts` and the duration, or the state alone without
+        counts or on a mirror."""
+        from server.core.naming import is_mirror_name
+        from server.workers import status_store
+
+        extra = {"command": "loom rechunk", "state": state}
         try:
-            meta = json.loads(row.metadata) if row.metadata else {}
-        except (TypeError, ValueError):
-            meta = {}
-        try:
-            res = await handle_knowledge_upsert(
-                KnowledgeUpsertInput(
-                    org=org,
-                    namespace=namespace,
-                    source_uri=uri,
-                    content=row.content,
-                    title=row.title or "",
-                    description=row.description or "",
-                    tags=list(row.tags or []),
-                    metadata=meta if isinstance(meta, dict) else {},
-                ),
-                # A write of the source since the read refuses this one.
-                read_version=row.version,
-                review_route="internal:rechunk",
+            if counts is None or is_mirror_name(counts.home):
+                fields: dict[str, Any] = {
+                    "finished": self.started,
+                    "detail": status_store.detail_text(None, extra),
+                }
+            else:
+                total = counts.total()
+                fields = {
+                    "finished": datetime.now(UTC),
+                    "items_planned": counts.documents,
+                    "items_done": counts.rewritten + counts.unchanged + len(counts.skipped_uploads),
+                    "rows_written": counts.windows_written,
+                    "spent_usd": total.cost_usd,
+                    "partial_failures": len(counts.failed),
+                    "detail": status_store.detail_text(
+                        {
+                            "unchanged": counts.unchanged,
+                            "re_embedded": total.re_embedded,
+                            "reused": total.reused,
+                        },
+                        extra,
+                    ),
+                }
+            await status_store.record_manual_pass(
+                RECHUNK_WORKER,
+                namespace=self.namespace,
+                status=status,
+                started=self.started,
+                pass_id=self.pass_id,
+                **fields,
             )
-        except PublicationPending:
-            # Committed: the delivery worker publishes the row, and the answer carries
-            # no chunk count, so `chunks_after` leaves this document out.
-            out["rechunked"] += 1
-            continue
-        except Exception as e:  # noqa: BLE001 — one bad document must not stop the pass
-            out["failed"].append(f"{uri}: {type(e).__name__}: {e}")
-            continue
-        out["rechunked"] += 1
-        out["chunks_after"] += int(res.chunks_created)
-    return out
+        except Exception as e:  # noqa: BLE001 — health reporting never fails the command
+            print(f"note: worker_status row not written: {e}", file=sys.stderr)
+
+
+# A run's end in its loom.worker_status row: status and state, by exit code.
+_RECHUNK_ENDS = {
+    0: ("ok", "done"),
+    1: ("failed", "documents failed"),
+    EXIT_HELD: ("partial", "held at the spend cap"),
+}
 
 
 def _cmd_rechunk(args: argparse.Namespace) -> int:
-    """Re-chunk and re-embed a namespace's documents from stored content so
-    documents ingested by an older build get section metadata, chunk context and
-    document frequency. Idempotent; costs one embedding call per new chunk."""
+    """Cut a namespace's documents, or one source's, again under the current window
+    settings and embedder, and print what that re-embedded, reused and cost; the counts
+    as one JSON object with `--json`. Exits 1 when a document failed, 2 on a bad argument
+    or an unknown source, 3 when held at the daily spend cap."""
 
     async def _run(ch: Any) -> int:
-        out = await rechunk_namespace(
-            args.org,
-            args.namespace,
-            source_uri=args.source_uri or "",
-            dry_run=bool(args.dry_run),
-        )
-        verb = "would re-chunk" if out["dry_run"] else "re-chunked"
-        print(
-            f"{verb} {out['rechunked'] if not out['dry_run'] else out['documents']} of "
-            f"{out['documents']} document(s) in {args.org}/{args.namespace}: "
-            f"{out['chunks_before']} chunk(s) before"
-            + ("" if out["dry_run"] else f", {out['chunks_after']} after")
-        )
-        for f in out["failed"]:
-            print(f"  failed: {f}")
-        return 1 if out["failed"] else 0
+        rows = None if args.dry_run else _PassRows(args.namespace)
+        try:
+            counts = await rechunk_documents(
+                args.org,
+                args.namespace,
+                source=args.source or "",
+                source_uri=args.source_uri or "",
+                dry_run=bool(args.dry_run),
+                progress=rows.progress if rows is not None else None,
+            )
+        except RechunkRefused as e:
+            print(f"error: {e}", file=sys.stderr)
+            return EXIT_REFUSED
+        except BaseException as e:  # The row ends the run failed or cancelled; the error goes on.
+            if rows is not None:
+                await rows.stop(e)
+            raise
+        rc = counts.exit_code()
+        if rows is not None:
+            await rows.write(*_RECHUNK_ENDS[rc], counts)
+        if args.json:
+            print(json.dumps(dataclasses.asdict(counts)))
+        else:
+            print("\n".join(rechunk_lines(counts)))
+        return rc
 
     return run_connected(_run, orgs=dry_run_orgs(args))
 

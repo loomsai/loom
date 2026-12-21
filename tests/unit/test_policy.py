@@ -393,6 +393,43 @@ async def test_rules_cache_hits_within_ttl_and_invalidates(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [("o", "n"), ()], ids=["namespace", "all"])
+async def test_a_rules_read_under_way_across_an_invalidate_is_not_kept(
+    monkeypatch, scope: tuple[str, ...]
+):
+    from server.identity.store import policy as policy_repo
+
+    def row(policy_id: str) -> dict[str, Any]:
+        return {
+            "policy_id": policy_id,
+            "effect": "forbid",
+            "actions": ["*"],
+            "condition": '{"op":"formerly","within":"1h","operation":["x"]}',
+            "description": "",
+            "enabled": True,
+        }
+
+    stored = [row("old")]
+    calls = {"n": 0}
+
+    async def fake_list(org: str, ns: str, *, include_disabled: bool = True, ch: Any = None):
+        seen = list(stored)
+        if calls["n"] == 0:  # a policy.set lands after the first read saw the rows
+            stored[:] = [row("new")]
+            P.invalidate(*scope)
+        calls["n"] += 1
+        return seen
+
+    monkeypatch.setattr(policy_repo, "list_rules", fake_list)
+    P.invalidate()
+    assert [r.policy_id for r in await P.rules_for("o", "n")] == ["old"]
+    # The next check reads the rules the set wrote, not the ones read before it.
+    assert [r.policy_id for r in await P.rules_for("o", "n")] == ["new"]
+    assert calls["n"] == 2
+    P.invalidate()
+
+
+@pytest.mark.asyncio
 async def test_bad_stored_rule_does_not_poison_the_rest(monkeypatch):
     from server.identity.store import policy as policy_repo
 

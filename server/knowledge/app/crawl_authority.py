@@ -198,6 +198,10 @@ class Authority:
     def __repr__(self) -> str:
         return "Authority(<redacted>)"
 
+    def time_left(self) -> float:
+        """Seconds until the deadline, past which every check of this authority refuses."""
+        return self.deadline - _now()
+
     def _listed(self, people: tuple[Person, ...]) -> None:
         if self._expansion is None or any(p not in self._expansion.people for p in people):
             raise CredentialRefused("crawl person unavailable")
@@ -276,6 +280,7 @@ class Authority:
                         standing=self,
                         limits=self.bounds,
                         deadline=self.deadline,
+                        org=self.source.org,
                     )
                     if result.customer != self.source.crawl_customer_id:
                         raise CredentialRefused("crawl workspace changed")
@@ -295,7 +300,8 @@ class Authority:
         Batched: a turn-wide checkout costs one read per `scim._IDS_PER_READ` addresses,
         not one per person."""
         self._listed(people)
-        if await scim.any_deactivated([a for p in people for a in p.addresses]):
+        addresses = [a for p in people for a in p.addresses]
+        if await scim.any_deactivated(addresses, org=self.source.org):
             raise CredentialRefused("crawl person unavailable")
 
     async def _directory(self, person: Person) -> None:

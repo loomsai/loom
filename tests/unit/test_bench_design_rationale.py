@@ -412,6 +412,56 @@ def test_the_ledger_refuses_a_call_that_could_cross_the_cap(tmp_path):
         Model("unlisted-model", complete, ledger)("answer", "s", "u", 1)
 
 
+def test_the_ledger_prices_a_long_context_call_at_its_tier_rate(tmp_path):
+    """300,000 in and 1,000 out on gpt-5.4 bill $5 and $22.50 per M past 272K input
+    tokens, so a $1 cap refuses the call the $2.50 and $15 base rates would admit."""
+    assert cost_usd("gpt-5.4", 300_000, 1000) == pytest.approx(1.5225)
+    with pytest.raises(CapReached):
+        Ledger(tmp_path / "ledger.jsonl", max_usd=1.0).check("gpt-5.4", 300_000, 1000)
+
+
+def test_calls_under_the_long_context_threshold_bill_base_rates_however_many_add_up(tmp_path):
+    """The long-context tier applies per request: a plan stage or an extraction estimate
+    of gpt-6-luna calls, each under 272K input tokens, bills $0.10 in and $0.50 out per M
+    though the calls add up past 272K, where one call would bill $0.20 and $0.75."""
+
+    def at_base(tin: int, tout: int) -> float:
+        return tin / 1e6 * 0.10 + tout / 1e6 * 0.50
+
+    cfg = run.Config(
+        out=Path("."),
+        arms=[1],
+        k=50,
+        reader="gpt-6-luna",
+        judges=["gpt-6-luna"],
+        judge_orders=2,
+        judge_repeats=1,
+    )
+    for u in run.plan(load(EXAMPLE), cfg)["usage"].values():
+        if not u["calls"]:
+            continue
+        assert u["in"] > 272_000
+        assert u["usd_at_caps"] == pytest.approx(at_base(u["in"], u["out_at_caps"]), abs=1e-4)
+        assert u["usd_typical"] == pytest.approx(at_base(u["in"], u["out_typical"]), abs=1e-4)
+    body = "\n\n".join(f"Paragraph {i} " + "word " * 60 for i in range(600))
+    calls = run.extraction_calls(Document("long", "u", "Long", f"# Title\n\n{body}"), 6000)
+    tin, tout = sum(t for t, _ in calls), sum(t for _, t in calls)
+    assert max(t for t, _ in calls) < 272_000 < tin
+    ledger = Ledger(tmp_path / "ledger.jsonl", max_usd=1.0)
+    ledger.charge_estimate("extract", "gpt-6-luna", calls)
+    assert ledger.spent() == pytest.approx(at_base(tin, tout))
+    assert cost_usd("gpt-6-luna", tin, tout) > ledger.spent()
+    assert ledger.rows()[0] | {"t": 0} == {
+        "t": 0,
+        "stage": "extract",
+        "model": "gpt-6-luna",
+        "in": tin,
+        "out": tout,
+        "usd": ledger.spent(),
+        "estimated": True,
+    }
+
+
 async def test_every_provider_request_is_checked_and_recorded(tmp_path):
     ledger = Ledger(tmp_path / "ledger.jsonl", max_usd=0.01)
     client = ProviderComplete("gpt-4o-mini", ledger)
@@ -499,26 +549,24 @@ def test_the_extraction_estimate_covers_every_window_the_extractor_reads():
     for window_chars in (500, 1000, 2900, 6000):
         chunks = [CorpusChunk("u", c.idx, c.text, c.section_path) for c in chunk_text(doc.content)]
         read = len(source_windows(chunks, set(), window_chars))
-        calls, tin, tout = run.extraction_estimate(doc, window_chars)
+        calls = run.extraction_calls(doc, window_chars)
         # Per window: two reads (a window read again) and one support check.
-        assert calls == 3 * read, window_chars
+        assert len(calls) == 3 * read, window_chars
         cap = llm_max_tokens("decision_extract")
-        assert tout == read * (2 * cap + llm_max_tokens("decision_support"))
+        assert sum(out for _, out in calls) == read * (2 * cap + llm_max_tokens("decision_support"))
         # Each window's text as sent, its [document]/[section] lines included, three times,
         # and the claims the check reads, up to the read's output cap.
         sent = sum(
             len(dx.user_prompt(w, doc.title)) for w in source_windows(chunks, set(), window_chars)
         )
-        assert tin >= 3 * sent // CHARS_PER_TOKEN_WORST + read * cap
+        assert sum(tin for tin, _ in calls) >= 3 * sent // CHARS_PER_TOKEN_WORST + read * cap
     # A re-run over a revision lists the known decisions: a longer prompt per call.
     ts = load(EXAMPLE)
     first = ts.documents["upload-retries"]
-    revised_calls, revised_in, _ = run.extraction_estimate(
-        dataclasses.replace(first, revision_of="x"), 6000
-    )
-    first_calls, first_in, _ = run.extraction_estimate(first, 6000)
+    revised = run.extraction_calls(dataclasses.replace(first, revision_of="x"), 6000)
+    plain = run.extraction_calls(first, 6000)
     # A re-run checks the stored decisions once more where a check finds one gone.
-    assert revised_calls == first_calls + first_calls // 3
+    assert len(revised) == len(plain) + len(plain) // 3
     known = settings.memory_decision_extract_known_max
     # The longest rows decision.record accepts (category 120, scenario 2000 characters),
     # as the prompt lists them.
@@ -527,9 +575,10 @@ def test_the_extraction_estimate_covers_every_window_the_extractor_reads():
     listed = len(dx.system_prompt(3, [longest] * known)) - len(dx.system_prompt(3))
     # Each read carries the whole list, each check every stored statement.
     stored = known * run.STORED_STATEMENT_MAX_CHARS
-    windows = first_calls // 3
+    windows = len(plain) // 3
     reads = checks = 2 * windows
-    assert revised_in - first_in >= (listed * reads + stored * checks) // CHARS_PER_TOKEN_WORST
+    added = sum(tin for tin, _ in revised) - sum(tin for tin, _ in plain)
+    assert added >= (listed * reads + stored * checks) // CHARS_PER_TOKEN_WORST
 
 
 # ---------------------------------------------------------------- end to end
@@ -813,7 +862,7 @@ def test_a_run_stopped_by_the_cap_resumes_without_spending_again(tmp_path, capsy
     # Room for the extraction estimates and a few answers, not for the whole run.
     probe = Ledger(tmp_path / "probe.jsonl", 100.0)
     for d in ts.documents.values():
-        probe.record("extract", "gpt-4o-mini", *run.extraction_estimate(d, 6000)[1:])
+        probe.charge_estimate("extract", "gpt-4o-mini", run.extraction_calls(d, 6000))
     tight = probe.spent() + 0.01
     cfg = _config(out, max_usd=tight)
     ledger = Ledger(out / "ledger.jsonl", tight)
@@ -854,8 +903,8 @@ def test_a_cap_below_the_first_extraction_stops_the_setup_and_the_resume_finishe
     out = tmp_path / "run"
     out.mkdir()
     loom = FakeLoom()
-    estimate = run.extraction_estimate(ts.documents["thumbnail-cache"], 6000)
-    cap = cost_usd("gpt-4o-mini", estimate[1], estimate[2]) / 2
+    calls = run.extraction_calls(ts.documents["thumbnail-cache"], 6000)
+    cap = sum(cost_usd("gpt-4o-mini", tin, tout) for tin, tout in calls) / 2
     cfg = _config(out, max_usd=cap)
     ledger = Ledger(out / "ledger.jsonl", cap)
     model = _fake_model(ledger)

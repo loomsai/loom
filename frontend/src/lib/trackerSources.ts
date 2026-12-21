@@ -38,6 +38,33 @@ export interface TrackerSourceNamespace {
    *  also at most its own grant, and none without one; `authz.delegated_role`).
    *  Absent from a server that predates it, which reads as `member_role`. */
   held_role?: TrackerMemberRole;
+  /** A private namespace serves nothing until it declares an audience. */
+  audience_declared?: boolean;
+  /** The declared audience, sent only to an admin of the namespace. */
+  audience?: TrackerAudience;
+}
+
+/** Which private rows a private namespace reads: the containers (the part of a record's
+ *  id before `#`, such as `Org/repo`) and the values of the private tables' audience column. */
+export interface TrackerAudience {
+  containers: string[];
+  values: string[];
+}
+
+/** One private namespace's audience, checked against the source (`AudienceCheck`). */
+export interface TrackerAudienceCheck {
+  namespace: string;
+  declared: boolean;
+  ok: boolean;
+  problem: string;
+  containers: number;
+  values: number;
+  /** table → what admits its rows: containers, values, both, the configured container, or not covered. */
+  tables: Record<string, string>;
+  /** Declared containers no row carries: named for an admin of the namespace only. */
+  unmatched_containers: string[];
+  unmatched_count: number;
+  notes: string[];
 }
 
 export interface TrackerContract {
@@ -47,6 +74,65 @@ export interface TrackerContract {
   checked_at: string;
   optional_present: string[];
   features: Record<string, unknown>;
+  /** The answer templates the source provides: null while unchecked, absent from a
+   *  server a release behind. */
+  readiness?: ContractReadiness | null;
+}
+
+/** How many of a source's answer templates are ready, and each one it does not provide
+ *  with the inputs it lacks. */
+export interface ContractReadiness {
+  ready: number;
+  not_provided: { template: string; missing: string[] }[];
+}
+
+/** One answer template's readiness on a source (`TemplateReadiness`,
+ *  server/tracker/api/models.py). The three lacking fields are absent when unchecked. */
+export interface TemplateReadiness {
+  template: string;
+  access: "public" | "restricted";
+  status: "ready" | "not_provided" | "unchecked";
+  /** The deciding inputs (`table`, `table.column`, a setting) the source lacks. */
+  not_provided?: string[];
+  /** Part of the answer → the inputs it lacks: the answer leaves the part out. */
+  parts_not_provided?: Record<string, string[]>;
+  /** Step parameter → the inputs it would need. */
+  when_not_provided?: Record<string, string[]>;
+  inputs: string[];
+}
+
+/** A template, or a part of a ready one, the source does not provide (`part` "" for the
+ *  whole template), and the inputs it needs. */
+export interface NotProvidedRow {
+  template: string;
+  part: string;
+  missing: string[];
+}
+
+/** Each template the source does not provide, then each part of a ready one. */
+export function notProvidedRows(rows: readonly TemplateReadiness[]): NotProvidedRow[] {
+  return rows.flatMap((r): NotProvidedRow[] => {
+    if (r.status === "not_provided") return [{ template: r.template, part: "", missing: r.not_provided ?? [] }];
+    if (r.status !== "ready") return [];
+    return Object.entries(r.parts_not_provided ?? {}).map(([part, missing]) => ({
+      template: r.template,
+      part,
+      missing,
+    }));
+  });
+}
+
+/** "18 ready · 4 not provided". */
+export function templatesLine(ready: number, notProvided: number): string {
+  return `${ready} ready · ${notProvided} not provided`;
+}
+
+/** What the sample of each table held, "github_issues zero, github_prs real"; "" when not
+ *  sampled. */
+export function samplesLine(samples: Record<string, string> | undefined): string {
+  return Object.entries(samples ?? {})
+    .map(([table, verdict]) => `${table} ${verdict}`)
+    .join(", ");
 }
 
 export interface TrackerFreshness {
@@ -216,6 +302,9 @@ export interface TrackerVerbs {
   manage: boolean;
   /** Why they are not offered, in words; "" when they are. */
   reason: string;
+  /** The private namespaces whose audience the caller may set (`tracker.source.set_audience`
+   *  needs admin of that namespace only). */
+  audience: string[];
 }
 
 const ADMIN_ROLES = new Set(["admin", "org_admin", "platform_admin"]);
@@ -236,7 +325,10 @@ export function trackerVerbs(
   const administers = (n: TrackerSourceNamespace) =>
     heldRole(n) === "admin" && (n.classification !== "restricted" || adminToken);
   const manage = source.namespaces.length > 0 && source.namespaces.every(administers);
-  if (manage) return { manage, reason: "" };
+  const audience = source.namespaces
+    .filter((n) => n.classification === "restricted" && administers(n))
+    .map((n) => n.namespace);
+  if (manage) return { manage, reason: "", audience };
   // The token is the reason only when the session administers every namespace.
   const blockedPrivate =
     !adminToken &&
@@ -244,6 +336,7 @@ export function trackerVerbs(
     source.namespaces.some((n) => n.classification === "restricted");
   return {
     manage,
+    audience,
     reason: blockedPrivate
       ? "A private namespace of this tracker needs an admin-role token of this org; this session's token is not one."
       : "You do not administer every namespace of this tracker.",
@@ -271,9 +364,18 @@ export interface TrackerContractReport {
   type_mismatches?: Record<string, Record<string, [string, string]>>;
   optional_present?: string[];
   optional_incomplete?: Record<string, string[]>;
+  /** A hidden catalogue: the optional table the credential was refused (not read) and
+   *  those the check could not describe (unknown, read as written). */
+  refused?: string[];
+  undescribed?: string[];
   features?: Record<string, boolean>;
+  /** Feature → table → what a sample of its rows held: real, zero, empty, no_rows, or
+   *  "unsampled: <error>". A feature is advertised only where one table holds real data. */
+  feature_samples?: Record<string, Record<string, string>>;
   aliased?: Record<string, Record<string, string>>;
   defaulted?: Record<string, Record<string, string>>;
+  /** Snapshot table → how the reads count it: each key once, from its latest row. */
+  current?: Record<string, string>;
 }
 
 export interface TrackerSourceForm {
@@ -288,13 +390,22 @@ export interface TrackerSourceForm {
   repos: string[];
   restricted: boolean;
   join_policy: "open" | "approval";
+  /** A private namespace's audience, one entry per line, as typed. */
+  audience_containers: string;
+  audience_values: string;
 }
 
 export interface TrackerSourceAddResult {
   name: string;
   host: string;
   database: string;
-  namespaces: { namespace: string; repos: string[]; classification: TrackerClassification; join_policy: JoinPolicy }[];
+  namespaces: {
+    namespace: string;
+    repos: string[];
+    classification: TrackerClassification;
+    join_policy: JoinPolicy;
+    audience?: TrackerAudience;
+  }[];
   contract: TrackerContractReport;
   roles: string[];
   my_role: string;
@@ -302,6 +413,8 @@ export interface TrackerSourceAddResult {
   written?: boolean;
   /** table → a CREATE OR REPLACE VIEW draft for each required table the schema fails on. */
   view_templates?: Record<string, string>;
+  /** One per private namespace the add names; a dry run leaves the containers unchecked. */
+  audiences?: TrackerAudienceCheck[];
 }
 
 export interface TrackerSourceCheckResult {
@@ -310,12 +423,71 @@ export interface TrackerSourceCheckResult {
   reachable: boolean;
   contract: TrackerContractReport;
   view_templates?: Record<string, string>;
+  /** One per private namespace of the source; absent from a server that predates them. */
+  audiences?: TrackerAudienceCheck[];
+  /** Absent from a server a release behind. */
+  readiness?: TemplateReadiness[];
+  /** What item ids follow: `upstream_id` keeps an item's id across a move. */
+  id_basis?: "upstream_id" | "source_id" | "";
+  id_note?: string;
+  /** For an admin of one of the source's namespaces; null for anyone else. */
+  dangling_edges?: TrackerDanglingEdges | null;
+}
+
+/** The edges of a sample with an end that matches no item row, by the end's kind. */
+export interface TrackerDanglingEdges {
+  sampled: number;
+  dangling: number;
+  by_reason: Record<string, number>;
+  /** Why the sample was not read, or "". */
+  note: string;
+}
+
+/** What a source's item ids follow, as a sentence; null when the check did not say. */
+export function idBasisLine(r: Pick<TrackerSourceCheckResult, "id_basis" | "id_note">): string | null {
+  if (r.id_note) return r.id_note;
+  return r.id_basis ? `ids follow ${r.id_basis}` : null;
+}
+
+/** The dangling edges of the sample: the count and its reasons, or why it is unchecked. */
+export function danglingLine(d: TrackerDanglingEdges): string {
+  if (d.note) return `dangling edges: ${d.note}`;
+  const reasons = Object.entries(d.by_reason)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([reason, n]) => `${reason} ${n}`)
+    .join(", ");
+  return `dangling edges: ${d.dangling} of ${d.sampled} sampled${reasons ? ` (${reasons})` : ""}`;
+}
+
+export interface TrackerAudienceResult {
+  name: string;
+  namespace: string;
+  audience: TrackerAudience | null;
+  check: TrackerAudienceCheck;
+  dry_run: boolean;
+  written: boolean;
+}
+
+/** The entries of a one-per-line text area: trimmed, each once, the empty lines dropped. */
+export function entriesOf(text: string): string[] {
+  return [...new Set(text.split("\n").map((l) => l.trim()))].filter(Boolean);
+}
+
+/** The audience two text areas declare; null when both are empty, which declares none. */
+export function audienceOf(containers: string, values: string): TrackerAudience | null {
+  const a = { containers: entriesOf(containers), values: entriesOf(values) };
+  return a.containers.length || a.values.length ? a : null;
 }
 
 /** The server's rules (`server/tracker/app/sources.py`), said before the round trip. */
 const NAME_RE = /^[a-z][a-z0-9_-]{1,31}$/;
 const NS_RE = /^(?:tracker|qa)-[a-z0-9][a-z0-9-]{1,62}$/;
-const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+
+/** The `repos` entries the server accepts. It refuses a whole list for one entry it does not. */
+export function acceptedRepos(repos: string[]): string[] {
+  return repos.filter((r) => REPO_RE.test(r));
+}
 
 /** `tracker-<name>`, the namespace a source's form proposes (`_` is not a namespace character). */
 export function defaultNamespaceFor(name: string): string {
@@ -338,7 +510,7 @@ export function sourceFormProblems(f: TrackerSourceForm): string[] {
   if (!f.password) out.push("Password is required.");
   if (!NS_RE.test(f.namespace.trim())) out.push("Namespace: tracker-<team>, lower-case letters, digits and -.");
   const bad = f.repos.find((r) => !REPO_RE.test(r));
-  if (bad) out.push(`Repositories are Org/repo, not “${bad}”.`);
+  if (bad) out.push(`Repositories are Org/repo, each part at most 100 characters, not “${bad}”.`);
   if (f.repos.length === 0) out.push("Name at least one repository: a tracker reads only the repositories it lists.");
   return out;
 }
@@ -367,6 +539,8 @@ export function sourceAddBody(
         repos: f.repos,
         restricted: f.restricted,
         join_policy: f.restricted ? null : f.join_policy,
+        // A private namespace without one is added, and serves nothing until one is declared
+        ...(f.restricted ? { audience: audienceOf(f.audience_containers, f.audience_values) } : {}),
       },
     ],
     dry_run: dryRun,
@@ -379,7 +553,7 @@ export function formFingerprint(f: TrackerSourceForm): string {
   return JSON.stringify({ ...f, repos: [...f.repos].sort() });
 }
 
-export type ContractTableState = "ok" | "aliased" | "missing" | "incomplete" | "absent";
+export type ContractTableState = "ok" | "aliased" | "missing" | "incomplete" | "absent" | "refused" | "unknown";
 
 export interface ContractTableRow {
   table: string;
@@ -392,15 +566,21 @@ export interface ContractTableRow {
 const LOGICAL_TABLES = ["github_issues", "github_prs", "edges"] as const;
 
 /** The report, table by table: the required three always, then the optional
- *  tables the source holds (complete or not). */
+ *  tables the source holds (complete or not), refuses the credential, or the check
+ *  could not describe. A present table's columns the source spells another way or
+ *  lacks (read as a default) make it `aliased`, and a present snapshot table says how
+ *  the reads count its rows. */
 export function contractRows(r: TrackerContractReport): ContractTableRow[] {
   const rows: ContractTableRow[] = [];
   const joined = (m?: Record<string, string>) => (m ? Object.keys(m).join(", ") : "");
+  const readAs = (table: string): string[] => {
+    const aliased = joined(r.aliased?.[table]);
+    const defaulted = joined(r.defaulted?.[table]);
+    return [aliased && `read another way: ${aliased}`, defaulted && `not provided: ${defaulted}`].filter(Boolean);
+  };
   for (const table of LOGICAL_TABLES) {
     const missingCols = r.missing_columns?.[table] ?? [];
     const mism = r.type_mismatches?.[table] ?? {};
-    const aliased = joined(r.aliased?.[table]);
-    const defaulted = joined(r.defaulted?.[table]);
     if ((r.missing_tables ?? []).includes(table)) {
       rows.push({ table, required: true, state: "missing", detail: "no such table or view in the database" });
     } else if (missingCols.length || Object.keys(mism).length) {
@@ -410,9 +590,7 @@ export function contractRows(r: TrackerContractReport): ContractTableRow[] {
       ].filter(Boolean);
       rows.push({ table, required: true, state: "incomplete", detail: parts.join("; ") });
     } else {
-      const parts = [aliased && `read another way: ${aliased}`, defaulted && `not provided: ${defaulted}`].filter(
-        Boolean,
-      );
+      const parts = readAs(table);
       rows.push({
         table,
         required: true,
@@ -421,10 +599,20 @@ export function contractRows(r: TrackerContractReport): ContractTableRow[] {
       });
     }
   }
-  for (const table of r.optional_present ?? [])
-    rows.push({ table, required: false, state: "ok", detail: "optional, present" });
+  for (const table of r.optional_present ?? []) {
+    const read = readAs(table);
+    const counted = r.current?.[table];
+    const parts = ["optional, present", ...read, ...(counted ? [`counted: ${counted}`] : [])];
+    rows.push({ table, required: false, state: read.length ? "aliased" : "ok", detail: parts.join("; ") });
+  }
   for (const [table, what] of Object.entries(r.optional_incomplete ?? {})) {
     rows.push({ table, required: false, state: "incomplete", detail: `optional, not read: ${what.join("; ")}` });
+  }
+  for (const table of r.refused ?? []) {
+    rows.push({ table, required: false, state: "refused", detail: "optional, not read: access refused to this user" });
+  }
+  for (const table of r.undescribed ?? []) {
+    rows.push({ table, required: false, state: "unknown", detail: "optional, not described: reads that need it run" });
   }
   return rows;
 }
@@ -585,6 +773,8 @@ export interface TrackerContractCatalogue {
   database: string;
   tables: ContractTable[];
   templates: Record<string, string>;
+  /** Each answer template's inputs; with a `source`, its readiness there. */
+  readiness?: TemplateReadiness[];
 }
 
 /** One `.sql` file: the header that says what to do, then the views asked for. */
@@ -593,7 +783,8 @@ export function templatesFile(cat: TrackerContractCatalogue, tables: readonly st
     `-- Views Loom reads, in ${cat.database}. Replace <your_table> with the table each record lives in,`,
     "-- map every column marked MUST map, keep a default only where you have no data, then run this",
     "-- in your ClickHouse and choose Check in Loom.",
-    "-- Keep DEFINER (Loom's user reads the views, not your tables) and loom_uuid5 (the ids Loom computes).",
+    "-- Keep DEFINER (Loom's user reads the views, not your tables) and the loom_item_id and loom_uuid5",
+    "-- functions (the ids Loom computes).",
     "",
   ].join("\n");
   // The read-only user, as the last statement
@@ -729,7 +920,7 @@ export const ROLE_FIELDS: Record<LogicalTable, FieldSpec[]> = {
   edges: [
     { key: "from_ref", label: "From", hint: "the change's 'Org/repo#number'", core: true, kind: "ref" },
     { key: "to_ref", label: "To", hint: "the item's 'Org/repo#number'", core: true, kind: "ref" },
-    { key: "rel_type", label: "Relation", hint: "fixes / duplicate_of / related_to …", core: true, kind: "type" },
+    { key: "rel_type", label: "Relation", hint: "fixes / duplicate_of / references …", core: true, kind: "type" },
     { key: "from_type", label: "From kind", hint: "github_pr / github_issue …", core: true, kind: "type" },
     { key: "to_type", label: "To kind", hint: "", core: true, kind: "type" },
     { key: "created_at", label: "When", hint: "" },

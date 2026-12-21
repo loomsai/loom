@@ -1,28 +1,31 @@
 """knowledge.move's answers that need no store: where the caller cannot write, the same
-place, a synced document, a held source, an earlier move's copy, an erasure, and one
-source failing among others."""
+place, a synced document, a held source, an earlier move's copy, an erasure, a speaker
+erasure at the target, and one source failing among others."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
-from server.core import org_quota, pg
+from server.core import governance_journal, org_quota, pg
 from server.core.ch import sequential_reads_active
 from server.core.errors import HoldsUnreadableError, LegalHoldError, ValidationError
 from server.core.leases import ClaimExpired
 from server.core.object_store import ObjectStoreError
 from server.core.pg_lease import PublicationPending
+from server.erasure.domain.scopes import ERASED
 from server.identity.app import retention_stamp
 from server.knowledge.api.models_knowledge import KnowledgeMoveInput
 from server.knowledge.app import move
 from server.knowledge.app.anchoring import AnchorOutcome
 from server.knowledge.app.document_effects import WriteContext
+from server.knowledge.domain.legal_holds import unreadable_message
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
 from server.knowledge.store import blobs
 from server.knowledge.store import documents as documents_repo
@@ -69,6 +72,8 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "deleted": [],
         "taken_back": [],
         "audited": [],
+        # What each audit write answers, in order; past the list, a written row.
+        "audit_answers": [],
         "originals": [],
         "tables": {"src": [], "dst": []},
         "head_moved": False,
@@ -164,7 +169,8 @@ def store(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     async def emit(**row: Any) -> str:
         state["audited"].append(row)
-        return ""
+        answers = state["audit_answers"]
+        return answers.pop(0) if answers else "hash"
 
     monkeypatch.setattr(move.documents_repo, "get_one", get_one)
     monkeypatch.setattr(move.documents_repo, "get_many_by_uris", get_many)
@@ -244,7 +250,7 @@ async def test_the_arrival_ends_the_edges_there_unless_the_carry_ended_them(
     for carry in (carried, fails):
         monkeypatch.setattr(move, "_carry", carry)
         arrival = WriteContext(ORG, "dst", URI, "knowledge.move", "human:ada", None, there)
-        await move._delete_and_record(src, set(), None, arrival)
+        await move._delete_and_record(src, "dst", set(), None, arrival)
     assert [[(c.namespace, c.row is None, c.inert_edges) for c in cs] for cs in handed] == [
         [("dst", False, "ended"), ("src", True, "end")],
         [("dst", False, "end"), ("src", True, "end")],
@@ -331,6 +337,11 @@ async def test_one_source_failing_leaves_the_others_answered(store: dict[str, An
         ("doc://4", True, ""),
     ]
     assert store["deleted"] == ["doc://1", "doc://4"]
+    # One row for each document that moved, naming only itself.
+    assert sorted(r["subject"]["source_uris"] for r in store["audited"]) == [
+        ["doc://1"],
+        ["doc://4"],
+    ]
 
 
 async def test_a_failure_of_the_request_answers_as_itself_after_the_others_moved(
@@ -346,6 +357,46 @@ async def test_a_failure_of_the_request_answers_as_itself_after_the_others_moved
         await _run(uris=uris)
     assert sorted(store["taken_back"]) == ["doc://1", "doc://3"]
     assert store["deleted"] == []
+
+
+async def test_the_moves_own_row_is_written_right_after_its_tombstone(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the move's own row waits for the end of its call: a row that lands after
+    the document was moved back and deleted would count for that delete's tombstone, and
+    the source would read moved."""
+    events: list[str] = []
+
+    async def deleted(doc: DocumentRow) -> bool:
+        events.append("tombstone")
+        return True
+
+    async def effects(ctxs: list[WriteContext]) -> list[AnchorOutcome]:
+        events.append(f"row {len(store['audited'])}")
+        return [AnchorOutcome() for _ in ctxs]
+
+    monkeypatch.setattr(move, "_delete_source", deleted)
+    monkeypatch.setattr(move.document_effects, "after_publish_many", effects)
+    moved: set[str] = set()
+    await move._delete_and_record(_doc("src"), "dst", moved, None, None)
+    [row] = store["audited"]
+    assert (row["namespace"], row["subject"]) == (
+        "dst",
+        {"from_namespace": "src", "source_uris": [URI]},
+    )
+    assert moved == {URI} and events == ["tombstone", "row 1"]
+
+
+async def test_a_row_that_failed_at_its_tombstone_is_not_written_later(
+    store: dict[str, Any],
+) -> None:
+    """Fails when the call writes a move's row that failed at its tombstone once more, after
+    its claims are given up: if the document was moved back and deleted meanwhile, that row
+    lands within a minute of the delete's tombstone, and the source reads moved. Without
+    the row the move reads as a plain delete."""
+    store["audit_answers"] = [""]  # the write at the tombstone fails open
+    assert _answers(await _run()) == [(URI, True, "")]
+    assert len(store["audited"]) == 1
 
 
 async def test_the_moves_that_finished_before_a_failure_are_audited(
@@ -543,6 +594,155 @@ async def test_which_erasures_reach_a_document(
     assert (await _reads_of_erasing(monkeypatch, rows))[0] is reached
 
 
+_REAL_ERASING = move._erasing  # the handler's own read: the `store` fixture stands one in
+
+
+def _waits(
+    monkeypatch: pytest.MonkeyPatch,
+    waiting: dict[str, set[str]],
+    *,
+    unreadable: set[str] | None = None,
+) -> list[tuple[str, list[str], list[str]]]:
+    """The waiting erasures (`loom.erasure_hold_waits`) answering the addresses of
+    `waiting` by namespace, and failing for an address of `unreadable`, over a ledger
+    that lists no erasure; the reads asked."""
+    reads: list[tuple[str, list[str], list[str]]] = []
+
+    async def waiting_of(org: str, nss: list[str], uris: list[str], **_: Any) -> dict[str, str]:
+        reads.append((org, list(nss), list(uris)))
+        if unreadable and unreadable.intersection(uris):
+            raise RuntimeError("ClickHouse is down")
+        return {u: "E-1" for u in uris if any(u in waiting.get(ns, ()) for ns in nss)}
+
+    async def no_erasure(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return []
+
+    monkeypatch.setattr("server.knowledge.store.legal_holds.waiting_erasure_of", waiting_of)
+    monkeypatch.setattr(move.ledger_reads, "unfinished_reaching", no_erasure)
+    return reads
+
+
+@pytest.mark.parametrize("where", ["src", "dst"])
+async def test_an_erasure_waiting_on_either_address_reaches_the_document(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """A legal hold kept the address out of an erasure that completed: the release leg
+    still rewrites or deletes what is there, whatever the ledger lists."""
+    _waits(monkeypatch, {where: {URI}})
+    assert await move._erasing(_doc("src"), STARTED - 3600, "dst", STARTED) is True
+
+
+async def test_the_waiting_erasures_are_read_once_for_where_it_is_and_where_it_goes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads = _waits(monkeypatch, {"other": {URI}, "src": {"doc://b.md"}})
+    assert await move._erasing(_doc("src"), STARTED - 3600, "dst", STARTED) is False
+    assert reads == [(ORG, ["src", "dst"], [URI])]
+
+
+async def test_waiting_erasures_that_cannot_be_read_refuse_the_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _waits(monkeypatch, {}, unreadable={URI})
+    with pytest.raises(HoldsUnreadableError) as e:
+        await move._erasing(_doc("src"), STARTED - 3600, "dst", STARTED)
+    assert e.value.status_code == 503 and e.value.message == unreadable_message("move")
+
+
+@pytest.mark.parametrize("where", ["src", "dst"])
+async def test_a_waiting_erasure_leaves_the_document_where_it_was(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    monkeypatch.setattr(move, "_erasing", _REAL_ERASING)
+    _waits(monkeypatch, {where: {URI}})
+    assert _answers(await _run()) == [(URI, False, "erased")]
+    assert store["copied"] == [] and store["originals"] == [] and store["deleted"] == []
+    assert store["events"] == [] and store["audited"] == []
+
+
+async def test_a_waiting_erasure_first_read_under_the_claims_takes_the_copy_back(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An erasure records its wait on the address the document goes to after the move's
+    first read: the copy is taken back before the source's delete."""
+    monkeypatch.setattr(move, "_erasing", _REAL_ERASING)
+    waiting: dict[str, set[str]] = {}
+    _waits(monkeypatch, waiting)
+    store["on_claim"] = lambda: waiting.update(dst={URI})
+    assert _answers(await _run()) == [(URI, False, "erased")]
+    assert store["copied"] == [URI] and store["taken_back"] == [URI]
+    assert store["deleted"] == [] and store["audited"] == []
+
+
+async def test_waiting_erasures_on_both_addresses_leave_the_document_where_it_was(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(move, "_erasing", _REAL_ERASING)
+    reads = _waits(monkeypatch, {"src": {URI}, "dst": {URI}})
+    assert _answers(await _run()) == [(URI, False, "erased")]
+    assert reads == [(ORG, ["src", "dst"], [URI])]  # one read answers for both
+    assert store["copied"] == [] and store["originals"] == [] and store["deleted"] == []
+    assert store["events"] == [] and store["audited"] == []
+
+
+async def test_a_waiting_erasure_on_one_document_leaves_the_others_moved(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = "doc://b.md"
+    store["src"][other] = _doc("src", other, title="B")
+    monkeypatch.setattr(move, "_erasing", _REAL_ERASING)
+    _waits(monkeypatch, {"src": {other}})
+    assert _answers(await _run(uris=[other, URI])) == [(other, False, "erased"), (URI, True, "")]
+    # Of the document an erasure waits on nothing is written; the other moved whole.
+    assert store["originals"] == [URI] and store["copied"] == [URI]
+    assert store["deleted"] == [URI] and store["taken_back"] == []
+    [row] = store["audited"]
+    assert row["subject"] == {"from_namespace": "src", "source_uris": [URI]}
+
+
+async def test_waiting_erasures_unreadable_under_the_claims_take_the_copy_back_and_reset_the_index(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unread waiting rows mean an erasure is owed: the copy goes, and the index where it
+    went is asked to be built again, as for an erasure met there."""
+    monkeypatch.setattr(move, "_erasing", _REAL_ERASING)
+    unread: set[str] = set()
+    resets: list[tuple[str, str]] = []
+
+    async def reset(org: str, ns: str) -> None:
+        resets.append((org, ns))
+
+    monkeypatch.setattr(move.chunk_writes, "reset_after_erasure", reset)
+    _waits(monkeypatch, {}, unreadable=unread)
+    store["on_claim"] = lambda: unread.add(URI)
+    with pytest.raises(HoldsUnreadableError) as e:
+        await _run()
+    assert e.value.message == unreadable_message("move") and e.value.extra["moved"] == []
+    assert store["copied"] == [URI] and store["taken_back"] == [URI]
+    assert resets == [(ORG, "dst")]
+    assert store["deleted"] == [] and store["audited"] == []
+
+
+async def test_unreadable_waiting_erasures_of_one_document_leave_the_others_moved(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = "doc://b.md"
+    store["src"][other] = _doc("src", other, title="B")
+    monkeypatch.setattr(move, "_erasing", _REAL_ERASING)
+    _waits(monkeypatch, {}, unreadable={other})
+    with pytest.raises(HoldsUnreadableError) as e:
+        await _run(uris=[URI, other])
+    assert (e.value.status_code, e.value.code) == (503, "HOLDS_UNREADABLE")
+    assert e.value.message == (
+        "Loom couldn't check legal holds, so 'B' was not moved; the call moved 1 of its 2 "
+        "documents. Try again in a minute."
+    )
+    assert e.value.extra["moved"] == [URI] and e.value.extra["source_uri"] == other
+    # Nothing of the refused document is written: no original, no copy, no tombstone.
+    assert store["originals"] == [URI] and store["copied"] == [URI]
+    assert store["deleted"] == [URI] and store["taken_back"] == []
+
+
 @pytest.fixture
 def originals(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """An original held as a ClickHouse row in `src` whose copy does not land, and what
@@ -630,6 +830,9 @@ def real_copy(store: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[st
     async def models(*args: Any) -> list[str]:
         return ["m"]
 
+    async def no_rows(*args: Any) -> list[Any]:
+        return []
+
     async def stamps(keys: set[tuple[str, str]], *, ch: Any = None) -> dict[Any, Any]:
         return {key: retention_stamp.Stamp(0, 0, 0, time.monotonic()) for key in keys}
 
@@ -638,6 +841,7 @@ def real_copy(store: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[st
     monkeypatch.setattr(move, "_remove_copy", take_back)
     monkeypatch.setattr(move.chunks_repo, "copy_revision", copy_revision)
     monkeypatch.setattr(move.chunks_repo, "embedding_models", models)
+    monkeypatch.setattr(move.held_items, "rows_of", no_rows)
     for repo, names in (
         (move.chunks_repo, ("retire_versions", "delete_versions")),
         (move.documents_repo, ("insert_one", "drop_committed")),
@@ -651,6 +855,7 @@ def real_copy(store: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[st
 
 _REAL_COPY = move._copy
 _REAL_REMOVE_COPY = move._remove_copy
+_REAL_DELETE_SOURCE = move._delete_source
 _REAL_INSERT_ONE = documents_repo.insert_one
 
 
@@ -709,6 +914,56 @@ async def test_a_copy_onto_a_protected_deleted_document_stays_protected(
     assert copy.version > deleted.version
     got = {c: getattr(copy, c) for c in kept}
     assert got == (kept if moved == "unprotected" else own)
+
+
+@pytest.mark.parametrize("named", ["the document", "the deleted document it is copied over"])
+async def test_the_copy_and_the_tombstone_take_the_names_stored_under_the_claims(
+    real_copy: dict[str, Any], monkeypatch: pytest.MonkeyPatch, named: str
+) -> None:
+    """Fails when the move builds its copy or its tombstone from the rows it read before
+    its claims: a user erasure that wrote `<erased>` over the names in place since (the
+    versions do not move) would leave the name on the copy, where the erasure's rewrite
+    does not look again, and on the tombstone."""
+    people = ("published_by", "protected_by", "hidden_visible_by")
+    by_ana = dict.fromkeys(people, "human:ana@example.com")
+    over = {"version": 5, "superseded_at": datetime(2026, 2, 1)}
+    if named == "the document":
+        real_copy["src"][URI] = _doc("src", **by_ana)
+    else:  # an unprotected document takes the protection kept at the address it goes to
+        real_copy["dst"][URI] = _doc("dst", **over, protected_by=by_ana["protected_by"])
+    real_copy["copy_gate"].set()
+    written: list[Any] = []
+
+    def erased() -> None:  # after the move's reads, before its claims
+        if named == "the document":
+            real_copy["src"][URI] = _doc("src", **dict.fromkeys(people, ERASED))
+        else:
+            real_copy["dst"][URI] = _doc("dst", **over, protected_by=ERASED)
+
+    async def insert_one(row: Any, **_: Any) -> None:
+        written.append(row)
+        if row["namespace"] == "dst":
+            real_copy["dst"][URI] = documents_repo.row_of(row)
+
+    async def no_effects(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    real_copy["on_claim"] = erased
+    monkeypatch.setattr(documents_repo, "insert_one", insert_one)
+    monkeypatch.setattr(move, "_delete_source", _REAL_DELETE_SOURCE)
+    monkeypatch.setattr(move, "_carry", no_effects)
+    monkeypatch.setattr(move.document_effects, "after_publish_many", no_effects)
+    monkeypatch.setattr(move.document_rules, "review_actor", lambda: "human:dana")
+    assert _answers(await _run()) == [(URI, True, "")]
+    copy, tombstone = written
+    assert (copy["namespace"], copy["superseded_at"]) == ("dst", None)
+    assert tombstone["namespace"] == "src" and tombstone["superseded_at"] is not None
+    if named == "the document":
+        assert [{c: row[c] for c in people} for row in written] == [
+            dict.fromkeys(people, ERASED)
+        ] * 2
+    else:
+        assert copy["protected_by"] == ERASED
 
 
 async def test_a_cancel_during_the_chunk_copy_takes_the_copy_back_under_the_claims(
@@ -823,6 +1078,22 @@ async def test_a_failed_table_cleanup_after_the_tombstone_counts_the_move(
     monkeypatch.setattr(move.datasets_repo, "forget_published", failed)
     assert _answers(await _run()) == [(URI, True, "")]
     assert store["audited"][0]["subject"]["source_uris"] == [URI]
+
+
+async def test_the_table_cleanup_after_the_tombstone_runs_inside_the_source_removal(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The source's removal wrote its record before the tombstone: the datasets delete that
+    # follows is one that record covers, not a removal of its own.
+    scopes: list[frozenset[str]] = []
+
+    async def forget(org: str, ns: str, through: dict[str, int]) -> None:
+        scopes.append(governance_journal.scope_tables())
+
+    monkeypatch.setattr(move.datasets_repo, "forget_published", forget)
+    assert _answers(await _run()) == [(URI, True, "")]
+    [scope] = scopes
+    assert {"loom.datasets", "loom.dataset_rows"} <= scope
 
 
 async def test_a_retry_after_a_delete_cut_off_between_its_retirement_and_tombstone(
@@ -1112,20 +1383,19 @@ async def test_the_namespace_moved_to_is_registered_under_the_transports_rule(
     from server.identity.app import namespace_autoregister
     from server.settings import settings
 
-    registered: list[tuple[str, str, bool]] = []
+    registered: list[tuple[str, str, Any]] = []
 
-    async def ensure(
-        org: str, ns: str, *, subject: str, op_name: str, ownerless: bool = False
-    ) -> bool:
-        registered.append((ns, op_name, ownerless))
+    async def ensure(org: str, ns: str, *, auth: Any, op_name: str) -> bool:
+        registered.append((ns, op_name, auth))
         return True
 
+    caller = SimpleNamespace(subject="svc", org=ORG)
     monkeypatch.setattr(namespace_autoregister, "ensure_registered", ensure)
     monkeypatch.setattr(settings, "namespace_autoregister_enabled", enabled)
-    monkeypatch.setattr(move, "current_auth", lambda: SimpleNamespace(subject="svc", org=ORG))
+    monkeypatch.setattr(move, "current_auth", lambda: caller)
     assert _answers(await _run()) == [(URI, True, "")]
-    # A token of the org the move lands in registers the namespace as its owner.
-    assert registered == ([("dst", "knowledge.move", False)] if enabled else [])
+    # The caller goes along, so the row's owner is read from it as for the transports.
+    assert registered == ([("dst", "knowledge.move", caller)] if enabled else [])
 
 
 async def test_a_wildcard_namespace_is_refused(store: dict[str, Any]) -> None:
@@ -1198,6 +1468,48 @@ async def test_a_copy_taken_back_after_it_landed_is_removed_whole(
         "forget",
         "forget table",
     ]
+
+
+@pytest.mark.parametrize("head_moved", [False, True])
+async def test_a_copy_carries_the_held_values_and_its_take_back_removes_them(
+    taken_back: dict[str, Any], monkeypatch: pytest.MonkeyPatch, head_moved: bool
+) -> None:
+    """The copy's held rows are the source's at the copy's namespace and revision, put in
+    before its row; a copy taken back takes them back with it."""
+    value = {"org": "acme", "namespace": "src", "source_uri": URI, "match_hmac": "h", "revision": 3}
+    inserted: list[dict[str, Any]] = []
+    restored: list[tuple[list[Any], list[Any]]] = []
+
+    async def rows_of(org: str, ns: str, uri: str) -> list[dict[str, Any]]:
+        return [value] if (ns, uri) == ("src", URI) else []
+
+    async def stored_rows(*args: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def insert_held(rows: list[dict[str, Any]]) -> None:
+        inserted.extend(rows)
+        taken_back["calls"].append("held")
+
+    async def restore(rows: list[Any], replaced: list[Any]) -> None:
+        restored.append((list(rows), list(replaced)))
+
+    for name, fake in (
+        ("rows_of", rows_of),
+        ("stored_rows", stored_rows),
+        ("insert_held", insert_held),
+        ("restore", restore),
+    ):
+        monkeypatch.setattr(move.held_items, name, fake)
+    taken_back["head_moved"] = head_moved
+    out = _answers(await _run())
+    assert inserted == [{**value, "namespace": "dst", "revision": 1}]
+    assert taken_back["calls"][0] == "held"
+    if head_moved:
+        assert out == [(URI, False, "busy")]
+        assert restored == [(inserted, [])]
+    else:
+        assert out == [(URI, True, "")]
+        assert restored == []
 
 
 async def test_a_copy_erased_meanwhile_is_taken_back_whole(
@@ -1303,6 +1615,8 @@ def maps(store: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, An
         "has_sequential": [],
         "order": [],
         "fail_write": None,
+        # The attribution opt-out rewrites the move started, by (org, namespace).
+        "rewrites": [],
     }
     store["src"][URI] = _doc("src", metadata=_MEETING, revision=3)
 
@@ -1330,6 +1644,11 @@ def maps(store: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, An
     monkeypatch.setattr(move.discussion_turns, "has_turn_map", has_turn_map)
     monkeypatch.setattr(discussion_writes.discussion_turns, "write_turn_maps", write_turn_maps)
     monkeypatch.setattr(move, "_delete_source", delete)
+    monkeypatch.setattr(
+        move.attribution_optout,
+        "schedule_rewrite",
+        lambda org, ns: state["rewrites"].append((org, ns)),
+    )
     return state
 
 
@@ -1339,6 +1658,21 @@ async def test_a_moved_transcript_hands_its_turn_map_to_the_copy(
     assert _answers(await _run()) == [(URI, True, "")]
     assert store["copied_maps"] == [maps["stored"][("src", URI, 3)]]
     assert maps["reads"] == [[("src", URI, 3)]] and maps["has"] == []
+
+
+async def test_a_moved_meeting_starts_the_targets_attribution_opt_out_rewrite(
+    store: dict[str, Any], maps: dict[str, Any]
+) -> None:
+    assert _answers(await _run()) == [(URI, True, "")]
+    assert maps["rewrites"] == [(ORG, "dst")]
+
+
+async def test_a_meeting_that_did_not_move_starts_no_rewrite(
+    store: dict[str, Any], maps: dict[str, Any]
+) -> None:
+    store["dst"][URI] = _doc("dst", content_sha256="other")
+    assert _answers(await _run()) == [(URI, False, "exists")]
+    assert maps["rewrites"] == []
 
 
 async def test_a_transcript_without_a_map_moves_without_one(
@@ -1354,6 +1688,7 @@ async def test_a_document_that_is_no_discussion_reads_no_map(
 ) -> None:
     store["src"][URI] = _doc("src", revision=3)
     assert _answers(await _run()) == [(URI, True, "")]
+    assert maps["rewrites"] == []
     assert maps["reads"] == [] and maps["has"] == [] and store["copied_maps"] == [None]
 
 
@@ -1488,3 +1823,262 @@ async def test_a_pending_copy_still_gets_its_map(
     await _run()
     assert written == [("dst", URI, 1, "Weekly")]
     assert "taken back" not in real_copy["events"]
+
+
+# ---- the target's speaker suppression ----
+
+
+def _meeting_doc(turns: list[tuple[str, str]]) -> tuple[DocumentRow, Any]:
+    """A meeting in `src` and its turn map."""
+    from tests.unit import speaker_world as sw
+
+    d = sw.meeting(URI, turns)
+    metadata = json.dumps({"ingested_format": "transcript", "item_type": "meeting_transcript"})
+    return _doc("src", content=d.text, title=d.row.title, metadata=metadata), d.turn_map
+
+
+class _Kept:
+    """The target's one entry keeping Ana out, its holds, and the wait rows written."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, turn_map: Any) -> None:
+        from server.erasure.app import hold_waits, speaker_entries
+        from tests.unit import speaker_world as sw
+
+        self.entry = sw.entry_of(sw.stored(sw.request(), org=ORG), "dst", org=ORG)
+        self.entries: Any = (self.entry,)
+        self.holds: dict[str, tuple[int, ...]] = {}
+        self.waits: list[tuple[str, Any, dict[str, Any]]] = []
+        self.entry_reads: list[str] = []
+
+        async def active_entries(org: str, ns: str) -> Any:
+            self.entry_reads.append(ns)
+            if isinstance(self.entries, Exception):
+                raise self.entries
+            return self.entries
+
+        async def held_set(org: str, ns: str) -> Any:
+            from server.knowledge.domain.legal_holds import HeldSet
+
+            return HeldSet({}, self.holds)
+
+        async def held_documents(org: str, ns: str, uris: list[str], **_: Any) -> Any:
+            return {u: self.holds[u] for u in uris if u in self.holds}
+
+        async def moved_map(doc: DocumentRow, dst: str, earlier: Any) -> Any:
+            return turn_map
+
+        async def record_waits(
+            org: str, ns: str, erasure_id: Any, kind: str, holds: Any, **kw: Any
+        ) -> int:
+            self.waits.append((ns, holds, kw))
+            return 1
+
+        monkeypatch.setattr(speaker_entries, "active_entries", active_entries)
+        monkeypatch.setattr(move.legal_holds, "held_set", held_set)
+        monkeypatch.setattr(move.legal_holds, "held_documents", held_documents)
+        monkeypatch.setattr(move, "_moved_map", moved_map)
+        monkeypatch.setattr(hold_waits, "record_waits", record_waits)
+
+
+async def test_a_meeting_whose_text_the_target_keeps_a_person_out_of_is_refused(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy cannot re-chunk, so the move would store the person's words where a
+    speaker erasure keeps them out: it is refused, naming the entry."""
+    from tests.unit import speaker_world as sw
+
+    doc, tm = _meeting_doc([("Ana Ruiz", sw.SHIP), ("Ben Ode", sw.DEMO)])
+    store["src"][URI] = doc
+    kept = _Kept(monkeypatch, tm)
+    out = await _run()
+    assert _answers(out) == [(URI, False, "suppressed")]
+    assert out.results[0].suppression_entry == kept.entry.entry_id
+    assert store["copied"] == [] and store["deleted"] == []
+    assert kept.entry_reads == ["dst"]
+
+
+async def test_a_meeting_held_at_the_target_moves_whole_and_its_turns_wait(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit import speaker_world as sw
+
+    doc, tm = _meeting_doc([("Ana Ruiz", sw.SHIP), ("Ben Ode", sw.DEMO)])
+    store["src"][URI] = doc
+    kept = _Kept(monkeypatch, tm)
+    kept.holds = {URI: (3,)}
+    assert _answers(await _run()) == [(URI, True, "")]
+    assert store["copied_maps"] == [tm]
+    [(namespace, holds, wait)] = kept.waits
+    assert (namespace, holds) == ("dst", {URI: (3,)})
+    assert wait["suppression_entry"] == kept.entry.entry_id
+    assert wait["turns"] == {URI: 1}
+
+
+async def test_a_silent_attendee_moves_with_the_map_the_target_keeps(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit import speaker_world as sw
+
+    doc, tm = _meeting_doc([("Ben Ode", sw.DEMO)])
+    store["src"][URI] = doc
+    _Kept(monkeypatch, tm)
+    assert _answers(await _run()) == [(URI, True, "")]
+    [copied] = store["copied_maps"]
+    assert [p.name for p in copied.participants] == ["Ben Ode"]
+
+
+async def test_unreadable_entries_at_the_target_answer_busy(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit import speaker_world as sw
+
+    doc, tm = _meeting_doc([("Ana Ruiz", sw.SHIP)])
+    store["src"][URI] = doc
+    kept = _Kept(monkeypatch, tm)
+    kept.entries = RuntimeError("store down")
+    assert _answers(await _run()) == [(URI, False, "busy")]
+    assert store["copied"] == [] and store["deleted"] == []
+
+
+def _keeping_out(monkeypatch: pytest.MonkeyPatch, found: Any) -> list[tuple[str, str]]:
+    """The target's entries that erased a document whole (`speaker_entries.erased_whole_at`):
+    `found`, an entry whose forms are Ana's email at URI, or an exception the read raises;
+    the reads recorded."""
+    from server.erasure.app import speaker_entries
+
+    reads: list[tuple[str, str]] = []
+
+    async def erased_whole_at(org: str, ns: str, at: str) -> Any:
+        reads.append((ns, at))
+        if isinstance(found, Exception):
+            raise found
+        return tuple(e for e in found if at in e.added)
+
+    monkeypatch.setattr(speaker_entries, "erased_whole_at", erased_whole_at)
+    return reads
+
+
+def _erased_whole() -> Any:
+    """An entry of `dst` that erased the document at URI whole, holding Ana's email."""
+    from server.erasure.domain import speaker_match as sm
+    from server.erasure.domain.person_hash import person_hash
+    from server.knowledge.app.removal_audit import address_sha256
+
+    return sm.SuppressionEntry(
+        entry_id="sx_5", erasure_id="er_5", reference="",
+        person=sm.HashedPerson(ORG, frozenset(), frozenset(), frozenset()),
+        retitle_later=False, retitled=frozenset(), selected={}, kept_titles=frozenset(),
+        decision_reach=None, include_naming_decisions=None, state="active",
+        added=frozenset({address_sha256(URI)}),
+        forms=frozenset({person_hash(ORG, "form", "ana@acme.com")}),
+    )  # fmt: skip
+
+
+async def test_a_document_the_target_erased_whole_is_refused_while_it_names_the_person(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a document of any kind moves to an address a person erasure at the
+    target erased whole while its text writes one of the person's forms, or when one
+    that writes none is refused."""
+    from server.knowledge.app.removal_audit import address_sha256
+
+    store["src"][URI] = _doc("src", content="Questions go to ana@acme.com")
+    reads = _keeping_out(monkeypatch, (_erased_whole(),))
+    out = await _run()
+    assert _answers(out) == [(URI, False, "suppressed")]
+    assert out.results[0].suppression_entry == "sx_5"
+    assert store["copied"] == [] and store["deleted"] == []
+    assert reads == [("dst", address_sha256(URI))]
+    store["src"][URI] = _doc("src", content="Week one checklist")
+    assert _answers(await _run()) == [(URI, True, "")]
+
+
+async def test_an_unreadable_keep_out_at_the_target_answers_busy(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _keeping_out(monkeypatch, RuntimeError("store down"))
+    assert _answers(await _run()) == [(URI, False, "busy")]
+    assert store["copied"] == [] and store["deleted"] == []
+
+
+async def test_a_meeting_the_target_erased_whole_is_refused_from_the_list_it_reads_once(
+    store: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a meeting moved into a namespace reads the entries that erased its
+    address beside the whole list its speaker suppression reads, or moves while an entry
+    holds its version: no turn of the person is left, and the text writes her email."""
+    doc, tm = _meeting_doc([("Ben Ode", "Questions go to ana@acme.com")])
+    store["src"][URI] = doc
+    kept = _Kept(monkeypatch, tm)
+    kept.entries = (_erased_whole(),)
+    reads = _keeping_out(monkeypatch, RuntimeError("the address read"))
+    out = await _run()
+    assert _answers(out) == [(URI, False, "suppressed")]
+    assert out.results[0].suppression_entry == "sx_5"
+    assert kept.entry_reads == ["dst"] and reads == []
+    assert store["copied"] == [] and store["deleted"] == []
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [None, HeadMoved(URI), DocumentErased(), LegalHoldError("held"), HoldsUnreadableError("?")],
+)
+async def test_a_source_delete_the_store_refuses_writes_no_governance_record(
+    monkeypatch: pytest.MonkeyPatch, refusal: Exception | None
+) -> None:
+    """Fails when the source's tombstone, refused under the Postgres authority before its
+    commit wrote anything, leaves a governance record: replayed, it would delete a source
+    the move kept (the copy is taken back)."""
+    from server.core.store import governance_outbox
+
+    recorded: list[str] = []
+
+    async def insert_pg(rows: list[dict[str, Any]], *, conn: Any) -> None:
+        recorded.extend(r["kind"] for r in rows)
+
+    async def insert_one(row: Any, **_: Any) -> None:
+        if refusal is not None:
+            raise refusal
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(governance_outbox, "insert_pg", insert_pg)
+    monkeypatch.setattr(documents_repo, "insert_one", insert_one)
+    if refusal is None:
+        assert await move._delete_source(_doc("src")) is True
+        assert recorded == ["knowledge.move.source"]
+    else:
+        with pytest.raises(type(refusal)):
+            await move._delete_source(_doc("src"))
+        assert recorded == []
+
+
+async def test_the_source_s_tombstone_does_not_read_as_an_erasure_s_stamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the move's delete of its source takes the version before the stamp: with a
+    second boundary between the two, the tombstone is stamped after its version's second,
+    which is how `loom authority migrate` reads an erasure's stamp."""
+    from server.cli import authority_mover
+
+    # Each read of the clock moves it 2 us, across a second boundary after the first.
+    ticks = iter(range(999_999_000, 1_000_100_000, 2_000))
+
+    def now() -> datetime:
+        return datetime(2030, 1, 1) + timedelta(microseconds=next(ticks) // 1000)
+
+    def time_ns() -> int:
+        return int(datetime(2030, 1, 1, tzinfo=UTC).timestamp()) * 10**9 + next(ticks)
+
+    inserted: list[Any] = []
+
+    async def insert_one(row: Any, **_: Any) -> None:
+        inserted.append(row)
+
+    monkeypatch.setattr(move, "naive_utc_now", now)
+    monkeypatch.setattr(documents_repo.time, "time_ns", time_ns)
+    monkeypatch.setattr(documents_repo, "insert_one", insert_one)
+    await move._delete_source(_doc("src"))
+    (row,) = inserted
+    assert not authority_mover.erased_head(
+        {**row, "source_uri": URI, "blob_erased_at": None}, set(), []
+    )

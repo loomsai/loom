@@ -13,6 +13,7 @@ from server.knowledge.app.readable import readable_namespaces
 from server.knowledge.app.suite_results import sets_for_contents
 from server.memory.app import receipt_reads
 from server.memory.domain.read_receipts import MEMORY, ComparedRuns, RunsCost
+from server.settings import settings
 from server.tasks.api.models_revision import (
     RunCompareRevisionsCost,
     RunCompareRevisionsInput,
@@ -131,7 +132,7 @@ async def handle_run_compare_revisions(
     # Each named run namespace is checked as a read of its own before any read, so a
     # refusal does not depend on what the record holds.
     run_namespaces = await readable_namespaces(input.org, input.namespace, input.run_namespaces)
-    window = window_of(input.since, input.until, _now())
+    window = window_of(input.since, input.until, _now(), settings.retention_read_receipts_days)
     if isinstance(window, str):
         raise ValidationError(window)
     since, until = window

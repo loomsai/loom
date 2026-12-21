@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from server.core import pg
-from server.core.ch import sequential_reads
+from server.core.ch import decision_reads, own_write_reads, sequential_reads
 from server.core.hashing import hash_text
+from server.core.naming import named
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters, scope_and
 from server.memory.store import pg_memory
@@ -19,6 +20,7 @@ from server.memory.store.past_time import fenced_and
 from server.memory.store.rows import (
     MEMORY_PERSISTED_COLS,
     Identity,
+    IdentityKey,
     MemoryRow,
     _hydrate,
     identity_key,
@@ -154,10 +156,13 @@ class HistoryTarget:
         )
 
 
-# Every persisted column but the version stamp and `entities`; `content_sha256`
-# stands in for the value, which the version list does not read.
+# Every persisted column but the version stamp, `entities` and the idempotency key, which
+# only the keyed version holds; `content_sha256` stands in for the value, which the version
+# list does not read.
 _SAME_STATE_COLS = tuple(
-    c for c in MEMORY_PERSISTED_COLS if c not in ("version", "entities", "value", "value_json")
+    c
+    for c in MEMORY_PERSISTED_COLS
+    if c not in ("version", "entities", "value", "value_json", "client_op_id")
 )
 _STATE_HASH = f"cityHash64(tuple({', '.join(_SAME_STATE_COLS)}))"
 
@@ -202,12 +207,18 @@ async def list_history(
     loom.memory alone is ReplacingMergeTree(version): a background merge
     keeps only the head, so it cannot serve as the history."""
     ch = ch or _default_client()
-    # Agent "*" reads the key's history namespace-wide (every writer's rows,
-    # like get_by_key's wildcard) — a key another client wrote
-    # has a history too; each row names its writer.
+    # Agent "*" reads the key's history under every writer, of a named user and
+    # session, as get_by_key's wildcard does ('-' and '*' name none): a key another
+    # client wrote has a history too; each row names its writer.
     if identity.agent == "*":
         ident_where = """org = {org:String} AND namespace = {ns:String}
           AND memory_key = {k:String}"""
+        for column, param, value in (
+            ("user_id", "u", identity.user_id),
+            ("session_id", "s", identity.session_id),
+        ):
+            if named(value, wildcard=True):
+                ident_where += f" AND {column} = {{{param}:String}}"
     else:
         ident_where = """org = {org:String} AND namespace = {ns:String}
           AND agent = {a:String} AND user_id = {u:String}
@@ -352,20 +363,31 @@ async def find_history_target(
     not exist scrubs nothing): the key a redaction of it acts on. A namespace restored
     from another, or into itself under another agent, keeps the id under other keys and
     fresh versions, so the version names one row. Under the Postgres authority it is read
-    from the revision journal: a version not yet delivered to ClickHouse is redacted too."""
+    from the journal, so a version not yet delivered to ClickHouse is redacted too, then
+    from ClickHouse, which holds every version past the journal's horizon, without a
+    sequential read."""
+    ch = ch or _default_client()
     if pg.enabled():
         row = await pg_memory.history_target(org, memory_id, version)
-        return None if row is None else HistoryTarget.from_row(row)
-    ch = ch or _default_client()
+        if row is not None:
+            return HistoryTarget.from_row(row)
+        return await _delivered_target(org, memory_id, version, ch)
+    with sequential_reads():
+        return await _delivered_target(org, memory_id, version, ch)
+
+
+async def _delivered_target(
+    org: str, memory_id: str, version: int, ch: _CHClient
+) -> HistoryTarget | None:
+    """`find_history_target` over ClickHouse's rows."""
     cols = (
         "org, memory_id, namespace, agent, user_id, session_id, memory_key, version, "
         "toStringCutToZero(content_sha256) AS content_sha256, tags, redacted_at, expires_at, "
         "source_trace, memory_type"
     )
     at = "org = {org:String} AND memory_id = {mid:UUID} AND version = {v:UInt64}"
-    with sequential_reads():
-        r = await ch.query_one(
-            f"""
+    r = await ch.query_one(
+        f"""
         SELECT org, toString(memory_id) AS memory_id, namespace, agent, user_id, session_id,
                memory_key, version, content_sha256, tags, redacted_at, expires_at,
                source_trace, memory_type
@@ -377,8 +399,8 @@ async def find_history_target(
         ORDER BY isNotNull(redacted_at) DESC
         LIMIT 1
         """,
-            params={"org": org, "mid": memory_id, "v": version},
-        )
+        params={"org": org, "mid": memory_id, "v": version},
+    )
     return None if r is None else HistoryTarget.from_row(r)
 
 
@@ -488,26 +510,46 @@ async def fetch_version_rows(
     return [_hydrate(r) for r in rows]
 
 
-async def status_before(row: MemoryRow, *, ch: _CHClient | None = None) -> str:
-    """The status of `row`'s key before `row.version`, skipping `superseded` versions: what
-    an Undo of its retirement starts from; empty when none. The key is matched with the
-    memory id: a namespace restored into itself under another agent holds the id under
-    another key. Under Postgres it is read from the authority's revisions: ClickHouse's
-    history may still lack one whose publication is owed."""
+async def status_before(
+    row: MemoryRow, *, skipping: tuple[str, ...], ch: _CHClient | None = None
+) -> str:
+    """The status of `row`'s key before `row.version`, skipping versions whose status is in
+    `skipping`: an Undo of a retirement passes over `superseded` and a by-id tombstone's
+    `tombstoned`, a restore of a by-id tombstone over `tombstoned` alone; empty when none.
+    The key is matched with the memory id: a namespace restored into itself under another
+    agent holds the id under another key. Under Postgres it is read from the journal, since
+    ClickHouse's history may still lack a revision whose publication is owed, and from
+    ClickHouse's history without a sequential read when the journal's answer may have older
+    revisions dropped above it (`pg_memory.status_before`): the newer of the two answers."""
     key = identity_key(row)
-    if pg.enabled():
-        return await pg_memory.status_before(key, str(row.memory_id), int(row.version))
-    org, namespace, agent, user_id, session_id, memory_key = key
     ch = ch or _default_client()
+    if not pg.enabled():
+        found = await _status_before(key, row, skipping, _SEQUENTIAL, ch)
+        return found[1] if found else ""
+    journal = await pg_memory.status_before(
+        key, str(row.memory_id), int(row.version), skipping=skipping
+    )
+    if journal is not None and journal[2]:
+        return journal[1]
+    delivered = await _status_before(key, row, skipping, "", ch)
+    newest = max((f[:2] for f in (journal, delivered) if f), default=None)
+    return newest[1] if newest else ""
+
+
+async def _status_before(
+    key: IdentityKey, row: MemoryRow, skipping: tuple[str, ...], settings: str, ch: _CHClient
+) -> tuple[int, str] | None:
+    """`status_before` over ClickHouse's history: the version and status found."""
+    org, namespace, agent, user_id, session_id, memory_key = key
     found = await ch.query_one(
         f"""
-        SELECT status AS was FROM loom.memory_versions
+        SELECT version, status AS was FROM loom.memory_versions
         WHERE org = {{org:String}} AND namespace = {{ns:String}} AND agent = {{a:String}}
           AND user_id = {{u:String}} AND session_id = {{s:String}}
           AND memory_key = {{k:String}} AND memory_id = {{id:UUID}}
-          AND version < {{version:UInt64}} AND status != 'superseded'
+          AND version < {{version:UInt64}} AND status NOT IN {{skipping:Array(String)}}
         ORDER BY version DESC LIMIT 1
-        {_SEQUENTIAL}
+        {settings}
         """,
         params={
             "org": org,
@@ -518,9 +560,49 @@ async def status_before(row: MemoryRow, *, ch: _CHClient | None = None) -> str:
             "k": memory_key,
             "id": str(row.memory_id),
             "version": int(row.version),
+            "skipping": list(skipping),
         },
     )
-    return found["was"] if found else ""
+    return (int(found["version"]), str(found["was"])) if found else None
+
+
+async def revision_by_client_op(
+    head: MemoryRow, key: str, *, since: int, ch: _CHClient | None = None
+) -> tuple[int, str, str] | None:
+    """The first revision of `head`'s memory from version `since` on that a keyed write
+    recorded under idempotency key `key` (`client_op_id` "<key>.<body hash>",
+    `idempotency.client_op_id`): its version, content hash and the body hash it recorded;
+    None when there is none. A decision statement read with sequential consistency:
+    missing the revision would apply the write twice."""
+    org, namespace, agent, user_id, session_id, memory_key = identity_key(head)
+    prefix = f"{key}."
+    ch = ch or _default_client()
+    with own_write_reads(), decision_reads():
+        found = await ch.query_one(
+            """
+            SELECT version, content_sha256, client_op_id FROM loom.memory_versions
+            WHERE org = {org:String} AND namespace = {ns:String} AND agent = {a:String}
+              AND user_id = {u:String} AND session_id = {s:String}
+              AND memory_key = {k:String} AND memory_id = {id:UUID}
+              AND version >= {since:UInt64} AND startsWith(client_op_id, {prefix:String})
+            ORDER BY version LIMIT 1
+            """,
+            params={
+                "org": org,
+                "ns": namespace,
+                "a": agent,
+                "u": user_id,
+                "s": session_id,
+                "k": memory_key,
+                "id": str(head.memory_id),
+                "since": since,
+                "prefix": prefix,
+            },
+        )
+    if not found:
+        return None
+    recorded_hash = str(found["client_op_id"])[len(prefix) :]
+    return int(found["version"]), hash_text(found["content_sha256"]), recorded_hash
 
 
 async def earliest_version_in_namespace(
@@ -555,51 +637,3 @@ async def earliest_version_in_namespace(
         params=params,
     )
     return int((row or {}).get("v") or 0)
-
-
-async def versions_held(
-    revisions: list[pg_memory.Clearable], *, ch: _CHClient | None = None
-) -> list[pg_memory.Clearable]:
-    """The `revisions` ClickHouse's history holds: the same key and version, with the same
-    `memory_id` and content hash (a redaction keeps the hash). Read with sequential
-    consistency, since the payload clearing acts on what it reads."""
-    if not revisions:
-        return []
-    ch = ch or _default_client()
-    keys = [
-        (r.org, r.namespace, r.agent, r.user_id, r.session_id, r.memory_key, r.version)
-        for r in revisions
-    ]
-    # A slice at a time: the batch's keys can outgrow one parameter field.
-    rows = await query_all_sliced(
-        ch,
-        f"""
-        SELECT org, namespace, agent, user_id, session_id, memory_key, version,
-               toString(memory_id) AS memory_id, toStringCutToZero(content_sha256) AS sha
-        FROM loom.memory_versions
-        WHERE (org, namespace, agent, user_id, session_id, memory_key, version) IN
-              {{keys:Array(Tuple(String, String, String, String, String, String, UInt64))}}
-        {_SEQUENTIAL}
-        """,
-        {"keys": keys},
-        "keys",
-    )
-    held = {
-        (
-            r["org"],
-            r["namespace"],
-            r["agent"],
-            r["user_id"],
-            r["session_id"],
-            r["memory_key"],
-            int(r["version"]),
-            r["memory_id"],
-            r["sha"],
-        )
-        for r in rows
-    }
-    return [
-        r
-        for r, key in zip(revisions, keys, strict=True)
-        if (*key, r.memory_id, r.content_sha256) in held
-    ]

@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from server.core import errors
 from server.identity.api.models_namespace_catalog import NamespaceValidateInput
 from server.identity.app import namespace_validate as nv
 from server.memory.app import code_link_reads, event_ref_reads
@@ -290,6 +291,99 @@ def test_keys_are_bounded_to_two_hundred() -> None:
     _inp(keys=[f"k{i}" for i in range(200)])
     with pytest.raises(ValidationError):
         _inp(keys=[f"k{i}" for i in range(201)])
+
+
+def _two_hundred_keys(tail: str) -> list[str]:
+    """200 distinct keys: three digits, then `tail`."""
+    return [f"{i:03d}{tail}" for i in range(200)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("keys", "refusal"),
+    [
+        # 324 bytes a key: the list renders 65,600 bytes, 64 past the bound.
+        pytest.param(_two_hundred_keys("k" * 321), "keys is too long for one read", id="ascii"),
+        # The same bytes in 110 characters: the measure is bytes, not characters.
+        pytest.param(
+            _two_hundred_keys("€" * 107),
+            "keys is too long for one read",
+            id="three-byte characters",
+        ),
+        # Half of a UTF-16 pair, which JSON can carry and no parameter can.
+        pytest.param(
+            ["deploy_window", "db\ud800engine"],
+            "`keys` holds a lone surrogate",
+            id="a key UTF-8 cannot encode",
+        ),
+    ],
+)
+async def test_a_keys_list_one_parameter_cannot_carry_is_refused_before_any_read(
+    monkeypatch: pytest.MonkeyPatch, keys: list[str], refusal: str
+) -> None:
+    """Every check but `event_stale` binds the keys whole, as one parameter. A list longer
+    than one parameter carries, or one UTF-8 cannot encode, is refused with 422, before
+    the wait on the projection and before any statement: a report whose checks refused the
+    parameter would list them as skipped and still read `healthy`. The message names the
+    field and holds no key."""
+    waits: list[Any] = []
+
+    async def admit(*args: Any) -> bool:
+        waits.append(args)
+        return False
+
+    monkeypatch.setattr(nv.pg_validation, "admit", admit)
+    ch = _CH({})
+    monkeypatch.setattr(nv, "get_client", lambda: ch)
+    with pytest.raises(errors.ValidationError, match=refusal) as refused:
+        await nv.handle_namespace_validate(_inp(keys=keys))
+    assert (waits, ch.sqls) == ([], [])
+    assert not any(key in refused.value.message for key in keys)
+    assert refused.value.extra == {"field": "keys"}
+
+
+@pytest.mark.asyncio
+async def test_a_keys_list_whose_characters_pass_the_bound_is_refused_unrendered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A list renders to no fewer bytes than it has characters, so one whose characters
+    alone pass the bound is refused before it is rendered: rendering is what a list as
+    long as a request may be spends its time in."""
+    rendered: list[int] = []
+    fits = nv.ch_params.fits
+
+    def recorded(values: list[str], **kw: Any) -> bool:
+        rendered.append(len(values))
+        return fits(values, **kw)
+
+    monkeypatch.setattr(nv.ch_params, "fits", recorded)
+    with pytest.raises(errors.ValidationError, match="keys is too long for one read") as refused:
+        await nv.handle_namespace_validate(_inp(keys=["a" * 40_000, "b" * 40_000]))
+    assert rendered == [] and refused.value.extra == {"field": "keys"}
+    # A list whose characters fit is measured as it renders.
+    with pytest.raises(errors.ValidationError, match="keys is too long for one read"):
+        await nv.handle_namespace_validate(_inp(keys=_two_hundred_keys("k" * 321)))
+    assert rendered == [200]
+
+
+@pytest.mark.asyncio
+async def test_two_hundred_keys_that_fit_one_read_reach_every_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """200 keys of 323 bytes render 65,400 bytes, inside the bound: the report is the
+    scoped one, with the list bound whole in every check."""
+    keys = _two_hundred_keys("k" * 320)
+    ch = _CH({})
+    monkeypatch.setattr(nv, "get_client", lambda: ch)
+    out = await nv.handle_namespace_validate(_inp(keys=keys))
+    assert out.keys_scoped == 200 and out.skipped == []
+    assert {f.check for f in out.findings} == {
+        *nv._CHECKS,
+        *_CODE_LINK_CHECKS,
+        *nv._CODE_UNLINKED,
+    }
+    assert len(ch.params) >= len(nv._CHECKS)
+    assert all(p.get("keys") == keys for p in ch.params)
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ import {
   createToken,
   isAuthDisabled,
   registerNamespace,
+  storedToken,
   revokeToken,
   type CollectionEntry,
   type MyNamespaceEntry,
@@ -64,6 +65,7 @@ import {
   withTwinNames,
 } from "../lib/collectionPlaces";
 import { docsText } from "../lib/docsText";
+import { tokenPayload } from "../lib/boot";
 
 const RESTRICTED_DOCS =
   "https://github.com/ClickHouse/loom/blob/main/docs/guides/tokens-and-grants.md#restricted-namespaces-classificationrestricted";
@@ -129,17 +131,45 @@ const CREDENTIAL_OPTIONS = [
   },
 ] as const;
 
-/** Whether this session may make a "My coding agent" token: a person signed in with
- *  sign-in on. `me/personal_tokens.create` refuses sign-in off, a service account and a
- *  delegated token (a pasted one). */
+/** Whether this session is offered a "My coding agent" token: a person with sign-in on.
+ *  `me/personal_tokens.create` refuses sign-in off, a service account and a delegated
+ *  token (a pasted one). */
 function offersPersonal(whoami: WhoAmI | null): boolean {
   return !isAuthDisabled() && whoami != null && !whoami.is_service_account && !whoami.delegated;
+}
+
+const NEEDS_SIGN_IN = "Sign in with your password or SSO to connect your own agent.";
+
+/** Whether the stored token is no sign-in session of the dashboard or `loom login` (no `sid`
+ *  and `fps` claims), such as one opened from a `/me#token=` link, which
+ *  `me/personal_tokens.create` also refuses. Behind a proxy no token is stored, and blocked
+ *  storage reads none: the server decides. */
+function notSignedIn(): boolean {
+  try {
+    const claims = tokenPayload(storedToken());
+    return claims != null && !(claims.sid && claims.fps === true);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether this session may make a "My coding agent" token. */
+function makesPersonal(whoami: WhoAmI | null): boolean {
+  return offersPersonal(whoami) && !notSignedIn();
 }
 
 /** The credential type the connect flows preselect: the person's own coding agent where
  *  this session may make one, else a Standard token. */
 function defaultCredentialType(whoami: WhoAmI | null): CredentialType {
-  return offersPersonal(whoami) ? "personal" : "standard";
+  return makesPersonal(whoami) ? "personal" : "standard";
+}
+
+/** The credential types this session is offered: "My coding agent" left out where it is
+ *  never offered, and shown with the step it needs where the session is not a sign-in. */
+function credentialOptions(whoami: WhoAmI | null) {
+  if (!offersPersonal(whoami)) return CREDENTIAL_OPTIONS.filter((o) => o.value !== "personal");
+  if (!notSignedIn()) return CREDENTIAL_OPTIONS;
+  return CREDENTIAL_OPTIONS.map((o) => (o.value === "personal" ? { ...o, unavailable: NEEDS_SIGN_IN } : o));
 }
 
 const REACH_OPTIONS = [
@@ -293,7 +323,7 @@ export function TokensSection({
             formRef={tokenFormRef}
             // Tokens made here are mostly for scripts and bots: the type is picked, never
             // assumed, where a "My coding agent" token is on offer.
-            defaultType={offersPersonal(whoami) ? undefined : "standard"}
+            defaultType={makesPersonal(whoami) ? undefined : "standard"}
             onCancel={liveTokens.length > 0 ? () => toggleForm(false) : undefined}
             onCreated={(r) => {
               setCreated(r);
@@ -771,7 +801,12 @@ function TokenForm({
       setMoved("");
       setNsRole((m) => ({ ...m, [ns]: "admin" }));
       setNewNs("");
-      toast(`Created ${ns}; you are its admin`, "ok");
+      toast(
+        fresh.some((r) => r.namespace === ns && r.role === "admin")
+          ? `Created ${ns}; you are its admin`
+          : `Created ${ns}`,
+        "ok",
+      );
     } catch (e) {
       toastError("Failed to create namespace", e);
     } finally {
@@ -880,7 +915,7 @@ function TokenForm({
             );
           }
         }}
-        options={offersPersonal(whoami) ? CREDENTIAL_OPTIONS : CREDENTIAL_OPTIONS.filter((o) => o.value !== "personal")}
+        options={credentialOptions(whoami)}
       />
       {type === "" && <p className="m-0 text-xs text-text-muted">Pick what this token is for.</p>}
       {capture && (
@@ -1286,7 +1321,7 @@ function CreatedDialog({ created, onClose }: { created: TokenCreated | null; onC
     !created.personal &&
     !created.capture_origin &&
     (target === "claude-code" || target === "codex") &&
-    offersPersonal(whoami);
+    makesPersonal(whoami);
   const pick = (t: ConnectTarget) => {
     setStored(t);
     try {

@@ -30,6 +30,11 @@ CLICKHOUSE_OLD_GAPS = {
     *range(145, 148),
 }
 
+# Numbers two merged Postgres files share. A merged file is never renamed: a deployed
+# ledger that applied it refuses a build without its name (`pg_migrate.plan`). Both files
+# apply, in the order of their names; nothing else may take a pinned number.
+POSTGRES_MERGED_REPEATS = {117, 133}
+
 
 def test_four_digit_prefix_sorts_after_three_digit() -> None:
     files = [
@@ -71,13 +76,20 @@ def test_target_compares_numbers_not_names() -> None:
 
 
 @pytest.mark.parametrize(
-    "directory, old_gaps",
-    [(PG_MIGRATIONS_DIR, {0}), (ROUTER_MIGRATIONS_DIR, {0}), (MIGRATIONS_DIR, CLICKHOUSE_OLD_GAPS)],
+    "directory, old_gaps, merged_repeats",
+    [
+        (PG_MIGRATIONS_DIR, {0}, POSTGRES_MERGED_REPEATS),
+        (ROUTER_MIGRATIONS_DIR, {0}, set()),
+        (MIGRATIONS_DIR, CLICKHOUSE_OLD_GAPS, set()),
+    ],
     ids=["postgres", "router", "clickhouse"],
 )
-def test_journals_leave_no_new_gap(directory: Path, old_gaps: set[int]) -> None:
-    """No number repeats, and no number below a journal's last is free except the pinned
-    old ones (docs/development/migrations.md#numbering)."""
+def test_journals_leave_no_new_gap(
+    directory: Path, old_gaps: set[int], merged_repeats: set[int]
+) -> None:
+    """No number repeats except a pinned pair of merged files, and no number below a
+    journal's last is free except the pinned old ones
+    (docs/development/migrations.md#numbering)."""
     numbers = []
     for p in directory.glob("*.sql"):
         # 3 digits, or 4 from 1000 up: 0163_x.sql is refused.
@@ -89,8 +101,12 @@ def test_journals_leave_no_new_gap(directory: Path, old_gaps: set[int]) -> None:
         "requests with one number, the one that merges second renumbers; a backport to "
         "release/X.Y carries no migration (docs/development/migrations.md#numbering)"
     )
-    repeated = sorted(n for n, count in Counter(numbers).items() if count > 1)
+    counts = Counter(numbers)
+    repeated = sorted(n for n, count in counts.items() if count > 1 and n not in merged_repeats)
     assert not repeated, f"{directory.name} repeats {repeated}: {renumber}"
+    assert all(counts[n] == 2 for n in merged_repeats), (
+        f"{directory.name}: a pinned repeat is two merged files, no more and no fewer"
+    )
     new_gaps = sorted(set(range(max(numbers))) - set(numbers) - old_gaps)
     taken = sorted(old_gaps & set(numbers))
     assert not new_gaps, (

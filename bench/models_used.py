@@ -38,6 +38,7 @@ OFF_WHEN_EMPTY = frozenset(
         "code_search_hyde_model",
         "code_search_concept_expand_model",
         "code_search_pick_model",
+        "answer_judge_model",
     }
 )
 

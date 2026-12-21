@@ -16,6 +16,7 @@ from server.core.hashing import hash_text
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters, scope_and
 from server.memory.domain.search_types import RowKey
+from server.memory.domain.temporal_sql import DUPLICATE_SQL
 from server.memory.store import pg_memory
 from server.memory.store.embeddings import mirror_status_to_embeddings
 from server.memory.store.lifecycle import insert_versions_over_heads
@@ -285,20 +286,19 @@ async def find_duplicate_clusters(
     """
     ch = ch or _default_client()
     rows = await ch.query_all(
-        """
+        f"""
         SELECT
             duplicate_of AS canonical_id,
             count() AS dup_count,
             groupArray(50)((memory_id, memory_key, agent, created_at)) AS dups
         FROM loom.memory FINAL
-        WHERE org = {org:String}
-          AND namespace = {ns:String}
-          AND status = 'duplicate'
-          AND duplicate_of != ''
+        WHERE org = {{org:String}}
+          AND namespace = {{ns:String}}
+          AND {DUPLICATE_SQL}
           AND tombstoned_at IS NULL
         GROUP BY duplicate_of
         ORDER BY dup_count DESC
-        LIMIT {lim:UInt32}
+        LIMIT {{lim:UInt32}}
         """,
         params={
             "org": org,

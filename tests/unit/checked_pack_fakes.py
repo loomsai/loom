@@ -15,8 +15,8 @@ def install_ordinary_pack(monkeypatch: Any) -> None:
     async def resolve(input: Any) -> SearchRequest:
         return SearchRequest(input.model_copy(deep=True), (input.namespace,), ())
 
-    async def prepare(org: str, namespaces: list[str]) -> ReadPlan:
-        return ReadPlan(org)
+    async def prepare(org: str, namespaces: list[str], *, keeps_stale: bool = False) -> ReadPlan:
+        return ReadPlan(org, keeps_stale=keeps_stale)
 
     monkeypatch.setattr(knowledge_search, "resolve_search", resolve)
     monkeypatch.setattr(source_access, "prepare", prepare)

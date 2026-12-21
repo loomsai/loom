@@ -15,6 +15,9 @@ This repo carries the SQL for:
   - writing conflict-resolution state via memory_repo RMT version rows
   - allowlist CRUD (list / exists / insert / soft-delete)
   - the namespace row and allowlist reads memory.set's conflict check makes
+
+Under the Postgres authority the allowlist is Postgres's, read and written by key
+(`server/memory/store/pg_conflict_allowlist.py`): a remove deletes the pair there.
 """
 
 from __future__ import annotations
@@ -24,13 +27,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from server.core import pg
+from server.core import pg, pg_registry
+from server.core.datetimes import naive_utc_now
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.identity.domain.read_scope import ReadFilters, scope_and, scope_where
-from server.memory.domain.capture_review import CAPTURE_SQL
+from server.memory.domain.capture_review import VISIBLE_PROPOSAL_SQL
 from server.memory.domain.delete_marks import carried_trace
 from server.memory.domain.webhook_events import memory_change
-from server.memory.store import pg_memory
+from server.memory.store import pg_conflict_allowlist, pg_memory
 from server.memory.store.lifecycle import superseded_behind
 from server.memory.store.rows import CAPTURE_ORIGIN_SQL, version_over
 
@@ -155,31 +159,58 @@ async def count_review(
     scope: ReadFilters,
     visible_to: str | None = None,
     ch: _CHClient | None = None,
-) -> tuple[int, int]:
-    """The Review queue badge's numbers, live conflicted rows and pending proposals in
-    the namespace, from one read under FINAL like the listings so a resolved pair or a
-    decided proposal is not counted from a stale version — but without the value column,
-    which reads 33 MB per tick on a namespace of large values. `visible_to` leaves out
-    the captures another actor wrote, as `proposals._pending` does; None counts them."""
+) -> tuple[int, int, int]:
+    """The Review queue's conflict counts: live conflicted rows, pending proposals and open
+    conflicts in the namespace, from one read under FINAL like the listings so a resolved
+    pair or a decided proposal is not counted from a stale version — but without the value
+    column, which reads 33 MB per tick on a namespace of large values. `visible_to` leaves
+    out the captures another actor wrote, as `proposals._pending` does; None counts them.
+
+    An open conflict is what a person decides: two conflicted rows that name each other in
+    `conflict_with` are one, and a conflicted row that no conflicted row in the scope names
+    back is one on its own (its peer settled, retired or outside the scope). Each link
+    (row, peer) of a conflicted row is grouped under its unordered pair, and a conflicted
+    row with no link keeps a group of its own (`LEFT ARRAY JOIN`): a group of two rows is
+    a pair both name, and each conflicted row in no such pair is one conflict more. The
+    proposals, which have no links, share one group that counts them."""
     ch = ch or _default_client()
     params: dict[str, Any] = {"org": org, "ns": namespace}
     proposed = "status = 'proposed'"
     if visible_to is not None:
-        proposed += f" AND (NOT {CAPTURE_SQL} OR actor = {{viewer:String}})"
+        proposed += f" AND {VISIBLE_PROPOSAL_SQL}"
         params["viewer"] = visible_to
     rows = await ch.query_all(
         f"""
-        SELECT countIf(status = 'conflicted') AS conflicted,
-               countIf({proposed}) AS proposed
-        FROM loom.memory FINAL
-        WHERE org = {{org:String}} AND namespace = {{ns:String}}
-          AND status IN ('conflicted', 'proposed')
-          AND tombstoned_at IS NULL{scope_and(scope, params)}
+        SELECT uniqExactArrayIf(sources, is_conflicted) AS conflicted,
+               sumIf(n, NOT is_conflicted) AS proposed,
+               countIf(is_conflicted AND length(sources) = 2) AS pairs,
+               uniqExactArrayIf(sources, is_conflicted AND length(sources) = 2) AS paired
+        FROM (
+            SELECT is_conflicted, count() AS n,
+                   groupUniqArrayIf(memory_id, is_conflicted) AS sources
+            FROM (
+                SELECT memory_id, status = 'conflicted' AS is_conflicted,
+                       if(is_conflicted, conflict_with, []) AS links
+                FROM loom.memory FINAL
+                WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                  AND status IN ('conflicted', 'proposed')
+                  AND (status = 'conflicted' OR ({proposed}))
+                  AND tombstoned_at IS NULL{scope_and(scope, params)}
+            )
+            LEFT ARRAY JOIN links AS peer
+            GROUP BY is_conflicted, if(memory_id < peer, memory_id, peer),
+                     if(is_conflicted, if(memory_id < peer, peer, memory_id), peer)
+        )
         """,
         params=params,
     )
     row = rows[0] if rows else {}
-    return int(row.get("conflicted") or 0), int(row.get("proposed") or 0)
+    conflicted, paired = int(row.get("conflicted") or 0), int(row.get("paired") or 0)
+    return (
+        conflicted,
+        int(row.get("proposed") or 0),
+        int(row.get("pairs") or 0) + conflicted - paired,
+    )
 
 
 async def count_conflict_backlog(
@@ -192,7 +223,10 @@ async def count_conflict_backlog(
     """Count conflicted rows by resolver mark and conservative source evidence.
 
     Counts are rows, not independent pairs: links can be reciprocal and a cluster can
-    connect more than two rows. Unknown provenance stays visible as its own bucket.
+    connect more than two rows. The source is a coding plugin's capture, a person's own
+    write (`human:` actor, `asserted`), or an agent's or a service's write (a `process:`
+    actor: a service account's token or one of Loom's own jobs); any other row stays
+    visible as `unknown`.
     Without a current embedding mark, an unresolved memory still needs review. Both sides
     read the conflicted rows' keys alone, so the cost follows the queue, not the namespace.
     """
@@ -216,14 +250,15 @@ async def count_conflict_backlog(
                              OR (toUnixTimestamp(e.conflict_checked_at) = 0
                                  AND m.created_at < now() - INTERVAL 60 SECOND)),
                         'pending_judgement',
-                    toUnixTimestamp(e.conflict_checked_at) = 2, 'resolver_judged',
-                    e.conflict_checked_at > toDateTime(2, 'UTC'), 'pending_judgement',
+                    toUnixTimestamp(e.conflict_checked_at) IN (2, 3), 'resolver_judged',
+                    e.conflict_checked_at > toDateTime(3, 'UTC'), 'pending_judgement',
                     'cosine_only'
                 ) AS judgement,
                 multiIf(
                     m.capture_origin IN ('claude-code', 'codex'), 'plugin_captured',
                     m.source_class = 'asserted' AND startsWith(m.actor, 'human:'),
                         'caller_written',
+                    startsWith(m.actor, 'process:'), 'agent_written',
                     'unknown'
                 ) AS provenance
             FROM (
@@ -251,7 +286,10 @@ async def count_conflict_backlog(
         params=params,
     )
     result = {
-        judgement: {source: 0 for source in ("plugin_captured", "caller_written", "unknown")}
+        judgement: {
+            source: 0
+            for source in ("plugin_captured", "caller_written", "agent_written", "unknown")
+        }
         for judgement in ("pending_judgement", "resolver_judged", "cosine_only")
     }
     for row in rows:
@@ -480,6 +518,8 @@ async def allowlist_list(
     """Active (non-tombstoned) allowlist entries for one namespace. `bound` says the
     pair holds a content hash: it exempts only the texts it was allowed for. A
     confirmation that two definitions disagree exempts nothing and is not listed."""
+    if pg.enabled():
+        return await pg_conflict_allowlist.listed(org, namespace, int(limit))
     ch = ch or _default_client()
     return await ch.query_all(
         """
@@ -502,8 +542,12 @@ async def allowlist_insert(
     ch: _CHClient | None = None,
 ) -> None:
     """Bulk insert allowlist rows. Caller canonicalizes the (key_a,
-    key_b) pair to (min, max). Empty short-circuits."""
+    key_b) pair to (min, max). Empty short-circuits. Under the Postgres authority, one
+    upsert in one transaction."""
     if not rows:
+        return
+    if pg.enabled():
+        await pg_conflict_allowlist.upsert(rows)
         return
     ch = ch or _default_client()
     await ch.insert(
@@ -525,8 +569,21 @@ async def allowlist_pairs(
     statement."""
     if not pairs:
         return {}
+    if pg.enabled():
+        rows = await pg_conflict_allowlist.pairs_of(org, namespace, pairs)
+    else:
+        rows = await _allowlist_pairs_ch(org, namespace, pairs, ch)
+    return {
+        (r["memory_key_a"], r["memory_key_b"]): (r["content_sha256_a"], r["content_sha256_b"])
+        for r in rows
+    }
+
+
+async def _allowlist_pairs_ch(
+    org: str, namespace: str, pairs: list[tuple[str, str]], ch: _CHClient | None
+) -> list[dict[str, Any]]:
     ch = ch or _default_client()
-    rows = await ch.query_all(
+    return await ch.query_all(
         """
         SELECT memory_key_a, memory_key_b, content_sha256_a, content_sha256_b
         FROM loom.conflict_allowlist FINAL
@@ -537,10 +594,6 @@ async def allowlist_pairs(
         """,
         params={"org": org, "ns": namespace, "pairs": pairs, "n": len(pairs)},
     )
-    return {
-        (r["memory_key_a"], r["memory_key_b"]): (r["content_sha256_a"], r["content_sha256_b"])
-        for r in rows
-    }
 
 
 async def pair_still_held(
@@ -590,8 +643,9 @@ async def allowlist_exists(
     *,
     ch: _CHClient | None = None,
 ) -> bool:
-    """True iff a live allowlist row exists for (key_a, key_b). Caller
-    passes canonical (min, max) order; this function trusts that."""
+    """True iff a live ClickHouse allowlist row exists for (key_a, key_b). Caller passes
+    canonical (min, max) order; this function trusts that. The ClickHouse authority's
+    alone: under the Postgres authority `allowlist_remove` learns it from its delete."""
     ch = ch or _default_client()
     row = await ch.query_one(
         """
@@ -611,14 +665,21 @@ async def allowlist_remove(
     namespace: str,
     key_a: str,
     key_b: str,
-    audit_note: str,
-    when: datetime,
     *,
+    reason: str,
+    removed_by: str,
     ch: _CHClient | None = None,
-) -> None:
-    """Soft-delete: set tombstoned_at + append audit_note. Caller
-    passes canonical (min, max) pair."""
+) -> bool:
+    """Remove the live pair (key_a, key_b), passed in canonical (min, max) order; whether
+    one was there. Under ClickHouse the row is tombstoned with `unallow:<reason>:<by>`
+    appended to its reason; under the Postgres authority it is deleted, with no mutation
+    and no note: no reader reads a removed pair."""
+    if pg.enabled():
+        return await pg_conflict_allowlist.remove(org, namespace, key_a, key_b)
     ch = ch or _default_client()
+    # Checked first: the mutation does not say whether it matched a row.
+    if not await allowlist_exists(org, namespace, key_a, key_b, ch=ch):
+        return False
     await ch.execute(
         """
         ALTER TABLE loom.conflict_allowlist
@@ -633,22 +694,39 @@ async def allowlist_remove(
             "ns": namespace,
             "a": key_a,
             "b": key_b,
-            "ts": when,
-            "note": audit_note,
+            "ts": naive_utc_now(),
+            "note": f"unallow:{reason[:256]}:{removed_by[:128]}",
         },
     )
+    return True
+
+
+def allowlist_unstorable(org: str, namespace: str, key_a: str, key_b: str) -> bool:
+    """Whether the allowlist cannot hold the pair: under the Postgres authority a key
+    Postgres cannot index (`pg.unstorable_key`); ClickHouse holds any."""
+    return pg.enabled() and pg_conflict_allowlist.unstorable_pair(org, namespace, key_a, key_b)
+
+
+# The registry columns a write's conflict check reads.
+_WRITE_COLUMNS = (
+    "conflict_threshold",
+    "duplicate_threshold",
+    "default_conflict_policy",
+    "captured_conflict_policy",
+    "captured_conflict_confidence",
+)
 
 
 async def namespace_write_row(
     org: str, namespace: str, *, ch: _CHClient | None = None
 ) -> dict[str, Any]:
-    """The namespace row's three write-time conflict columns ({} when the
+    """The namespace row's write-time conflict columns, `_WRITE_COLUMNS` ({} when the
     namespace has no row)."""
+    if pg.enabled():
+        return await pg_registry.row(org, namespace, _WRITE_COLUMNS) or {}
     ch = ch or _default_client()
     row = await ch.query_one(
-        "SELECT conflict_threshold, duplicate_threshold, default_conflict_policy, "
-        "captured_conflict_policy, captured_conflict_confidence "
-        "FROM loom.namespaces FINAL "
+        f"SELECT {', '.join(_WRITE_COLUMNS)} FROM loom.namespaces FINAL "
         "WHERE org = {org:String} AND namespace = {ns:String} LIMIT 1",
         params={"org": org, "ns": namespace},
     )
@@ -662,8 +740,25 @@ async def allowlisted_peers(
     hashes the pair holds: the one kept for `memory_key`, then the one kept for the
     peer. Both are '' on an exception by key. A confirmation that two definitions
     disagree exempts no write and is not read."""
+    if pg.enabled():
+        rows = await pg_conflict_allowlist.peers(org, namespace, memory_key)
+    else:
+        rows = await _allowlisted_peers_ch(org, namespace, memory_key, ch)
+    peers: dict[str, tuple[str, str]] = {}
+    for r in rows:
+        a, b = str(r["content_sha256_a"]), str(r["content_sha256_b"])
+        if r["memory_key_a"] == memory_key:
+            peers[r["memory_key_b"]] = (a, b)
+        else:
+            peers[r["memory_key_a"]] = (b, a)
+    return peers
+
+
+async def _allowlisted_peers_ch(
+    org: str, namespace: str, memory_key: str, ch: _CHClient | None
+) -> list[dict[str, Any]]:
     ch = ch or _default_client()
-    rows = await ch.query_all(
+    return await ch.query_all(
         """
         SELECT memory_key_a, memory_key_b, content_sha256_a, content_sha256_b
         FROM loom.conflict_allowlist FINAL
@@ -674,11 +769,3 @@ async def allowlisted_peers(
         """,
         params={"org": org, "ns": namespace, "k": memory_key},
     )
-    peers: dict[str, tuple[str, str]] = {}
-    for r in rows:
-        a, b = str(r["content_sha256_a"]), str(r["content_sha256_b"])
-        if r["memory_key_a"] == memory_key:
-            peers[r["memory_key_b"]] = (a, b)
-        else:
-            peers[r["memory_key_a"]] = (b, a)
-    return peers

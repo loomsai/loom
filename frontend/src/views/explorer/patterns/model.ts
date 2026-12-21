@@ -26,12 +26,13 @@ export const WINDOWS: Array<{ days: Window; label: string }> = [
   { days: 0, label: "all open" },
 ];
 
-/** A cell of the board: one component at one severity. */
+/** A cell of the board: one component at one severity. `untested` is null when the
+ *  tracker records no linked tests, so no count is claimed. */
 export interface Cell {
   component: string;
   severity: string;
   open: number;
-  untested: number;
+  untested: number | null;
   flaky: number;
   bisected: number;
 }
@@ -53,7 +54,7 @@ export interface BoardRow {
   /** Shown name: "(no component)" for the source's empty component. */
   label: string;
   open: number;
-  untested: number;
+  untested: number | null;
   flaky: number;
   bisected: number;
   cells: Map<string, Cell>;
@@ -95,6 +96,11 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : v == null ? "" : String(v);
 }
 
+/** A sum of counts that stays unknown once one of them is. */
+function plus(a: number | null, b: number | null): number | null {
+  return a === null || b === null ? null : a + b;
+}
+
 function severityRank(s: string): number {
   const i = (SEVERITY_ORDER as readonly string[]).indexOf(s || "unrated");
   return i === -1 ? SEVERITY_ORDER.length : i;
@@ -128,7 +134,7 @@ export function buildBoard(boardRows: Record<string, unknown>[], gapRows: Record
       component,
       severity,
       open: num(r.open),
-      untested: num(r.untested),
+      untested: r.untested == null ? null : num(r.untested),
       flaky: num(r.flaky),
       bisected: num(r.bisected),
     };
@@ -149,14 +155,14 @@ export function buildBoard(boardRows: Record<string, unknown>[], gapRows: Record
     const prev = row.cells.get(severity);
     if (prev) {
       prev.open += cell.open;
-      prev.untested += cell.untested;
+      prev.untested = plus(prev.untested, cell.untested);
       prev.flaky += cell.flaky;
       prev.bisected += cell.bisected;
     } else {
       row.cells.set(severity, cell);
     }
     row.open += cell.open;
-    row.untested += cell.untested;
+    row.untested = plus(row.untested, cell.untested);
     row.flaky += cell.flaky;
     row.bisected += cell.bisected;
     rows.set(component, row);
@@ -170,7 +176,7 @@ export function buildBoard(boardRows: Record<string, unknown>[], gapRows: Record
 }
 
 function cellPasses(c: Cell, flags: Set<Flag>): boolean {
-  for (const f of flags) if (c[f] <= 0) return false;
+  for (const f of flags) if ((c[f] ?? 0) <= 0) return false;
   return true;
 }
 
@@ -186,7 +192,7 @@ export function filterBoard(b: Board, f: Facets): Board {
     if (f.components.size && !f.components.has(r.component)) continue;
     const cells = new Map<string, Cell>();
     let open = 0,
-      untested = 0,
+      untested: number | null = 0,
       flaky = 0,
       bisected = 0;
     for (const [s, c] of r.cells) {
@@ -195,7 +201,7 @@ export function filterBoard(b: Board, f: Facets): Board {
       cells.set(s, c);
       sevs.add(s);
       open += c.open;
-      untested += c.untested;
+      untested = plus(untested, c.untested);
       flaky += c.flaky;
       bisected += c.bisected;
       maxOpen = Math.max(maxOpen, c.open);
@@ -216,6 +222,14 @@ export function filterBoard(b: Board, f: Facets): Board {
  *  unfiltered board, most open first). */
 export function componentFacets(b: Board): Array<{ component: string; label: string; open: number }> {
   return b.rows.map((r) => ({ component: r.component, label: r.label, open: r.open }));
+}
+
+/** The flag chips: every flag but `untested` on a board whose tracker records no linked
+ *  tests (every row's `untested` null), where the chip could only empty the board. A
+ *  chosen flag keeps its chip, so it can be cleared. */
+export function flagFacets(b: Board | null, chosen: Set<Flag>): Flag[] {
+  const unknown = b !== null && b.rows.length > 0 && b.rows.every((r) => r.untested === null);
+  return FLAGS.filter((f) => f !== "untested" || !unknown || chosen.has(f));
 }
 
 /** Severities with their open counts across the unfiltered board. */
@@ -403,7 +417,7 @@ export function restrictedSections(sections: TrackerSection[]): string[] {
 
 // ---- The tracker graph.
 
-type TrackerRel = "caused_by" | "fixed_by" | "duplicate_of" | "related_to" | "fixes" | "caused";
+type TrackerRel = "caused_by" | "fixed_by" | "duplicate_of" | "references" | "fixes" | "caused";
 
 export interface TrackerNode {
   id: string;
@@ -487,9 +501,9 @@ function nodeOf(
  * fetched their titles); a neighbour without a record is still a node,
  * marked unknown. Roles: `caused_by` PRs are causes (the named culprits), `fixed_by` PRs
  * are fixes, duplicates come from the `duplicates` template — its `duplicate_of` rows as
- * duplicates and its `related_to` rows as linked issues, both below the seed and each
- * labelled for what the graph says (live, 119601 → 116490 is `related_to`, not a
- * duplicate, and the picture must not promote it). A PR seed reads its `fixes` and
+ * duplicates and its `references` rows as linked issues, both below the seed and each
+ * labelled for what the graph says (a `references` row is not a duplicate, and the
+ * picture must not promote it). A PR seed reads its `fixes` and
  * `caused` the other way round.
  */
 export function trackerGraphFrom(
@@ -538,9 +552,9 @@ export function trackerGraphFrom(
       // direction out: the seed is a duplicate of the other; in: the other duplicates the seed
       if (d.direction === "out") add(d.number, "duplicate", "issue", "duplicate_of", "seed", "duplicate of");
       else add(d.number, "duplicate", "issue", "duplicate_of", "n", "duplicate of");
-    } else if (d.rel_type === "related_to") {
-      if (d.direction === "out") add(d.number, "linked", "issue", "related_to", "seed", "related to");
-      else add(d.number, "linked", "issue", "related_to", "n", "related to");
+    } else if (d.rel_type === "references") {
+      if (d.direction === "out") add(d.number, "linked", "issue", "references", "seed", "references");
+      else add(d.number, "linked", "issue", "references", "n", "references");
     }
   }
   return { seed, nodes, edges };

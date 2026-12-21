@@ -10,18 +10,7 @@ egress. */}}
 {{- fail (printf "extractor.env cannot set %s: the chart sets it" $k) }}
 {{- end }}
 {{- end }}
-{{- /* The token both sides use is the Secret key the extractor reads; one set
-anywhere else would reach the Loom pods alone, and every format would read as
-unavailable. */}}
-{{- $refused := "the extractor's token is the release Secret's LOOM_DOCUMENT_EXTRACTOR_TOKEN: set it through secrets.extractorToken (or secrets.existingSecret)" }}
-{{- /* LOOM_DOCUMENT_EXTRACTOR_TOKENS_JSON stays open: it gives an operator's own
-services, routed by LOOM_DOCUMENT_EXTRACTORS_JSON, their own tokens. */}}
-{{- $k := "LOOM_DOCUMENT_EXTRACTOR_TOKEN" }}
-{{- if hasKey $.Values.env $k }}{{ fail (printf "%s, not env.%s" $refused $k) }}{{ end }}
-{{- range $.Values.extraEnv }}{{ if eq .name $k }}{{ fail (printf "%s, not extraEnv %s" $refused $k) }}{{ end }}{{ end }}
-{{- $settingsFile := dict }}
-{{- $_ := include "loom.settingsFileMap" (list $ $settingsFile) }}
-{{- if hasKey $settingsFile "document_extractor_token" }}{{ fail (printf "%s, not document_extractor_token in settingsFile or settingsFileWithPostgres" $refused) }}{{ end }}
+{{- include "loom.extractorTokenChecked" $ }}
 {{- $name := include "loom.extractorName" $ }}
 apiVersion: apps/v1
 kind: Deployment

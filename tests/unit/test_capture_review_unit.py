@@ -296,9 +296,9 @@ async def test_the_badge_count_is_kept_per_caller(monkeypatch: pytest.MonkeyPatc
     reads: list[str] = []
 
     class Repo:
-        async def count_review(self, org: str, ns: str, **kw: Any) -> tuple[int, int]:
+        async def count_review(self, org: str, ns: str, **kw: Any) -> tuple[int, int, int]:
             asked.append(kw["visible_to"])
-            return 0, 2 if kw["visible_to"] is None else 1
+            return 0, 2 if kw["visible_to"] is None else 1, 0
 
     async def is_own(org: str, ns: str) -> bool:
         reads.append(ns)

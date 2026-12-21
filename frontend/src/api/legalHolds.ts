@@ -1,33 +1,38 @@
-// The legal holds client: a namespace's holds over sources and documents, a hold with
-// what it covers, and the place, change and release writes. Imported by path, so it loads
-// with the pages that read holds and not at boot. Types mirror
+// The legal holds client: a namespace's holds over sources, repositories and documents, a
+// hold with what it covers, and the place, change and release writes. Imported by path, so
+// it loads with the pages that read holds and not at boot. Types mirror
 // `server/knowledge/api/models_legal_holds.py`.
 import { post } from "../api";
 import type { Identity, RequestOpts } from "../api";
 
 type Scope = Pick<Identity, "org" | "namespace">;
 
-export type HoldTargetKind = "source" | "document";
+export type HoldTargetKind = "source" | "document" | "repository";
 
-/** What a hold preserves: a source's documents by its name, or one document by address. */
+/** What a hold preserves: a source's documents by its name, a repository's document set by
+ *  its `repo:<id>` tag, its id or its git remote (answered as the id), or one document by
+ *  address. */
 export interface HoldTargetInput {
   kind: HoldTargetKind;
   value: string;
 }
 
 export interface HoldTarget extends HoldTargetInput {
-  /** `live` while a served source of that name exists, `retired` after; null for a
-   *  document target. */
+  /** `live` while a source a hold may name exists under that name, `retired` after; null
+   *  for a document or repository target. */
   source_state?: "live" | "retired" | null;
   /** A document target's title ('' when untitled, null when no row has the address);
-   *  '' for a source target. */
+   *  '' for a source or repository target. */
   title?: string | null;
 }
 
 export interface TargetCoverage {
-  /** `source:<name>` or `document:<address>`. */
+  /** `source:<name>`, `repository:<id>` or `document:<address>`. */
   target: string;
   documents: number;
+  /** A source synced into the namespace's mirror: the hold keeps its copies there, which
+   *  `documents` does not count. Absent from an older server. */
+  mirrored?: boolean;
 }
 
 export interface LegalHold {
@@ -71,6 +76,8 @@ export interface WaitingErasure {
 
 export interface HoldConflicts {
   past_retention: number;
+  /** Documents the hold keeps whose deletion an exclusion rule still active asked for. */
+  rule_matched?: number;
 }
 
 export interface StillHeld {

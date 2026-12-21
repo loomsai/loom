@@ -1,12 +1,5 @@
-import {
-  isAuthDisabled,
-  isProxyMode,
-  storedToken,
-  type CodeRepoSummary,
-  type MyNamespaceEntry,
-  type WhoAmI,
-} from "../api";
-import { hasAdminClaim, wieldedRoles } from "./role";
+import type { MyNamespaceEntry, WhoAmI } from "../api";
+import { adminEverywhere, hasAdminClaim } from "./role";
 import type { NamespaceRole } from "./namespaceRole";
 
 /**
@@ -53,7 +46,7 @@ export const OP_MIN_ROLE = {
   "cost.budget_status": VIEWER,
   "agents.connected": VIEWER,
   "audit.list": VIEWER,
-  // The Legal holds page's list, and the hold facts a badge's tooltip reads.
+  // Holds and erasures' list of holds, and the hold facts a badge's tooltip reads.
   "knowledge.legal_hold.list": ADMIN,
   // Setup's "Never save" panel (`views/admin/Blacklist.tsx::PrivacyFilters`) must
   // not list the blacklist for every visitor — that is one AUTH_INSUFFICIENT per page
@@ -67,8 +60,8 @@ export const OP_MIN_ROLE = {
   "blacklist.remove": ADMIN,
   "memory.auto_retirements": VIEWER,
   "memory.list": VIEWER,
-  // The Review queue's upstream dot; Health's Namespace tab and the Memories page's Out of
-  // date chip read it on open for a role that reaches it.
+  // The sidebar's probe of watched edges; Health's namespace section and the Memories page's
+  // Out of date chip read it on open for a role that reaches it.
   "memory.health": VIEWER,
   // A repository card's Docs and Sources facets (`canCallOn`): Add a document and Remove,
   // and every verb on a document source, its retention included; the Library's Sources section (`canCall`) and its
@@ -81,6 +74,7 @@ export const OP_MIN_ROLE = {
   "knowledge.source.remove": WRITER,
   "knowledge.source.sync_now": WRITER,
   "knowledge.source.set_retention": ADMIN,
+  "knowledge.source.set_rules": ADMIN,
   // The card's Markdown files as documents (`canCallOn`): the switch and its Save.
   "code.repo.set_documents": ADMIN,
   // The card's Check documents (`canCallOn`), and the Library's Checks and the Assistant
@@ -91,11 +85,10 @@ export const OP_MIN_ROLE = {
   // A writer decides the session memories it wrote in a namespace that is its own; an
   // administrator decides the rest, and acceptance needs a human one.
   "memory.proposal_decide": WRITER,
-  // The Review queue badge counts the skill drafts that wait only for a role that decides
-  // on them, and the queue's Skills tab lists them for the same role.
+  // A skill's page offers Publish and Send back on a draft to this role.
   "skill.decide": ADMIN,
-  // The badge counts the document drafts that wait for a role that publishes them, and the
-  // Library's draft review and the queue's Document drafts tab offer the decision to it.
+  // The Library's draft review and the queue's Document drafts tab offer the decision to a
+  // role that publishes drafts.
   "knowledge.draft_decide": WRITER,
   // The assistant's draft of a namespace guide opens the guide editor.
   "namespace.guide_set": WRITER,
@@ -109,73 +102,15 @@ export const RANK: Record<MinRole, number> = { viewer: 1, writer: 2, admin: 3 };
 
 /**
  * True when the client can show that the current principal is allowed to
- * call `op` on the current namespace. An admin claim (or auth off) is
- * enough for anything; otherwise `role` must be known and reach the op's
- * minimum. `null` — list_mine not loaded, failed, or holding no row for the
+ * call `op` on the current namespace. An admin claim that reaches every
+ * namespace (`adminEverywhere`; or auth off) is enough for anything; otherwise
+ * `role` must be known and reach the op's minimum. `null` — list_mine not loaded, failed, or holding no row for the
  * namespace — is "unknown", and unknown never sends a request.
  */
 export function canCall(op: GatedOp, role: NamespaceRole | null, whoami: WhoAmI | null): boolean {
-  if (hasAdminClaim(whoami)) return true;
+  if (adminEverywhere(whoami)) return true;
   if (role === null) return false;
   return RANK[role] >= RANK[OP_MIN_ROLE[op].min];
-}
-
-// The flat claims, lowercased: org and platform admin reach no more than admin here.
-export const CLAIM_RANK: Record<string, number> = { ...RANK, org_admin: RANK.admin, platform_admin: RANK.admin };
-
-/** The ops `canCallOn` answers: the card's namespace-gated verbs and its Check documents. */
-export type RowOp = Extract<
-  GatedOp,
-  | "knowledge.inspect"
-  | "knowledge.add"
-  | "knowledge.delete"
-  | "knowledge.source.add"
-  | "knowledge.source.check"
-  | "knowledge.source.rotate"
-  | "knowledge.source.remove"
-  | "knowledge.source.sync_now"
-  | "knowledge.source.set_retention"
-  | "code.repo.set_documents"
->;
-
-/** The fields of a `code.repos` row that `canCallOn` reads. */
-export type RepoRow = Pick<CodeRepoSummary, "org" | "namespace" | "my_role" | "my_status" | "classification">;
-
-/**
- * Whether the caller may call `op` on the namespace of one `code.repos` row, by the rule
- * `server/auth/authz.py::check_authorized` applies, from the token's claims and the
- * row's `my_role` (the caller's grant there, else, on a row that is not restricted, an
- * inheriting service account's creator's; a delegated token's creator's within its claim)
- * and `my_status` (from the caller's own rows):
- * - auth off with no bearer: the server checks nothing. With a stored token or the
- *   proxy's header, or before whoami has loaded, the claims are unknown here, so only
- *   the grant counts and a restricted namespace offers nothing;
- * - a delegated token (whoami's `delegated`): `my_role` is already the role its gate
- *   admits, so that alone counts;
- * - a restricted namespace (`_check_restricted`): a token of its org naming it, a claim
- *   reaching the op's role, and a grant reaching it too. No claim widens it;
- * - otherwise a grant that reaches the role, or a claim that does on a token covering
- *   the namespace (named, or `*`); a token naming a namespace where its subject holds a
- *   grant or a request is held to that grant (`claim_cap`).
- * It cannot follow what whoami and the row do not carry: per-namespace token roles,
- * `ns_write`, a revoked grant row that still caps a claim, the restricted
- * kill switch and grants under other alias spellings. The server stays the authority.
- */
-export function canCallOn(op: RowOp, row: RepoRow, whoami: WhoAmI | null): boolean {
-  const bearer = isProxyMode() || !!storedToken();
-  if (isAuthDisabled() && !bearer) return true;
-  const min = RANK[OP_MIN_ROLE[op].min];
-  const grant = row.my_role ? RANK[row.my_role] : 0;
-  if (!whoami || isAuthDisabled()) return row.classification !== "restricted" && grant >= min;
-  if (whoami.delegated) return grant >= min;
-  const claim = Math.max(0, ...wieldedRoles(whoami).map((r) => CLAIM_RANK[r.toLowerCase()] ?? 0));
-  const namespaces = whoami.namespaces ?? [];
-  const inOrg = whoami.org === "*" || whoami.org === row.org;
-  const named = inOrg && namespaces.includes(row.namespace);
-  if (row.classification === "restricted") return whoami.org === row.org && named && claim >= min && grant >= min;
-  const covered = inOrg && (named || namespaces.includes("*"));
-  const capped = named && (row.my_status === "member" || row.my_status === "pending");
-  return grant >= min || (covered && !capped && claim >= min);
 }
 
 /**

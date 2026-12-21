@@ -291,6 +291,9 @@ export const PROPOSED_TAG = "decision:proposed";
 const ASSISTANT_TAG = "source_role:assistant";
 export const USER_TAG = "source_role:user";
 
+/** Whether `k` is a decision's memory key exactly (`decision:` and 16 lower-case hex). */
+export const isDecisionKey = (k: string): boolean => /^decision:[0-9a-f]{16}$/.test(k);
+
 /** A tag as its chip prints it. "proposed" is never printed to a person, so that tag reads
  *  "undecided". The assistant's role tag reads "said=assistant" only when no user turn is
  *  cited (`userSaid`), as the server reads `said_by`. */

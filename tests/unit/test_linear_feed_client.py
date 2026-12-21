@@ -122,6 +122,37 @@ async def test_refusal_never_quotes_the_body_or_follows_a_redirect(transport, st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "body",
+    [
+        {"data": {"viewer": {"id": "made-up"}}},
+        {"errors": [{"message": "Entity not found: Document"}]},
+        {"errors": [{"message": "made-up", "extensions": {"type": "RATELIMITED"}}]},
+    ],
+    ids=["data", "a not-found error", "a rate-limit error"],
+)
+@pytest.mark.usefixtures("draw_scope")
+async def test_a_redirect_is_an_error_for_a_read_that_is_not_strict(transport, body):
+    """Fails when a read that passes no `strict`, answered a redirect, takes the `data`
+    of the redirect's body as its answer, or reads an error class from that body: the
+    sync takes `NotFound` as the tracker saying the object is gone."""
+    calls, replies, _, http = transport
+    replies.append(
+        httpx.Response(302, json=body, headers={"location": "https://elsewhere.example"})
+    )
+    try:
+        with pytest.raises(linear.LinearError) as error:
+            await linear.graphql(
+                "lin_api_secret", "query { viewer { id } }", {}, "viewer", max_bytes=10_000
+            )
+    finally:
+        await http.aclose()
+    assert type(error.value) is linear.LinearError
+    assert (error.value.reason, error.value.status) == ("http_302", 302)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "status,body",
     [
         (401, {"errors": [{"message": "private-canary-secret"}]}),

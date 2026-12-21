@@ -17,6 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from server.core import pg  # noqa: E402
 from server.core.ch import get_client  # noqa: E402
 from server.knowledge.api.models_reports import (  # noqa: E402
     KnowledgeReportsSubmitInput,
@@ -34,6 +35,10 @@ from server.knowledge.store import reports as reports_store  # noqa: E402
 from tests.integration._resources import unique_org  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("ch_target_required")
+# Cases that seed or count ClickHouse report versions or statements, which the Postgres
+# authority neither reads nor sends; tests/integration/test_pg_reports_writes.py covers its
+# reads.
+_CLICKHOUSE_VERSIONS = pytest.mark.skipif(pg.enabled(), reason="ClickHouse report versions")
 
 NS = "reports"
 OTHER_NS = "reports-other"
@@ -83,6 +88,8 @@ def _row(org: str, report_id: str, **kw: Any) -> dict[str, Any]:
         "resolution_key": "",
         "resolution_agent": "",
         "search": "",
+        "resolution_action": "",
+        "remove_what": "",
         "actor": "human:alice",
         "written_by": "alice",
         "source_class": "asserted",
@@ -130,6 +137,7 @@ def _counts(got: OpenReportCounts) -> tuple[int, int, int]:
     return got.missing, got.incorrect, got.outdated
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_resolved_and_dismissed_reports_are_not_counted() -> None:
     org = unique_org("reportc")
     missing = _no_target(org, "r-missing")
@@ -147,6 +155,7 @@ async def test_resolved_and_dismissed_reports_are_not_counted() -> None:
     ]
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_each_kind_is_counted_and_a_kind_with_no_open_report_is_zero() -> None:
     org = unique_org("reportc")
     await _store(
@@ -155,14 +164,15 @@ async def test_each_kind_is_counted_and_a_kind_with_no_open_report_is_zero() -> 
         _row(org, "r-3", kind="outdated"),
     )
     got = await open_report_counts(org, NS)
-    assert got == OpenReportCounts(missing=0, incorrect=2, outdated=1, oldest_at=T0)
+    assert got == OpenReportCounts(missing=0, incorrect=2, outdated=1, remove=0, oldest_at=T0)
     assert got.total == 3
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_the_oldest_open_report_is_served_and_none_is_none() -> None:
     org = unique_org("reportc")
     # No report, and a namespace nothing was written to: no time, not the epoch.
-    assert await open_report_counts(org, NS) == OpenReportCounts(0, 0, 0, None)
+    assert await open_report_counts(org, NS) == OpenReportCounts(0, 0, 0, 0, None)
 
     filed_first = T0 - timedelta(days=2)
     old = _row(org, "r-old", created_at=filed_first, updated_at=filed_first)
@@ -199,9 +209,10 @@ async def test_a_filed_and_dismissed_report_moves_the_count(
         )
     )
     assert dismissed.state == "dismissed"
-    assert await open_report_counts(org, NS) == OpenReportCounts(0, 0, 0, None)
+    assert await open_report_counts(org, NS) == OpenReportCounts(0, 0, 0, 0, None)
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_another_namespace_s_reports_are_not_counted() -> None:
     org, other_org = unique_org("reportc"), unique_org("reportc")
     await _store(
@@ -213,12 +224,13 @@ async def test_another_namespace_s_reports_are_not_counted() -> None:
         _row(other_org, "r-1", kind="outdated", target_key="docs/c.md"),
         _no_target(other_org, "r-4", created_at=T0 - timedelta(days=9)),
     )
-    assert await open_report_counts(org, NS) == OpenReportCounts(0, 1, 0, T0)
+    assert await open_report_counts(org, NS) == OpenReportCounts(0, 1, 0, 0, T0)
     assert await reported_targets(org, NS, CAP) == ReportedTargets(
         (ReportedTarget("document", ADDRESS, "", "", "", 1, "r-1", False),), False
     )
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_one_document_reported_by_three_people_is_one_target() -> None:
     org = unique_org("reportc")
     later = T0 + timedelta(minutes=1)
@@ -253,6 +265,7 @@ async def test_one_document_reported_by_three_people_is_one_target() -> None:
     )
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_mirrored_copy_is_a_target_without_an_address() -> None:
     org = unique_org("reportc")
     await _store(_row(org, "r-own"), _row(org, "r-mirrored", target_copy=COPY_A))
@@ -264,10 +277,11 @@ async def test_a_mirrored_copy_is_a_target_without_an_address() -> None:
         False,
     )
     # The store's rows hold neither the address nor the copy of the mirrored document.
-    rows = await reports_store.open_on_targets(org, NS, CAP)
+    rows = (await reports_store.open_on_targets(org, NS, CAP)).rows
     assert COPY_A not in repr(rows) and repr(rows).count(ADDRESS) == 1
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_targets_are_ordered_by_open_reports_and_a_full_read_says_so() -> None:
     org = unique_org("reportc")
     await _store(
@@ -299,6 +313,7 @@ async def test_targets_are_ordered_by_open_reports_and_a_full_read_says_so() -> 
     assert (await reported_targets(org, OTHER_NS, 1)).targets == first.targets[:1]
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_counts_during_writes_never_exceed_the_reports_filed() -> None:
     """Eight writers file 24 reports each and close every second one while eight readers
     read both answers: no read counts more than was filed, and the last counts exactly
@@ -350,7 +365,7 @@ async def test_counts_during_writes_never_exceed_the_reports_filed() -> None:
     # Per writer the 12 even reports stay open, four of each kind; the open `incorrect`
     # and `outdated` ones are about two documents, four each.
     left = writers * 4
-    assert await open_report_counts(org, NS) == OpenReportCounts(left, left, left, T0)
+    assert await open_report_counts(org, NS) == OpenReportCounts(left, left, left, 0, T0)
     last = await reported_targets(org, NS, CAP)
     assert [(t.key, t.reports) for t in last.targets] == [
         ("docs/0.md", left),

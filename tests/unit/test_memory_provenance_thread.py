@@ -37,6 +37,7 @@ _TRACES = {
     "memory.consolidate": "consolidated",
     "profile.fold:preferences": "consolidated",
     "myapp://finding/detected": "app",
+    "memory:team-a/deploy/window": "memory",
     "decision": "other",
 }
 
@@ -78,9 +79,10 @@ def provenance(monkeypatch: pytest.MonkeyPatch) -> Any:
         trace: str,
         scope: ReadFilters = WHOLE_NAMESPACE,
         reach: Callable[[str], Reach] = everyone,
+        **row: Any,
     ) -> Any:
         async def _row(*_a: Any, **_k: Any) -> Any:
-            return SimpleNamespace(source_trace=trace)
+            return SimpleNamespace(source_trace=trace, source_resource_id="", **row)
 
         async def _reach(org: str, namespaces: list[str]) -> Reach:
             return reach(*namespaces)
@@ -191,7 +193,108 @@ async def test_provenance_and_the_listing_answer_the_same_kind(provenance: Any) 
         "": "Added manually",
         "run:r-1": "From a run",
         "myapp://finding/detected": "myapp · finding/detected",
+        "memory:team-a/deploy/window": "From team-a · deploy/window",
         "decision": "decision",
     }
     for trace, label in labels.items():
         assert (await provenance(_CH(), trace)).source_label == label
+
+
+_SOURCE_ID = "6f1c2a9e-0d4b-4e8a-9b7c-2a1d3e4f5a6b"
+
+
+async def test_a_copy_names_the_namespace_and_key_it_was_copied_from(
+    provenance: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the namespace, id and key a copy's lineage stores are not served to a
+    reader of the source namespace, or when the label claims the copy for the live
+    version: a later write to the key keeps the lineage under its own trace."""
+    asked: list[tuple[str, str, str]] = []
+
+    async def _source(memory_id: str, *, org: str, namespace: str, **_: Any) -> Any:
+        asked.append((org, namespace, memory_id))
+        return SimpleNamespace(memory_key="release-process")
+
+    monkeypatch.setattr("server.memory.store.get_by_id", _source)
+    lineage = {
+        "cross_promoted_from_namespace": "team-a",
+        "cross_promoted_from_memory_id": _SOURCE_ID,
+    }
+    out = await provenance(_CH(), "", **lineage)
+    assert out.source_kind == "manual" and out.source_label == "Added manually"
+    assert (out.copied_from_namespace, out.copied_from_memory_id, out.copied_from_key) == (
+        "team-a",
+        _SOURCE_ID,
+        "release-process",
+    )
+    assert asked == [("o", "team-a", _SOURCE_ID)]
+
+    rewritten = await provenance(_CH(), "conversation:t-1", **lineage)
+    assert rewritten.source_label == "From a conversation"
+    assert rewritten.copied_from_namespace == "team-a"
+
+    plain = await provenance(_CH(), "")
+    assert plain.source_label == "Added manually" and plain.copied_from_namespace == ""
+    assert len(asked) == 2
+
+
+async def test_a_copys_source_is_named_only_to_a_reader_of_its_namespace(
+    provenance: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a copy's source namespace, its id or its key is served to a caller who may
+    not read that namespace: a restricted namespace is answered to anyone else as a name
+    that does not exist. A `memory:` trace is the writer's own text, served as written, so
+    its label is read from that text with no check."""
+    checked: list[tuple[str, str, str]] = []
+
+    async def _reads(org: str, namespace: str, *, op: str, transport: str) -> bool:
+        checked.append((namespace, op, transport))
+        return False
+
+    async def _never(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("the source was read")
+
+    monkeypatch.setattr(evidence_reads, "reads_named_namespace", _reads)
+    monkeypatch.setattr("server.memory.store.get_by_id", _never)
+    out = await provenance(
+        _CH(),
+        "memory:secret/plan",
+        cross_promoted_from_namespace="restricted",
+        cross_promoted_from_memory_id=_SOURCE_ID,
+    )
+    assert out.source_kind == "memory" and out.source_label == "From secret · plan"
+    assert (out.copied_from_namespace, out.copied_from_memory_id, out.copied_from_key) == (
+        "",
+        "",
+        "",
+    )
+    assert checked == [("restricted", "memory.provenance", "provenance")]
+
+
+async def test_a_failed_read_of_a_copys_source_is_noted_and_names_nothing(
+    provenance: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a read of a copy's source that runs past its deadline fails
+    `memory.provenance`, names the source or goes unnoted in `degraded`: the rest of the
+    answer is served."""
+
+    async def _slow(*_a: Any, **_k: Any) -> Any:
+        raise BackendTimeoutError("read timed out", statement_class="read", timeout_s=30)
+
+    monkeypatch.setattr("server.memory.store.get_by_id", _slow)
+    degradations.begin()
+    out = await provenance(
+        _CH(live=("t-1",)),
+        "conversation:t-1",
+        cross_promoted_from_namespace="team-a",
+        cross_promoted_from_memory_id=_SOURCE_ID,
+    )
+    assert out.found and out.thread_exists is True and out.source_label == "From a conversation"
+    assert (out.copied_from_namespace, out.copied_from_memory_id, out.copied_from_key) == (
+        "",
+        "",
+        "",
+    )
+    assert [n.split(" (")[0] for n in degradations.current()] == [
+        "memory.provenance: copied_unread"
+    ]

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
 
 from server.knowledge.app import bm25, source_search
 from server.knowledge.app.search import (
@@ -33,6 +34,7 @@ from server.knowledge.domain.live_chunks import (
     live_chunk_at_sql,
     live_chunk_sql,
 )
+from server.knowledge.domain.screen import HELD_UNEMBEDDED
 from server.knowledge.store import chunk_terms, source_candidates, source_documents, sources
 from server.knowledge.store import chunks as chunks_repo
 from server.knowledge.store import documents as documents_repo
@@ -41,7 +43,7 @@ from server.knowledge.store import past_time as past_time_repo
 from server.knowledge.store import restore as restore_repo
 from server.knowledge.store import vector_index as vector_index_repo
 from server.memory.store import term_freq
-from tests.unit.ch_fake import RecordingCH
+from tests.unit.ch_fake import RecordingCH, server_error
 from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -577,3 +579,155 @@ def test_a_read_of_named_documents_at_a_time_reads_their_retirements_alone() -> 
         assert not set(re.findall(r"\{(\w+):", scope)) - set(statement.params)
         assert not _left_out_unfixed(statement.sql, statement.params)
     assert (passages.params["uri"], ingestions.params["uris"]) == ("doc", ["doc", "old"])
+
+
+def test_an_address_term_narrows_only_the_retired_ingestions_read() -> None:
+    """Fails when the address term reaches the chunk read, which the statement narrows
+    itself, or when the form without one changes."""
+    listed = "source_uri IN (SELECT source_uri FROM listed)"
+    plain = live_chunk_sql(namespace="ns", model="em")
+    narrowed = live_chunk_sql(namespace="ns", model="em", addresses=listed)
+    assert narrowed == plain[:-1] + f" AND {listed})"
+    assert live_chunk_sql(namespace="ns", model="em", addresses="") == plain
+    (scope,) = _subquery_scopes(narrowed)
+    assert scope.endswith(f" AND embedding_model = {{em:String}} AND {listed}")
+
+
+def _reuse_lookup(**kw: Any) -> list[Any]:
+    """The statements one stored-vector lookup of namespace `a` sends."""
+    ch = RecordingCH(strict=False)
+    asyncio.run(chunks_repo.vectors_by_input("o", "a", MODEL, 8, ["d1", "d2"], ch=ch, **kw))
+    return ch.calls
+
+
+def test_the_stored_vector_lookup_reads_live_chunks_at_the_writes_addresses() -> None:
+    """Fails when the lookup reads a retired, erased or held chunk's vector, reads the
+    namespace's whole range or its every retired ingestion for addresses it was given, or
+    writes an address or a digest into the statement's text or parameters, where the
+    query log keeps them."""
+    uris = ["doc/one", 'doc/"two"']
+    (statement,) = _reuse_lookup(source_uris=uris)
+    sql = statement.sql
+    assert "doc_superseded_at IS NULL" in sql
+    # A held chunk keeps a zero vector of the full width under a width of 0.
+    assert " AND embedding_dim = {dim:UInt16} AND length(embedding) = {dim:UInt16} " in sql
+    assert (
+        " AND source_uri IN (SELECT source_uri FROM listed)"
+        " AND embed_input_sha256 IN (SELECT sha FROM wanted)"
+    ) in sql
+    (scope,) = _subquery_scopes(sql)
+    assert scope.endswith(" AND source_uri IN (SELECT source_uri FROM listed)")
+    assert not _left_out_unfixed(sql, statement.params)
+    assert statement.params == {"org": "o", "ns": "a", "em": MODEL, "dim": 8}
+    assert not any(u in sql for u in uris) and "d1" not in sql
+    files = {f.name: (f.structure, f.fmt, f.data) for f in statement.external_data.files}
+    assert files == {
+        "listed": (
+            "source_uri String",
+            "JSONEachRow",
+            b'{"source_uri": "doc/one"}\n{"source_uri": "doc/\\"two\\""}',
+        ),
+        "wanted": ("sha String", "JSONEachRow", b'{"sha": "d1"}\n{"sha": "d2"}'),
+    }
+
+
+def test_the_namespace_wide_probe_reads_the_retired_ingestions_of_its_candidates() -> None:
+    """Fails when the probe's liveness subquery reads every retired ingestion of the
+    namespace instead of those of the addresses whose chunks hold a probed digest."""
+    (statement,) = _reuse_lookup()
+    assert statement.external_data is None
+    assert statement.params["shas"] == ["d1", "d2"]
+    assert " AND embed_input_sha256 IN {shas:Array(String)} AND " in statement.sql
+    (scope,) = _subquery_scopes(statement.sql)
+    assert scope.endswith(
+        " AND embedding_model = {em:String} AND source_uri IN (SELECT source_uri FROM loom.chunks"
+        " WHERE org = {org:String} AND namespace = {ns:String} AND embedding_model = {em:String}"
+        " AND embed_input_sha256 IN {shas:Array(String)})"
+    )
+    assert not _left_out_unfixed(statement.sql, statement.params)
+
+
+@dataclasses.dataclass
+class _BoundCH:
+    """Records each read's settings, and raises `error` when one is set."""
+
+    error: Exception | None = None
+    settings: list[dict[str, Any] | None] = dataclasses.field(default_factory=list)
+
+    async def query_all(
+        self, sql: str, params: Any = None, *, settings: Any = None, **_: Any
+    ) -> list[Any]:
+        self.settings.append(settings)
+        if self.error is not None:
+            raise self.error
+        return []
+
+
+def test_the_probe_reads_at_most_its_row_bound_and_finds_nothing_past_it() -> None:
+    """Fails when the namespace-wide probe reads with no row bound, or when a namespace
+    too large for it fails the write or hides another error."""
+    ch = _BoundCH()
+
+    def probe(**kw: Any) -> dict[str, list[float]]:
+        return asyncio.run(chunks_repo.vectors_by_input("o", "a", MODEL, 8, ["d1"], ch=ch, **kw))
+
+    probe()
+    probe(source_uris=["doc"])
+    bound = {"max_rows_to_read": chunks_repo.PROBE_ROWS_READ, "read_overflow_mode": "throw"}
+    assert ch.settings == [bound, None]
+    ch.error = server_error("Limit for rows exceeded, max rows: 100.00 thousand", code=158)
+    assert probe() == {}
+    with pytest.raises(DatabaseError):
+        probe(source_uris=["doc"])
+    ch.error = server_error("Memory limit exceeded", code=241)
+    with pytest.raises(DatabaseError):
+        probe()
+
+
+def test_the_live_inputs_read_names_digests_in_chunk_order_at_its_addresses() -> None:
+    """Fails when the read of a re-chunk's live inputs takes a retired, erased, other
+    model's or unembedded chunk, orders them otherwise than by chunk, reads the
+    namespace's every retired ingestion, or writes an address into the statement's text
+    or parameters."""
+    uris = ["doc/one", 'doc/"two"']
+    ch = RecordingCH().on("embed_input_sha256", [{"source_uri": "doc/one", "inputs": ["a", "b"]}])
+    got = asyncio.run(chunks_repo.live_inputs("o", "a", MODEL, 8, uris, ch=ch))
+    assert got == {"doc/one": ["a", "b"]}
+    (statement,) = ch.calls
+    sql = statement.sql
+    assert "doc_superseded_at IS NULL" in sql
+    assert "arrayMap(c -> c.2, arraySort(groupUniqArray((chunk_idx, embed_input_sha256))))" in sql
+    # A held value's placeholder chunk has no vector on purpose and counts as embedded.
+    assert (
+        " AND embedding_model = {em:String} AND source_uri IN (SELECT source_uri FROM listed)"
+        " AND (embedding_dim = {dim:UInt16} OR startsWith(embed_last_error, {held:String}))" in sql
+    )
+    assert sql.endswith(" GROUP BY source_uri LIMIT {n:UInt32}")
+    (scope,) = _subquery_scopes(sql)
+    assert scope.endswith(" AND source_uri IN (SELECT source_uri FROM listed)")
+    assert not _left_out_unfixed(sql, statement.params)
+    assert statement.params == {
+        "org": "o",
+        "ns": "a",
+        "em": MODEL,
+        "dim": 8,
+        "held": HELD_UNEMBEDDED,
+        "n": 2,
+    }
+    assert not any(u in sql for u in uris)
+    files = {f.name: (f.structure, f.data) for f in statement.external_data.files}
+    assert files == {
+        "listed": (
+            "source_uri String",
+            b'{"source_uri": "doc/one"}\n{"source_uri": "doc/\\"two\\""}',
+        )
+    }
+    assert asyncio.run(chunks_repo.live_inputs("o", "a", MODEL, 8, [], ch=ch)) == {}
+    assert len(ch.calls) == 1
+
+
+def test_a_lookup_of_nothing_or_at_no_address_sends_no_statement() -> None:
+    assert _reuse_lookup(source_uris=[]) == []
+    ch = RecordingCH(strict=False)
+    asyncio.run(chunks_repo.vectors_by_input("o", "a", MODEL, 8, [], source_uris=["doc"], ch=ch))
+    assert ch.calls == []

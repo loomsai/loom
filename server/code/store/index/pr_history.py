@@ -12,7 +12,7 @@ the author of the change it is indexing) and the backfill's.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any, TypedDict, cast
 
@@ -24,6 +24,39 @@ from server.code.store.index.sql import (
     _hex,
 )
 from server.core.repo_base import query_all_sliced
+
+
+class CodeRow(TypedDict):
+    """One row of a namespace's change history a login wrote: a merged change, a review
+    comment, an issue (or an unmerged change's item row), or a merged change's
+    description read back for decisions."""
+
+    number: int
+    row_kind: str  # change | review_comment | issue | read_back
+    time: datetime  # merged, commented, opened or queued
+
+
+# The rows `logins` wrote in one namespace's change history, the whole ledger: the history,
+# review and item rows by their `author`, an item row of a change the history holds once
+# (as its history row), and the read-back rows, which hold no author, by their change.
+# Every leg stays in the (org, namespace) key range.
+_BY_LOGINS = """org = {org:String} AND namespace = {ns:String}
+      AND lower(author) IN {logins:Array(String)}"""
+_CHANGES = f"""(SELECT pr_number FROM loom.code_pr_history FINAL
+      WHERE {_BY_LOGINS} AND tombstoned_at IS NULL)"""
+_AUTHOR_ROWS = f"""
+    SELECT pr_number AS number, 'change' AS row_kind, merged_at AS time
+    FROM loom.code_pr_history FINAL WHERE {_BY_LOGINS} AND tombstoned_at IS NULL
+    UNION ALL
+    SELECT pr_number, 'review_comment', comment_created_at FROM loom.code_pr_reviews FINAL
+    WHERE {_BY_LOGINS} AND tombstoned_at IS NULL
+    UNION ALL
+    SELECT number, if(is_pr, 'change', 'issue'), opened_at FROM loom.code_gh_items FINAL
+    WHERE {_BY_LOGINS} AND tombstoned_at IS NULL AND number NOT IN {_CHANGES}
+    UNION ALL
+    SELECT pr_number, 'read_back', toDateTime(queued_at) FROM loom.code_pr_decision_reads FINAL
+    WHERE org = {{org:String}} AND namespace = {{ns:String}} AND pr_number IN {_CHANGES}
+"""
 
 
 class PrFacts(TypedDict):
@@ -1070,3 +1103,67 @@ class PrHistoryMixin(CodeRepoBase):
             },
         )
         return rows
+
+    async def rows_by_author(
+        self, org: str, ns: str, logins: Sequence[str], *, limit: int
+    ) -> tuple[list[CodeRow], int]:
+        """(the rows `logins` wrote in the namespace's change history, newest first, at most
+        `limit`; how many more there are). The whole ledger, as an erasure reads it, a
+        login compared case-insensitively. One statement reads one row past `limit`, and
+        only then a second counts them all."""
+        wanted = sorted({login.strip().lower() for login in logins if login.strip()})
+        if not wanted:
+            return [], 0
+        params = {"org": org, "ns": ns, "logins": wanted, "lim": limit + 1}
+        rows = cast(
+            list[CodeRow],
+            await self._ch.query_all(
+                f"SELECT number, row_kind, time FROM ({_AUTHOR_ROWS})"
+                " ORDER BY time DESC, row_kind, number LIMIT {lim:UInt32}",
+                params,
+            ),
+        )
+        if len(rows) <= limit:
+            return rows, 0
+        counted = await self._ch.query_one(f"SELECT count() AS n FROM ({_AUTHOR_ROWS})", params)
+        total = int((counted or {}).get("n") or 0)
+        return rows[:limit], max(total, len(rows)) - limit
+
+    async def authors_by_namespace(
+        self,
+        org: str,
+        namespaces: Sequence[str],
+        logins: Sequence[str],
+        *,
+        limit: int,
+        where: str = "",
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, list[str]]:
+        """namespace -> each of `logins` as its history, review or item rows write it, for
+        those of `namespaces` holding a live row by one, as `rows_by_author` reads them, by
+        name, at most `limit`; `where` and `params`, a caller's org-wide view
+        (`auth_context.every_namespace_scope`), keep only the namespaces it reads. A login
+        is compared case-insensitively and answered in each spelling the rows hold. Each
+        leg stays in the (org, namespace) key range."""
+        wanted = sorted({login.strip().lower() for login in logins if login.strip()})
+        if not wanted or not namespaces:
+            return {}
+        legs = " UNION DISTINCT ".join(
+            f"SELECT namespace, author FROM loom.{table} FINAL WHERE org = {{org:String}}"
+            " AND namespace IN {nss:Array(String)}"
+            " AND lower(author) IN {logins:Array(String)} AND tombstoned_at IS NULL"
+            " GROUP BY namespace, author"
+            for table in ("code_pr_history", "code_pr_reviews", "code_gh_items")
+        )
+        rows = await self._ch.query_all(
+            f"SELECT namespace, groupUniqArray(author) AS authors FROM ({legs}) WHERE 1{where}"
+            " GROUP BY namespace ORDER BY namespace LIMIT {lim:UInt32}",
+            {
+                **(params or {}),
+                "org": org,
+                "nss": sorted(namespaces),
+                "logins": wanted,
+                "lim": limit,
+            },
+        )
+        return {str(r["namespace"]): sorted(map(str, r["authors"])) for r in rows}

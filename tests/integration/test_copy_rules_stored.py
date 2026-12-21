@@ -166,8 +166,10 @@ def test_a_rule_round_trips_through_http_and_loom_call(
     }
     assert row["version"] > 0 and row["created_at"] == row["updated_at"]
 
-    # A viewer of the destination lists it, source and owner included; the CLI agrees.
-    assert ok(control_plane_url, reader, "memory.copy_rule.list", scope)["rules"] == [first]
+    # A viewer of the destination who does not read the source lists it with the source
+    # unnamed; the CLI, called as the owner, lists it whole.
+    unnamed = {**first, "from_namespace": ""}
+    assert ok(control_plane_url, reader, "memory.copy_rule.list", scope)["rules"] == [unnamed]
     monkeypatch.setenv("LOOM_API_KEY", alice)
     assert loom_call("memory.copy_rule.list", "rule_id=runbooks")["rules"] == [first]
     assert loom_call("memory.copy_rule.list", "rule_id=absent")["rules"] == []
@@ -472,12 +474,14 @@ def test_a_consent_on_an_unchanged_rule_is_stored_and_listed_live(
     # The consent's time is the save's.
     assert row["schedule_consented_at"] == row["updated_at"] > before["updated_at"]
     assert row["version"] > before["version"]
-    # A viewer of the destination lists it with its schedule, due at the consent.
+    # A viewer of the destination lists it with its schedule, due at the consent, and the
+    # source unnamed, since it does not read the source.
     reader = mint_test_token(
         org=rule.org, namespaces=[rule.team], roles=["viewer"], subject="sa:reader"
     )
     listed = {**saved["rule"], "next_due": schedule["consented_at"]}
-    assert rule.listed(reader) == listed == rule.listed()
+    assert listed == rule.listed()
+    assert rule.listed(reader) == {**listed, "from_namespace": ""}
 
 
 def test_the_same_consent_sent_twice_writes_one_row_and_keeps_consented_at(
@@ -713,9 +717,9 @@ def test_a_consent_by_an_owner_whose_access_is_a_token_claim_is_refused_with_the
     message = rule.refused(r, 403, "AUTH_INSUFFICIENT")
     assert r.json()["detail"]["reason"] == "owner_lost_access"
     assert message == (
-        "a scheduled run reads with its owner's grants: alice needs a viewer grant on "
-        f"{rule.org}/{rule.source} and a writer grant on {rule.org}/{rule.team}; access "
-        "from a token's claims or a role is not enough"
+        "a scheduled run reads with the grants of its owner: 'alice' needs a viewer grant on "
+        f"'{rule.org}/{rule.source}' and a writer grant on '{rule.org}/{rule.team}'; access "
+        "from the claims of a token or a role is not enough"
     )
     assert rule.stored() == stored and rule.listed()["schedule"] is None
 

@@ -3,9 +3,13 @@ digests behind a namespace, as portable rows."""
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
 from server.memory.domain.okf_evidence import IMPORT_MAX_ITEMS
+from server.operations.reply_shape import ReplyChars
 
 
 class EvidenceChunk(BaseModel):
@@ -28,28 +32,28 @@ class EvidenceChunk(BaseModel):
 
 class EvidenceDigest(BaseModel):
     session_id: str
-    summary_text: str
+    summary_text: Annotated[str, CONTENT]
     agent: str = "-"
     user_id: str = "-"
-    key_facts: list[str] = Field(default_factory=list, fail_fast=True)
+    key_facts: Annotated[list[str], CONTENT] = Field(default_factory=list, fail_fast=True)
     derived_from: list[str] = Field(default_factory=list, fail_fast=True)
     valid_at: str = ""
     created_at: str = ""
 
 
 class EvidenceEdge(BaseModel):
-    """One live `loom.operator_edges` row: a typed link the
-    bundle writes as `relates_to` and the importer re-creates with memory.link."""
+    """One live typed link of `loom.operator_edges`, once whichever authors hold it: the
+    bundle writes it as `relates_to` and the importer re-creates it with memory.link."""
 
     from_key: str
     to_key: str
     relation: str
     confidence: float = 1.0
-    explanation: str = ""
+    explanation: Annotated[str, CONTENT] = ""
     created_at: str = ""
 
 
-class MemoryExportEvidenceInput(BaseModel):
+class MemoryExportEvidenceInput(ReplyChars):
     org: str
     namespace: str
     # `edges` pages the namespace's live operator_edges.

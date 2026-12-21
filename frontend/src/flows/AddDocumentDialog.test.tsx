@@ -58,6 +58,7 @@ import { dayAt, dayBound } from "../components/DateRange";
 import { invalidateSharedCollections } from "../lib/collectionPlaces";
 import { holdLink } from "../lib/legalHolds";
 import { ingestClock } from "../lib/fileIngest";
+import { absoluteTime } from "../lib/format";
 import { ApiError } from "../lib/errors";
 import { MAX_READ } from "../lib/folderUpload";
 import { useStore } from "../lib/state";
@@ -622,6 +623,119 @@ describe("AddDocumentDialog", () => {
     ]);
   });
 
+  describe("an audio or video file", () => {
+    const withMedia = (audio: boolean | null) =>
+      vi.mocked(knowledgeFormats).mockResolvedValue({
+        formats: [
+          { format: "pdf", extensions: ["pdf"], media_types: ["application/pdf"], available: true },
+          { format: "text", extensions: ["txt"], media_types: ["text/plain"], available: true },
+          { format: "audio", extensions: ["m4a", "mp3"], media_types: ["audio/mp4"], available: audio },
+          { format: "video", extensions: ["mp4"], media_types: ["video/mp4"], available: true },
+        ],
+        max_upload_bytes: 1_000_000,
+        refused_extensions: ["doc", "ppt", "xls"],
+        default_format: "text",
+      });
+    const media = (state: string, more: Partial<KnowledgeIngestStatus> = {}) =>
+      status(state, { source_uri: "standup.m4a", format: "audio", ...more });
+
+    async function send(name: string, type: string) {
+      const opened = mount();
+      await waitFor(() => expect(knowledgeFormats).toHaveBeenCalled());
+      const user = await pick(name, type);
+      await user.click(within(opened.dialog).getByRole("button", { name: "Upload" }));
+      return opened;
+    }
+
+    beforeEach(() => withMedia(true));
+
+    it("shows the transcribe stage, then adds the transcript", async () => {
+      // Each pause waits until the test releases it.
+      let release = () => {};
+      ingestClock.sleep = () => new Promise<void>((r) => (release = r));
+      vi.mocked(knowledgeIngestStatus)
+        .mockResolvedValueOnce(media("pending", { stage: "transcribe" }))
+        .mockResolvedValueOnce(media("processing", { stage: "transcribe" }))
+        .mockResolvedValueOnce(media("ready", { chunks: 5 }));
+      const { dialog, onAdded } = await send("standup.m4a", "audio/mp4");
+      expect(await within(dialog).findByRole("status")).toHaveTextContent("Queued for transcription…");
+      release();
+      await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("Transcribing…"));
+      expect(await axeViolations(dialog)).toEqual([]);
+      release();
+      await waitFor(() => expect(onAdded).toHaveBeenCalled());
+      expect(vi.mocked(toast).mock.calls.at(-1)).toEqual(["Added standup.m4a: revision 1, transcribed.", "ok"]);
+    });
+
+    // Fails when a video, whose transcript never carries the picture, reads as a file Loom
+    // could read only in part.
+    it("a video's transcript is added, naming the picture it does not carry", async () => {
+      vi.mocked(knowledgeIngestStatus).mockResolvedValue(
+        media("partial", { source_uri: "demo.mp4", format: "video", coverage: { lost: ["visual"] } }),
+      );
+      const { onAdded } = await send("demo.mp4", "video/mp4");
+      await waitFor(() => expect(onAdded).toHaveBeenCalled());
+      const said = vi.mocked(toast).mock.calls.at(-1);
+      expect(said).toEqual([
+        "Added demo.mp4: revision 1, transcribed; not in the transcript: the video's picture (audio only).",
+        "ok",
+      ]);
+      expect(said?.[0]).not.toMatch(/partial|could not be read|visual/);
+    });
+
+    it("a transcript without word scores is added, saying so", async () => {
+      vi.mocked(knowledgeIngestStatus).mockResolvedValue(media("partial", { coverage: { lost: ["word_confidence"] } }));
+      const { onAdded } = await send("standup.m4a", "audio/mp4");
+      await waitFor(() => expect(onAdded).toHaveBeenCalled());
+      expect(vi.mocked(toast).mock.calls.at(-1)).toEqual([
+        "Added standup.m4a: revision 1, transcribed; not in the transcript: word confidence.",
+        "ok",
+      ]);
+    });
+
+    it("says a transcription that failed with its code", async () => {
+      const message = "the recording is 5 hours long; this deployment transcribes up to 4 hours";
+      vi.mocked(knowledgeIngestStatus).mockResolvedValue(
+        media("failed", { stage: "transcribe", error_code: "too_long", error_message: message }),
+      );
+      const { dialog, onAdded } = await send("standup.m4a", "audio/mp4");
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(`standup.m4a: Failed (too_long): ${message}`);
+      expect(onAdded).not.toHaveBeenCalled();
+    });
+
+    // Fails when a wait ends the following: the job runs once the wait is over.
+    it("shows a wait with its code and next try, and goes on following", async () => {
+      ingestClock.sleep = () => new Promise<void>(() => {});
+      const message = "the namespace used its daily audio quota; the job runs when the 24-hour window allows";
+      const at = "2026-03-01T14:30:00Z";
+      vi.mocked(knowledgeIngestStatus).mockResolvedValue(
+        media("pending", {
+          stage: "transcribe",
+          error_code: "over_quota",
+          error_message: message,
+          next_attempt_at: at,
+        }),
+      );
+      const { dialog, onAdded } = await send("standup.m4a", "audio/mp4");
+      expect(await within(dialog).findByRole("status")).toHaveTextContent(
+        `Waiting (over_quota): ${message} until ${absoluteTime(at)}`,
+      );
+      expect(within(dialog).queryByRole("alert")).toBeNull();
+      expect(within(dialog).getByRole("button", { name: "Stop ingestion" })).toBeInTheDocument();
+      expect(onAdded).not.toHaveBeenCalled();
+    });
+
+    it("refuses audio before anything is sent where no transcriber reads it", async () => {
+      withMedia(false);
+      const { dialog } = mount();
+      await waitFor(() => expect(knowledgeFormats).toHaveBeenCalled());
+      await pick("standup.m4a", "audio/mp4");
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent("This deployment cannot read audio files");
+      expect(within(dialog).getByRole("button", { name: "Upload" })).toBeDisabled();
+      expect(uploadKnowledgeFile).not.toHaveBeenCalled();
+    });
+  });
+
   it("can close while following: the job goes on, and no poll follows it", async () => {
     // Each pause waits until the test releases it.
     let release = () => {};
@@ -794,7 +908,7 @@ describe("AddDocumentDialog", () => {
     await user.click(within(dialog).getByRole("button", { name: "Upload" }));
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(vi.mocked(toast).mock.calls.at(-1)).toEqual([
-      "spec.pdf goes on extracting; it is in the Library once it publishes and the list is reloaded",
+      "spec.pdf goes on extracting; it is listed in Documents once it publishes and the list is reloaded",
       "info",
     ]);
     expect(onAdded).not.toHaveBeenCalled(); // nothing has published yet
@@ -1049,6 +1163,78 @@ describe("AddDocumentDialog", () => {
     expect(toast).not.toHaveBeenCalledWith(expect.stringContaining("anchor warnings"), "info", expect.anything());
   });
 
+  it("opens on Paste text and says why where this deployment reads no document files", async () => {
+    vi.mocked(knowledgeFormats).mockResolvedValue({
+      formats: [
+        { format: "pdf", extensions: ["pdf"], media_types: ["application/pdf"], available: false },
+        { format: "text", extensions: ["txt"], media_types: ["text/plain"], available: false },
+        { format: "transcript", extensions: ["vtt"], media_types: ["text/vtt"], available: true },
+      ],
+      max_upload_bytes: 1_000_000,
+      refused_extensions: [],
+      default_format: "text",
+    });
+    const { dialog } = mount();
+    await waitFor(() =>
+      expect(within(dialog).getByRole("tab", { name: "Paste text" })).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(within(dialog).getByText(/This deployment reads no document files yet/)).toBeInTheDocument();
+  });
+
+  it("stays on Upload a file where this deployment reads files", async () => {
+    const { dialog } = mount();
+    await waitFor(() => expect(knowledgeFormats).toHaveBeenCalled());
+    await act(async () => {});
+    expect(within(dialog).getByRole("tab", { name: "Upload a file" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("adds pasted text left without an address at one made from its title", async () => {
+    vi.mocked(addKnowledge).mockResolvedValue(STORED);
+    const { dialog, onAdded } = mount();
+    const user = userEvent.setup();
+    await user.click(within(dialog).getByRole("tab", { name: "Paste text" }));
+    await user.type(within(dialog).getByLabelText("Content"), "Step 1: page the owner.");
+    const uri = within(dialog).getByLabelText(/^Source URI/);
+    expect(uri).toHaveAccessibleDescription("Left empty, it is made from the title: give it a title or an address.");
+    expect(within(dialog).getByRole("button", { name: "Add" })).toBeDisabled();
+    await user.type(within(dialog).getByLabelText(/^Title/), "Team Handbook");
+    expect(uri).toHaveAccessibleDescription("Left empty, it is added at team-handbook, made from the title.");
+    await user.click(within(dialog).getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(onAdded).toHaveBeenCalled());
+    expect(vi.mocked(addKnowledge).mock.calls[0][1]).toMatchObject({
+      source_uri: "team-handbook",
+      title: "Team Handbook",
+      content: "Step 1: page the owner.",
+    });
+  });
+
+  it("takes the title and tags of pasted Markdown's frontmatter, until the fields are typed in", async () => {
+    vi.mocked(addKnowledge).mockResolvedValue(STORED);
+    const { dialog, onAdded } = mount();
+    const user = userEvent.setup();
+    await user.click(within(dialog).getByRole("tab", { name: "Paste text" }));
+    await user.click(within(dialog).getByLabelText("Content"));
+    await user.paste(["---", 'title: "Team Handbook"', "tags: [onboarding, people]", "---", "# Welcome"].join("\n"));
+    expect(within(dialog).getByLabelText(/^Title/)).toHaveValue("Team Handbook");
+    expect(within(dialog).getByLabelText(/^Tags/)).toHaveValue("onboarding, people");
+    await user.click(within(dialog).getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(onAdded).toHaveBeenCalled());
+    expect(vi.mocked(addKnowledge).mock.calls[0][1]).toMatchObject({
+      source_uri: "team-handbook",
+      title: "Team Handbook",
+      tags: ["onboarding", "people"],
+    });
+    cleanup();
+    // A title typed first is kept; tags written as a list are read too.
+    const again = mount();
+    await user.click(within(again.dialog).getByRole("tab", { name: "Paste text" }));
+    await user.type(within(again.dialog).getByLabelText(/^Title/), "Mine");
+    await user.click(within(again.dialog).getByLabelText("Content"));
+    await user.paste(["---", "title: Theirs", "tags:", "  - a", "  - b", "---", "text"].join("\n"));
+    expect(within(again.dialog).getByLabelText(/^Title/)).toHaveValue("Mine");
+    expect(within(again.dialog).getByLabelText(/^Tags/)).toHaveValue("a, b");
+  });
+
   // Fails when the date is left out of either write, or is sent as another instant than
   // the one the Library's date filter sends for that day.
   it("a document date is sent as the start of that day, with pasted text and with a file", async () => {
@@ -1175,7 +1361,7 @@ describe("AddDocumentDialog", () => {
     vi.mocked(knowledgeIngestStatus).mockReset().mockRejectedValue(new TypeError("Failed to fetch"));
     await sendFile((m) => expect(m.onOpenChange).toHaveBeenCalledWith(false));
     expect(vi.mocked(toast).mock.calls.at(-1)).toEqual([
-      `spec.pdf goes on extracting; it is in the Library once it publishes and the list is reloaded. ${behind}`,
+      `spec.pdf goes on extracting; it is listed in Documents once it publishes and the list is reloaded. ${behind}`,
       "info",
       lasting,
     ]);
@@ -1240,6 +1426,113 @@ describe("AddDocumentDialog", () => {
       "info",
       expect.objectContaining({ durationMs: expect.any(Number) }),
     );
+  });
+
+  it("add and replace toast the decision warnings", async () => {
+    const unknown =
+      "Stored; decisions: decision:3f9a0c2e7b1d4a55 is not linked: not found in n, or not readable. Write code-shop/decision:3f9a0c2e7b1d4a55.";
+    vi.mocked(addKnowledge).mockResolvedValue({
+      ...STORED,
+      decision_warnings: [{ key: "decision:3f9a0c2e7b1d4a55", code: "unknown", message: unknown }],
+    });
+    const added = mount();
+    const user = await paste(added.dialog);
+    await user.click(within(added.dialog).getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(added.onAdded).toHaveBeenCalled());
+    expect(toast).toHaveBeenCalledWith(unknown, "info", expect.objectContaining({ durationMs: expect.any(Number) }));
+    cleanup();
+    const stays =
+      "Stored; decisions: code-shop/decision:3f9a0c2e7b1d4a55 stays linked: the decisions: list in this document's frontmatter text still names it, and it was superseded on 2026-12-14 by code-shop/decision:77c2d1e09a4b6f18.";
+    vi.mocked(addKnowledge).mockResolvedValue({
+      ...STORED,
+      decision_warnings: [{ key: "code-shop/decision:3f9a0c2e7b1d4a55", code: "still_names_changed", message: stays }],
+    });
+    const replaced = mount(vi.fn(), vi.fn(), { sourceUri: "kb://spec", live: LISTED, text: "Spec text." });
+    await userEvent.click(within(replaced.dialog).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(replaced.onAdded).toHaveBeenCalled());
+    expect(vi.mocked(addKnowledge).mock.calls.at(-1)?.[1]).toMatchObject({ expected_revision: LISTED.revision });
+    expect(toast).toHaveBeenCalledWith(stays, "info", expect.objectContaining({ durationMs: expect.any(Number) }));
+  });
+
+  describe("Upload a file with a Markdown file naming decisions", () => {
+    const SPEC_TEXT = [
+      "---",
+      "decisions:",
+      "  - decision:3f9a0c2e7b1d4a55",
+      "  - code-shop/decision:77c2d1e09a4b6f18",
+      "---",
+      "# Upload spec",
+      "Parts retry with backoff.",
+    ].join("\n");
+    const LINE =
+      "This file's frontmatter names decisions. An upload stores frontmatter as text and links no decision; paste the file's text to link them.";
+    const upload = async (...files: File[]) => {
+      const user = userEvent.setup({ applyAccept: false });
+      await user.upload(screen.getByLabelText("Choose a file to upload"), files);
+      return user;
+    };
+
+    it("an uploaded Markdown spec naming decisions says an upload links none", async () => {
+      vi.mocked(addKnowledge).mockResolvedValue(STORED);
+      const { dialog, onAdded } = mount();
+      const user = await upload(new File([SPEC_TEXT], "spec.md", { type: "text/markdown" }));
+      expect(await within(dialog).findByText(LINE)).toBeInTheDocument();
+      await user.click(within(dialog).getByRole("button", { name: "Paste its text instead" }));
+      expect(within(dialog).getByRole("tab", { name: "Paste text" })).toHaveAttribute("aria-selected", "true");
+      const content = within(dialog).getByRole("textbox", { name: /^Content/ });
+      expect(content).toHaveValue(SPEC_TEXT);
+      expect(content).toHaveFocus();
+      expect(within(dialog).getByLabelText(/^Source URI/)).toHaveValue("spec.md");
+      await user.click(within(dialog).getByRole("button", { name: "Add" }));
+      await waitFor(() => expect(onAdded).toHaveBeenCalled());
+      expect(vi.mocked(addKnowledge).mock.calls[0][1]).toMatchObject({ source_uri: "spec.md", content: SPEC_TEXT });
+      expect(ingestKnowledge).not.toHaveBeenCalled();
+      expect(uploadKnowledgeFile).not.toHaveBeenCalled();
+    });
+
+    it("Paste its text instead is off while the upload runs", async () => {
+      vi.mocked(uploadKnowledgeFile).mockImplementation(() => new Promise(() => {}));
+      const { dialog } = mount();
+      await waitFor(() => expect(knowledgeFormats).toHaveBeenCalled());
+      const user = await upload(new File([SPEC_TEXT], "spec.md", { type: "text/markdown" }));
+      expect(await within(dialog).findByText(LINE)).toBeInTheDocument();
+      await user.click(within(dialog).getByRole("button", { name: "Upload" }));
+      expect(await within(dialog).findByText("Uploading…")).toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "Paste its text instead" })).toBeDisabled();
+      expect(within(dialog).getByRole("tab", { name: "Upload a file" })).toHaveAttribute("aria-selected", "true");
+    });
+
+    it("a file picked while Paste its text instead reads stays picked", async () => {
+      const { dialog } = mount();
+      const spec = new File([SPEC_TEXT], "spec.md", { type: "text/markdown" });
+      let release = () => {};
+      spec.text = () => new Promise((resolve) => (release = () => resolve(SPEC_TEXT)));
+      const user = await upload(spec);
+      await user.click(await within(dialog).findByRole("button", { name: "Paste its text instead" }));
+      await upload(new File(["%PDF-1.7"], "report.pdf", { type: "application/pdf" }));
+      await act(async () => release());
+      expect(within(dialog).getByRole("tab", { name: "Upload a file" })).toHaveAttribute("aria-selected", "true");
+      expect(within(dialog).getByText("report.pdf")).toBeInTheDocument();
+    });
+
+    it("no line for a file that names no decision, a PDF or a batch", async () => {
+      const slice = vi.spyOn(Blob.prototype, "slice");
+      const { dialog } = mount();
+      await upload(new File(["---\ntitle: Notes\n---\n# Notes"], "notes.md"));
+      await waitFor(() => expect(slice).toHaveBeenCalledTimes(1));
+      expect(within(dialog).queryByText(LINE)).toBeNull();
+      cleanup();
+      slice.mockClear();
+      mount();
+      await upload(new File(["%PDF-1.7"], "spec.pdf", { type: "application/pdf" }));
+      expect(slice).not.toHaveBeenCalled();
+      cleanup();
+      mount();
+      await upload(new File([SPEC_TEXT], "a.md"), new File([SPEC_TEXT], "b.md"));
+      expect(slice).not.toHaveBeenCalled();
+      expect(screen.queryByText(LINE)).toBeNull();
+      slice.mockRestore();
+    });
   });
 
   describe("guarded by the revision opened", () => {
@@ -1445,7 +1738,7 @@ describe("AddDocumentDialog", () => {
       vi.mocked(liveRevision).mockResolvedValue(null);
       const { dialog, onReload } = mount(vi.fn(), vi.fn(), { sourceUri: "kb://spec", title: "Spec" });
       const alert = await within(dialog).findByRole("alert");
-      expect(alert).toHaveTextContent("kb://spec is no longer in the Library.");
+      expect(alert).toHaveTextContent("kb://spec is no longer in Documents.");
       // Found as the dialog opened: nothing was sent, so the notice does not say nothing was.
       expect(alert).not.toHaveTextContent("Nothing was replaced.");
       await paste(dialog, "The spec, third draft.");
@@ -1885,7 +2178,7 @@ describe("AddDocumentDialog", () => {
       });
       expect(
         await screen.findByText(
-          "1 folder was not read (folders are taken once the Library has listed its collections, and not when it holds too many to list): drop or pick the files inside it.",
+          "1 folder was not read (folders are taken once the Documents page has listed its collections, and not when it holds too many to list): drop or pick the files inside it.",
         ),
       ).toBeInTheDocument();
     });
@@ -1918,7 +2211,7 @@ describe("AddDocumentDialog", () => {
       expect(await screen.findByText(/^1 folder was not read/)).toBeInTheDocument();
       rerender(<AddDocumentDialog {...props} tree={{ rows: [team], shown: team }} />);
       dropFolder(dir(".notes", [file("a.md")]));
-      expect(await screen.findByText(/^The folder holds no files the Library could take/)).toBeInTheDocument();
+      expect(await screen.findByText(/^The folder holds no files that can be added/)).toBeInTheDocument();
       expect(screen.queryByText(/^1 folder was not read/)).not.toBeInTheDocument();
     });
 
@@ -1943,7 +2236,7 @@ describe("AddDocumentDialog", () => {
       await mountTree();
       dropFolder(dir(".notes", [file("a.md")]));
       expect(
-        await screen.findByText("The folder holds no files the Library could take. Hidden folders not read: .notes."),
+        await screen.findByText("The folder holds no files that can be added. Hidden folders not read: .notes."),
       ).toBeInTheDocument();
     });
 
@@ -1951,7 +2244,7 @@ describe("AddDocumentDialog", () => {
       await mountTree();
       dropFolder(dir("x", [dir(".git", [file("HEAD")])]));
       expect(
-        await screen.findByText("The folder holds no files the Library could take. Hidden folders not read: x/.git."),
+        await screen.findByText("The folder holds no files that can be added. Hidden folders not read: x/.git."),
       ).toBeInTheDocument();
       const user = userEvent.setup({ applyAccept: false });
       await user.upload(screen.getByLabelText("Choose a file to upload"), [

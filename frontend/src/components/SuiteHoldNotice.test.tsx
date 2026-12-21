@@ -40,7 +40,8 @@ const HOLD: SuiteHold = {
   suite: "finance-terms",
   revision: 4,
   state: "failed",
-  counts: { passed: 5, failed: 2, unavailable: 0 },
+  // A refusal from a server a release behind serves no `drifted`: no case drifted.
+  counts: { passed: 5, failed: 2, unavailable: 0, drifted: 0 },
   contentSha256: SHA,
   total: 1,
   message: MESSAGE,
@@ -101,6 +102,14 @@ describe("suiteHold", () => {
     // A narrowed token is served no state and no counts.
     const { passed: _p, failed: _f, unavailable: _u, ...narrowed } = { ...entry, state: "" };
     expect(suiteHold(refusal({ held: [narrowed], held_total: 1 }))).toEqual({ ...HOLD, state: "", counts: null });
+    // The cases left out because their pinned evidence changed.
+    const drifted = { ...entry, state: "missing", failed: 0, drifted: 2 };
+    expect(suiteHold(refusal({ held: [drifted] }))?.counts).toEqual({
+      passed: 5,
+      failed: 0,
+      unavailable: 0,
+      drifted: 2,
+    });
   });
 
   it("answers null for another error and for a refusal with no held list", () => {
@@ -143,6 +152,23 @@ describe("SuiteHoldNotice", () => {
     await userEvent.click(link);
     expect(useStore.getState().view).toBe("admin:suites");
     expect(new URLSearchParams(window.location.search).get("suite")).toBe("finance-terms");
+  });
+
+  // Fails if a hold with drifted cases asks only for results: a submit cannot clear drift,
+  // so the resent write would be held again.
+  it("a hold with drifted cases names the re-pin before the results", () => {
+    const drifted = { ...HOLD, state: "missing", counts: { passed: 6, failed: 0, unavailable: 0, drifted: 1 } };
+    const view = render(<SuiteHoldNotice scope={SCOPE} hold={drifted} admin retry="save" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("1 drifted: pin current evidence");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Pin the current evidence on the suite's page first: that publish writes a new revision. " +
+        "Record passing results for this hash at the new revision from a runner, then save again.",
+    );
+    view.rerender(<SuiteHoldNotice scope={SCOPE} hold={drifted} admin={false} retry="save" />);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "An administrator of the namespace pins the suite's current evidence, then records passing results " +
+        "for this hash at the new revision. Then save again.",
+    );
   });
 
   it("a narrowed token's notice shows no state", () => {

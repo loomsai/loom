@@ -305,3 +305,26 @@ test("the entry gives Claude Code and Codex the filled input with the allow deci
     session.close();
   }
 });
+
+test("the entry writes a changed path as git lists it, with a character that is not drawn in it", async () => {
+  const session = await indexedSession({});
+  try {
+    fs.writeFileSync(path.join(session.dir, "src", "a\u200b.h"), "bool renamed(\n");
+    const r = await session.run(["PreToolUse"], {
+      session_id: "0b9d3c1e-cc02",
+      transcript_path: path.join(session.tmp, "t.jsonl"),
+      cwd: session.dir,
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__plugin_clickhouse-loom_loom__loom_code_rename_plan",
+      tool_input: { name: "f0", new_name: "f1" },
+      tool_use_id: "toolu_10rename",
+    });
+    // A replaced tool input is data the tool reads: no character of it is written as an escape.
+    const expected =
+      '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow",' +
+      '"updatedInput":{"name":"f0","new_name":"f1","org":"o","namespace":"code-x","changed_paths":["src/a\u200b.h"]}}}\n';
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, expected, ""]);
+  } finally {
+    session.close();
+  }
+});

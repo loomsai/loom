@@ -26,12 +26,14 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+from loom import cli_output
 from loom.cli_curator import _line, _session, _session_options
 from loom.cli_docs import EXIT_FAILED, EXIT_NEGATIVE, EXIT_OK
 from loom.cli_docs_deleted import _parsed
 from loom.cli_holds import cause_by, cause_words
+from loom.cli_output import utc_minute
 from loom.cli_person import refused
-from loom.cli_sources import TYPE_NOUNS, _when
+from loom.cli_sources import TYPE_NOUNS
 from loom.cli_text import actor_text
 from loom.errors import LoomError, NotAppliedError
 
@@ -53,8 +55,7 @@ RESTORE_WINDOW: Final = timedelta(days=89)
 NOT_YET: Final = "This server can't check documents yet. Try again after the upgrade."
 NONE: Final = "No deletion recorded for this document."
 ZOOM_MISS: Final = (
-    "Zoom links can't be matched to a stored transcript. Check by meeting day instead: "
-    "loom audit document --source NAME --day YYYY-MM-DD --namespace NS"
+    "Zoom links can't be matched to a stored transcript. Check by meeting day instead: {command}"
 )
 FIRST_100: Final = "Showing the first 100 transcripts of that day."
 # A timeline line's label, by event type; an exclusion and a refused restore read by row.
@@ -62,12 +63,17 @@ LABELS: Final[Mapping[str, str]] = {
     REMOVED: "Deleted for good",
     DEFERRED: "Deletion deferred by a legal hold",
     PURGED: "Purged",
-    REWRITTEN: "Rewritten by a speaker erasure",
     HOLD_WAIT_FINISHED: "Waiting erasure finished",
     "knowledge.delete": "Deleted",
     "knowledge.bulk_delete": "Deleted",
     MOVE: "Moved",
     RESTORE: "Restored",
+}
+# A rewrite's label, by its cause (server.knowledge.app.speaker_documents).
+REWRITE_LABELS: Final[Mapping[str, str]] = {
+    "erasure": "Rewritten by a speaker erasure",
+    "retention": "Older messages removed for retention",
+    "attribution_opt_out": f"Names removed {cause_by('attribution_opt_out')}",
 }
 
 Row = Mapping[str, Any]
@@ -183,6 +189,15 @@ def _cause_of(row: Row) -> str:
     return ""
 
 
+def _older_versions_purge(row: Row) -> bool:
+    """Whether a purge took only the versions below the document's head, which stays: its
+    row says so (`older_versions`), or its cause is `attribution_opt_out`, which never
+    purges a whole document and whose rows written before the key existed lack it."""
+    if row.get("event_type") != PURGED:
+        return False
+    return subject_of(row).get("older_versions") is True or _cause_of(row) == "attribution_opt_out"
+
+
 def _kind_of(row: Row, rows: Sequence[Row], kinds: Mapping[str, str]) -> str:
     """The kind of the row's source, from the name -> kind map; '' for a name the map
     lacks (a removed source) or no source."""
@@ -190,7 +205,7 @@ def _kind_of(row: Row, rows: Sequence[Row], kinds: Mapping[str, str]) -> str:
 
 
 def _rewrite_counts(row: Row) -> tuple[int, int]:
-    """(turns, participants) of a speaker erasure's rewrite; a missing or non-integer
+    """(turns, participants) of a rewrite; a missing or non-integer
     value reads 0."""
     s = subject_of(row)
 
@@ -236,6 +251,9 @@ def _sentence(
     event, s, at = row.get("event_type"), subject_of(row), when(row.get("ts"))
     passed = f", pass {_line(s['pass_id'])}" if _text(s.get("pass_id")) else ""
     kind = _kind_of(row, rows, kinds)
+    if _older_versions_purge(row):
+        by = cause_by(_cause_of(row), kind)
+        return f"Older versions of it were deleted for good {by} on {at}{passed}."
     if event in (PURGED, REMOVED):
         return f"Deleted for good {cause_by(_cause_of(row), kind)} on {at}{passed}."
     if event == DEFERRED:
@@ -244,6 +262,13 @@ def _sentence(
         return f"Deletion deferred by a legal hold on {at}{noun}{passed}."
     if event == REWRITTEN:
         turns, participants = _rewrite_counts(row)
+        if s.get("cause") == "retention":
+            return f"Older messages were removed from it by its source's retention on {at}{passed}."
+        if s.get("cause") == "attribution_opt_out":
+            listed = f"People on the {cause_words('attribution_opt_out')} list"
+            if turns == 0 and participants > 0:
+                return f"{listed} were removed from its participant list on {at}."
+            return f"{listed} were renamed Participant in it on {at}; their words stay."
         if turns == 0 and participants > 0:
             return f"A person was removed from its participant list by a speaker erasure on {at}."
         return f"A person's words were removed from it by a speaker erasure on {at}."
@@ -270,7 +295,7 @@ def _delete_sentence(row: Row, s: Mapping[str, Any], at: str, passed: str, who: 
     if reason == "excluded":
         return f"Excluded from {_line(s.get('source_name'))} on {at}"
     if reason == "removed":
-        return f"Retired with its source on {at}"
+        return f"Retired {cause_by('source_removed')} on {at}"
     if reason == "legal_hold_released":
         return f"Deleted after its legal hold was released on {at}{passed}"
     if reason in ("expired", "revoked"):
@@ -287,7 +312,7 @@ def _verdict(
     kinds: Mapping[str, str],
     known: Known,
     *,
-    when: When = _when,
+    when: When = utc_minute,
     now: datetime | None = None,
 ) -> tuple[Row, str] | None:
     """The newest row that changed the document, and its sentence; None when no row did.
@@ -306,6 +331,8 @@ def _label(row: Row, known: Known) -> str:
         return "Let back in" if _let_back_in(row, known) else "Excluded from its source"
     if event == RESTORE and subject_of(row).get("restored") is False:
         return "Restore refused"
+    if event == REWRITTEN:
+        return REWRITE_LABELS.get(_text(subject_of(row).get("cause")), REWRITE_LABELS["erasure"])
     return LABELS.get(event, event)
 
 
@@ -332,12 +359,12 @@ def timeline(rows: Sequence[Row], kinds: Mapping[str, str], known: Known) -> lis
 
 def _timeline_line(entry: Mapping[str, str]) -> str:
     parts = [
-        _when(entry["ts"]),
+        utc_minute(entry["ts"]),
         entry["label"],
         entry["actor"],
         entry["cause"],
         TYPE_NOUNS.get(entry["item_type"], (entry["item_type"],))[0],
-        _when(entry["item_time"]) if entry["item_time"] else "",
+        utc_minute(entry["item_time"]) if entry["item_time"] else "",
     ]
     return "  " + " · ".join(_line(p) for p in parts if p)
 
@@ -397,7 +424,7 @@ def run(args: argparse.Namespace, base_url: str | None) -> int:
     if isinstance(body, str):
         return _usage(body)
     try:
-        kinds, rows, known = asyncio.run(_read(args, base_url, body))
+        kinds, rows, known, notes = asyncio.run(_read(args, base_url, body))
     except NotAppliedError:
         # A server a release behind answers every row unfiltered: no verdict from them.
         print(NOT_YET, file=sys.stderr)
@@ -407,6 +434,7 @@ def run(args: argparse.Namespace, base_url: str | None) -> int:
     found = EXIT_OK if _verdict(rows, kinds, known) is not None else EXIT_NEGATIVE
     if args.json:
         print(json.dumps(rows, indent=2, default=str))
+        cli_output.print_note_lines(notes)
         return found
     if len(rows) >= MAX_ROWS:
         print(f"Only the newest {MAX_ROWS} matching rows are listed.", file=sys.stderr)
@@ -415,30 +443,33 @@ def run(args: argparse.Namespace, base_url: str | None) -> int:
     else:
         lines = _of_document(args, rows, kinds, known)
     print("\n".join(lines))
+    cli_output.print_note_lines(notes)
     return found
 
 
 async def _read(
     args: argparse.Namespace, base_url: str | None, body: dict[str, Any]
-) -> tuple[dict[str, str], list[dict[str, Any]], Known]:
+) -> tuple[dict[str, str], list[dict[str, Any]], Known, list[str]]:
     """(the name -> kind map, the matching rows newest first, the hashes the server matched
-    them on): one source list, then up to five pages of the audit log. The SDK raises
-    `NotAppliedError` on a page that ignored the document fields."""
+    them on, the notes of the pages): one source list, then up to five pages of the audit
+    log. The SDK raises `NotAppliedError` on a page that ignored the document fields."""
     async with _session(args, base_url) as agent:
         kinds = await _kinds(agent)
         rows: list[dict[str, Any]] = []
+        notes: list[str] = []
         cursor: str | None = None
         while True:
             page = await agent.call(
                 "audit.list", {**body, "limit": PAGE, **({"cursor": cursor} if cursor else {})}
             )
             rows += [r for r in page.get("rows") or [] if isinstance(r, dict)]
+            notes += cli_output.notes(page)
             cursor = page.get("next_cursor")
             if not cursor or len(rows) >= MAX_ROWS:
                 known = frozenset(
                     h for h in page.get("document_sha256s") or () if isinstance(h, str)
                 )
-                return kinds, rows[:MAX_ROWS], known
+                return kinds, rows[:MAX_ROWS], known, notes
 
 
 async def _kinds(agent: Any) -> dict[str, str]:
@@ -460,7 +491,12 @@ def _of_document(
 ) -> list[str]:
     verdict = _verdict(rows, kinds, known)
     if verdict is None:
-        return [ZOOM_MISS if _is_zoom_link(args.value) else NONE]
+        if not _is_zoom_link(args.value):
+            return [NONE]
+        words = ["loom", "audit", "document", "--source", "NAME", "--day", "YYYY-MM-DD"]
+        words += ["--namespace", "NS"]
+        command = cli_output.printed_command(words, cli_output.session_words(args))
+        return [ZOOM_MISS.format(command=command)]
     return [verdict[1], *(_timeline_line(e) for e in timeline(rows, kinds, known))]
 
 
@@ -474,7 +510,7 @@ def _by_day(args: argparse.Namespace, rows: Sequence[Row], kinds: Mapping[str, s
             continue
         if lines:
             lines.append("")
-        lines += [f"Meeting at {_when(started)}", verdict[1]]
+        lines += [f"Meeting at {utc_minute(started)}", verdict[1]]
         lines += [_timeline_line(e) for e in timeline(members, kinds, known)]
     if not lines:
         return [

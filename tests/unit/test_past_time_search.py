@@ -117,6 +117,25 @@ async def test_embedder_down_words_leg_answers(monkeypatch: pytest.MonkeyPatch) 
     assert out.coverage is not None and out.coverage.complete is True
 
 
+@pytest.mark.parametrize(("agent", "noted"), [("*", False), ("-", False), ("cc", True)])
+async def test_a_past_time_search_narrowed_to_an_agent_says_so_when_it_abstains(
+    monkeypatch: pytest.MonkeyPatch, agent: str, noted: bool
+) -> None:
+    from tests.unit.test_search_abstain_score_contract import AGENT_NOTE
+
+    _one_key_held(monkeypatch, _Embedder(fails=False))
+
+    async def _nothing(sql: str, params: dict[str, Any], measure: str) -> list[Candidate]:
+        return []
+
+    monkeypatch.setattr(store, "candidates", _nothing)
+    with degradations.unit():
+        out = await past_time.search_at(_input(agent=agent), INSTANTS)
+    base = "nothing recorded at the time asked matches the query"
+    assert (out.abstain, out.abstain_code) == (True, "no_match")
+    assert out.abstain_reason == (base + AGENT_NOTE if noted else base)
+
+
 async def test_a_search_counts_a_head_the_history_holds_no_row_of(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -259,7 +278,7 @@ def _as_of(**fields: Any) -> store.AsOfSet:
         served=fields.pop("served", ("active", "conflicted")),
         memory_type=None,
         excluded_types=("episodic",),
-        tags=(),
+        tag_filter=fields.pop("tag_filter", None),
         run_id=None,
         session_ids=(),
         exclude_keys=(),
@@ -1059,3 +1078,60 @@ async def test_a_full_leg_or_an_unjudged_candidate_is_of_its_own_kind(
     assert (out.unseen_private, out.unseen_shared) == (1.0 / (60 + 64), 1.0 / (60 + 61))
     out = await ranked(below, copies[:3], code)
     assert (out.unseen_private, out.unseen_shared) == (1.0 / (60 + 121), 1.0 / (60 + 61))
+
+
+def test_the_as_of_set_tests_every_tag_and_the_excluded_ones_on_the_head() -> None:
+    from server.core.tag_sql import TagFilter
+
+    as_of = _as_of(tag_filter=TagFilter(("a", "b"), "exact_all", ("wip",)))
+    assert (
+        "(hasAll(tags, {tags:Array(String)}) AND NOT hasAny(tags, {exclude_tags:Array(String)}))"
+        in as_of.sql
+    )
+    assert as_of.params["tags"] == ["a", "b"] and as_of.params["exclude_tags"] == ["wip"]
+    assert "tags" not in _as_of().params
+
+
+def test_a_search_at_another_time_reads_the_hard_tag_filter_of_its_request() -> None:
+    from server.core.tag_sql import TagFilter
+
+    def tags_of(**fields: Any) -> TagFilter | None:
+        search, _ = past_time._search_set(_input(**fields), INSTANTS)
+        return search.tag_filter
+
+    assert tags_of() is None
+    assert tags_of(tags=["a", "b"], tags_every=True, exclude_tags=["wip"]) == TagFilter(
+        ("a", "b"), "exact_all", ("wip",)
+    )
+    assert tags_of(tags=["a"], tags_soft=True, exclude_tags=["wip"]) == TagFilter(
+        (), "exact_any", ("wip",)
+    )
+    search, _ = past_time._search_set(_input(tags=["a", "b"], exclude_tags=["wip"]), INSTANTS)
+    matches = past_time._matches(search)
+    assert matches(_row(1, tags=["a"]))
+    assert not matches(_row(1, tags=["a", "wip"]))
+    assert not matches(_row(1, tags=["c"]))
+    every, _ = past_time._search_set(_input(tags=["a", "b"], tags_every=True), INSTANTS)
+    assert past_time._matches(every)(_row(1, tags=["b", "a"]))
+    assert not past_time._matches(every)(_row(1, tags=["a"]))
+
+
+async def test_a_shared_copy_carries_no_tag_so_an_exclusion_keeps_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held = reads.SharedSet({"s": reads.SharedCopy("s", 300, "current", None)}, oldest=100)
+
+    async def _shared_at(*_a: Any) -> reads.SharedSet:
+        return held
+
+    monkeypatch.setattr(reads, "shared_at", _shared_at)
+
+    async def shared(**fields: Any) -> reads.SharedSet:
+        input = _input(**fields)
+        search, _ = past_time._search_set(input, INSTANTS)
+        return await past_time._shared_set(input, search, INSTANTS)
+
+    assert await shared(exclude_tags=["wip"]) is held
+    assert await shared(tags=["a"], tags_soft=True) is held
+    assert not (await shared(tags=["a"])).copies
+    assert not (await shared(tags=["a"], exclude_tags=["wip"])).copies

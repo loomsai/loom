@@ -2,22 +2,23 @@
 
 `notes_for_rows` works per namespace of the rows, and reads each namespace only for its
 own rows: the watched edges out of the rows' keys (one statement; with none the read
-ends there), the versions of the rows' keys and of the upstream keys (one statement),
-under the Postgres authority the heads those versions must hold, and, rarely, the keys
-moved rows came from or went to, the values of versions whose hashes differ and the
-successors of rows that left. Every statement reads plainly, inside a caller's sequential
-scope too: a note can show for the replica lag after a settle, where sequential statements
-would make every read that serves a row wait. Only a namespace read again once its writes
-are published reads sequentially, to see what the wait published. The reader's read scope
-bounds every row counted or named.
+ends there), the versions of the rows' keys and of the upstream keys (one statement, and
+one more for the state of the requirement, hypothesis, experiment and set-aside decision
+versions among them), under the Postgres authority the heads those versions must hold,
+and, rarely, the keys moved rows came from or went to, the values of versions whose
+hashes differ and the successors of rows that left. Every statement reads plainly, inside
+a caller's sequential scope too: a note can show for the replica lag after a settle,
+where sequential statements would make every read that serves a row wait. Only a
+namespace read again once its writes are published reads sequentially, to see what the
+wait published. The reader's read scope bounds every row counted or named.
 
 `notes_for_rows` never raises: a read that fails or outruns its slice (`SLICE_S` times
 `latency_budget_multiplier`), a history cut below the reference time, or a Postgres head
 the history still lacks after that wait answers `unknown`, never `changed`, and names
 `upstream_unavailable` in `degraded`.
 
-`edge_notes`, the worklist's read of many rows at once, reads as its caller reads and
-raises a failed read.
+`edge_notes`, the worklist's read of many rows at once, and `key_notes`, what
+`memory.set_aside` settles, read as their caller reads and raise a failed read.
 """
 
 from __future__ import annotations
@@ -40,11 +41,13 @@ from server.memory.api.models_upstream import (
     KeepCallArguments,
     Relation,
     SuccessorRef,
+    UpstreamCause,
     UpstreamChange,
     UpstreamFlag,
 )
 from server.memory.app.provenance import others_writer
 from server.memory.domain.upstream import (
+    EPOCH,
     LINEAGE_HOPS,
     Change,
     Edge,
@@ -62,7 +65,11 @@ from server.memory.domain.upstream import (
     lineage,
     moved_out,
     reference_time,
+    reinstated_changes,
     rows_at,
+    state_changes,
+    state_reference,
+    state_run_start,
 )
 from server.memory.store import operator_edges, upstream_reads
 from server.memory.store.past_time import KeyId, version_rows
@@ -73,9 +80,11 @@ from server.settings import settings
 log = logging.getLogger(__name__)
 
 # A row whose upstream changed takes three statements one after another (edges, versions,
-# the values whose hashes differ), about 18 ms on a local ClickHouse; a page with no
-# watched edge pays one, about 3 ms. `latency_budget_multiplier` scales it, as it scales
-# op budgets: a ClickHouse across a WAN needs more than a local round trip.
+# the values whose hashes differ), about 18 ms on a local ClickHouse, four when the
+# versions hold a kind row's state (`version_states`); a page with no watched edge pays
+# one, about 3 ms. `latency_budget_multiplier` scales it, as it scales op budgets: a
+# ClickHouse across a WAN needs more than a local round trip. A write that answers the
+# notes it settles reads them without it (`key_notes`).
 # not a setting: the most one read of the notes takes
 SLICE_S: Final = 0.05
 # not a setting: the changes memory.get lists, newest first
@@ -365,6 +374,19 @@ async def rows_notes(
     return found
 
 
+async def key_notes(
+    org: str, namespace: str, key: str, *, scope: ReadFilters, op: str
+) -> dict[RowRef, RowNotes]:
+    """Each live row at `key`, every writer's, with its notes on the counted edges out of
+    `key` (`rows_notes`), read without the read path's slice: a write answers the notes it
+    settled, and one slow statement must not drop them."""
+    edges = [e for e in await operator_edges.counted_edges(org, namespace, [key]) if counted(e)]
+    if not edges:
+        return {}
+    read = await read_keys(org, namespace, [key, *(e.to_key for e in edges)], scope=scope)
+    return await rows_notes(org, namespace, key, edges, read, scope=scope, op=op)
+
+
 async def _read_moves(org: str, namespace: str, read: KeysRead, scope: ReadFilters) -> None:
     """Read into `read` the keys moved rows came from (`Version.moved_from`) and the keys
     departed rows name a row at (`duplicate_of`: where a moved row went), and theirs in
@@ -488,28 +510,26 @@ def _row_notes(
     mine = [vs for vs in states.get(ref.memory_key, {}).values() if vs[-1].identity == identity]
     if not mine or identity in lagging:
         return _UNKNOWN
-    own = max(mine, key=lambda vs: vs[-1].version)
-    run = content_run(lineage(own, states), same, dependent=True, cut=identity in cut)
+    own = lineage(max(mine, key=lambda vs: vs[-1].version), states)
+    run = content_run(own, same, dependent=True, cut=identity in cut)
     if run is None:
         return _UNKNOWN
+    # Setting the row aside, or its refutation, starts a state run that settles its notes.
+    started = state_run_start(own)
+    own_start = started.stamped_at if started else EPOCH
     lagging_keys = {key_id[3] for key_id in lagging}
     notes = []
     for edge in edges:
         rows = rows_at(edge.to_key, states)
         if lagging_keys & {edge.to_key, *(vs[-1].memory_key for vs in rows.values())}:
             return _UNKNOWN
-        since = reference_time(edge, run)
-        found = changes(
-            edge,
-            since,
-            rows,
-            same,
-            now,
-            corrections=corrections,
-            cut={mid for mid, vs in rows.items() if vs[-1].identity in cut},
-        )
+        since = reference_time(edge, run, own_start)
+        cut_rows = {mid for mid, vs in rows.items() if vs[-1].identity in cut}
+        found = changes(edge, since, rows, same, now, corrections=corrections, cut=cut_rows)
         if found is None:
             return _UNKNOWN
+        found += state_changes(edge, rows, state_reference(edge, run, own_start), now, cut=cut_rows)
+        found += reinstated_changes(edge, rows, own[-1], since, now)
         if found:
             notes.append(Note(run[0], edge, since, tuple(found)))
     return RowNotes("changed" if notes else "unchanged", tuple(notes), held=run[0].held)
@@ -656,6 +676,7 @@ def change_entry(
         change=c.kind,
         changed_at=c.changed_at,
         changed_by=c.changed_by or None,
+        cause=UpstreamCause.model_validate(c.cause, from_attributes=True) if c.cause else None,
         successor=SuccessorRef(
             key=successor.memory_key,
             memory_id=successor.memory_id,
@@ -665,7 +686,7 @@ def change_entry(
         )
         if successor
         else None,
-        since=note.since,
+        since=note.since if c.since is None else c.since,
         version_then=str(c.then.version) if c.then else None,
         version_then_at=c.then.stamped_at if c.then else None,
         version_then_by=(c.then.actor or None) if c.then else None,

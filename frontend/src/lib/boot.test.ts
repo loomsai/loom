@@ -147,7 +147,7 @@ describe("login link token", () => {
   });
 
   it("leaves a URL without a token alone", () => {
-    history.replaceState(null, "", "/library?q=x#y");
+    history.replaceState(null, "", "/documents?q=x#y");
     expect(takeLinkToken()).toBeNull();
     expect(window.location.search + window.location.hash).toBe("?q=x#y");
   });
@@ -209,7 +209,7 @@ describe("a sign-in this tab started", () => {
     history.replaceState(null, "", "/me#token=abc&n=Ab_-Ab_-Ab_-Ab_-");
     expect(takeLinkToken()?.nonce).toBeNull();
     // A page's own `n` stays when no token comes with it.
-    history.replaceState(null, "", "/library?n=1&token=leak");
+    history.replaceState(null, "", "/documents?n=1&token=leak");
     takeLinkToken();
     expect(window.location.search).toBe("?n=1");
   });

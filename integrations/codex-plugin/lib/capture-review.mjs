@@ -10,7 +10,9 @@
 //     a question (`captureReviewItems`, `attentionItem`);
 //   - a Stop sends at most one line a session that ends with a trigger phrase
 //     (`stopLine`, `atBoundary`): the offer of a review, the line that offers
-//     the switch (X2), or the one that offers to stop holding;
+//     the switch (X2), or the one that offers to stop holding. The offer also
+//     names Loom's suggestions (lib/link-suggestions.mjs), which it makes
+//     whether review is on or off, in any namespace;
 //   - bin/loom-memories-waiting.mjs lists, applies, undoes and switches.
 //
 // Durable markers live in ~/.loom/capture-review.json, one entry per
@@ -176,6 +178,8 @@ export const supports = (body) =>
 export const verb = (n) => (n === 1 ? "is" : "are"); // countLabel's "9+" is plural
 /** "<n> memory|memories": countLabel's "9+" in a primer line, the exact count elsewhere. */
 export const memories = (n, exact = false) => `${exact ? n : countLabel(n)} ${n === 1 ? "memory" : "memories"}`;
+/** "<n> <word>", plural but for 1. */
+export const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const nsLabel = (ns) => (ns.length > NAMESPACE_SHOWN ? `${ns.slice(0, NAMESPACE_SHOWN - 1)}…` : ns);
 
 /** The gap line (T4): the token's cause where a token acting as the
@@ -219,6 +223,18 @@ export function offerLine(n, expiring) {
   return stopReason(
     `Loom has ${memories(n, true)} from your recent sessions waiting for review${soon} — ` +
       `say '${PHRASE.review}' to go through them.`,
+  );
+}
+
+/** The offer of suggestions alone. */
+export function suggestionsLine(n) {
+  return stopReason(`Loom has ${count(n, "suggestion")} from your recent sessions. Say "${PHRASE.review}".`);
+}
+
+/** The one offer of held memories and suggestions together. */
+export function bothLine(held, n) {
+  return stopReason(
+    `Loom has ${memories(held, true)} and ${count(n, "suggestion")} waiting for your review. Say "${PHRASE.review}".`,
   );
 }
 
@@ -407,17 +423,29 @@ async function askedThisSession(namespaceState) {
 // --- the Stop line ------------------------------------------------------------------
 
 /** The session's one Stop line, or null: stop-holding, else X2, else the
- *  offer. `patch` is the entry update the hook writes when it sends the line.
- *  Pure. */
-export function stopLine({ state, entry, on, sessionId, now = Date.now() }) {
-  if (!state || state.own !== true || !state.supported) return null;
-  if (state.question === "stop" && on) return { line: STOP_HOLDING_LINE, patch: { stop_holding_at: now } };
-  if (state.question === "x2" && !on) return { line: x2Line(state.corrected_7d), patch: { x2_at: now } };
-  if (!reviewing(on, entry) || !(state.waiting >= 3 || state.expiring_3d >= 1)) return null;
-  // A round, or `off`, since this session began: the counts it read are stale.
-  if (Math.max(entry.listed_at || 0, entry.off_at || 0) > state.started_at) return null;
+ *  offer of held memories, suggestions or both. `suggestions` is the count
+ *  read at `suggestReadAt`. `patch` is the entry update the hook writes when
+ *  it sends the line. Pure. */
+export function stopLine({ state, entry, on, sessionId, suggestions = 0, suggestReadAt = 0, now = Date.now() }) {
+  const heldOk = Boolean(state) && state.own === true && state.supported;
+  if (heldOk && state.question === "stop" && on) return { line: STOP_HOLDING_LINE, patch: { stop_holding_at: now } };
+  if (heldOk && state.question === "x2" && !on) return { line: x2Line(state.corrected_7d), patch: { x2_at: now } };
+  // A list of suggestions since the count was read: the person has seen them.
+  const sugg = suggestions >= 1 && !((entry.suggestions_listed_at || 0) > suggestReadAt);
+  // A round, or `off`, since this session began: the held counts it read are stale.
+  const held =
+    heldOk && reviewing(on, entry) && !(Math.max(entry.listed_at || 0, entry.off_at || 0) > state.started_at);
+  const heldDue = held && (state.waiting >= 3 || state.expiring_3d >= 1);
+  const heldAny = held && state.waiting >= 1;
+  if (!heldDue && !sugg) return null;
+  const line = !sugg
+    ? offerLine(state.waiting, state.expiring_3d)
+    : heldAny
+      ? bothLine(state.waiting, suggestions)
+      : suggestionsLine(suggestions);
+  if (!heldDue && !heldAny) return { line, patch: {} };
   return {
-    line: offerLine(state.waiting, state.expiring_3d),
+    line,
     patch: {
       prev_offer_at: entry.offer_session !== sessionId ? entry.offer_at || 0 : entry.prev_offer_at || 0,
       offer_at: state.started_at, // when the quoted count was read
@@ -458,19 +486,37 @@ const commitSince = (cwd, ms) => Boolean(git(["log", "-1", `--since=@${Math.floo
  *  one capture-review line when this Stop is a boundary for it, claiming the
  *  session's one question through `claimQuestion`. "" when nothing is sent.
  *  `keyOf()` is the namespace's entry key, "" without a scope. `healthLine`
- *  true: a health line goes alone, and this one waits. */
-export function stopReviewLine({ payload, keyOf, healthLine, questionFree, claimQuestion, env = process.env }) {
+ *  true: a health line goes alone, and this one waits. `suggestions` and
+ *  `suggestReadAt`: the suggestion count for this Stop (`countAtStop`). */
+export function stopReviewLine({
+  payload,
+  keyOf,
+  healthLine,
+  questionFree,
+  claimQuestion,
+  suggestions = 0,
+  suggestReadAt = 0,
+  env = process.env,
+}) {
   const sp = sessionStatePath("capreview", payload.session_id);
   const state = readJsonFile(sp);
   if (!state.started_at) return "";
   state.turns = (state.turns || 0) + 1; // one per turn the user's prompt started
   writeJsonFile(sp, state);
   if (healthLine) return "";
-  if (state.own !== true || !state.supported) return ""; // as `stopLine`; `keyOf` runs git
+  // Nothing `stopLine` could offer: `keyOf` runs git.
+  if (!(state.own === true && state.supported) && !(suggestions > 0)) return "";
   const key = keyOf();
   if (!key) return "";
   const entry = readEntry(key);
-  const pick = stopLine({ state, entry, on: captureReviewOn(env), sessionId: payload.session_id });
+  const pick = stopLine({
+    state,
+    entry,
+    on: captureReviewOn(env),
+    sessionId: payload.session_id,
+    suggestions,
+    suggestReadAt,
+  });
   const cwd = String(payload.cwd || process.cwd());
   const sends =
     pick &&

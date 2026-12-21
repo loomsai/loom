@@ -5,16 +5,31 @@ long-term memory, document search and a code index for AI agents, with the dashb
 the HTTP API and the MCP endpoint. It runs on an embedded ClickHouse engine (chDB): no
 Docker, no database to run, and no API key needed to start.
 
+> **This is not an officially supported ClickHouse product.** [Details](https://github.com/ClickHouse/loom/blob/main/README.md#support)
+
 ## Run it
 
-It installs once the chdb-core release it pins is on PyPI; Loom publishes this package
-only then.
+Both the Python and npm commands install the embedded engine (`chdb-core`)
+automatically. Loom publishes both packages once the required engine release
+is on PyPI.
+
+With Node.js 22.15 or later in the 22 series, or 23.11 or later, run
+
+```bash
+npx @clickhouse/loom-lite
+```
+
+The first run uses the system `tar` to unpack uv and installs Python 3.13 and
+the matching Lite package under `~/.loom/runtimes`. Each release has its own
+executable. Later runs reuse it.
+
+With uv, run
 
 ```bash
 uvx --python 3.13 clickhouse-loom-lite
 ```
 
-or install it once and run it whenever you need it:
+With pipx, install it once and run it whenever you need it.
 
 ```bash
 pipx install --python 3.13 clickhouse-loom-lite
@@ -36,6 +51,99 @@ Connect Claude Code:
 ```bash
 claude mcp add --transport http loom http://127.0.0.1:7777/mcp -s user
 ```
+
+## A throwaway instance for tests
+
+`--ephemeral` starts a Loom that keeps nothing: it serves a new temporary directory on
+a free port and removes the directory when it stops. Use it in a test suite, a CI job
+or an evaluation run. Any number run side by side, and none touches `~/.loom/lite`.
+
+```bash
+rm -f ./loom.json    # a killed run's file would name a Loom that is gone
+clickhouse-loom-lite --ephemeral --ready-file ./loom.json &
+lite=$!
+until [ -f ./loom.json ]; do kill -0 "$lite" || exit 1; sleep 0.5; done
+url=$(python3 -c 'import json; print(json.load(open("loom.json"))["url"])')
+curl -fsS "$url/v1/health"
+kill "$lite"; wait "$lite"    # Lite stops, then removes its directory and ./loom.json
+```
+
+`--ready-file` is written once Loom serves and holds `url`, `port`, `path`, `pid` and
+`server_pid`. `--port 0` takes a free port without `--ephemeral`, for a directory you
+keep. From Python, `loom.lite.ephemeral()` starts one for a block and stops it with
+the block, as in this pytest fixture:
+
+```python
+import asyncio
+
+import pytest
+from loom import Agent, lite
+
+
+@pytest.fixture(scope="session")
+def loom_url():
+    with lite.ephemeral() as url:
+        yield url
+
+
+def test_a_memory_is_found(loom_url):
+    async def found():
+        async with Agent(namespace="test", base_url=loom_url) as agent:
+            await agent.memory.set("deploy_window", "Deploys run on Tuesday and Thursday.")
+            return await agent.memory.search("which days do deploys run")
+
+    assert asyncio.run(found())
+```
+
+`loom.lite.ephemeral()` also stops Loom when the test process is killed: Loom holds a
+pipe from it. A caller in another language gets the same with `--stop-on-stdin-close`
+and a pipe to Loom's standard input, which stops Loom when the pipe closes.
+
+An ephemeral start reads its settings from the environment, not from a `loom.env`, and
+sends no adoption report unless `LOOM_ADOPTION_TELEMETRY_ENABLED` is set (or
+`adoption_telemetry_enabled`, in a settings file). The embedding
+model stays in `~/.loom/models` (`LOOM_LOCAL_EMBEDDING_MODEL_DIR`), so only the first
+start downloads it.
+
+## Start at login
+
+For a solo coding agent that needs Loom across sessions, install the user service
+on Windows x86_64, macOS or Linux with `systemd --user`. Stop any foreground Lite
+on the same directory first. Run the commands as your own user. On Windows,
+use a normal PowerShell window.
+
+```bash
+npx @clickhouse/loom-lite service install
+npx @clickhouse/loom-lite service status
+npx @clickhouse/loom-lite service logs --follow
+```
+
+To upgrade the service, run `npx @clickhouse/loom-lite@latest service install`
+with the same path and port. With a persistent Python installation such as
+pipx, use the same commands with `clickhouse-loom-lite`.
+
+```bash
+clickhouse-loom-lite service install
+clickhouse-loom-lite service status
+clickhouse-loom-lite service logs --follow
+```
+
+Install waits for readiness and prints the loopback URL and where to find the logs.
+Use `service install --path DIR --port PORT` to change the directory or port.
+Save settings and keys in `loom.env` in that directory and run
+`service restart` to read them. The service definition does not copy your shell
+environment.
+
+Use `service stop` and `service start` for a temporary stop.
+`service uninstall` stops the service and removes its login entry. Your data,
+settings and key stay in place. Prefix each command with
+`npx @clickhouse/loom-lite` or `clickhouse-loom-lite`, as above.
+
+On Windows, install starts Lite immediately and adds a shortcut to your
+Startup folder. It runs without a console at sign-in and writes to
+`logs/lite.log` in the data directory. Keep the Python environment that you
+used to install the service. Run `service install` again after switching
+environments. To run Lite in a terminal, omit `service` altogether.
 
 ## Models
 
@@ -65,8 +173,12 @@ choose another model, hosted or local.
 
 macOS 14 or later on Apple silicon, and Linux on x86_64 or arm64 with glibc 2.28 or
 later and Landlock (which the document extractor's sandbox needs), with Python 3.12 or
-3.13. On Windows, run it in WSL 2. Scanned pages are read once Tesseract is installed
+3.13. Scanned pages are read once Tesseract is installed
 (`apt install libtesseract5 tesseract-ocr-eng`, or `brew install tesseract`).
+
+On Windows x86_64 use Python 3.12.4 or later in the 3.12 or 3.13 series. Keep the
+store in a private local directory. Document extraction requires AppContainer. Use
+WSL 2 for repository indexing, instance transfers and OCR.
 
 [Loom Lite](https://github.com/ClickHouse/loom/blob/main/docs/architecture/loom-lite.md)
 covers its settings, the document extractor, sign-in and telemetry.

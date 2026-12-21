@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "bb7443a6a0b1615acdcdca815fdb885c0a45d9447fefaba0341461a70e98998f",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "config_reload",
+      "value": "The config file reloads on SIGHUP without a restart.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:config-format",
+      "value": "Configuration is written in TOML.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

@@ -731,6 +731,7 @@ async def test_an_mcp_replay_is_not_billed(
     request_bag: Any, counts: _Counts, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from server.transport import mcp_call
+    from server.transport.next_render import mcp_listing
 
     _stored(monkeypatch)
     monkeypatch.setattr(mcp_call, "_emit_mcp_event", _ledgered)
@@ -745,6 +746,7 @@ async def test_an_mcp_replay_is_not_billed(
         input_obj=None,
         request_id="r",
         stamped_run=False,
+        listing=lambda: mcp_listing(None, None),
     )
     response, _, _ = await mcp_call._idempotency_gate(call, "memory.set", "k")  # type: ignore[arg-type]
     assert response is not None and response["result"]["_meta"] == {"idempotentReplay": True}

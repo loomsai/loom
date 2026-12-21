@@ -16,28 +16,30 @@ write and is listed as no exception.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_trust import DecisionTrustOptional, without_unset_trust
 from server.operations.base import MCP_HIDDEN
 from server.operations.read_projection import ProjectedRow, project
+from server.operations.reply_shape import ReplyChars
 
 # What settles a marked conflict; `conflicts.propose_revision` suggests only these.
 SettleDecision = Literal["revise", "contract", "allow"]
 ResolveDecision = Literal["revise", "contract", "allow", "confirm"]
 
 
-class ConflictsListInput(BaseModel):
+class ConflictsListInput(ReplyChars):
     org: str
     namespace: str
     # At most this many rows, 1-500, newest version first.
     limit: int = Field(default=50, ge=1, le=500)
     # Keyset cursor — pass previous response's earliest version to paginate.
     before_version: int | None = None
-    # A badge needs the numbers, not the rows. With count_only the answer is `total` and
-    # `proposals` and no row (no value column read).
+    # A badge needs the numbers, not the rows. With count_only the answer is `total`,
+    # `open_conflicts` and `proposals` and no row (no value column read).
     count_only: bool = False
     # With count_only, count now instead of reading the minute-long cache; default off.
     fresh: bool = Field(default=False, json_schema_extra=MCP_HIDDEN)
@@ -79,8 +81,14 @@ class _ConflictRow(ProjectedRow, DecisionTrustOptional):
 class ConflictSourceCounts(BaseModel):
     """Conflicted row counts for one resolver state, not pair counts."""
 
+    # Rows a coding plugin captured (`capture_origin` claude-code or codex).
     plugin_captured: int = 0
+    # Rows a person wrote with their own token (`human:` actor, `asserted`).
     caller_written: int = 0
+    # Rows an agent or a service wrote: a service account's token or one of Loom's own
+    # jobs (`process:` actor).
+    agent_written: int = 0
+    # Rows whose source none of the above shows.
     unknown: int = 0
 
 
@@ -101,8 +109,12 @@ class ConflictsListOutput(BaseModel):
     # The version of the last row the page listed, in `rows` or left out: pass it as
     # `before_version` for the next page; null on the last page.
     next_before_version: int | None = None
-    # The live conflicted count for the namespace; set on a count_only call.
+    # The live conflicted rows of the namespace; set on a count_only call.
     total: int | None = None
+    # The open conflicts in the same scope, as a person decides them: two conflicted rows
+    # that name each other count once, and a conflicted row no other names back counts
+    # once; set on a count_only call.
+    open_conflicts: int | None = None
     # The pending proposals in the same scope, from the same read; set on a count_only call.
     proposals: int | None = None
     # Row-based backlog split, present on `count_only`; reciprocal links are not pairs.
@@ -178,10 +190,13 @@ class ConflictsResolveOutput(BaseModel):
     affected_memory_ids: list[str]
     # When the resolve ran (UTC); null when nothing was resolved.
     resolved_at: datetime | None = None
-    # The namespace's conflicted count under the caller's read scope, counted after the
+    # The namespace's conflicted rows under the caller's read scope, counted after the
     # writes; null when nothing was resolved or the count failed, and for an allow of two
     # definitions or a confirm.
     total: int | None = None
+    # The open conflicts as `conflicts.list` counts them in `open_conflicts`, from the
+    # same count; null when `total` is.
+    open_conflicts: int | None = None
     # The request fields this call did not use: `resolved_by` on an `allow` or a
     # `confirm`, and the two approved hashes on a resolve that is neither an allow of two
     # definitions nor a confirm.
@@ -219,7 +234,7 @@ class ConflictsBulkAcceptOutput(BaseModel):
     failed: int
 
 
-class ConflictsProposeRevisionInput(BaseModel):
+class ConflictsProposeRevisionInput(ReplyChars):
     org: str
     namespace: str
     # The conflicted memory to advise on (an org-wide id).
@@ -242,7 +257,7 @@ class _ConflictRevisionSuggestion(BaseModel):
     decision: SettleDecision
     target_local_id: int
     peer_local_ids: list[int]
-    rationale: str
+    rationale: Annotated[str, CONTENT]
     apply_operation: str = "conflicts.resolve"
 
 
@@ -258,7 +273,7 @@ class ConflictsProposeRevisionOutput(BaseModel):
     note: str = "No changes were applied."
 
 
-class ConflictsAllowlistListInput(BaseModel):
+class ConflictsAllowlistListInput(ReplyChars):
     org: str
     namespace: str
     # At most this many pairs, 1-1000, newest first.
@@ -270,7 +285,7 @@ class _AllowlistRow(BaseModel):
     memory_key_b: str
     allowed_at: datetime
     allowed_by: str
-    reason: str
+    reason: Annotated[str, CONTENT]
     # True when the pair exempts only the two texts it was allowed for; false for an
     # exception by key, which applies to any text under its two keys until removed.
     bound: bool = False
@@ -292,9 +307,10 @@ class ConflictsAllowlistRemoveInput(BaseModel):
     memory_key_a: str
     # The other key of the pair.
     memory_key_b: str
-    # Who revoked it; appended with `reason` to the pair's stored reason.
+    # Who revoked it, kept only under the ClickHouse authority: appended with `reason` to
+    # the removed row's reason, which no read serves. Under Postgres the row is deleted.
     removed_by: str = ""
-    # Why; appended to the pair's stored reason.
+    # Why, kept only under the ClickHouse authority, as `removed_by` is.
     reason: str = ""
 
 

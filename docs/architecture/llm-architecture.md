@@ -80,8 +80,9 @@ width (`probe_embedding_dim`); a mismatch shows as `embedding_dim_mismatch` on
 `/v1/health`.
 
 **Image build.** The Docker image installs the local embedder and carries `bge-small`'s
-files, pinned to a revision and sha256 (`server/embedding/local_models.py`); the stack's
-`env.example` embeds with it.
+files in `/app/models/bge-small/` and the `jina-v1-tiny` reranker's (`builtin:local`) in
+`/app/models/rerank/jina-v1-tiny/`, each pinned to a revision and sha256
+(`server/embedding/local_models.py`); the stack's `env.example` embeds with `bge-small`.
 
 Local ONNX inference uses `LOOM_LOCAL_EMBEDDING_BATCH_SIZE` texts per batch
 (default 16). This bounds the number of texts whose inference activations occupy
@@ -96,8 +97,8 @@ process keeps one session whose inference holds every thread the process has.
 
 ### Protocol and paths
 
-The `Embedder` protocol is `model_name`, `dim`, `async embed(text)` and
-`async embed_many(texts)`.
+The `Embedder` protocol is `model_name`, `dim`, `max_input_tokens`, `count_tokens(text)`,
+`async embed(text)` and `async embed_many(texts)`.
 
 | Path                 | Sends                      | Used by                                                                  |
 | -------------------- | -------------------------- | ------------------------------------------------------------------------ |
@@ -129,14 +130,54 @@ The `Embedder` protocol is `model_name`, `dim`, `async embed(text)` and
   `LOOM_CODE_SEARCH_VECTOR_MODELS`. A secondary embedder never falls back to the fake; a
   missing key raises.
 
+### Input limits
+
+Every embedder counts an input's tokens its own way (`count_tokens`) and states the most
+one input may hold (`max_input_tokens`). Nothing past the limit is cut silently:
+
+| Embedder   | Counts with                                        | Limit                                                                                                   |
+| ---------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| local      | the model's own tokenizer, special tokens counted  | pinned per model (`PinnedModel.max_input_tokens`): 512 for `bge-small` and `bge-base`, 256 for `minilm` |
+| openai     | cl100k (tiktoken), else about 4 characters a token | 8191, the stated limit: cl100k is the model's own tokenizer                                             |
+| gemini     | the same                                           | 0.8 of the stated 2048                                                                                  |
+| bedrock    | the same                                           | 0.8 of the stated 128,000                                                                               |
+| compatible | the same                                           | 0.8 of `LOOM_EMBEDDING_MAX_INPUT_TOKENS`; none when it is 0                                             |
+| fake       | the same                                           | 8191                                                                                                    |
+
+The 0.8 is a class constant (`COUNT_SHARE`): a provider whose tokenizer is not cl100k can
+count more tokens than Loom does for the same text, and every reader of the limit keeps
+that margin. The image build checks each local pin against the model's tokenizer files
+(`python -m server.embedding.local_models fetch`); the limit is known without the files,
+which only a count reads.
+
+- **Refused.** `embed_many` refuses an input past the limit with `EmbedderInputTooLarge`
+  before any call, never cutting it. A provider's answer to a request of one input whose
+  own words name its length (a bare 400 does not) is refused the same way, as that
+  input's failure, never retried. Its answer to a request of several inputs does not say
+  which one, so it is raised as the provider's error; `_provider.length_refusal` names
+  both kinds of length answer to a caller that sends many inputs. The Bedrock client
+  keeps none of the provider's words, so for `bedrock` the check before the call is the
+  only refusal. Each refusal counts `loom.embed.inputs_refused{model}`.
+- **Cut.** A query, a memory, a code chunk, a tracker item, a conversation excerpt and a
+  knowledge-gap head are cut to the limit before they are sent: the longest head that
+  holds the mark `…[truncated for embedding]` within the limit by the embedder's own
+  count (`server/core/token_counter.py`, `fit_text`). The sentence window a search
+  narrows a hit to, cut from a stored chunk that another embedder or window setting
+  sized, takes the same cut. A document window is sized in the embedder's tokens, its
+  context included, so it fits and is never cut ([chunking](chunking.md)). A cut counts
+  its text many times, so a batch is cut on a worker thread, off the event loop
+  (`documents.fit_inputs`). Only what is embedded is cut; the stored text keeps its whole
+  content. Each cut counts `loom.embed.inputs_cut{path}`, `path` naming who sent it
+  (`query`, `memory`, `code`, `tracker`, `conversation`, `span`).
+
 ### Provider calls
 
 OpenAI and Gemini share `server/embedding/_provider.py`:
 
 | Concern      | Behaviour                                                                                                                                                                                                                   |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Retry        | Transport errors and 408, 409, 425, 429, 500, 502, 503, 504; `LOOM_EMBEDDING_RETRY_ATTEMPTS` (3) attempts, exponential backoff (0.5 s base, `LOOM_EMBEDDING_RETRY_MAX_WAIT_S` cap, 10 s).                                   |
-| Input guard  | Inputs are token-counted first (8191 tokens for OpenAI, 2048 for Gemini); an oversize input raises instead of being truncated.                                                                                              |
+| Retry        | Transport errors and 408, 409, 425, 429, 500, 502, 503, 504, retried within `LOOM_EMBEDDING_RETRY_TOTAL_S` (60 s) and the retry share; the rules are those of [LLM retries](#retries-timeouts-fallback).                    |
+| Input guard  | Inputs are token-counted first against the embedder's limit ([input limits](#input-limits)); an oversize input raises instead of being truncated.                                                                           |
 | Output guard | An empty vector, a width mismatch or a non-finite value raises `MalformedEmbedding`.                                                                                                                                        |
 | Timeouts     | The shared HTTP client's `LOOM_HTTP_CLIENT_TIMEOUT_S` (20 s; `LOOM_HTTP_CLIENT_CONNECT_TIMEOUT_S`, 5 s, to connect). A search's embeds have their own bound: see [Search embeddings](failure-and-recovery.md#backpressure). |
 | Health       | Calls report to `/v1/health`. A cancellation is not a provider failure.                                                                                                                                                     |
@@ -221,7 +262,7 @@ calibration has no confidence scale. The 10th-percentile cap describes the probe
 pairs, not the namespace: it places no bound on how often search abstains for a function the
 sample did not draw, or for a query whose correct hit never enters the candidate set.
 
-Each search resolves thresholds in three tiers:
+Each search, and each write's conflict check, resolves thresholds in three tiers:
 
 1. a per-namespace calibration (`loom.namespace_calibration_result`, written by
    `code.calibrate`);
@@ -229,10 +270,19 @@ Each search resolves thresholds in three tiers:
 3. the scalar settings (`LOOM_MEMORY_SEARCH_MIN_SIMILARITY`,
    `LOOM_MEMORY_SEARCH_ABSTAIN_THRESHOLD`, `LOOM_MEMORY_SEARCH_HYDE_FALLBACK_THRESHOLD`,
    `LOOM_MEMORY_SEARCH_QUERY_REWRITE_THRESHOLD`, `LOOM_LLM_RERANK_SKIP_ABOVE`,
-   `LOOM_CONFLICT_THRESHOLD`).
+   `LOOM_CONFLICT_THRESHOLD`, `LOOM_DUPLICATE_THRESHOLD`).
 
-`calibration.get` and `/v1/health` (`adaptive_thresholds`) show what is in force;
-`adaptive_thresholds.calibration_hash` is equal on every replica serving the same gates.
+Under the Postgres authority both calibrations are Postgres rows,
+`loom.namespace_calibration` and `loom.embedder_calibration`, written by version and read by
+key ([storage layout](storage-layout.md#how-a-table-moves)).
+
+`calibration.get` shows the thresholds these tiers give a namespace and the tier that set
+them, and `/v1/health` (`adaptive_thresholds`) the cluster calibration;
+`adaptive_thresholds.calibration_hash` is equal on every replica serving the same gates. A
+search's `min_similarity`, or the namespace's default for it, outranks the noise floor; a
+memory type's `dedup_threshold` and the namespace's `conflict_threshold` outrank the
+tiers' conflict threshold; and a duplicate threshold stored on the namespace row outranks
+the tiers' duplicate threshold.
 
 - Every replica serves one calibration. At boot a replica adopts the
   `loom.embedder_calibration` row of its embedder and probes only when there is none
@@ -273,13 +323,18 @@ low.
 an inferred provider. `loom doctor`'s `llm_provider` line warns when the key is missing.
 The stock `.env` pins `LOOM_LLM_PROVIDER=fake`.
 
-| Provider    | Module                    | Key                                                 |
-| ----------- | ------------------------- | --------------------------------------------------- |
-| `openai`    | `server/llm/openai.py`    | `OPENAI_API_KEY`                                    |
-| `anthropic` | `server/llm/anthropic.py` | `ANTHROPIC_API_KEY`                                 |
-| `bedrock`   | `server/llm/bedrock.py`   | deployment AWS role or SDK credential chain         |
-| `local`     | `server/llm/local.py`     | none: chat completions at `LOOM_LOCAL_LLM_BASE_URL` |
-| `fake`      | `server/llm/fake.py`      | none                                                |
+| Provider    | Module                    | Key                                         |
+| ----------- | ------------------------- | ------------------------------------------- |
+| `openai`    | `server/llm/openai.py`    | `OPENAI_API_KEY`                            |
+| `anthropic` | `server/llm/anthropic.py` | `ANTHROPIC_API_KEY`                         |
+| `bedrock`   | `server/llm/bedrock.py`   | deployment AWS role or SDK credential chain |
+| `local`     | `server/llm/local.py`     | none for a local chat completions server    |
+| `fake`      | `server/llm/fake.py`      | none                                        |
+
+Local jobs use the API root saved in **Models & keys** or, when the LLM follows
+the environment, `LOOM_LOCAL_LLM_BASE_URL`. The exact-prompt cache includes the local
+root in its key. A connection check learns model limits on its own client so testing
+another server with the same model name leaves running calls alone.
 
 Per-stage models (`LOOM_MEMORY_ASK_SYNTH_MODEL`, `LOOM_CODE_SUMMARY_MODEL` and the other
 `*_model` settings) build their own client with `get_llm_client_for_model`, inferring
@@ -476,20 +531,36 @@ them. `LOOM_LLM_ANTHROPIC_EFFORT` sends a thinking effort to Claude models.
 
 ### Retries, timeouts, fallback
 
-- **Retry** (`server/llm/_retry.py`): transport errors and 429, 500, 502, 503, 504, 529;
-  `LOOM_LLM_RETRY_ATTEMPTS` (4) attempts, exponential backoff (0.5 s base,
-  `LOOM_LLM_RETRY_MAX_WAIT_S` cap, 20 s). The request timeout,
-  `LOOM_LLM_REQUEST_TIMEOUT_S`, defaults to 300 s. OpenAI and Anthropic clients apply
-  HTTP request timeouts; Bedrock and Vertex AI also bound request and retry work with
-  an elapsed deadline. Slow inference or long outputs can hit these limits. Callers
-  that need less wrap the call (HyDE on `memory.search` waits
-  `LOOM_MEMORY_SEARCH_HYDE_TIMEOUT_S`, 6 s).
+- **Retry** (`server/clients/_retry.py`, through `server/llm/_retry.py`): transport
+  errors and 408, 409, 425, 429, 500, 502, 503, 504, 529. A call's retries must start
+  within `LOOM_LLM_RETRY_TOTAL_S` (120 s). The wait before a retry is the larger of an
+  exponential backoff (0.5 s, doubling, capped at a sixth of the budget) and the answer's
+  `Retry-After`; a wait that does not fit the budget ends the call at once with its last
+  failure. After a read timeout a call is resent once at most. Retries to one provider
+  also stay within its retry share (`LOOM_UPSTREAM_RETRY_BUDGET_RATIO`, see
+  [failure and recovery](failure-and-recovery.md#errors-retries-and-idempotency)); past
+  it the call fails `RETRY_BUDGET_EXHAUSTED` with no retry sent. Each retry decision
+  counts `loom.provider.retries{upstream, outcome}`.
+- **Timeouts.** The request timeout, `LOOM_LLM_REQUEST_TIMEOUT_S`, defaults to 300 s and
+  bounds each attempt; the retry budget never cuts an attempt in flight. OpenAI and
+  Anthropic clients apply HTTP request timeouts; Bedrock and Vertex AI also bound request
+  and retry work with an elapsed deadline. Slow inference or long outputs can hit these
+  limits. Callers that need less wrap the call (HyDE on `memory.search` waits
+  `LOOM_MEMORY_SEARCH_HYDE_TIMEOUT_S`, 6 s); a retry such a timeout cancels during its
+  wait was never sent, so it leaves the retry share as it was.
 - **Fallback model.** `LOOM_LLM_FALLBACK_MODEL` wraps the client in `FallbackLLMClient`
   (`server/llm/fallback.py`). It hands the call to the second model on an outage the
-  client's retries could not clear (`PROVIDER_UNAVAILABLE`: a transport error, a retryable
-  status or a timeout on the last try) or a rejected request (400, 413, 422);
-  401, 403 and 404 propagate. Each hand-over is logged and counted (`loom.llm.fallback`),
-  and the result names the model that answered. Fallbacks do not chain.
+  client's retries could not clear (`PROVIDER_UNAVAILABLE` or `RETRY_BUDGET_EXHAUSTED`: a
+  transport error, a retryable status or a timeout on the last try) or a rejected request
+  (400, 413, 422); 401, 403 and 404 propagate. Both models share the one retry budget:
+  the primary's retries end at half of it (`PRIMARY_SHARE`), so the second model has time
+  left, and the second model is not asked once the whole budget is spent. A provider
+  that fails fast therefore ends within `LOOM_LLM_RETRY_TOTAL_S` plus one attempt. The
+  one exception is a primary whose last attempt timed out: the request timeout (300 s) is
+  longer than the budget, so a provider that never answers spends the budget in one
+  attempt, and the second model is still asked, with no time left for its retries. Each
+  hand-over is logged and counted (`loom.llm.fallback`), and the result names the model
+  that answered. Fallbacks do not chain.
 - **Missing API key.** An OpenAI or Anthropic client without its key uses the fake
   (`_build_llm_client`), logged at WARNING, unless configured workload-token
   authentication supplies credentials. Native Bedrock credential failures propagate instead.
@@ -508,7 +579,10 @@ from the requested model is stored, so a fallback answer is never cached. Each r
 the memory keys whose text the prompt carried (`window_keys`), so erasure and redaction can
 delete it by key. A user erasure also deletes the rows that carried a summary of the
 user's memories (tagged `consolidated` and `src:<key>`), since that summary quotes them
-under another identity's key.
+under another identity's key. A `memory.ask` whose plan source access marks answers
+under [private work](live-broker.md#private-work) and `llm.cache.bypass()`, so its calls
+neither read nor write the cache (`server/memory/app/ask/source_context.py`), as [the
+mirror's rule](document-sources.md#the-mirror) asks of every cache shared across readers.
 
 | User         | Switch                                                                                                    |
 | ------------ | --------------------------------------------------------------------------------------------------------- |
@@ -524,15 +598,21 @@ feature that made it (`server/llm/customer.py`). The senders add the headers the
 the shared HTTP client also carries non-model calls, which name no customer.
 
 - **Where the org comes from.** A request: the identity the transport records after the
-  token is verified (`observability.genai`), which is the org the op addresses. A worker or
-  a CLI: `customer.for_org(org)` around the call, from the rows it works on; a CLI command
-  with `--org` is scoped to it. A worker's own identity never counts, since a pass stamps the
+  token is verified (`genai.admitted_org`), which is the org the op addresses. [Private
+  work](live-broker.md#private-work) reads the same org, so the org's switch, the customer
+  and identity headers and the endpoint check apply to its model calls as they do outside
+  it. What differs: the embedding, query-entity and verb-synonym caches skip it
+  (`genai.cache_org`), the response cache skips a `memory.ask` whose plan is marked
+  (above), and its log lines and spans are dropped. A worker or a CLI:
+  `customer.for_org(org)` around the call, from the rows it works on; a CLI command with
+  `--org` is scoped to it. A worker's own identity never counts, since a pass stamps the
   org of the row it last worked on and the next row's call must not inherit it. The
   deployment's own calls (the startup embedder probe, the recalibration worker's fixed
   pairs, the provider checks) run under `customer.system()` and name
-  `LOOM_INFERENCE_SYSTEM_CUSTOMER`. The sampled retrieval judge sends the judged org's query
-  and memory text, so it names that org. `code.refresh` runs the poller's ingest pass, and
-  its calls stay the caller's (its token's subject) where the poller's are the namespace's.
+  `LOOM_INFERENCE_SYSTEM_CUSTOMER`. The sampled retrieval judge sends the judged org's
+  query and memory text, so it names that org. `code.refresh` runs the poller's ingest
+  pass, and its calls stay the caller's (its token's subject) where the poller's are the
+  namespace's.
 - **One customer per call.** A job that batches several orgs' rows (the embedding worker,
   `loom reembed`, a model rebuild) splits its batches by org before calling.
 - **The gateway's names.** `LOOM_INFERENCE_CUSTOMER_FORMAT` turns an org id into the gateway's
@@ -545,7 +625,8 @@ the shared HTTP client also carries non-model calls, which name no customer.
   give up on a row that names no org at once, recording that error with no model call, since a
   retry cannot help and the refusal is not a provider failure.
 
-- **An org switched off makes no call.** `org.set_model_calls` writes `loom.org_model_calls`;
+- **An org switched off makes no call.** `org.set_model_calls` writes `loom.org_model_calls`,
+  a Postgres table under the Postgres authority (`server/core/pg_model_calls.py`);
   `customer.require()`, first in every sender (before the gateway token, the embedding caches
   and provider health), checks the call's org against each process's copy of the switched-off
   orgs (`customer.switched_off_orgs`). A cached vector or answer is refused too: the switch is
@@ -629,7 +710,8 @@ gateway.
   someone else's, and a job leaves that work for 30 seconds, no attempt spent.
 - **Only to the gateway.** The identity headers go only to a host
   `LOOM_INFERENCE_GATEWAY_HOSTS` lists, so setting them requires it. The model client's request
-  hook (`server/clients/_http.py`) drops them from any other request, a redirect hop included:
+  hook (`server/clients/_http.py`) drops them from any other request, a redirect within the
+  same origin included:
   an operator's reranker, a namespace's classifier, Cohere or a provider elsewhere never learns
   whom a call is for. The reranker and classifier post through the model client too.
 - **One identity refused.** An answer from a gateway host that
@@ -646,7 +728,8 @@ gateway.
   `MODEL_CALL_REFUSED` with the gateway's `gateway_status` and `gateway_code`, and
   `ModelCallDeferred` for one under `wait`, answered 503 `MODEL_CALL_DEFERRED` with the
   gateway's `Retry-After`. A request's call asked to wait two seconds or less waits it out once
-  and the shared model client sends it again before it is deferred, including after a redirect.
+  and the shared model client sends it again before it is deferred, including after a redirect
+  within the same origin.
   Neither answer is retried further or handed to the fallback model, `/v1/health` reads
   nothing from either, and the org's switch is untouched. Both are `customer.HOLDS`, so a job
   preserves the work without spending an attempt. A `code.search` whose listwise pick is
@@ -731,26 +814,27 @@ cosine threshold cannot tell a revision from a contradiction, which is why the c
 resolver exists. It judges after the write, on the leader, so the write's own admission
 stays deterministic.
 
-| Feature                                       | LLM?          | Switch (default)                                                                                                                                                                                                                                                                                             |
-| --------------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `memory.set`, `memory.search` core            | No            | —                                                                                                                                                                                                                                                                                                            |
-| Conflict and duplicate verdicts               | No, cosine    | `LOOM_CONFLICT_THRESHOLD`                                                                                                                                                                                                                                                                                    |
-| Conflict resolver (after the write)           | Yes           | `conflict_resolver` worker, `LOOM_MEMORY_CONFLICT_RESOLVER_ENABLED` (on unless the LLM provider or the resolver model's provider is fake); `LOOM_CONFLICT_RESOLVER_MODEL` (`gpt-6.1-sol`)                                                                                                                    |
-| `memory.set_from_messages` extraction         | Yes           | Always; deferred runs through the `extraction_queue` worker                                                                                                                                                                                                                                                  |
-| Extraction verifier (coding captures)         | Yes           | `LOOM_MEMORY_EXTRACT_VERIFY_MODELS` (`claude-opus-5-5`; `""` turns it off); fails open                                                                                                                                                                                                                       |
-| `memory.ask` synthesis                        | Yes           | `LOOM_MEMORY_ASK_SYNTH_MODEL`, `LOOM_MEMORY_ASK_SYNTH_MODEL_CHEAP`, `LOOM_MEMORY_ASK_MID_MODEL`                                                                                                                                                                                                              |
-| `memory.search` HyDE and fallback helpers     | Yes, bounded  | Per-request `hyde`; `LOOM_MEMORY_SEARCH_FALLBACK_MAX_LLM_CALLS` (2); [none](../features/memory/search-and-ask.md#modes-and-recipes) under `retrieval_budget: "fast"`, `recipe: "fast"` or in `context.pack`                                                                                                  |
-| `memory.search` rerank                        | Yes, opt-in   | Namespace `rerank_endpoint` or per-request `rerank` (`builtin:openai[:model]`, `builtin:cohere[:model]`, a `LOOM_RERANK_ENDPOINTS_JSON` name); `builtin:openai` makes [none](../features/memory/search-and-ask.md#modes-and-recipes) under `retrieval_budget: "fast"`, `recipe: "fast"` or in `context.pack` |
-| `knowledge.search` rerank                     | Yes, opt-in   | Per-request `rerank` or `LOOM_KNOWLEDGE_SEARCH_RERANK_DEFAULT`; none in `memory.ask`, `context.pack` or `loom_search`'s repository-docs leg                                                                                                                                                                  |
-| Entity extraction                             | Yes           | `entity_extractor` worker, `LOOM_ENTITY_EXTRACT_ENABLED` (on)                                                                                                                                                                                                                                                |
-| Conversation titles                           | Yes           | `conversation_titler` worker (on; skips on the fake LLM)                                                                                                                                                                                                                                                     |
-| Observation mining, reflection, profile folds | Yes           | `observe_extract`, `reflection_distill`, `profile_consolidation` workers (off)                                                                                                                                                                                                                               |
-| Structured profiles                           | Yes           | `structured_profile` worker (on; only for a namespace with a profile schema), `LOOM_STRUCTURED_PROFILE_MODEL`                                                                                                                                                                                                |
-| Code summaries                                | Yes           | `code_summary` worker (off), `LOOM_CODE_SUMMARY_MODEL`                                                                                                                                                                                                                                                       |
-| `code.ask`                                    | Yes           | `LOOM_CODE_ASK_LLM_MODEL`                                                                                                                                                                                                                                                                                    |
-| Session briefs (`session.brief_save`)         | Yes, optional | `LOOM_SESSION_BRIEF_LLM` (on), `LOOM_SESSION_BRIEF_LLM_MODEL`                                                                                                                                                                                                                                                |
-| Retrieval-quality judge                       | Yes, sampled  | `LOOM_RETRIEVAL_JUDGE_SAMPLE_RATE` (0)                                                                                                                                                                                                                                                                       |
-| Embedding recovery, calibration               | No            | —                                                                                                                                                                                                                                                                                                            |
+| Feature                                       | LLM?          | Switch (default)                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `memory.set`, `memory.search` core            | No            | —                                                                                                                                                                                                                                                                                                                                                                                      |
+| Conflict and duplicate verdicts               | No, cosine    | `LOOM_CONFLICT_THRESHOLD`                                                                                                                                                                                                                                                                                                                                                              |
+| Conflict resolver (after the write)           | Yes           | `conflict_resolver` worker, `LOOM_MEMORY_CONFLICT_RESOLVER_ENABLED` (on unless the LLM provider or the resolver model's provider is fake); `LOOM_CONFLICT_RESOLVER_MODEL` (`gpt-6.1-sol`)                                                                                                                                                                                              |
+| `memory.set_from_messages` extraction         | Yes           | Always; deferred runs through the `extraction_queue` worker                                                                                                                                                                                                                                                                                                                            |
+| Extraction verifier (coding captures)         | Yes           | `LOOM_MEMORY_EXTRACT_VERIFY_MODELS` (`claude-opus-5-5`; `""` turns it off); fails open                                                                                                                                                                                                                                                                                                 |
+| Link and kind suggestions (coding captures)   | Yes           | `link_suggestions` worker, `LOOM_MEMORY_LINK_SUGGESTIONS_ENABLED` (off by default, and off without a key for `LOOM_MEMORY_LINK_SUGGESTIONS_MODEL`, `gpt-6.1-sol`) and the namespace's `link_suggestions` switch; [link suggestions](../features/memory/link-suggestions.md)                                                                                                            |
+| `memory.ask` synthesis                        | Yes           | `LOOM_MEMORY_ASK_SYNTH_MODEL`, `LOOM_MEMORY_ASK_SYNTH_MODEL_CHEAP`, `LOOM_MEMORY_ASK_MID_MODEL`                                                                                                                                                                                                                                                                                        |
+| `memory.search` HyDE and fallback helpers     | Yes, bounded  | Per-request `hyde`; `LOOM_MEMORY_SEARCH_FALLBACK_MAX_LLM_CALLS` (2); [none](../features/memory/search-and-ask.md#modes-and-recipes) under `retrieval_budget: "fast"`, `recipe: "fast"` or in `context.pack`                                                                                                                                                                            |
+| `memory.search` rerank                        | Yes, opt-in   | Namespace `rerank_endpoint` or per-request `rerank` (`builtin:openai[:model]`, `builtin:cohere[:model]`, a `LOOM_RERANK_ENDPOINTS_JSON` name; `builtin:local[:alias]` is a cross-encoder in the server process, no LLM); `builtin:openai` makes [none](../features/memory/search-and-ask.md#modes-and-recipes) under `retrieval_budget: "fast"`, `recipe: "fast"` or in `context.pack` |
+| `knowledge.search` rerank                     | Yes, opt-in   | Per-request `rerank` or `LOOM_KNOWLEDGE_SEARCH_RERANK_DEFAULT` (`builtin:local[:alias]` is a cross-encoder in the server process, no LLM); none in `memory.ask`, `context.pack` or `loom_search`'s repository-docs leg                                                                                                                                                                 |
+| Entity extraction                             | Yes           | `entity_extractor` worker, `LOOM_ENTITY_EXTRACT_ENABLED` (on)                                                                                                                                                                                                                                                                                                                          |
+| Conversation titles                           | Yes           | `conversation_titler` worker (on; skips on the fake LLM)                                                                                                                                                                                                                                                                                                                               |
+| Observation mining, reflection, profile folds | Yes           | `observe_extract`, `reflection_distill`, `profile_consolidation` workers (off)                                                                                                                                                                                                                                                                                                         |
+| Structured profiles                           | Yes           | `structured_profile` worker (on; only for a namespace with a profile schema), `LOOM_STRUCTURED_PROFILE_MODEL`                                                                                                                                                                                                                                                                          |
+| Code summaries                                | Yes           | `code_summary` worker (off), `LOOM_CODE_SUMMARY_MODEL`                                                                                                                                                                                                                                                                                                                                 |
+| `code.ask`                                    | Yes           | `LOOM_CODE_ASK_LLM_MODEL`                                                                                                                                                                                                                                                                                                                                                              |
+| Session briefs (`session.brief_save`)         | Yes, optional | `LOOM_SESSION_BRIEF_LLM` (on), `LOOM_SESSION_BRIEF_LLM_MODEL`                                                                                                                                                                                                                                                                                                                          |
+| Retrieval-quality judge                       | Yes, sampled  | `LOOM_RETRIEVAL_JUDGE_SAMPLE_RATE` (0)                                                                                                                                                                                                                                                                                                                                                 |
+| Embedding recovery, calibration               | No            | —                                                                                                                                                                                                                                                                                                                                                                                      |
 
 Whether an agent calls `memory.set` at all is the client model's decision. The MCP tool
 descriptions (`server/transport/mcp_descriptions.py`) describe intent, not a syntax.
@@ -831,7 +915,9 @@ parses its output. Editing a prompt needs a deploy.
 Provider clients report available usage to a per-op accumulator
 (`server/observability/cost_accumulator.py`). Both transports bind it per request; the
 worker supervisor binds it per pass. Prices come from `PRICE_PER_1K_TOKENS` in the same
-module, with cache-read and cache-write multipliers. An unlisted model contributes a
+module, with cache-read and cache-write multipliers. A request past its model's
+long-context threshold (`_LONG_CONTEXT`, cached input counted) bills every token at that
+tier's multiples of those rates. An unlisted model contributes a
 zero cost estimate and logs one warning. Missing embedding usage also leaves the
 numeric ledger incomplete. These zeros do not establish zero provider spend.
 
@@ -840,8 +926,13 @@ set `loom.embed.cost_unknown` or `loom.embed.usage_unknown` when price or usage 
 unavailable. Treat those gaps as unknown when comparing total deployment cost.
 
 The op's `loom.agent_events` row carries `upstream_cost_usd`, `embedding_tokens`,
-`input_tokens`, `output_tokens`, `llm_calls` and the dominant model (`emit_agent_event`
-in `server/observability/ledger.py`). Cache savings appear per answer
+`input_tokens`, `output_tokens`, `llm_calls`, the dominant model (`model`, the LLM model
+it spent most on) and `cost_by_model` (`emit_agent_event` in
+`server/observability/ledger.py`). `cost_by_model` holds one entry per model the op
+called, LLM or embedder, costliest first: its calls, its uncached input, cache reads and
+writes, its output and its cost (`_Accumulator.breakdown`). Past eight models the rest
+fold into one `(other)` entry, and the entries' costs sum to `upstream_cost_usd` to the
+micro-dollar. Cache savings appear per answer
 (`llm_cache_saved_usd` on `memory.ask`) and in the event's `args`
 (`out_llm_cache_saved_usd`). See [cost and usage](../features/observability/cost-and-usage.md).
 

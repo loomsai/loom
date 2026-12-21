@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from server.knowledge.api.models_citations import CitationAnswer
-from server.knowledge.api.models_discussion import DiscussionHit
+from server.knowledge.api.models_discussion import DiscussionHit, TranscribedByOut
 from server.knowledge.api.models_knowledge import _CitedChunk, _SearchHit
 from server.knowledge.app import discussion_hits, document_reads
 from server.knowledge.domain.discussion import CitedSpan, Turn, TurnMap
@@ -127,6 +127,7 @@ def _row(ns: str, uri: str, metadata: dict[str, Any], **over: Any) -> dict[str, 
         "source_link": over.get("source_link", ""),
         "source_modified_at": over.get("source_modified_at", ""),
         "metadata": json.dumps(metadata),
+        "format": over.get("format", ""),
     }
 
 
@@ -212,6 +213,23 @@ def test_a_hit_of_any_other_document_gets_none(stored: dict[str, Any]) -> None:
     assert stored["map_reads"] == [[]] and stored["row_reads"] == []
 
 
+def test_a_hit_in_a_bot_s_message_says_a_bot_wrote_it(stored: dict[str, Any]) -> None:
+    chat = {"offset_start_ms": None, "offset_end_ms": None, "recording_file": 0}
+    turns = [
+        _turn(1, "Monitor", start=0, end=100, author_kind="bot", **chat),
+        _turn(2, "Ana", start=100, end=200, author_kind="person", **chat),
+    ]
+    uri = "slack://T0123ABCD/C0123ABCD/1796306640.000000"
+    stored["maps"][("team", uri, 2)] = _map(turns, kind="chat", recording_files=0)
+    hit = _hit(10, 50, uri=uri)
+    hit._discussion_kind = "chat"
+    _attach([hit])
+    assert hit.discussion is not None
+    assert [(t.speaker, t.author_kind) for t in hit.discussion.turns] == [("Monitor", "bot")]
+    assert discussion_hits.wire_turn(turns[1]).author_kind == "person"
+    assert discussion_hits.wire_turn(_turn(3, start=0, end=1)).author_kind == ""
+
+
 def test_fifty_hits_in_three_namespaces_read_the_maps_once(stored: dict[str, Any]) -> None:
     hits = []
     for n in range(50):
@@ -282,7 +300,7 @@ def test_a_withheld_copy_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
         def hides(self, ns: str, uri: str) -> bool:
             return uri == "src://held/1"
 
-    async def withheld(org: str, keys: Any) -> _Held:
+    async def withheld_at(org: str, keys: Any) -> _Held:
         return _Held()
 
     async def page_documents(org: str, keys: Any) -> list[Any]:
@@ -292,7 +310,7 @@ def test_a_withheld_copy_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
     async def turn_maps_many(org: str, keys: Any, **_: Any) -> Any:
         return {}
 
-    monkeypatch.setattr(hit_documents, "_withheld", withheld)
+    monkeypatch.setattr(hit_documents.copy_freshness, "withheld_at", withheld_at)
     monkeypatch.setattr(hit_documents.documents, "page_documents", page_documents)
     monkeypatch.setattr(discussion_hits.discussion_turns, "turn_maps_many", turn_maps_many)
     hit = _hit(0, 50, uri="src://held/1")
@@ -328,13 +346,19 @@ def test_low_confidence_spans_are_served_in_the_hit_content(stored: dict[str, An
     ]
 
 
-def test_a_cited_chunk_with_no_section_path_records_no_place(stored: dict[str, Any]) -> None:
+def test_a_cited_chunk_that_records_no_first_character_records_no_place(
+    stored: dict[str, Any],
+) -> None:
     # `document_chunks` and `source_corpus` both build through `corpus_chunk`.
     plain = document_reads.corpus_chunk("zoom://m/1", 0, "Ben: hi", "{}", "")
     assert (plain.char_start, plain.char_end) == (-1, -1)
     meta = json.dumps({"section_path": ["00:00"], "char_start": 40, "revision": 2})
     placed = document_reads.corpus_chunk("zoom://m/1", 1, "Ben: hi", meta, "")
     assert (placed.char_start, placed.char_end) == (40, 47)
+    # a chunk with no section that records its first character is placed as well
+    headingless = json.dumps({"char_start": 0, "line_start": 1, "revision": 2})
+    first = document_reads.corpus_chunk("zoom://m/1", 0, "Ben: hi", headingless, "")
+    assert (first.char_start, first.char_end) == (0, 7)
     stored["rows"][("team", "zoom://m/1")] = _row("team", "zoom://m/1", ZOOM)
     stored["maps"][("team", "zoom://m/1", 2)] = _map(_speakers("Ben"))
     cited = _CitedChunk(source_uri="zoom://m/1", chunk_idx=0, revision=2)
@@ -581,6 +605,8 @@ def _controls_row(*, on: bool, source_id: str = "id-weekly") -> dict[str, Any]:
         "follow_store": 0,
         "recording_links": int(on),
         "optout_reaction": "",
+        "secret_policy": "",
+        "secret_allow_patterns": [],
         "version": 1,
     }
 
@@ -747,6 +773,57 @@ def test_a_document_read_serves_its_map_s_link_only_while_the_switch_is_on(
     assert got is not None and got.recording_link is None
 
 
+TRANSCRIBED_META = {
+    "ingested_format": "transcript",
+    "transcribed_by": {
+        "backend": "local",
+        "model": "transducer-0.6b-int8",
+        "profile": "cpu",
+        "capabilities": ["speakers"],
+        "lost": ["word_confidence"],
+    },
+}
+
+
+@pytest.mark.parametrize(("fmt", "served"), [("audio", True), ("", False), ("transcript", False)])
+def test_only_an_audio_or_video_document_names_its_transcriber(
+    stored: dict[str, Any], fmt: str, served: bool
+) -> None:
+    """A writer's metadata may hold `transcribed_by` (`knowledge.add` stores any key); only
+    the transcribe stage writes an audio or video document, so only one serves it, on a
+    hit, a fetched document and a found citation alike."""
+    from server.knowledge.app import citations
+    from server.knowledge.store.documents import DocumentRow
+
+    stored["maps"][("team", "zoom://m/1", 2)] = _map(_speakers("Ben"))
+    stored["rows"][("team", "zoom://m/1")] = _row(
+        "team", "zoom://m/1", TRANSCRIBED_META, format=fmt
+    )
+    hit = _hit(0, 50)
+    hit._discussion_kind = None
+    _attach([hit])
+    row = DocumentRow(
+        org="acme",
+        namespace="team",
+        source_uri="zoom://m/1",
+        doc_id="d",
+        content="x",
+        version=1,
+        revision=2,
+        ingested_at="2026-01-01T00:00:00",
+        metadata=json.dumps(TRANSCRIBED_META),
+        format=fmt,
+    )
+    doc = asyncio.run(discussion_hits.document_discussion("acme", row, include_turns=False))
+    answer = CitationAnswer(verdict="found")
+    answer._quote_doc_span = (0, 10)
+    cited = citations._cited_span(answer, row, "meeting")
+    want = TranscribedByOut(backend="local", model="transducer-0.6b-int8", lost=["word_confidence"])
+    assert hit.discussion is not None and doc is not None and cited is not None
+    assert hit.discussion.transcribed_by == doc.transcribed_by == (want if served else None)
+    assert (cited.transcribed_by is not None) is served
+
+
 RECORDING_META = {
     "source_kind": "recording",
     "source_name": "weekly",
@@ -770,6 +847,7 @@ def test_a_found_citation_of_a_recording_source_serves_its_link_only_while_the_s
         revision=2,
         title="Weekly",
         metadata=json.dumps(RECORDING_META),
+        format="",
     )
 
     def found() -> CitationAnswer:

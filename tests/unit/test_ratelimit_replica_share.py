@@ -6,8 +6,9 @@ import random
 
 import pytest
 
+from server.core import instances
 from server.core import runtime_overrides as ro
-from server.core.ratelimit import DEFAULT_LIMITS, Limit, Limiter, TokenBucket
+from server.core.ratelimit import DEFAULT_LIMITS, Limit, Limiter, Slot, TokenBucket
 from tests.unit.clock_fake import ManualClock
 
 
@@ -80,3 +81,21 @@ def test_a_stored_override_below_one_token_keeps_throttling_at_one(
     assert first.allowed
     assert first.limit == 1
     assert not lim.check("ns", "memory.set", org="o").allowed
+
+
+def test_a_live_slot_follows_a_replica_joining(
+    settings_override, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a slot keeps the rate it was made with as a replica joins: its rate is
+    the deployment's, shared by the replicas, and its capacity is each replica's, as a
+    namespace's bucket."""
+    settings_override(replica_count=1, web_workers=1, ratelimit_shared="off")
+    lim = Limiter(clock=ManualClock())
+    slot = Slot("mcp-session-end", "o", "alice")
+    assert lim.check(slot, "run.complete", org="o").limit == 50
+    bucket = lim._slot_buckets[("o", "mcp-session-end", "o", "alice", "default")]
+    assert bucket.rate == 10
+    monkeypatch.setattr(instances, "live_hosts", lambda: 2)
+    res = lim.check(slot, "run.complete", org="o")
+    assert bucket.rate == 5
+    assert res.limit == 50

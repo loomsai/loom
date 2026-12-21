@@ -1,9 +1,27 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, errorRequestId } from "./errors";
-import { CONDITIONAL_SENTENCES, ERROR_CODE_PREFIXES, errorLine, humanizeError } from "./errorWords";
+import {
+  CONDITIONAL_SENTENCES,
+  ERROR_CODE_PREFIXES,
+  errorLine,
+  humanizeError,
+  isRolloutIncomplete,
+  refusalLine,
+  ROLLOUT_LINE,
+} from "./errorWords";
 
 // What the dashboard says for a failure (lib/errorWords.ts): one line that says what
 // happened and what to do, and names no cause it is not sure of.
+
+/** The server's answer to a call refused until every live server runs its release. */
+const rollout = (o: Partial<ConstructorParameters<typeof ApiError>[0]> = {}) =>
+  new ApiError({
+    status: 503,
+    code: "OVERLOADED",
+    message: "Not every replica runs this version yet. Finish the rollout, then retry.",
+    detail: { reason: "rollout_incomplete", retry_after_s: 30, retryable: true, category: "capacity" },
+    ...o,
+  });
 
 describe("humanizeError", () => {
   const api = (o: ConstructorParameters<typeof ApiError>[0]) => humanizeError(new ApiError(o));
@@ -484,6 +502,34 @@ describe("humanizeError", () => {
       ).toBe("Your role doesn't allow this — admin needed on t.");
     });
 
+    // Fails if a call refused until every server runs the release reads as a busy server, or
+    // keeps the server's words and a second "try again" after the line's own.
+    it("words a refusal that waits for every server to run the release as an upgrade", () => {
+      const waiting = rollout();
+      expect(humanizeError(waiting)).toBe(ROLLOUT_LINE);
+      expect(humanizeError(waiting, { bare: true })).toBe(ROLLOUT_LINE);
+      expect(humanizeError(waiting, { read: true })).toBe(ROLLOUT_LINE);
+      expect(ROLLOUT_LINE).toBe("Loom is finishing an upgrade on its servers; try again in a minute.");
+    });
+
+    it("keeps the busy line and its retry tail for load, whatever other reason it names", () => {
+      const busy = (detail: Record<string, unknown>) =>
+        api({ status: 503, code: "OVERLOADED", message: "the write pool is full", detail });
+      const load = { category: "capacity", retryable: true, retry_after_s: 30 };
+      expect(busy(load)).toBe("Loom is busy right now: the write pool is full. Try again in 30 s.");
+      expect(busy({ ...load, reason: "rules_unread" })).toBe(
+        "Loom is busy right now: the write pool is full. Try again in 30 s.",
+      );
+    });
+
+    it("tells the upgrade's refusal by its code and its reason together", () => {
+      expect(isRolloutIncomplete(rollout())).toBe(true);
+      expect(isRolloutIncomplete(rollout({ code: "BACKEND_UNAVAILABLE" }))).toBe(false);
+      expect(isRolloutIncomplete(rollout({ detail: { reason: "holds_not_ready" } }))).toBe(false);
+      expect(isRolloutIncomplete(new Error("OVERLOADED: rollout_incomplete"))).toBe(false);
+      expect(isRolloutIncomplete(null)).toBe(false);
+    });
+
     it("keeps the retry tail when the server's words only contain the letters of 'again'", () => {
       expect(
         api({
@@ -504,7 +550,7 @@ describe("humanizeError", () => {
     it("says a refusal about the token as the token's, and a role refusal as the role's", () => {
       const refused = (reason?: string) =>
         new ApiError({ status: 403, code: "AUTH_INSUFFICIENT", message: "m", detail: reason ? { reason } : {} });
-      for (const reason of ["org_wide", "narrowed", "token_expires_soon"])
+      for (const reason of ["org_wide", "narrowed", "token_expires_soon", "sign_in_required"])
         expect(humanizeError(refused(reason)), reason).toBe("This token can't do this: m.");
       expect(humanizeError(refused("narrowed"), { bare: true })).toBe("This token can't do this — m.");
       expect(humanizeError(refused("x"))).toBe("Your role doesn't allow this: m.");
@@ -583,5 +629,27 @@ describe("errorLine", () => {
     expect(errorLine(new TypeError("Failed to fetch"), { read: true })).toBe("Lost connection to Loom.");
     // Without `read` the line keeps the warning that a write may have landed.
     expect(errorLine(new TypeError("Failed to fetch"))).toMatch(/may still have committed/);
+  });
+
+  it("closes the upgrade's line before the request id, with nothing between them", () => {
+    expect(errorLine(rollout({ requestId: "req-r" }))).toBe(`${ROLLOUT_LINE} Request id req-r.`);
+  });
+});
+
+describe("refusalLine", () => {
+  // Fails if a dialog's refused change shows the server's words for the upgrade's refusal,
+  // or a lead-in and a retry tail for a refusal the server worded.
+  it("says the server's words alone, and the upgrade's line for the upgrade's refusal", () => {
+    const busy = new ApiError({
+      status: 503,
+      code: "OVERLOADED",
+      message: "Another change of these rules is running",
+      detail: { retryable: true, retry_after_s: 5 },
+    });
+    expect(refusalLine(busy)).toBe("Another change of these rules is running.");
+    expect(refusalLine(rollout())).toBe(ROLLOUT_LINE);
+    const unworded = new ApiError({ status: 403, code: "AUTH_INSUFFICIENT" });
+    expect(refusalLine(unworded)).toBe(humanizeError(unworded));
+    expect(refusalLine(new TypeError("Failed to fetch"))).toMatch(/may still have committed/);
   });
 });

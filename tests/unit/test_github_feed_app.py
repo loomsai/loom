@@ -651,6 +651,7 @@ def _upgrading(monkeypatch, version, *, lands=True):
         return dict(org="team", owner_uuid=OWNER, schema_version=stored["version"])
 
     monkeypatch.setattr(app.store, "owner", owner)
+    monkeypatch.setattr(app.store, "repositories", AsyncMock(return_value=[]))
     return ch, events
 
 
@@ -663,20 +664,65 @@ async def test_an_upgrade_that_does_not_take_is_refused(env, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "version,upgrades", [(1, True), (2, True), (3, True), (4, True), (5, False)]
-)
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7])
 async def test_initializer_upgrades_a_version_one_record_after_creating_its_tables(
-    env, monkeypatch, version, upgrades
+    env, monkeypatch, version
 ):
     ch, events = _upgrading(monkeypatch, version)
     await app.initialize(ch, "team", OWNER)
+    upgrades = version < app.SCHEMA_VERSION
     assert "CREATE TABLE IF NOT EXISTS feed_providers" in events
+    # an older record's item tables gain `upstream_id` before the views that read it
+    sql = [str(event) for event in events]
+    added = sql.index(
+        "ALTER TABLE feed_issues ADD COLUMN IF NOT EXISTS `upstream_id` String DEFAULT ''"
+    )
+    assert added < next(
+        i for i, s in enumerate(sql) if s.startswith("CREATE OR REPLACE VIEW github_issues")
+    )
     assert events.count(app.SCHEMA_VERSION) == int(upgrades)
+    # An upgrade from before version 6 starts every repository's rebuild again; the upgrade to
+    # upstream ids and a current record's init do not.
+    assert app.store.repositories.await_count == int(version < 6)
     if upgrades:
         # The current version's marker follows every table, feed_providers included.
-        assert events[-1] == app.SCHEMA_VERSION == 5
+        assert events[-1] == app.SCHEMA_VERSION == 7
     assert env.marks[-1] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version,kept", [(6, False), (7, True)])
+async def test_a_record_before_upstream_ids_takes_items_without_them(
+    env, monkeypatch, version, kept
+):
+    """Until `init` adds the column, an older record's sync publishes items without it,
+    and their ids follow `source_id` as its views derive them."""
+    monkeypatch.setattr(
+        app.store,
+        "owner",
+        AsyncMock(return_value=dict(org="team", owner_uuid=OWNER, schema_version=version)),
+    )
+    monkeypatch.setattr(app.store, "provider", AsyncMock(return_value="github"))
+    monkeypatch.setattr(app, "_compose", AsyncMock())
+    monkeypatch.setattr(app, "_ignored", AsyncMock())
+    data = dict(number=1, node_id="I_kwAB1", created_at=NOW.isoformat(), updated_at=NOW.isoformat())
+    monkeypatch.setattr(
+        app.provider,
+        "pages",
+        AsyncMock(
+            side_effect=[
+                app.provider.Batch([data], True),
+                app.provider.Batch([], True),
+                app.provider.Batch([], True),
+            ]
+        ),
+    )
+    await sync()
+    (table, rows, _identity, _repo, _private) = env.records[0]
+    assert table == "feed_issues"
+    assert ("upstream_id" in rows[0]) is kept
+    if kept:
+        assert rows[0]["upstream_id"] == "I_kwAB1"
 
 
 @pytest.mark.asyncio

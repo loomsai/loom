@@ -177,6 +177,12 @@ _NEXT_UPDATE = re.compile(
 )
 
 
+def arm_namespace(base: str, depth: int, ep: int, arm: str) -> str:
+    """The namespace of one (episode, depth), and of one arm when the run has several:
+    `follow_next` as `follow-next`, as a namespace name takes it."""
+    return f"{base}-d{depth}-e{ep}" + (f"-{arm.replace('_', '-')}" if arm else "")
+
+
 def follow_next_target(resp: dict[str, Any]) -> str | None:
     """The peer key a `memory.set` response tells the caller to revise
     (its `next`), or None: only a `conflict` verdict whose `next`
@@ -820,7 +826,7 @@ async def run(args: argparse.Namespace) -> int:
             out: list[dict[str, Any]] = []
             async with sem:
                 for arm in arms:
-                    ns = f"{base}-d{depth}-e{ep}" + (f"-{arm}" if len(arms) > 1 else "")
+                    ns = arm_namespace(base, depth, ep, arm if len(arms) > 1 else "")
                     namespaces.append(ns)
                     await register_bench_namespace(
                         post,

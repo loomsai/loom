@@ -314,17 +314,17 @@ async def _send_delivered(
             org,
             namespace,
             token,
-            settings.pg_request_lease_seconds,
+            settings.pg_publish_lease_seconds,
             pg.insert_bound_s(),
             sorted({str(r.get("user_id") or "-") for r in admitted}),
         )
-    deadline = pg_lease.lease_deadline(settings.pg_request_lease_seconds, started)
+    deadline = pg_lease.lease_deadline(settings.pg_publish_lease_seconds, started)
     if time.monotonic() >= deadline:
         raise BackendUnavailableError(
             "the digest's checks outlasted its delivery lease; nothing was sent"
         )
     # On a replicated ClickHouse the insert commits its unconfirmed markers before it
-    # returns, as any direct write does (`write_stamps.mark_direct`).
+    # returns, as any direct write does (`unconfirmed.mark_direct`).
     with rmt_carry.under_lease(deadline):
         await ch.insert("loom.session_summaries", admitted, settings=_INSERT_SETTINGS)
     await pg.execute(_CLOSE_DELIVERY, org, namespace, token)

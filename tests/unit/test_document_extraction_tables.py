@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import io
+import itertools
 import json
 import weakref
 import zipfile
@@ -21,10 +22,24 @@ from loom_extractor import (
     tabular,
     xlsxfile,
 )
+from server.embedding import get_embedder
+from server.knowledge.domain.chunking import WindowSpec, window_plan
 from server.knowledge.domain.extract import InvalidArtifact, parse_artifact, structural
 from server.settings import settings
 from tests.fixtures.xlsx_files import cell, sheet, workbook
+from tests.unit.embedder_tokens import window_spec
 from tests.unit.test_document_extraction import _within
+
+
+def _default_spec() -> WindowSpec:
+    """A table's windows at the defaults: the default table window by the serving
+    embedder's count."""
+    return window_spec(
+        settings.knowledge_window_tokens_tables,
+        settings.knowledge_window_stride_share,
+        "tables",
+        counter=get_embedder(),
+    )
 
 
 def _columns(a: Any, i: int = 0) -> list[tuple[str, str]]:
@@ -425,6 +440,19 @@ def test_xlsx_cells_read_as_the_workbook_holds_them() -> None:
     assert rows[0].section_path == ("Sales",) and rows[0].locator.row_start == 2
 
 
+def test_each_worksheet_of_a_workbook_is_one_top_level_section_in_tab_order() -> None:
+    """A native spreadsheet's export is read this way, so every tab is its own section."""
+
+    def tab(name: str) -> tuple[str, str]:
+        rows = {1: [cell("A1", "Region", t="inlineStr")], 2: [cell("A2", name, t="inlineStr")]}
+        return name, sheet(rows)
+
+    a = extract(workbook([tab("Q1"), tab("Q2"), tab("Q3")]), "plan.xlsx")
+    headings = [(b.text, b.depth) for b in a.blocks if b.type == "heading"]
+    assert headings == [("Q1", 1), ("Q2", 1), ("Q3", 1)]
+    assert [b.section_path for b in a.blocks if b.type != "heading"] == [("Q1",), ("Q2",), ("Q3",)]
+
+
 def test_an_xlsx_of_the_1904_date_system_reads_its_dates_from_1904() -> None:
     book = workbook(
         [("S", sheet({1: [cell("A1", "d", t="str")], 2: [cell("A2", 0, s=1)]}))], date1904=True
@@ -464,7 +492,7 @@ def test_the_server_reads_tables_and_row_locators_and_a_chunk_spans_its_rows() -
     a = extract(b"a,b\n" + b"".join(b"%d,x\n" % i for i in range(45)), "t.csv")
     parsed = parse_artifact(a.to_json(), fmt="csv", max_bytes=1 << 22)
     assert [t.to_dict() for t in parsed.tables] == [t.to_dict() for t in a.tables]
-    chunks = structural.chunk_artifact(parsed, size=100_000, stride=100_000)
+    chunks = structural.chunk_artifact(parsed, spec=window_spec(100_000))
     assert [c.locator.to_dict() for c in chunks] == [{"row_start": 2, "row_end": 46}]
 
 
@@ -1055,8 +1083,7 @@ def test_row_blocks_are_cut_by_characters_and_a_cut_table_stays_under_the_chunk_
     assert all(len(b.text) <= tabular.BLOCK_CHARS for b in a.blocks)
     chunks = structural.chunk_artifact(
         parse_artifact(a.to_json(), fmt="csv", max_bytes=64 << 20),
-        size=settings.knowledge_chunk_size,
-        stride=settings.knowledge_chunk_stride,
+        spec=_default_spec(),
     )
     assert len(chunks) <= settings.knowledge_ingest_max_chunks
 
@@ -1080,8 +1107,7 @@ def test_many_sheets_index_under_the_chunk_cap(monkeypatch: pytest.MonkeyPatch) 
     a = extract(workbook([(f"S{i}", data) for i in range(200)]), "b.xlsx")
     chunks = structural.chunk_artifact(
         parse_artifact(a.to_json(), fmt="xlsx", max_bytes=64 << 20),
-        size=settings.knowledge_chunk_size,
-        stride=settings.knowledge_chunk_stride,
+        spec=_default_spec(),
     )
     assert 0 < len(a.tables) <= 50 and len(chunks) <= 50
     # The sheets after the text runs out are one unit, never read.
@@ -1214,8 +1240,7 @@ def test_an_xlsx_chunk_cites_its_sheet_and_rows() -> None:
     a = extract(workbook([("Sales", sheet(rows)), ("Notes", sheet(rows))]), "b.xlsx")
     chunks = structural.chunk_artifact(
         parse_artifact(a.to_json(), fmt="xlsx", max_bytes=1 << 20),
-        size=settings.knowledge_chunk_size,
-        stride=settings.knowledge_chunk_stride,
+        spec=_default_spec(),
     )
     assert [c.locator.to_dict() for c in chunks] == [
         {"sheet": "Sales", "row_start": 2, "row_end": 5},
@@ -1369,10 +1394,20 @@ def test_an_extension_list_before_the_rows_leaves_a_cut_in_them_counted(
 
 
 def test_the_text_budget_indexes_under_the_servers_chunk_defaults() -> None:
-    """A block costs at most one chunk per CHUNK_FLOOR characters charged, as
-    long as the server windows a long block no closer than CHUNK_FLOOR apart."""
-    assert tabular.CHUNK_FLOOR <= settings.knowledge_chunk_stride <= settings.knowledge_chunk_size
-    assert tabular.BLOCK_CHARS <= settings.knowledge_chunk_size
+    """A block costs at most one chunk per CHUNK_FLOOR characters charged, as long as the
+    server's default table window holds a block and steps no closer than CHUNK_FLOOR."""
+    rows = "\n".join(f"id: {i:04d}, name: item {i:04d}, price: {i}.00" for i in range(200))
+    block = rows[: rows.rindex("\n", 0, tabular.BLOCK_CHARS)]
+    spec = _default_spec()
+    assert spec.counter.count_tokens(block) <= spec.budget_tokens
+    windows = window_plan(
+        rows,
+        "tables",
+        spec.counter,
+        budget_tokens=spec.budget_tokens,
+        stride_share=spec.stride_share,
+    )
+    assert min(b.start - a.start for a, b in itertools.pairwise(windows)) >= tabular.CHUNK_FLOOR
     assert tabular.MAX_TEXT_CHARS // tabular.CHUNK_FLOOR <= settings.knowledge_ingest_max_chunks
 
 

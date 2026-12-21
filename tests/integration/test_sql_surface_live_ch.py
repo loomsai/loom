@@ -22,6 +22,7 @@ import pytest
 from loom import Agent
 
 from server.cli.sql_access import _login_check
+from server.core import pg, pg_code_repos, pg_registry
 from server.core.ch import CHClient, get_client
 from server.core.ch_names import database
 from server.insights.app import sql_access
@@ -86,6 +87,52 @@ def _seed(raw: Any, org: str, ns: str) -> None:
         [[org, ns, "a", "alice", "-", "memory.set", str(uuid.uuid4()), 5, True]],
         column_names=_EVENT,
     )
+
+
+async def _restrict(raw: Any, org: str, ns: str) -> None:
+    """Classify (org, ns) restricted in the directory the views read: its Postgres head under
+    the Postgres authority, the ClickHouse table otherwise."""
+    if pg.enabled():
+        await pg_registry.write([{"org": org, "namespace": ns, "classification": "restricted"}])
+        return
+    raw.insert(
+        "loom.namespaces",
+        [[org, ns, "restricted"]],
+        column_names=["org", "namespace", "classification"],
+    )
+
+
+async def _classify_repo(raw: Any, org: str, ns: str, classification: str, version: int) -> None:
+    """Classify the repository (org, ns) in the code registry the views read: its Postgres
+    head under the Postgres authority, the ClickHouse table otherwise (at `version`)."""
+    if pg.enabled():
+        row = {"org": org, "namespace": ns, "repo": "example/repo", "git_branch": "main"}
+        await pg_code_repos.put({**row, "classification": classification})
+        return
+    raw.insert(
+        "loom.code_repos",
+        [[org, ns, "example/repo", "", "main", classification, version]],
+        column_names=[
+            "org",
+            "namespace",
+            "repo",
+            "git_remote",
+            "git_branch",
+            "classification",
+            "version",
+        ],
+    )
+
+
+async def _scope_of(ch: Any, user: str) -> set[tuple[str, str]]:
+    """The (org, namespace) pairs `user`'s granted rows name, in the store that holds them:
+    Postgres under its authority, ClickHouse otherwise."""
+    if pg.enabled():
+        rows = await pg.fetch_rows(
+            "SELECT org, namespace FROM loom.sql_access WHERE user_name = $1 AND granted", user
+        )
+        return {(r["org"], r["namespace"]) for r in rows}
+    return (await store.held(user, ch=ch))[0]
 
 
 def _as(user: str, password: str) -> Any:
@@ -238,11 +285,7 @@ async def test_a_sql_user_reads_its_own_scope_and_nothing_else(
         await sql_access.revoke(user_n, ch=ch)
 
         # A namespace classified restricted after the grant leaves the views at once.
-        raw.insert(
-            "loom.namespaces",
-            [[org_b, "ns", "restricted"]],
-            column_names=["org", "namespace", "classification"],
-        )
+        await _restrict(raw, org_b, "ns")
         assert _rows(reader_b, memories) == []
         with pytest.raises(sql_access.AccessRefused, match="restricted namespaces"):
             await sql_access.grant(user_b, Scope(org_b, ("ns",)), login_check=_login_check, ch=ch)
@@ -253,27 +296,11 @@ async def test_a_sql_user_reads_its_own_scope_and_nothing_else(
         reader_all = _as(user_all, everyone.password)
         orgs = f"SELECT DISTINCT org FROM loom.sql_v1_memories WHERE org IN ('{org_a}', '{org_b}')"
         assert {r[0] for r in _rows(reader_all, orgs)} == {org_a}  # org_b/ns is restricted
-        raw.insert(
-            "loom.code_repos",
-            [[org_a, "other", "example/repo", "", "main", "restricted", 1]],
-            column_names=[
-                "org",
-                "namespace",
-                "repo",
-                "git_remote",
-                "git_branch",
-                "classification",
-                "version",
-            ],
-        )
+        await _classify_repo(raw, org_a, "other", "restricted", 1)
         in_other = f"SELECT count() FROM loom.sql_v1_memories WHERE org = '{org_a}' AND namespace = 'other'"
         assert _rows(reader_all, in_other) == [(0,)]
         await sql_access.revoke(user_all, ch=ch)
-        raw.command(
-            "INSERT INTO loom.code_repos (org, namespace, repo, git_remote, git_branch, "
-            "classification, version) VALUES "
-            f"('{org_a}', 'other', 'example/repo', '', 'main', 'standard', 2)"
-        )
+        await _classify_repo(raw, org_a, "other", "standard", 2)
 
         # A rescope takes the old namespace away (one server here, so at once).
         await sql_access.grant(user_a, Scope(org_a, ("other",)), login_check=_login_check, ch=ch)
@@ -508,24 +535,8 @@ async def test_the_runs_view_leaves_out_restricted_reserved_and_ungranted_namesp
         assert _rows(named, _RUNS) == [("open", "r1")]
         # A namespace classified restricted after the grant leaves the view at once,
         # by the directory and by the code registry.
-        raw.insert(
-            "loom.namespaces",
-            [[org, "hr", "restricted"]],
-            column_names=["org", "namespace", "classification"],
-        )
-        raw.insert(
-            "loom.code_repos",
-            [[org, "code", "example/repo", "", "main", "restricted", 1]],
-            column_names=[
-                "org",
-                "namespace",
-                "repo",
-                "git_remote",
-                "git_branch",
-                "classification",
-                "version",
-            ],
-        )
+        await _restrict(raw, org, "hr")
+        await _classify_repo(raw, org, "code", "restricted", 1)
         assert _rows(every, _RUNS) == [("open", "r1"), ("private", "r1")]
     finally:
         for user in (wide, narrow):
@@ -723,7 +734,7 @@ async def test_the_command_refuses_and_says_what_to_grant_without_the_read_of_gr
             )
             # Nothing changed: the views and the scope are the ones it held.
             assert await _views_of(ch, user) == EARLIER_VIEWS
-            assert (await store.held(user, ch=ch))[0] == {(org, "alice-home")}
+            assert await _scope_of(ch, user) == {(org, "alice-home")}
             with pytest.raises(sql_access.AccessRefused, match="views are set to runs") as after:
                 await sql_access.grant(
                     user, scope, login_check=_login_check, views=("runs",), ch=limited
@@ -837,6 +848,36 @@ async def test_a_read_over_the_profiles_row_cap_is_refused(
         raw.close()
 
 
+async def test_a_sql_user_runs_under_the_operator_profile_and_the_pins_win(
+    ch: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both profiles inherit LOOM_CH_PROFILE_ANALYST's profile first: its priority reaches
+    the user, and the profiles' own caps and pins win over its threads."""
+    raw = ch_client_from_env()
+    org, user = unique_org("sqlprofile"), _name("lead")
+    scope, work = Scope(org, ("ns",)), f"sql_work_{uuid.uuid4().hex[:10]}"
+    raw.command(f"CREATE SETTINGS PROFILE {work} SETTINGS priority = 7, max_threads = 64")
+    try:
+        monkeypatch.setattr(settings, "ch_profile_analyst", work)
+        made = await sql_access.grant(user, scope, login_check=_login_check, views=("runs",), ch=ch)
+        assert made.password
+        read = (
+            f"SELECT has(enabledProfiles(), '{work}'), getSetting('priority'), "
+            "getSetting('max_threads'), getSetting('readonly')"
+        )
+        [found] = _rows(_as(user, made.password), read)
+        assert [int(v) for v in found] == [1, 7, settings.ch_analysis_max_threads, 1]
+    finally:
+        # The next grant writes both profiles back without the operator's.
+        monkeypatch.undo()
+        try:
+            await sql_access.grant(user, scope, login_check=_login_check, ch=ch)
+            await sql_access.revoke(user, ch=ch)
+        finally:
+            raw.command(f"DROP SETTINGS PROFILE IF EXISTS {work}")
+            raw.close()
+
+
 async def test_a_rescope_to_runs_refuses_the_next_memories_statement(ch: Any) -> None:
     """A user that held five views reads the memories view on an open connection;
     after `--views runs` its next statement there is refused."""
@@ -875,6 +916,14 @@ class _HeldAtScopeWrite:
         self.reached.set()
         await self.release.wait()
         return await self._ch.insert(*args, **kw)
+
+    async def execute(self, sql: str, *args: Any, **kw: Any) -> Any:
+        # Under Postgres the scope write is a Postgres transaction, under a lock on the user
+        # the other grant would wait for: hold the grant of views that follows it.
+        if pg.enabled() and sql.startswith("GRANT ") and not self.reached.is_set():
+            self.reached.set()
+            await self.release.wait()
+        return await self._ch.execute(sql, *args, **kw)
 
 
 async def test_two_grants_at_once_end_with_one_callers_views_or_fail(ch: Any) -> None:

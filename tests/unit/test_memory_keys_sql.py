@@ -1,6 +1,6 @@
 """memory.keys' statement on clickhouse-local against the real loom.memory table: every live
 row's identity and key, superseded and duplicate rows included, deleted and proposed rows
-left out, the way memory.list serves them to export-okf."""
+left out, the way memory.list serves them to `loom export`."""
 
 from __future__ import annotations
 

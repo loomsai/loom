@@ -306,6 +306,21 @@ def test_a_referenced_string_enum_is_an_enum_not_a_model() -> None:
     assert "pub modes: Vec<Mode>" in em.declarations["Request"]
 
 
+def test_an_open_enum_reads_a_value_it_does_not_know_as_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """serde takes `other` on the last variant alone: an open enum's own `unknown` moves
+    there and takes it, and one without gets a variant for it."""
+    monkeypatch.setattr(gen, "OPEN_ENUMS", frozenset({"State", "Status"}))
+    em = gen.Emitter()
+    em.enum({"type": "string", "enum": ["ok", "unknown", "paused"]}, "State")
+    em.enum({"type": "string", "enum": ["ok", "failed"]}, "Status")
+    state = em.declarations["State"]
+    assert state.endswith('Paused,\n#[serde(other)]\n#[serde(rename = "unknown")]\nUnknown,\n}')
+    assert state.count("Unknown,") == 1
+    assert em.declarations["Status"].endswith("Failed,\n#[serde(other)]\nUnknown,\n}")
+
+
 def test_a_string_enum_value_of_symbols_is_named_by_its_characters() -> None:
     em = gen.Emitter()
     em.wire_type({"anyOf": [{"const": "/", "type": "string"}, {"type": "null"}]}, "Delimiter")
@@ -478,6 +493,22 @@ def test_session_content_table_matches_every_registered_operation(monkeypatch) -
     assert marked
     assert len(names) == len(set(names))
     assert set(names) == marked
+
+
+def test_applied_fields_table_is_the_servers_in_order(monkeypatch) -> None:
+    # Fails when the table the client checks answers by drifts from the server's: the
+    # client would then miss a field an older server dropped, or name its fields in
+    # another order than every other SDK.
+    from scripts.codegen.common import applied_fields
+
+    monkeypatch.setattr(gen, "rustfmt", lambda text: text)
+    start = "pub(crate) const APPLIED_FIELDS: &[(&str, &[(&str, &str)])] = &[\n"
+    rows = gen.build().split(start, 1)[1].split("\n];", 1)[0]
+    emitted = {
+        name: re.findall(r'\("([^"]+)", "([^"]*)"\)', pairs)
+        for name, pairs in re.findall(r'^\("([^"]+)", &\[(.*)\]\),$', rows, re.M)
+    }
+    assert emitted == {name: list(fields.items()) for name, fields in applied_fields().items()}
 
 
 def test_digest_session_is_a_filter_and_decision_run_is_authorship() -> None:

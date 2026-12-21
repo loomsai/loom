@@ -577,15 +577,19 @@ def test_declared_refs_read_each_address_once_and_bound_them() -> None:
 
 def test_decision_key_in_supersedes() -> None:
     """Fails when a decision key under `supersedes:` is read as a document address (a
-    bad_syntax or replaces_unknown beside its own warning), or draws no warning."""
+    bad_syntax or replaces_unknown beside its own warning), draws no warning, or is
+    looked for past the first `limit` entries, which link nothing."""
     links = (("supersedes", _D), ("replaces", "kb/old.md"))
-    assert rules.decision_key_in_supersedes(links, "team") == [
+    assert rules.decision_key_in_supersedes(links, "team", limit=10) == [
         rules.LinkWarning("decision_key_in_supersedes", "decisions", _D, "supersedes")
     ]
+    past = (("replaces", "kb/a.md"), ("replaces", "kb/b.md"), ("supersedes", _D))
+    assert rules.decision_key_in_supersedes(past, "team", limit=2) == []
+    assert len(rules.decision_key_in_supersedes(past, "team", limit=3)) == 1
     from server.knowledge.app import link_targets
 
     warnings: list[rules.LinkWarning] = []
     entries = link_targets._bounded(
-        link_targets.Declared(("team", "kb/new.md"), (), links), warnings
+        link_targets.Declared(("team", "kb/new.md"), (), links), warnings, 10
     )
     assert warnings == [] and [raw for _, raw, _ in entries] == ["kb/old.md"]

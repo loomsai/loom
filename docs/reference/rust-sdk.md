@@ -22,7 +22,15 @@ HTTPS connections negotiate HTTP/2 over ALPN, with a fallback to HTTP/1.1.
 Plain HTTP uses HTTP/1.1.
 The SDK has its own version in the
 [crate manifest](https://github.com/ClickHouse/loom/blob/main/sdk/rust/Cargo.toml).
-See the [operation reference](operations.md) for the server's current contracts.
+See the [operation reference](operations.md) for the server's current contracts. The
+server does not gate on the SDK's version, but an op it removed answers as unknown:
+`decision.chain` is removed, so an older crate's `decision_chain` fails with a 404 API
+error against a server without it; upgrade to a crate that has `memory_chain` and call
+it instead. A crate whose upstream change-kind enum has no `Unknown` variant also
+returns `Error::Protocol` for an answer that carries an upstream change of kind
+`refuted`, `set_aside` or `reinstated`, and one whose `OpsIncidentKind` has no
+`Unknown` variant returns it for an `ops.incidents` answer that lists a
+`source_contract` incident: upgrade it together with the server.
 
 ## Save and read memory
 
@@ -114,8 +122,18 @@ the default remains `http://localhost:7777`.
 Stored login renews an access token when it has at most 60 seconds left. If
 renewal is temporarily unavailable, an unexpired token that has not been rejected
 can still be used; otherwise, the call returns retryable `Error::Credentials`.
-A revoked refresh token requires `loom login` again. On HTTP 401, the SDK asks
+A revoked refresh token requires `loom login` again. A credential error that
+tells you to sign in names the whole command in its text, such as
+`loom login --server https://loom.example.com --profile team`: the login's
+server and profile. A profile that cannot be read when the client is built names
+the address given to `.base_url(...)`, else the profile alone, and
+`<server-url>` stands for an address the client does not accept or that holds
+an `@`. Match on the error variant, not on the text. On HTTP 401, the SDK asks
 the provider to replace the rejected token and resends once only if it changed.
+After an attempt that may have run, a token for another principal, or one whose
+principal the SDK cannot read, ends the call with that attempt's error, since the
+server replays a key only to its principal; an operation the server keeps no
+answer of (a read, or one of kind `idempotent, no replay`) is resent.
 Fixed API keys are not refreshed. These rules apply to both clients and to routes
 outside the op registry. See the
 [authentication contract](https://github.com/ClickHouse/loom/blob/main/sdk/rust/README.md#authentication)
@@ -158,7 +176,9 @@ a value. A `<field>_null()` method sends null explicitly.
 
 Public wire structs and `Error` are non-exhaustive. Use constructors for
 requests and `..` when destructuring responses. Unknown response fields are
-ignored; missing required fields return `Error::Protocol`. Projected responses
+ignored; missing required fields return `Error::Protocol`. A response enum
+value the crate does not know returns `Error::Protocol` too, unless the enum has
+an `Unknown` variant, which reads it. Projected responses
 preserve omitted fields as `None`.
 
 The SDK also provides `Client::call<T>` for dotted operation names and JSON
@@ -184,9 +204,10 @@ let chosen: Value = client
     .await?;
 ```
 
-`request` returns the status, headers and bytes of a response below 400.
-`request_json` decodes the body as the requested type. A status of 400 or
-higher is `Error::Api`. The SDK resends on a 429 after the server's hint and
+`request` returns the status, headers and bytes of a response below 400, and a
+status of 400 or higher is `Error::Api`. `request_json` decodes the body of a
+2xx response as the requested type, and every other status is `Error::Api`.
+The SDK resends on a 429 after the server's hint and
 within the client's pacing budget. A refused HTTP/2 stream returns
 `Error::Transport` without a retry. See the
 [route contract](https://github.com/ClickHouse/loom/blob/main/sdk/rust/README.md#routes-outside-the-op-registry).
@@ -216,6 +237,25 @@ notes. `CallFailure` preserves the error and
 available metadata. `Error::Api` retains status, code, category, retry hints and
 raw detail. `Error::Transport` reports transport failures; `Error::Protocol`
 reports an invalid successful response.
+
+Calls do not follow redirects. An operation call, `request_json`, a file upload
+and a file download answer a response with status 301, 302, 303, 307 or 308
+with an `Error::Api` that keeps the status and holds one fixed message that
+names `base_url`, the code `HTTP_ERROR` and `retryable` false. No code,
+category, retry hint or detail is read from that response's body, and no part
+of the body or of the `Location` header is in the error. `request` returns the
+redirect as a response.
+
+`Error::NotApplied { op, fields, stored }` reports a 2xx answer that shows the
+server did not apply a request field the operation checks: a server a release
+behind answers a call whose field it does not know without that field, naming it
+in `ignored_args` or leaving out the field only a server that applied it sends.
+`fields` names the fields in the operation's order, and `stored` is true when a
+write was stored without them, so sending it again writes it again. It is
+`Dependency`, retryable only when nothing was stored, and its `CallFailure`
+metadata keeps the answer's `ignored_args`. For an operation whose checked fields
+include `audience`, an answer that does not echo the audience the request sent
+is not applied either.
 
 The default timeout is 60 seconds per HTTP attempt, including the response
 body. Call options override client defaults for one call. Retries after
@@ -343,7 +383,8 @@ read 512 deep. The depth is bounded while the answer is parsed, so every value
 of a key written twice counts. With a store a deeper answer is withheld; without
 one, decoding it into a type that keeps the nested value fails with
 `Error::Protocol`. An escape for half of a surrogate pair is read as U+FFFD, and
-a number of any length keeps its digits as written.
+a number of any length keeps its digits as written. A typed `f64` field holds the
+double nearest the number's digits, the value the other Loom clients read.
 
 `client.with_automatic_capture()` returns a client for what the application
 sends on its own: a hook, a callback, a background flush. Once the store reads

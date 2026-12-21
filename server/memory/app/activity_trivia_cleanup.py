@@ -87,6 +87,7 @@ def classify_junk(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The junk rows among `rows` (oldest first), each with `class` and, for a
     restatement, the `canonical` key it repeats. Pure."""
     from server.memory.domain.fact_quality import content_words, junk_class
+    from server.memory.domain.transcript_rows import is_hint_key
 
     out: list[dict[str, Any]] = []
     kept: list[tuple[str, frozenset[str]]] = []
@@ -101,6 +102,8 @@ def classify_junk(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if cls:
             out.append({**r, "class": cls})
             continue
+        if is_hint_key(r.get("memory_key")):
+            continue  # a note of several claims: no restatement, and none restates it
         words = content_words(str(r.get("value") or ""))
         canon = next((k for k, w in kept if words and w and (words <= w or w <= words)), None)
         if canon:

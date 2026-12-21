@@ -71,6 +71,14 @@ def check_served(docs: list[dict[str, Any]], what: str, min_version: str) -> Non
     assert 'base = "https://' in health_test(docs), what
 
 
+def check_timeouts(docs: list[dict[str, Any]], want: list[int]) -> None:
+    """The serving pods' probes carry `probes.<name>.timeoutSeconds`."""
+    for name, pod in loom_pods(docs).items():
+        if name in SERVING:
+            got = [loom_container(pod)[probe]["timeoutSeconds"] for probe in PROBES]
+            assert got == want, (name, got)
+
+
 def check_plain_pod(pod: dict[str, Any], what: str) -> None:
     for container in pod["spec"]["containers"]:
         names = {e["name"] for e in container.get("env", [])}
@@ -99,6 +107,13 @@ def main() -> None:
     check_served(render(*EKS, *sets(*on)), "eks", "1.2")
     check_served(render(*EKS, *sets("tls.minVersion=1.3", *on)), "TLS 1.3", "1.3")
     check_plain(render(*EKS, *sets(*EVERYTHING)), "eks")
+    check_timeouts(render(*EKS, *sets(*EVERYTHING)), [3, 3, 3])
+    probes = ("probes.startup.timeoutSeconds=5", "probes.liveness.timeoutSeconds=6")
+    slow = (*probes, "probes.readiness.timeoutSeconds=7")
+    check_timeouts(render(*EKS, *sets(*slow, *EVERYTHING)), [5, 6, 7])
+    # A release upgraded with --reuse-values from a chart without the key keeps 3.
+    unset = sets("probes.liveness.timeoutSeconds=null", *EVERYTHING)
+    check_timeouts(render(*EKS, *unset), [3, 3, 3])
     # A release upgraded with --reuse-values from a chart without the block has no key.
     check_plain(render(*EKS, *sets("tls=null", *EVERYTHING)), "no tls key")
     for name in RENDERED:

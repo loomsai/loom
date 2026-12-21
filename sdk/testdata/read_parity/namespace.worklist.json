@@ -1,0 +1,235 @@
+{
+  "op": "namespace.worklist",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "limit": 5,
+    "count_only": true
+  },
+  "answer": {
+    "org": "acme",
+    "namespace": "team",
+    "computed_at": "2026-12-18T23:08:12",
+    "window_days": 30,
+    "kinds": [
+      {
+        "kind": "conflict",
+        "total": 0,
+        "truncated": false,
+        "reason": "The row contradicts another live row of the namespace; both stay marked as conflicted until the pair is settled. An admin of the namespace settles it; in an agent's own namespace that agent settles it too.",
+        "settle_op": "conflicts.resolve",
+        "settle_role": "admin",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": 0
+      },
+      {
+        "kind": "definition_dispute",
+        "total": 0,
+        "truncated": false,
+        "reason": "Two or more current definitions of one name in the namespace disagree and none is preferred, so a reader is served one of them or told to ask. A writer revises the definition that is wrong; an admin can instead record that both apply.",
+        "settle_op": "memory.update_by_id",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "user_contradicted",
+        "total": 0,
+        "truncated": false,
+        "reason": "Two or more people said in coding sessions that were served this memory that it is wrong, and it still holds the text they saw. A writer revises it, which clears the mark; if it still holds, an admin dismisses the corrections with memory.user_corrections.dismiss.",
+        "settle_op": "memory.update_by_id",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "evidence_changed",
+        "total": 0,
+        "truncated": false,
+        "reason": "The fact cites a document whose title or text has changed since it was cited, or that was deleted. Read the document and save the fact's text, changed or not: the save stands behind the text as it is now.",
+        "settle_op": "memory.update_by_id",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "upstream_changed",
+        "total": 0,
+        "truncated": false,
+        "reason": "The memory rests on another through a depends_on or derived_from edge, and that memory was revised, superseded, retired, expired, refuted or set aside after this one was written or last confirmed; a refutation or set-aside counts even when it came before someone other than this memory's writer linked the two. Read the change first. A writer settles the note on the edge by writing the edge again with memory.link, which settles it for every row at the memory's key; when the upstream was replaced at another key, point the edge at the replacement instead, since an edge left on the old key never raises a note again. Revising the memory (memory.update_by_id), verifying it (memory.verify) or, for a requirement, hypothesis, experiment or decision not already set aside or refuted, setting it aside (memory.set_aside) also settles its note and leaves its edges where they are. A memory set aside with reason premise and the upstream's key as its note also waits when that upstream is no longer refuted or set aside (reinstated): writing the edge again keeps the memory set aside, and memory.set_aside with restore brings it back. The settle applies to the memory that rests on the change, never to the upstream.",
+        "settle_op": "memory.link",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": 0,
+        "open_conflicts": null
+      },
+      {
+        "kind": "stale_section",
+        "total": 0,
+        "truncated": false,
+        "reason": "A document section may no longer match what it describes: code it is anchored to changed, moved or went, or a document it was built from changed. A writer fixes the text where it is owned (knowledge.upsert; a repository document's file, which the mirror copies) or, after reading the change, confirms it with knowledge.update_metadata.",
+        "settle_op": "knowledge.update_metadata",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "stale_verification",
+        "total": 0,
+        "truncated": false,
+        "reason": "The row's verification went stale: its content changed after someone verified it, or its stored content hash cannot confirm the verification. Verifying it again stands behind the content as it is, and revoking withdraws the verification.",
+        "settle_op": "memory.verify",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "review",
+        "total": 0,
+        "truncated": false,
+        "reason": "The item is under stewardship and its review needs a person: no review is recorded, the content changed since the last one, the last one asked for a correction or for evidence, the review ran out, or the item is unavailable. A signed-in person who can write the namespace records a review; an agent's token cannot. An unavailable item leaves the list when it is live again or an admin ends its stewardship.",
+        "settle_op": "stewardship.review",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "discussion_decision",
+        "total": 0,
+        "truncated": false,
+        "reason": "A decision mined from a meeting or a chat conversation in the last 30 days waits for a person: readers are served it as unconfirmed. A writer of the namespace confirms it, corrects it or marks it wrong, and a person who took part in the conversation confirms it with read access. The count can hold a decision a review confirmed moments ago.",
+        "settle_op": "decision.review",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "proposal",
+        "total": 0,
+        "truncated": false,
+        "reason": "The row was written as a proposal and waits for a person to accept or reject it. A signed-in admin of the namespace who did not propose it accepts it, and an admin rejects it; in a namespace that is its writer's own, the writer keeps or drops a session memory it wrote. Outside the caller's own namespace a session memory another writer captured waits unseen for its writer and is not counted, as memory.proposals leaves it out. Its served count holds the reads of every live copy of its key; 0 means no read returned the key, and a read returns a proposal only when it asks for proposals.",
+        "settle_op": "memory.proposal_decide",
+        "settle_role": "admin",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "link_suggestion",
+        "total": 0,
+        "truncated": false,
+        "reason": "Loom suggested a kind or a link for a memory a coding session wrote. A writer accepts it, which writes the edge or kind, or rejects it, which stops it coming back.",
+        "settle_op": "memory.suggestion_decide",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null,
+        "paused_reason": "off"
+      },
+      {
+        "kind": "learning",
+        "total": 0,
+        "truncated": false,
+        "reason": "A seeder proposed a candidate for promotion: a fact several memories support, a rule people told an assistant, or a definition drafted from the query history or a knowledge gap, which only an admin is shown. It is not a fact, and no reader is served it until an admin promotes or rejects it.",
+        "settle_op": "learnings.review",
+        "settle_role": "admin",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      },
+      {
+        "kind": "question",
+        "total": 0,
+        "truncated": false,
+        "reason": "An agent asked a person a question and waits for the answer. A writer of the namespace answers it with question.answer, or dismisses it with task.cancel; the list holds the questions for the caller and for anyone.",
+        "settle_op": "question.answer",
+        "settle_role": "writer",
+        "listing_role": "viewer",
+        "capped": false,
+        "groups_total": null,
+        "open_conflicts": null
+      }
+    ],
+    "items": [],
+    "entries": [],
+    "not_listed": [
+      {
+        "kind": "report",
+        "cause": "role",
+        "listing_role": "admin",
+        "code": ""
+      },
+      {
+        "kind": "duplicate",
+        "cause": "role",
+        "listing_role": "admin",
+        "code": ""
+      },
+      {
+        "kind": "curator_draft",
+        "cause": "role",
+        "listing_role": "admin",
+        "code": ""
+      },
+      {
+        "kind": "skill_draft",
+        "cause": "role",
+        "listing_role": "writer",
+        "code": ""
+      },
+      {
+        "kind": "document_draft",
+        "cause": "role",
+        "listing_role": "writer",
+        "code": ""
+      },
+      {
+        "kind": "suite_draft",
+        "cause": "role",
+        "listing_role": "admin",
+        "code": ""
+      },
+      {
+        "kind": "channel_pending_notice",
+        "cause": "role",
+        "listing_role": "admin",
+        "code": ""
+      },
+      {
+        "kind": "correction",
+        "cause": "role",
+        "listing_role": "writer",
+        "code": ""
+      }
+    ],
+    "unknown_kinds": [],
+    "served_recorded": false,
+    "served_covers": "The served count holds retrieval reads by a named agent or consumer; it leaves out key lookups, dashboard and assistant reads, evaluation reads, benchmark runs and reads that name neither an agent nor a consumer.",
+    "served_total": 0,
+    "runs_evidence": "recorded",
+    "graded_covers": "A grade is its run's: a failed run that was served this key does not show the key caused the failure. Grades are read for the newest 50 runs of a key, and only for runs stored in this namespace.",
+    "fallback_steward": "",
+    "fallback_problem": ""
+  },
+  "volatile": ["/computed_at"]
+}

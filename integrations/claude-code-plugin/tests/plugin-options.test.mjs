@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { resolveServerUrl, useHooksBase } from "../lib/loom-client.mjs";
+import { INVISIBLE_RANGES } from "../lib/invisible-ranges.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -291,6 +292,8 @@ test("installTokenNotice: when the helper will send a config token saved for ano
   assert.equal(installTokenNotice({ ...stale, configUrl: "https://new" }, named), "");
   assert.equal(installTokenNotice({ ...stale, configUrl: "" }, named), "");
   assert.equal(installTokenNotice({ ...stale, configHasToken: false }, named), "");
+  // a config token no header carries is sent to no server
+  assert.equal(installTokenNotice({ ...stale, configRefused: true }, named), "");
   assert.equal(line.includes("LOOM_API_KEY"), false, "the helper is not given the variable");
   // the helper sends the config's token whatever LOOM_API_KEY holds
   assert.ok(installTokenNotice(stale, { ...named, LOOM_API_KEY: "e" }).includes("send to https://new."));
@@ -556,6 +559,207 @@ test("the installed endpoint wins for the server while credentials follow token 
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
+  }
+});
+
+// The table that holds the `loom` commands' rule and the Python SDK's
+// (tests/unit/test_plugin_agrees_with_server.py reads the same file).
+const TOKEN_ROWS = JSON.parse(
+  fs.readFileSync(new URL("../../../tests/fixtures/header_token_rows.json", import.meta.url), "utf8"),
+).rows;
+const refusalLine = (source) =>
+  `Loom: the token from ${source} must be printable ASCII: it holds a line break or another character outside printable ASCII`;
+
+/** `fn(m, written)` with a module instance of its own (its lookup has read no
+ *  config and written no line), an empty home under `dir`, the variables
+ *  `vars`, and `written` holding what the lookup writes to standard error. */
+async function withLookup(dir, vars, fn) {
+  const saved = { ...process.env };
+  const write = process.stderr.write;
+  const written = [];
+  try {
+    for (const k of Object.keys(process.env)) if (/^(LOOM_|CLAUDE_PLUGIN_)/.test(k)) delete process.env[k];
+    Object.assign(process.env, { HOME: dir, USERPROFILE: dir, ...vars });
+    process.stderr.write = (text) => written.push(String(text)) > 0;
+    const m = await import(`../lib/loom-client.mjs?lookup=${Date.now()}-${Math.random()}`);
+    return await fn(m, written);
+  } finally {
+    process.stderr.write = write;
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+}
+
+test("a token is carried only when every character is printable ASCII, for every row of the shared table", async () => {
+  const { tokenRefusal } = await import("../lib/loom-client.mjs");
+  assert.ok(TOKEN_ROWS.length > 15);
+  for (const { token, carried } of TOKEN_ROWS) {
+    const line = tokenRefusal(token, "env");
+    assert.equal(line, carried ? "" : refusalLine("LOOM_API_KEY"), JSON.stringify(token));
+  }
+  // No token is refused nothing.
+  assert.equal(tokenRefusal("", ""), "");
+  // An agent's exchanged token is named by its exchange.
+  assert.equal(tokenRefusal("sk-made\tup-key", "agent"), refusalLine("the workload-token exchange"));
+});
+
+test("the first source that holds a token decides: one with a tab inside is refused by its source, and no later one stands in", async () => {
+  const odd = "sk-made\tup-key";
+  const dir = tmp();
+  const config = path.join(dir, ".loom", "config.json");
+  const named = path.join(dir, "named");
+  const home = path.join(dir, ".loom", "token");
+  fs.mkdirSync(path.join(dir, ".loom"));
+  const put = (file, text) => fs.writeFileSync(file, text);
+  const sources = [
+    ["env", "LOOM_API_KEY", { LOOM_API_KEY: odd }, () => put(config, JSON.stringify({ token: "cfg.tok" }))],
+    ["option", "the plugin's install option", { CLAUDE_PLUGIN_OPTION_TOKEN: odd }, () => put(home, "file.tok\n")],
+    // A named file's refused token is not replaced by the config's.
+    [
+      "file",
+      named,
+      { LOOM_API_KEY_FILE: named },
+      () => (put(named, `${odd}\n`), put(config, JSON.stringify({ token: "cfg.tok" }))),
+    ],
+    ["config", config, {}, () => (put(config, JSON.stringify({ token: odd })), put(home, "file.tok\n"))],
+    ["file", home, {}, () => put(home, `${odd}\n`)],
+  ];
+  for (const [kind, source, vars, write] of sources) {
+    for (const file of [config, named, home]) fs.rmSync(file, { force: true });
+    write();
+    await withLookup(dir, vars, (m, written) => {
+      const refusal = refusalLine(source);
+      assert.deepEqual(m.tokenLookup(), { token: "", kind, refusal }, source);
+      assert.equal(m.resolveToken(), "", source);
+      assert.deepEqual(written, [`${refusal}\n`], source);
+      assert.equal(written.join("").includes("sk-made"), false);
+      assert.equal(written.join("").includes("up-key"), false);
+    });
+  }
+});
+
+test("a token with a line feed at its end or a space inside is found as given, without its ends", async () => {
+  const dir = tmp();
+  await withLookup(dir, { LOOM_API_KEY: "sk-made up-key\n" }, (m, written) => {
+    assert.deepEqual(m.tokenLookup(), { token: "sk-made up-key", kind: "env" });
+    assert.equal(m.resolveToken(), "sk-made up-key");
+    assert.deepEqual(written, []);
+  });
+  fs.mkdirSync(path.join(dir, ".loom"));
+  fs.writeFileSync(path.join(dir, ".loom", "token"), "sk-made-up-key\r\n");
+  await withLookup(dir, {}, (m, written) => {
+    assert.deepEqual(m.tokenLookup(), { token: "sk-made-up-key", kind: "file" });
+    assert.deepEqual(written, []);
+  });
+});
+
+test("the refusal line is written to standard error once a process, and never in a host's process", async () => {
+  const vars = { LOOM_API_KEY: "sk-made\u0001up-key" };
+  await withLookup(tmp(), vars, (m, written) => {
+    for (let i = 0; i < 3; i++) assert.equal(m.resolveToken(), "");
+    assert.deepEqual(written, [`${refusalLine("LOOM_API_KEY")}\n`]);
+  });
+  await withLookup(tmp(), vars, (m, written) => {
+    m.markHostProcess();
+    for (let i = 0; i < 3; i++) assert.equal(m.tokenLookup().refusal, refusalLine("LOOM_API_KEY"));
+    assert.deepEqual(written, []);
+  });
+});
+
+test("beside a saved token that is not printable ASCII the notice says the Loom tools send no bearer", () => {
+  const dir = tmp();
+  const paths = { configPath: path.join(dir, "config.json"), tokenPath: path.join(dir, "token") };
+  const saved = JSON.stringify({ token: "sk-made\tup-key" });
+  fs.writeFileSync(paths.configPath, saved);
+  const env = { LOOM_API_KEY: "env.tok", LOOM_CONFIG_FILE: paths.configPath };
+  const plan = applyPluginOptions(env, paths, { envHidden: true });
+  assert.equal(plan.reason, "config has a token");
+  assert.equal(plan.helperFinds, "refused");
+  const notice = installTokenNotice(plan, env);
+  assert.ok(notice.includes("and send no bearer: the token saved there is not printable ASCII."), notice);
+  assert.ok(notice.includes(`save the LOOM_API_KEY token as \`token\` in ${paths.configPath} and restart`), notice);
+  assert.doesNotMatch(notice, /sk-made|up-key|env\.tok/);
+  // A saved token is never replaced.
+  assert.equal(fs.readFileSync(paths.configPath, "utf8"), saved);
+  // The same in the token file, which the helper reads after the config.
+  fs.rmSync(paths.configPath);
+  fs.writeFileSync(paths.tokenPath, "sk-made\u00e9up-key\n");
+  assert.equal(applyPluginOptions(env, paths, { envHidden: true }).helperFinds, "refused");
+});
+
+test("for a hooks' token that is not printable ASCII the notice says to correct it before saving it", () => {
+  const dir = tmp();
+  const paths = { configPath: path.join(dir, "config.json"), tokenPath: path.join(dir, "token") };
+  const saved = JSON.stringify({ token: "cfg.tok" });
+  fs.writeFileSync(paths.configPath, saved);
+  const named = path.join(dir, "secret");
+  fs.writeFileSync(named, "sk-made\u00e9up-key\n");
+  const rows = [
+    [{ LOOM_API_KEY: "sk-made\tup-key" }, "LOOM_API_KEY"],
+    [{ LOOM_API_KEY_FILE: named }, "LOOM_API_KEY_FILE"],
+  ];
+  for (const [given, name] of rows) {
+    const env = { ...given, LOOM_CONFIG_FILE: paths.configPath };
+    const plan = applyPluginOptions(env, paths, { envHidden: true });
+    assert.equal(plan.helperFinds, "another", name);
+    const notice = installTokenNotice(plan, env);
+    const fix = `correct the ${name} token, then save it as \`token\` in ${paths.configPath} and restart Claude Code.`;
+    assert.ok(notice.endsWith(`and send another token saved there. Tell the user once: ${fix}`), notice);
+    assert.doesNotMatch(notice, /save the LOOM_API_KEY|sk-made|up-key|cfg\.tok/);
+  }
+  // A token a header can carry is saved as it is.
+  const env = { LOOM_API_KEY: "env.tok", LOOM_CONFIG_FILE: paths.configPath };
+  const carried = installTokenNotice(applyPluginOptions(env, paths, { envHidden: true }), env);
+  assert.ok(
+    carried.endsWith(`save the LOOM_API_KEY token as \`token\` in ${paths.configPath} and restart Claude Code.`),
+    carried,
+  );
+  // A saved token is never replaced.
+  assert.equal(fs.readFileSync(paths.configPath, "utf8"), saved);
+});
+
+test("a token that is not printable ASCII is still replaced in what a hook keeps or sends", async () => {
+  const odd = "sk-made\tup-key-0001";
+  const said = `the key ${odd} was read`;
+  await withLookup(tmp(), { LOOM_API_KEY: odd }, (m, written) => {
+    // No argument names the token: each redactor finds the one the sources hold.
+    assert.equal(m.redactSecrets(said), "the key [redacted] was read");
+    assert.equal(m.redactHead(said, 200), "the key [redacted] was read");
+    assert.equal(m.redactTail(said, 200), "the key [redacted] was read");
+    // The redactors judge nothing, so they write no line.
+    assert.deepEqual(written, []);
+    assert.equal(m.resolveToken(), "");
+  });
+});
+
+// A Windows file name holds no control character, so no token file has such a path there.
+test("a character in the path of a refused token's file that is not printable is written escaped", {
+  skip: process.platform === "win32",
+}, async () => {
+  // Every character the line escapes: the controls, the two line separators
+  // and the characters that render as nothing (the generated ranges).
+  const escaped = new RegExp(
+    `[\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029${INVISIBLE_RANGES.map(
+      ([first, last]) => `\\u{${first.toString(16)}}-\\u{${last.toString(16)}}`,
+    ).join("")}]`,
+    "u",
+  );
+  const dir = tmp();
+  for (const [character, shown] of [
+    ["\u001b", "\\u001b"],
+    ["\u009b", "\\u009b"],
+    ["\u2028", "\\u2028"],
+    ["\u200b", "\\u200b"],
+    ["\u202e", "\\u202e"],
+    ["\u{e0001}", "\\udb40\\udc01"],
+  ]) {
+    const named = path.join(dir, `to${character}ken`);
+    fs.writeFileSync(named, "sk-madeéup-key\n");
+    await withLookup(dir, { LOOM_API_KEY_FILE: named }, (m, written) => {
+      const { refusal } = m.tokenLookup();
+      assert.equal(refusal, refusalLine(path.join(dir, `to${shown}ken`)), shown);
+      assert.doesNotMatch(refusal + written.join(""), escaped, shown);
+    });
   }
 });
 

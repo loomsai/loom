@@ -39,6 +39,10 @@ from server.memory.domain.temporal_sql import LIVE_STATUSES, VALUE_STATUSES
 
 # Holds no `{` or `}`: concatenate it into a statement, never bind it as a parameter.
 CAPTURE_SQL = "(source_class = 'extracted' AND session_id != '-')"
+# A proposal the actor bound as `viewer` is shown outside its own namespace: not a
+# capture, or a capture it wrote (`server.memory.app.capture_review.visible_to`). Every
+# listing and count of proposals that hides the captures of other writers takes it.
+VISIBLE_PROPOSAL_SQL = f"(NOT {CAPTURE_SQL} OR actor = {{viewer:String}})"
 
 # The rejection reasons the expiry rule writes on a capture left waiting: past its time
 # (`expired`) or past the writer's cap (`backlog`). Neither is the writer's decision, so

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "template": "QUESTION:\n{question}\n\nANSWER:\n{answer}\n\nEVIDENCE:\n{evidence}",
+  "excerpt": "[{n}] {text}",
+  "separator": "\n---\n",
+  "question_chars": 8000,
+  "excerpts": 10,
+  "excerpt_chars": 600
+}

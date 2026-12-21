@@ -140,7 +140,8 @@ def test_a_writer_drafts_a_case_and_can_neither_publish_nor_read(
     read = _ok(url, admin, "knowledge.suites.get", {**base, "suite": "billing"})
     assert [d["case_id"] for d in read["drafts"]] == [case_id]
     draft = read["drafts"][0]
-    assert draft["case"] == {"case_id": case_id, **_DRAFT, "withdrawn": "", "origin": []}
+    served = {"case_id": case_id, **_DRAFT, "withdrawn": "", "origin": [], "pins": []}
+    assert draft["case"] == served
     assert draft["drafted_by"].endswith(":agent") and draft["drafted_at"]
     assert _pending(url, admin, base) == 1
 

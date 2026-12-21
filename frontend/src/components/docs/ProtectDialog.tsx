@@ -12,8 +12,7 @@ import {
 } from "../../api/documentRules";
 import { collectionTitle } from "../../lib/collections";
 import { docsCount, docsText } from "../../lib/docsText";
-import { ApiError } from "../../lib/errors";
-import { asSentence, humanizeError } from "../../lib/errorWords";
+import { refusalLine } from "../../lib/errorWords";
 import { useMounted } from "../../lib/hooks";
 import { Modal, ModalFooter } from "../ui/Modal";
 import { toast } from "../Toast";
@@ -22,10 +21,6 @@ import { isRepositoryDocument } from "./LockBadge";
 export type ProtectTarget =
   | { kind: "documents"; rows: KnowledgeEntry[]; fallbackNamespace: string }
   | { kind: "collection"; collection: CollectionEntry; children: CollectionEntry[] };
-
-function words(e: unknown): string {
-  return e instanceof ApiError && e.serverMessage ? asSentence(e.serverMessage) : humanizeError(e);
-}
 
 export function ProtectDialog({
   org,
@@ -64,7 +59,7 @@ export function ProtectDialog({
         onDone?.([]);
         onClose();
       } catch (e) {
-        if (mounted.current) setFailures([words(e)]);
+        if (mounted.current) setFailures([refusalLine(e)]);
       } finally {
         if (mounted.current) setBusy(false);
       }
@@ -78,7 +73,7 @@ export function ProtectDialog({
         await setDocumentProtection({ org, namespace }, r.source_uri, true);
         done.push({ namespace, source_uri: r.source_uri });
       } catch (e) {
-        failed.push(docsText("ui.review.failed", { name: r.title || r.source_uri, reason: words(e) }));
+        failed.push(docsText("ui.review.failed", { name: r.title || r.source_uri, reason: refusalLine(e) }));
       }
     }
     onDone?.(done);

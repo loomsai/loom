@@ -6,15 +6,14 @@ constant here, and every id that goes into a request path is checked first.
 
 Errors are the shared ones of `server.clients._vendor`: a refused token or
 capability is `CredentialRefused` (a 401, or a 403 that is not a rate limit), a
-page past the caller's bounds `TooLarge`.
+page past the caller's bounds `TooLarge`. Every request draws from the upstream budget
+at the store's published rate (`DOCUMENTED`) unless the source declares one.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import re
-import time
 from typing import Any
 
 from server.clients._checked_access import CheckedAccess, Credential
@@ -27,13 +26,14 @@ from server.clients._vendor import (
     VendorError,
     request_json,
 )
+from server.core.upstream_budget import Declared
 
 _API_URL = "https://api.notion.com/v1"
 # The API version the request and response shapes here follow.
 API_VERSION = "2026-03-11"
-# Seconds between two requests to the store, so a turn stays under its average of
-# three requests a second per integration.
-PAGE_PACE_S = 0.35  # not a setting: the store's limit, the same on every deployment
+# not a setting: the upstream's average of three requests a second per integration, one at
+# a time.
+DOCUMENTED = Declared(rps=1 / 0.35, burst=1)
 # Results per listing page.
 _PAGE_SIZE = 100  # not a setting: the most the store hands out
 # A timestamp as the store reports it (RFC 3339, UTC). Kept here, not shared: it
@@ -62,37 +62,11 @@ def valid_token(credential: Credential) -> bool:
     return bool(re.fullmatch(r"[\x21-\x7e]{8,256}", credential))
 
 
-# When the next request of each integration may go out (time.monotonic), by a digest
-# of its token: the store limits each integration on its own, so two integrations do
-# not wait on each other.
-_next_request_at: dict[str, float] = {}
-
-
-async def _pace(token: Credential) -> None:
-    """Wait until PAGE_PACE_S has passed since this integration's previous request."""
-    now = time.monotonic()
-    if len(_next_request_at) > 64:
-        # Forget the integrations that are no longer waiting, so the map stays small.
-        for key, at in list(_next_request_at.items()):
-            if at <= now:
-                del _next_request_at[key]
-    key = (
-        token.pacing_key()
-        if isinstance(token, CheckedAccess)
-        else hashlib.sha256(token.encode()).hexdigest()[:16]
-    )
-    start = max(now, _next_request_at.get(key, 0.0))
-    _next_request_at[key] = start + PAGE_PACE_S
-    if start > now:
-        await asyncio.sleep(start - now)
-
-
 async def _call(
     method: str, path: str, token: Credential, what: str, *, params: Any = None, body: Any = None
 ) -> dict[str, Any]:
     checked = token if isinstance(token, CheckedAccess) else None
     async with asyncio.timeout_at(checked.deadline if checked is not None else None):
-        await _pace(token)
         headers = {"Notion-Version": API_VERSION}
         if checked is None:
             headers["Authorization"] = f"Bearer {token}"
@@ -105,6 +79,7 @@ async def _call(
             params=params,
             json=body,
             checked=checked,
+            documented=DOCUMENTED,
         )
 
 
@@ -271,7 +246,7 @@ def title_of(obj: dict[str, Any]) -> str:
 
 __all__ = [
     "API_VERSION",
-    "PAGE_PACE_S",
+    "DOCUMENTED",
     "CredentialRefused",
     "NotFound",
     "RateLimited",

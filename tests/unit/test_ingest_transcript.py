@@ -157,6 +157,9 @@ def test_the_server_converts_the_file_and_publishes_it_as_a_meeting_transcript(
         start = json.loads(c["chunk_metadata"])["char_start"]
         assert TEXT[start:].startswith(c["content"])
     assert json.loads(world.chunks[0]["chunk_metadata"])["char_start"] == TEXT.index("Ana Ruiz:")
+    # Its windows hold whole turns and name their speakers.
+    assert [c["context"].rsplit("\n", 1)[-1] for c in world.chunks] == ["Speakers: Ana Ruiz, Ben"]
+    assert json.loads(world.chunks[0]["chunk_metadata"])["speakers"] == ["Ana Ruiz", "Ben"]
     job = world.job(job_id)
     assert job is not None
     assert (job["format"], job["title"], json.loads(job["coverage"])["unit"]) == (
@@ -183,6 +186,34 @@ def test_the_threshold_set_when_the_job_runs_marks_the_words(
         "We ship on Friday.",
         "Fine by me.",
     ]
+
+
+def test_a_transcript_past_the_chunk_limit_fails_too_large_and_stops_chunking(
+    world: World,  # noqa: F811
+    maps: Maps,
+    settings_override: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said = "We ship on Friday once the pricing page and the review notes agree. " * 20
+    turns = [
+        {"speaker": "Ana Ruiz", "start": 60.0 * i, "end": 60.0 * i + 50, "text": said}
+        for i in range(20)
+    ]
+    planned: list[int] = []
+    chunk_document = ingest_run.chunk_document
+
+    def spy(*a: Any, **k: Any) -> Any:
+        chunks = chunk_document(*a, **k)
+        planned.append(len(chunks))
+        return chunks
+
+    monkeypatch.setattr(ingest_run, "chunk_document", spy)
+    settings_override(knowledge_ingest_max_chunks=1)
+    job_id = _job(world, json.dumps({**TRANSCRIPT, "turns": turns}).encode())
+    assert _run(world, job_id) == "failed"
+    assert world.job(job_id)["error_code"] == "too_large"  # type: ignore[index]
+    # Chunking stopped at the first chunk past the cap, and nothing was stored.
+    assert planned == [2] and world.documents == [] and world.chunks == []
 
 
 @pytest.mark.parametrize("title", ["Q4 pricing", "pricing.transcript.json"])

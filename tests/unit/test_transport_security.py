@@ -95,6 +95,7 @@ def test_admin_route_allows_admin_bearer(
         limit: int,
         *,
         orgs: list[str] | None = None,
+        hidden: Any = (),
         filters: dict[str, Any] | None = None,
         operator: bool = False,
     ) -> list[dict[str, Any]]:

@@ -13,23 +13,49 @@ from __future__ import annotations
 import re
 import unicodedata
 from bisect import bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, Protocol, get_args
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from server.core.evidence import AuthorRef, clean_iso
 from server.knowledge.domain import source_fields
 from server.knowledge.domain.citations import compared_text
+
+if TYPE_CHECKING:
+    from server.knowledge.domain.media import TranscribedBy
 
 Kind = Literal["meeting", "chat"]
 TimePrecision = Literal["turn", "marker", "section"]
 KINDS: tuple[Kind, ...] = get_args(Kind)
 TIME_PRECISIONS: tuple[TimePrecision, ...] = get_args(TimePrecision)
-ITEM_TYPES = ("meeting_transcript", "slack_thread", "slack_channel_day", "other_document")
-# The prefixes of a speaker key, equal to the kinds a person hash takes.
-SpeakerKeyKind = Literal["email", "slack_id", "name"]
+ITEM_TYPES = (
+    "meeting_transcript",
+    "slack_thread",
+    "slack_channel_day",
+    "issue_thread",
+    "email_thread",
+    "other_document",
+)
+# The item types of a written thread whose turns are its messages: chat discussions,
+# whatever store they come from.
+THREAD_ITEM_TYPES = ("issue_thread", "email_thread")
+# The item types whose participants' store ids are Slack member ids.
+SLACK_ITEM_TYPES = frozenset({"slack_thread", "slack_channel_day"})
+# Who wrote a turn: a person, a bot (an integration, app or webhook account) or an agent.
+AuthorKind = Literal["person", "bot", "agent"]
+AUTHOR_KINDS: tuple[AuthorKind, ...] = get_args(AuthorKind)
+# The prefixes of a speaker key, each a kind a person hash takes.
+SpeakerKeyKind = Literal["email", "slack_id", "name", "uid"]
+# The source kinds whose map builders set `Participant.store_kind`: a participant's store
+# id under one of them is an upstream author id, keyed `uid:<kind>:<id>`.
+UID_KINDS: tuple[str, ...] = ("slack",)
 MAX_HIT_TURNS = 20  # not a setting: wire contract, the cited turns one hit may list
+# The author a hit names for a passage with no speaker label.
+UNKNOWN_AUTHOR = "unknown"
+# not a setting: a written thread's text stays under the document upload bound of 4,000,000 bytes.
+DOCUMENT_MAX_BYTES = 3_900_000
 TURNS_PAGE = 200  # not a setting: wire contract, the turns one knowledge.get page lists
 TURNS_CURSOR_CHARS = 512  # not a setting: wire bound of knowledge.get's turns_cursor
 # Query parameters a recording link never keeps: a passcode or a credential in the URL.
@@ -44,6 +70,22 @@ class Participant:
     name: str
     email: str  # lower-cased; '' when none
     store_id: str  # the store's user id (a Zoom user, a Slack member); '' when none
+    # A bot, app, integration or webhook account, never a person; not a speaker key.
+    non_human: bool = False
+    # The source kind `store_id` is an upstream author id of (one of UID_KINDS); '' when
+    # the map's builder keeps none.
+    store_kind: str = ""
+    # The last editor of a passage another author created, and of no passage of their own
+    # there: the source attributes the edit to that passage's author.
+    edits_unattributed: bool = False
+
+    @property
+    def upstream_id(self) -> str:
+        """`<store_kind>:<store_id>` when the store id is an upstream author id (its kind
+        one of UID_KINDS), else ''."""
+        if self.store_id and self.store_kind in UID_KINDS:
+            return f"{self.store_kind}:{self.store_id}"
+        return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +105,9 @@ class Turn:
     # The 1-based recording file the turn's words come from; 1 for a single recording,
     # 0 for chat and Meet exports, which name no file.
     recording_file: int = 0
+    # One of AUTHOR_KINDS; '' when the store does not say (a meeting, a map written before
+    # the author was kept).
+    author_kind: AuthorKind | Literal[""] = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,14 +129,23 @@ class TurnMap:
     # each file playing from 0:00; 1 for one recording; 0 for chat and Meet exports.
     recording_files: int = 0
 
+    def slack_keyed(self) -> bool:
+        """Whether a participant's store id is a Slack member id: a Slack thread or
+        channel-day. An issue thread's store ids are its tracker's."""
+        return self.kind == "chat" and self.item_type in SLACK_ITEM_TYPES
+
     def speaker_keys(self) -> tuple[str, ...]:
-        """The distinct keys of every participant (name, email and, in a chat, the store
-        id as a Slack id; a meeting store's user id is never keyed) and of every turn's
-        label, sorted, an empty one dropped."""
+        """The distinct keys of every participant (name, email, in a Slack item the store
+        id as a Slack id, and its `upstream_id`) and of every turn's label, sorted, an
+        empty one dropped."""
         keys = {speaker_key("name", t.speaker) for t in self.turns}
         for p in self.participants:
-            keys |= {speaker_key("name", p.name), speaker_key("email", p.email)}
-            if self.kind == "chat":
+            keys |= {
+                speaker_key("name", p.name),
+                speaker_key("email", p.email),
+                speaker_key("uid", p.upstream_id),
+            }
+            if self.slack_keyed():
                 keys.add(speaker_key("slack_id", p.store_id))
         keys.discard("")
         return tuple(sorted(keys))
@@ -112,11 +166,36 @@ class TurnMap:
         """The participants' distinct emails, sorted."""
         return tuple(sorted({p.email for p in self.participants if p.email}))
 
+    def author_of(self, turn: Turn) -> tuple[str | None, bool | None]:
+        """Who wrote `turn`, as an author rule reads it: their store id, and whether no
+        person wrote it (a bot, app, integration, webhook or agent); None for what the map
+        does not say (no store id, a turn written before its author kind was kept)."""
+        ref = turn.speaker_ref
+        who = self.participants[ref] if 0 <= ref < len(self.participants) else None
+        bot: bool | None = turn.author_kind != "person" if turn.author_kind else None
+        if who is not None and who.non_human:
+            bot = True
+        return (who.store_id or None) if who is not None else None, bot
+
+
+def authors_of(turns: Sequence[Turn], cap: int) -> tuple[list[AuthorRef], int]:
+    """One author per turn of `turns` (the cited passages, in order): its speaker, or
+    `unknown` for a turn with none, when it was said and its link; the first `cap` of
+    them, and how many there are."""
+    authors = [
+        AuthorRef(
+            name=t.speaker or UNKNOWN_AUTHOR, at=clean_iso(t.said_at), permalink=t.permalink or None
+        )
+        for t in turns[:cap]
+    ]
+    return authors, len(turns)
+
 
 @dataclass(frozen=True, slots=True)
 class ItemMeta:
-    """What a store's listing and per-item read say of one meeting or chat item before
-    its text is fetched; the source rules judge an item by it."""
+    """What a store's listing and per-item read say of one item before its text is
+    fetched, and after the fetch what its text adds; the source rules judge an item by
+    it."""
 
     item_id: str
     address: str
@@ -140,6 +219,16 @@ class ItemMeta:
     # True when only item-level rules and retention judge the item as a whole: a chat's
     # channel-day, whose participant and title rules apply per message. Never stored.
     item_rules_only: bool = False
+    # What the field rules read; None where the item does not say. The upstream account
+    # id of who started or wrote it, never stored in a document's metadata.
+    author_id: str | None = None
+    author_non_human: bool | None = None  # a bot, app, integration or webhook wrote it
+    labels: tuple[str, ...] | None = None  # () when known to carry none
+    # The channel, project, space, folder or repository id; a chat item's is its channel_id.
+    container: str | None = None
+    path: str | None = None  # from the container's root
+    chars: int | None = None  # the length of the item's text, once it was read
+    fetched: bool = False  # the text was read: a fetched item, or a stored copy
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,19 +256,24 @@ class DiscussionSource(Protocol):
 
 
 def discussion_kind(doc_metadata: Mapping[str, Any]) -> Kind | Literal[""]:
-    """`meeting` for a transcript, `chat` for a Slack document, else '': the one test of
-    whether a document is a discussion."""
+    """`meeting` for a transcript, `chat` for a Slack document, an issue thread or an email
+    thread, else '': the one test of whether a document is a discussion."""
     if doc_metadata.get("ingested_format") == "transcript":
         return "meeting"
-    if doc_metadata.get("source_kind") == "slack":
+    if (
+        doc_metadata.get("source_kind") == "slack"
+        or doc_metadata.get(source_fields.ITEM_TYPE_KEY) in THREAD_ITEM_TYPES
+    ):
         return "chat"
     return ""
 
 
+_THREAD_TYPES_SQL = ", ".join(f"'{t}'" for t in THREAD_ITEM_TYPES)
 # `discussion_kind` as a SQL condition on a stored document row's `metadata`.
 DISCUSSION_DOC_SQL = (
     "(JSONExtractString(metadata, 'ingested_format') = 'transcript' "
-    "OR JSONExtractString(metadata, 'source_kind') = 'slack')"
+    "OR JSONExtractString(metadata, 'source_kind') = 'slack' "
+    f"OR JSONExtractString(metadata, 'source_item_type') IN ({_THREAD_TYPES_SQL}))"
 )
 
 
@@ -212,12 +306,17 @@ def normalize_name(value: str) -> str:
 
 
 def speaker_key(kind: SpeakerKeyKind, value: str) -> str:
-    """`<kind>:<value>`, the value lower-cased (a name through `normalize_name`); '' when
-    the value is empty."""
+    """`<kind>:<value>`, the value lower-cased (a name through `normalize_name`), an
+    upstream id's `<source kind>:<id>` with the source kind lower-cased and the id as
+    stored; '' when the value, or either part of an upstream id, is empty."""
     if kind == "name":
         v = normalize_name(value)
     elif kind in ("email", "slack_id"):
         v = value.strip().lower()
+    elif kind == "uid":
+        source, _, ident = value.partition(":")
+        source, ident = source.strip().lower(), ident.strip()
+        v = f"{source}:{ident}" if source and ident else ""
     else:
         raise ValueError(f"unknown speaker key kind {kind!r}")
     return f"{kind}:{v}" if v else ""
@@ -229,6 +328,42 @@ def section_map(
     """The map of a discussion document whose turns cannot be placed: it reads `section`
     and is never counted pending."""
     return TurnMap(kind, item_type, item_time, "section", None, "", topic, (), (), (), False)
+
+
+def fit_blocks[T](
+    fixed: Sequence[tuple[str, T | None]],
+    blocks: Sequence[tuple[str, T]],
+    omitted: Callable[[int], str],
+    max_bytes: int,
+) -> tuple[list[tuple[str, T | None]], int]:
+    """A written thread's parts, which join with a blank line: `fixed`, then `blocks`,
+    oldest first, each with who wrote it. Past `max_bytes` the fixed parts stay, the oldest
+    blocks leave first and one line, `omitted(<count>)`, takes their place; no block is
+    cut. Also answers how many blocks left."""
+    parts = list(fixed)
+    # Each block costs its text and the blank line before it. The line that counts the
+    # blocks left out is paid for only when one is left out.
+    costs = [len(text.encode()) + 2 for text, _ in blocks]
+    room = max_bytes - len("\n\n".join(text for text, _ in parts).encode())
+    cut = 0
+    if costs and sum(costs) > room:
+        room -= len(omitted(len(costs)).encode()) + 2
+        while costs and room >= costs[-1]:
+            room -= costs.pop()
+        cut = len(costs)
+        parts.append((omitted(cut), None))
+    parts += blocks[cut:]
+    return parts, cut
+
+
+def block_spans[T](parts: Sequence[tuple[str, T | None]]) -> Iterator[tuple[int, int, T]]:
+    """(start, end, who wrote it) of each part that has a writer, in the text the parts
+    make joined with a blank line, in order; `end` is exclusive: a written thread's turns."""
+    at = 0
+    for text, by in parts:
+        if by is not None:
+            yield at, at + len(text), by
+        at += len(text) + 2
 
 
 def clock_text(ms: int) -> str:
@@ -250,14 +385,14 @@ def offset_text(ms: int, precision: str, *, file: int = 1, files: int = 1) -> st
     return f"{clock_text(ms)} into the recording"
 
 
-def speakers_of(turns: Sequence[Turn]) -> tuple[str, ...]:
-    """The turns' distinct non-empty speaker labels in the order they first speak,
-    compared by `normalize_name`, each in its first spelling."""
+def speakers_of(labels: Iterable[str]) -> tuple[str, ...]:
+    """The distinct non-empty speaker `labels` in the order they first speak, compared by
+    `normalize_name`, each in its first spelling."""
     seen: dict[str, str] = {}
-    for t in turns:
-        key = normalize_name(t.speaker)
+    for label in labels:
+        key = normalize_name(label)
         if key and key not in seen:
-            seen[key] = t.speaker
+            seen[key] = label
     return tuple(seen.values())
 
 
@@ -302,6 +437,9 @@ class CitedSpan:
     # recording link; None for any other document (an upload's link is served as stored).
     # No default: a span built without it would serve a link its switch turned off.
     link_source: tuple[str, str] | None
+    # The transcriber of a machine transcript (`media.transcribed_by_of`); None for any
+    # other document, or before its metadata is read.
+    transcribed_by: TranscribedBy | None = None
 
 
 # A word of a text: what the compared form keeps between two of its spaces.
@@ -360,14 +498,20 @@ def raw_span(text: str, canonical_start: int, canonical_len: int) -> tuple[int, 
 
 
 __all__ = [
+    "AUTHOR_KINDS",
     "DISCUSSION_DOC_SQL",
+    "DOCUMENT_MAX_BYTES",
     "ITEM_TYPES",
     "KINDS",
     "MAX_HIT_TURNS",
     "PASSCODE_PARAMS",
+    "SLACK_ITEM_TYPES",
+    "THREAD_ITEM_TYPES",
     "TIME_PRECISIONS",
     "TURNS_CURSOR_CHARS",
     "TURNS_PAGE",
+    "UID_KINDS",
+    "AuthorKind",
     "CitedSpan",
     "DiscussionItem",
     "DiscussionSource",
@@ -379,8 +523,11 @@ __all__ = [
     "TimePrecision",
     "Turn",
     "TurnMap",
+    "authors_of",
+    "block_spans",
     "clock_text",
     "discussion_kind",
+    "fit_blocks",
     "link_source_of",
     "loom_titled",
     "normalize_name",

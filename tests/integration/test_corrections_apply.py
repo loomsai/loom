@@ -1,4 +1,4 @@
-"""Accepting a correction plan against a real ClickHouse. Who may accept, the hash, a
+"""Accepting a correction plan against the server's stores. Who may accept, the hash, a
 stale plan, a refused item, the published row and its redaction go through the server
 with tokens of distinct people, for a memory item, a definition item and a procedure
 item. The failure cases run the handlers in process with the caller set through the
@@ -34,7 +34,6 @@ from server.core.errors import (  # noqa: E402
     PreconditionFailedError,
 )
 from server.core.hashing import served_content_sha256  # noqa: E402
-from server.erasure.store import steps_ledgers  # noqa: E402
 from server.knowledge.api.models_corrections import (  # noqa: E402
     KnowledgeCorrectionsApplyInput,
     KnowledgeCorrectionsCancelInput,
@@ -46,7 +45,8 @@ from server.knowledge.api.models_reports import (  # noqa: E402
 )
 from server.knowledge.app import citations as citations_app  # noqa: E402
 from server.knowledge.app import corrections as corrections_app  # noqa: E402
-from server.knowledge.app import corrections_apply, record_writes  # noqa: E402
+from server.knowledge.app import corrections_apply  # noqa: E402
+from server.knowledge.store import corrections as corrections_store  # noqa: E402
 from server.knowledge.store import reports as reports_store  # noqa: E402
 from server.memory.api.models_crud import MemoryGetInput, MemorySetInput  # noqa: E402
 from server.memory.api.models_lifecycle import MemoryProvenanceInput  # noqa: E402
@@ -63,6 +63,7 @@ from server.memory.app.handlers import handle_memory_get  # noqa: E402
 from server.memory.app.procedure import handle_procedure_add  # noqa: E402
 from server.memory.domain.procedure_graph import ProcedureGraph, graph_digest  # noqa: E402
 from server.operations.base import Role  # noqa: E402
+from tests.integration import _corrections  # noqa: E402
 from tests.integration import test_corrections as corrections_tests  # noqa: E402
 from tests.integration._resources import unique_org  # noqa: E402
 from tests.integration.test_corrections import (  # noqa: E402, F401
@@ -75,7 +76,6 @@ from tests.integration.test_corrections import (  # noqa: E402, F401
     _fact,
     _fact_and_report,
     _handbook,
-    _heads,
     _on_a_fact,
     _open,
     _opened,
@@ -83,10 +83,8 @@ from tests.integration.test_corrections import (  # noqa: E402, F401
     _refused,
     _revise,
     _run_ref,
-    _store,
     _stored,
     _submit,
-    _versions,
 )
 from tests.integration.test_knowledge_reports_reads import _Team  # noqa: E402
 
@@ -172,7 +170,7 @@ async def test_the_author_and_a_service_account_cannot_accept(team: _Team) -> No
     assert (bob["actions"], bob["action_reasons"]) == (["cancel", "apply"], {})
     # A sentinel write lands; the fact and the plan are as they were.
     await _fact(team, ann, key="pricing/sentinel", value="Seats are billed yearly.")
-    head = (await _heads(team.org, team.ns))[cid]
+    head = (await _corrections.heads(team.org, team.ns))[cid]
     assert (head["version"], head["plan_state"], head["outcomes"]) == (2, "awaiting_review", "[]")
     now = await team.call(ann, "memory.get", agent="cli", memory_key="pricing/plan")
     assert now["version_text"] == fact["version_text"]
@@ -230,7 +228,7 @@ async def test_a_wrong_hash_is_refused_with_the_current_one(team: _Team) -> None
     assert refused.json()["detail"]["current_sha256"] == sha
     missing = await _accept(team, bob, cid[:-2] + "09", sha)
     assert missing.status_code == 404, missing.text
-    assert (await _heads(team.org, team.ns))[cid]["version"] == 2
+    assert (await _corrections.heads(team.org, team.ns))[cid]["version"] == 2
     now = await team.call(ann, "memory.get", agent="cli", memory_key="pricing/plan")
     assert now["version_text"] == fact["version_text"]
 
@@ -266,7 +264,7 @@ async def test_an_edited_source_makes_the_plan_stale_and_writes_nothing(team: _T
     again = await _accept(team, bob, cid, sha)
     assert _refused(again) == (409, "PRECONDITION_FAILED", "state"), again.text
     assert again.json()["detail"]["plan_state"] == "stale"
-    assert (await _heads(team.org, team.ns))[cid]["version"] == 3
+    assert (await _corrections.heads(team.org, team.ns))[cid]["version"] == 3
 
 
 async def test_a_moved_target_makes_the_plan_stale(team: _Team) -> None:
@@ -319,7 +317,7 @@ async def test_a_reviewer_without_source_access_is_refused_and_the_plan_stays_op
     assert _refused(refused) == (403, "AUTH_INSUFFICIENT", "citation_unreadable"), refused.text
     assert refused.json()["detail"]["item"] == "price"
     assert not any(part in refused.text for part in (document["uri"], other, "clause0"))
-    head = (await _heads(team.org, team.ns))[cid]
+    head = (await _corrections.heads(team.org, team.ns))[cid]
     assert (head["version"], head["plan_state"], head["outcomes"]) == (2, "awaiting_review", "[]")
     accepted = await _accept(team, wide("cat", "admin"), cid, sha)
     assert accepted.status_code == 200, accepted.text
@@ -357,7 +355,7 @@ async def test_a_second_accept_answers_applied_with_the_first_accepts_revision(t
     assert (detail["plan_state"], detail["outcomes"]) == ("applied", [outcome])
     after = await team.call(ann, "memory.get", agent="cli", memory_key="pricing/plan")
     assert after["version_text"] == published["version_text"]
-    assert (await _heads(team.org, team.ns))[cid]["version"] == 3
+    assert (await _corrections.heads(team.org, team.ns))[cid]["version"] == 3
 
 
 @pytest.mark.parametrize("plan_state", ["rejected", "stale", "applied", ""])
@@ -371,14 +369,14 @@ async def test_accept_on_a_rejected_stale_or_applied_plan_writes_nothing(
     row |= {"state": "closed", "result": "awaiting_review", "plan_state": plan_state}
     if not plan_state:
         row |= {"result": "no_correction_needed"}
-    await _store([row])
+    await _corrections.insert(row)
     refused = await _accept(team, bob, row["correction_id"], "a" * 64)
     assert _refused(refused) == (409, "PRECONDITION_FAILED", "state"), refused.text
     detail = refused.json()["detail"]
     assert (detail["state"], detail.get("plan_state", "")) == ("closed", plan_state)
     # A sentinel write lands; the correction holds the one version it had.
     await _fact(team, bob, key="pricing/sentinel", value="Seats are billed yearly.")
-    assert [v["version"] for v in await _versions(team.org, team.ns)] == [1]
+    assert [v["version"] for v in await _corrections.stored(team.org, team.ns)] == [1]
 
 
 async def test_the_published_row_names_the_correction_the_citation_and_the_reviewer(
@@ -494,7 +492,9 @@ async def test_a_refused_item_is_recorded_and_the_rest_are_published(team: _Team
     assert states == {"a": ("applied", ""), "b": ("refused", "BLACKLISTED"), "c": ("applied", "")}
     # The pattern's reason is its author's text: the outcome holds the code alone.
     assert [o["reason"] for o in answer["outcomes"]] == ["", "", ""]
-    assert "consent" not in json.dumps((await _heads(team.org, team.ns))[cid], default=str)
+    assert "consent" not in json.dumps(
+        (await _corrections.heads(team.org, team.ns))[cid], default=str
+    )
     assert answer["correction"]["actions"] == ["cancel", "apply"]
     gone = await team.send(ann, "memory.get", agent="cli", memory_key="pricing/b")
     assert gone.json()["found"] is False
@@ -557,7 +557,7 @@ async def test_redacting_the_published_version_blanks_the_plan_item(team: _Team)
     assert (item["proposed"], item["redacted"]) == (None, True)
     assert (seen["reason"], [s["reason"] for s in seen["stages"]]) == ("", [""])
     assert (seen["plan_sha256"], seen["plan_state"]) == (sha, "applied")
-    assert "$12" not in json.dumps((await _heads(team.org, team.ns))[cid], default=str)
+    assert "$12" not in json.dumps((await _corrections.heads(team.org, team.ns))[cid], default=str)
 
 
 async def test_redacting_a_version_the_published_one_copies_blanks_the_plan_item(
@@ -594,7 +594,7 @@ async def test_redacting_a_version_the_published_one_copies_blanks_the_plan_item
     assert scrubbed["redacted"] is True
     (item,) = (await _read(team, bob, cid))["plan"]
     assert (item["proposed"], item["redacted"]) == (None, True)
-    assert "thirty days" not in (await _heads(team.org, team.ns))[cid]["plan"]
+    assert "thirty days" not in (await _corrections.heads(team.org, team.ns))[cid]["plan"]
 
 
 async def test_accept_is_not_served_over_mcp(team: _Team) -> None:
@@ -623,7 +623,7 @@ async def test_accept_is_not_served_over_mcp(team: _Team) -> None:
         assert refused.get("isError") is True or "error" in answer, answer
         if name == "loom_op":
             assert refused["structuredContent"]["code"] == "OP_NOT_ON_MCP", answer
-    assert (await _heads(team.org, team.ns))[cid]["plan_state"] == "awaiting_review"
+    assert (await _corrections.heads(team.org, team.ns))[cid]["plan_state"] == "awaiting_review"
     # A host's own step stays callable.
     call = {
         "jsonrpc": "2.0",
@@ -672,7 +672,8 @@ async def _apply(org: str, cid: str, sha: str) -> Any:
 
 
 async def _history(org: str, key: str, namespace: str = NS) -> list[dict[str, Any]]:
-    """Every stored version of one memory key that an accept published."""
+    """Every stored version of one memory key that an accept published, as ClickHouse
+    holds it: under Postgres that copy lags the commit."""
     rows = await get_client().query_all(
         "SELECT version, source_trace, toString(content_sha256) AS content_sha256"
         " FROM loom.memory_versions"
@@ -689,13 +690,13 @@ async def _history(org: str, key: str, namespace: str = NS) -> list[dict[str, An
 async def test_an_accept_killed_between_an_items_write_and_its_outcome_resumes_without_a_second_write(
     monkeypatch: pytest.MonkeyPatch, killed: str
 ) -> None:
-    """Fails when the retry of an accept whose outcome insert failed after a `revise`
+    """Fails when the retry of an accept whose outcome write failed after a `revise`
     or an `add` item's write goes `stale`, writes the item a second time, or leaves the
     other item unpublished."""
     org = unique_org("corrk")
     cid, sha, _ = await _plan_in_process(monkeypatch, org, add=True)
     _as(monkeypatch, org, "bob", Role.ADMIN)
-    store = record_writes.fenced_insert
+    store = corrections_app.write_version
     failed = []
 
     async def dies_once(row: dict[str, Any], *args: Any, **kw: Any) -> None:
@@ -706,7 +707,7 @@ async def test_an_accept_killed_between_an_items_write_and_its_outcome_resumes_w
             raise ConnectionError("the process was killed")
         await store(row, *args, **kw)
 
-    monkeypatch.setattr(record_writes, "fenced_insert", dies_once)
+    monkeypatch.setattr(corrections_app, "write_version", dies_once)
     with pytest.raises(ConnectionError):
         await _apply(org, cid, sha)
     assert failed == [killed]
@@ -760,7 +761,7 @@ async def test_cancel_racing_accept_leaves_one_final_state(monkeypatch: pytest.M
     accepted, cancelled = await asyncio.gather(
         _apply(org, cid, sha), cancel, return_exceptions=True
     )
-    head = (await _heads(org, NS))[cid]
+    head = (await _corrections.heads(org, NS))[cid]
     published = await _history(org, "pricing/plan")
     if head["plan_state"] == "rejected":
         assert isinstance(accepted, PreconditionFailedError | OverloadedError), accepted
@@ -795,7 +796,7 @@ async def test_a_claim_that_expires_between_items_keeps_the_outcomes(
     with pytest.raises(OverloadedError) as cut:
         await _apply(org, cid, sha)
     assert cut.value.status_code == 503 and slow == ["pricing/refund"]
-    head = (await _heads(org, NS))[cid]
+    head = (await _corrections.heads(org, NS))[cid]
     assert (head["plan_state"], head["applied_items"]) == ("partly_applied", 1)
     assert [o["item"] for o in json.loads(head["outcomes"])] == ["price"]
     retried = await _apply(org, cid, sha)
@@ -811,7 +812,7 @@ async def test_an_erasure_in_flight_refuses_the_accept_before_any_item_is_publis
     a memory row or an outcome, or does not ask about the people the row names and the
     reviewer."""
     org = unique_org("corre")
-    cid, sha, _ = await _plan_in_process(monkeypatch, org, add=True)
+    cid, sha, memory = await _plan_in_process(monkeypatch, org, add=True)
     _as(monkeypatch, org, "bob", Role.ADMIN)
     asked = []
 
@@ -823,9 +824,12 @@ async def test_an_erasure_in_flight_refuses_the_accept_before_any_item_is_publis
     with pytest.raises(ErasureRunningError):
         await _apply(org, cid, sha)
     assert asked == [{"alice", "bob"}]
-    for key in ("pricing/plan", "pricing/refund"):
-        assert await _history(org, key) == []
-    head = (await _heads(org, NS))[cid]
+    # Read where the server serves rows: under Postgres, ClickHouse's copy lags the commit.
+    key = {"org": org, "namespace": NS, "agent": "cli"}
+    plan = await handle_memory_get(MemoryGetInput(**key, memory_key="pricing/plan"))
+    assert (plan.version, plan.value) == (memory.version, memory.value)
+    assert not (await handle_memory_get(MemoryGetInput(**key, memory_key="pricing/refund"))).found
+    head = (await _corrections.heads(org, NS))[cid]
     assert (head["plan_state"], head["outcomes"]) == ("awaiting_review", "[]")
 
 
@@ -839,8 +843,8 @@ async def test_the_published_row_outlives_the_corrections_erasure(
     cid, sha, _ = await _plan_in_process(monkeypatch, org)
     _as(monkeypatch, org, "bob", Role.ADMIN)
     assert (await _apply(org, cid, sha)).correction.plan_state == "applied"
-    await steps_ledgers.delete_corrections_by_user(org, ["alice"])
-    assert cid not in await _heads(org, NS)
+    await _corrections.erase_user(org, ["alice"])
+    assert cid not in await _corrections.heads(org, NS)
     key = {"org": org, "namespace": NS, "agent": "cli", "memory_key": "pricing/plan"}
     row = await handle_memory_get(MemoryGetInput(**key))
     assert (row.found, row.value, row.actor) == (True, "The plan is $12 a month.", "human:bob")
@@ -876,16 +880,16 @@ async def test_erasing_the_accepter_clears_the_name(monkeypatch: pytest.MonkeyPa
     _as(monkeypatch, org, "erin", Role.ADMIN)
     text = served_content_sha256("The plan is $12 a month.")
     await corrections_app.redact_item(org, NS, cid, "price", text)
-    head = (await _heads(org, NS))[cid]
+    head = (await _corrections.heads(org, NS))[cid]
     assert [i["value"] for i in json.loads(head["plan"]) if i["item"] == "price"] == [None]
     assert "erin" not in json.dumps(head, default=str)
     for person in ("carol", "bob"):
-        await steps_ledgers.delete_corrections_by_user(org, [person])
+        await _corrections.erase_user(org, [person])
         for _ in range(120):
-            if person not in json.dumps(await _versions(org, NS), default=str):
+            if person not in json.dumps(await _corrections.stored(org, NS), default=str):
                 break
             await asyncio.sleep(0.25)
-    versions = [v for v in await _versions(org, NS) if v["correction_id"] == cid]
+    versions = [v for v in await _corrections.stored(org, NS) if v["correction_id"] == cid]
     assert versions and versions[-1]["plan_state"] == "applied"
     assert all(v["decided_by"] == "" for v in versions)
     stored = json.dumps(versions, default=str)
@@ -1075,7 +1079,7 @@ async def test_a_definition_item_outside_the_governed_scope_is_refused_at_submis
         assert refused.json()["detail"]["item"] == "term"
     # A sentinel write lands; the correction holds no plan.
     await _fact(team, ann, key="pricing/sentinel", value="Seats are billed yearly.")
-    head = (await _heads(team.org, team.ns))[cid]
+    head = (await _corrections.heads(team.org, team.ns))[cid]
     assert (head["version"], head["state"], head["plan"]) == (1, "open", "")
     # The governed row is admitted, and is served as a memory item that also changes
     # what the shared layer serves.
@@ -1108,7 +1112,7 @@ async def test_a_definition_name_another_key_holds_refuses_the_plan(team: _Team)
         "DEFINITION_NAME_TAKEN",
     ), refused.text
     assert refused.json()["detail"]["item"] == "term"
-    assert (await _heads(team.org, team.ns))[cid]["plan"] == ""
+    assert (await _corrections.heads(team.org, team.ns))[cid]["plan"] == ""
     # A name that is free at submission and taken before the accept.
     mrr = {"term": "MRR", "aliases": [], "body": "Revenue a month."}
     plan = [_definition("definition/mrr", value=mrr, supports=[report])]
@@ -1282,7 +1286,7 @@ async def test_a_rejected_topology_refuses_the_plan_at_submission(team: _Team) -
     invalid = await _submit(team, ann, cid, [_steps(digest, supports=[report], value=broken)])
     assert _refused(invalid) == (422, "VALIDATION_FAILED", ""), invalid.text
     assert "missing" in invalid.json()["detail"]["message"]
-    assert (await _heads(team.org, team.ns))[cid]["plan"] == ""
+    assert (await _corrections.heads(team.org, team.ns))[cid]["plan"] == ""
 
 
 async def test_a_plan_with_a_fact_a_definition_and_a_procedure_applies_each_once(
@@ -1379,7 +1383,9 @@ async def test_redacting_the_published_procedure_version_blanks_the_plan_item(
     (item,) = seen["plan"]
     assert (item["proposed"], item["redacted"], item["proposed_steps"]) == (None, True, [])
     assert (seen["plan_sha256"], seen["plan_state"]) == (sha, "applied")
-    assert "Ask a manager" not in json.dumps((await _heads(team.org, team.ns))[cid], default=str)
+    assert "Ask a manager" not in json.dumps(
+        (await _corrections.heads(team.org, team.ns))[cid], default=str
+    )
 
 
 async def test_a_report_on_the_procedure_may_be_named_in_resolves(team: _Team) -> None:
@@ -1463,8 +1469,8 @@ async def _kinds_in_process(
 
 
 def _dies_once(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The first outcome insert fails, as a process stopped after an item's write."""
-    store = record_writes.fenced_insert
+    """The first outcome write fails, as a process stopped after an item's write."""
+    store = corrections_app.write_version
     failed: list[str] = []
 
     async def dies_once(row: dict[str, Any], *args: Any, **kw: Any) -> None:
@@ -1473,7 +1479,7 @@ def _dies_once(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             raise ConnectionError("the process was killed")
         await store(row, *args, **kw)
 
-    monkeypatch.setattr(record_writes, "fenced_insert", dies_once)
+    monkeypatch.setattr(corrections_app, "write_version", dies_once)
     return failed
 
 
@@ -1590,7 +1596,7 @@ async def test_a_written_definition_is_promoted_when_another_item_is_stale_at_th
     with pytest.raises(PreconditionFailedError) as stale:
         await _apply(org, cid, sha)
     assert (stale.value.status_code, stale.value.to_detail()["reason"]) == (409, "stale")
-    head = (await _heads(org, NS))[cid]
+    head = (await _corrections.heads(org, NS))[cid]
     term, price = json.loads(head["outcomes"])
     assert head["plan_state"] == "stale"
     assert (price["item"], price["state"], price["reason"]) == ("price", "stale", "target_changed")
@@ -1640,7 +1646,7 @@ async def test_a_definition_item_killed_after_its_promotion_is_not_promoted_twic
 async def test_a_procedure_item_killed_after_its_revision_is_found_by_its_digest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the retry of an accept whose outcome insert failed after the revision
+    """Fails when the retry of an accept whose outcome write failed after the revision
     records `refused` (the identical-graph refusal) or revises twice."""
     org = unique_org("corrg")
     cid, sha = await _kinds_in_process(monkeypatch, org)
@@ -1700,8 +1706,7 @@ async def test_a_procedure_revised_while_the_accept_revises_it_is_refused(
         "PRECONDITION_FAILED",
         "target_changed",
     )
-    # No version carries the plan's trace, and the procedure serves the other revision.
-    assert await _history(org, PROCEDURE) == []
+    # The served row holds the other writer's revision, not one the plan wrote over it.
     value = (await handle_memory_get(MemoryGetInput(**key))).value
     assert _digest(value["graph"]) == _digest(other)
     assert [r["revision"] for r in value["revisions"]] == [2]
@@ -1726,7 +1731,7 @@ async def test_two_reviewers_accepting_a_procedure_item_at_once_revise_once(
         assert isinstance(late, PreconditionFailedError | OverloadedError), late
     assert done[0].correction.plan_state == "applied"
     # What is stored once both ended: one applied outcome, whichever accept wrote last.
-    head = (await _heads(org, NS))[cid]
+    head = (await _corrections.heads(org, NS))[cid]
     (outcome,) = json.loads(head["outcomes"])
     assert (head["plan_state"], outcome["state"], outcome["revision"]) == ("applied", "applied", 2)
     assert len(await _history(org, PROCEDURE)) == 1
@@ -1793,15 +1798,10 @@ async def test_the_report_is_resolved_on_the_published_revision(team: _Team) -> 
         2,
     )
     # The report's version is the reviewer's own write, and the lines live in `outcomes`.
-    row = await get_client().query_one(
-        "SELECT written_by FROM loom.knowledge_reports FINAL WHERE org = {org:String}"
-        " AND namespace = {ns:String} AND report_id = {id:String}"
-        " SETTINGS select_sequential_consistency = 1",
-        params={"org": team.org, "ns": team.ns, "id": report},
-    )
+    row = await reports_store.latest(team.org, team.ns, report)
     assert row is not None and team.name("bob") in row["written_by"]
-    head = (await _heads(team.org, team.ns))[cid]
-    assert json.loads(head["outcomes"])[-1] == resolved
+    head = await corrections_store.latest(team.org, team.ns, cid)
+    assert head is not None and json.loads(head["outcomes"])[-1] == resolved
     assert team.name("bob") in head["actor"]
 
 
@@ -2249,24 +2249,24 @@ async def test_an_accept_killed_after_the_resolve_reads_the_report_as_resolved(
         return await update(input)
 
     monkeypatch.setattr(corrections_tests.reports_app, "handle_knowledge_reports_update", counted)
-    store = record_writes.fenced_insert
+    store = corrections_app.write_version
     dropped: list[int] = []
 
     async def drops_the_lines(row: dict[str, Any], *args: Any, **kw: Any) -> None:
         # The process stops after the report's own write and before the lines are sent.
-        lines = [o for o in json.loads(row.get("outcomes") or "[]") if "report_id" in o]
+        lines = [o for o in json.loads(row["outcomes"]) if "report_id" in o]
         if lines and not dropped:
             dropped.append(int(row["version"]))
             raise ConnectionError("the process was killed")
         await store(row, *args, **kw)
 
-    monkeypatch.setattr(record_writes, "fenced_insert", drops_the_lines)
+    monkeypatch.setattr(corrections_app, "write_version", drops_the_lines)
     with pytest.raises(ConnectionError):
         await _apply(org, cid, sha)
     assert resolves == [report] and len(dropped) == 1
     resolved = await _stored_report(org, report)
     assert (resolved["state"], resolved["version"]) == ("resolved", 2)
-    head = (await _heads(org, NS))[cid]
+    head = (await _corrections.heads(org, NS))[cid]
     assert head["plan_state"] == "partly_applied"
     assert [o["item"] for o in json.loads(head["outcomes"])] == ["price"]
     retried = await _apply(org, cid, sha)

@@ -77,8 +77,6 @@ BM25_K1 = 1.2
 BM25_B = 0.75
 BM25_MAX_BYTES = 1_000_000
 STEP_MARK = "STEP_RESULT "
-# text-embedding-3-large list price, USD per million tokens
-EMBED_USD_PER_MTOK = 0.13
 
 
 # ---------------------------------------------------------------------------
@@ -651,12 +649,15 @@ async def _index_step(
     from server.core.ch import get_client
     from server.observability import cost_accumulator
 
-    billed = {"tokens": 0}
+    billed: dict[str, Any] = {"tokens": 0, "usd": 0.0, "unpriced": False}
     real_report = cost_accumulator.report_embed
 
-    def counting(model: str, tokens: int) -> None:
+    def counting(model: str, tokens: int, **kw: Any) -> None:
+        # Priced by the server's one table; a model it has no price for marks the step.
         billed["tokens"] += int(tokens)
-        real_report(model, tokens)
+        billed["usd"] += cost_accumulator.embed_cost_usd(model, tokens)
+        billed["unpriced"] |= not cost_accumulator.is_priced_for(model, embedding=True)
+        real_report(model, tokens, **kw)
 
     cost_accumulator.report_embed = counting  # type: ignore[assignment]
     await get_client().connect()
@@ -706,6 +707,8 @@ async def _index_step(
         out["errors"] = result.errors[:5]
     out["wall_s"] = round(time.monotonic() - started, 1)
     out["embed_tokens"] = billed["tokens"]
+    out["embed_usd"] = round(billed["usd"], 6)
+    out["embed_unpriced"] = billed["unpriced"]
     paths = await repo.live_paths_under(org, ns, "", limit=1_000_000)
     if out.get("rc") == 0:
         # a live path the commit's tree does not hold (an interrupted step's
@@ -1102,6 +1105,9 @@ def _read_rows(path: Path) -> list[dict[str, Any]]:
 
 
 def index_cost(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """The index steps' embedding tokens, wall time and dollars. A step that called an
+    unpriced embedder, or recorded no `embed_usd` (one that stopped before it priced its
+    calls), counts in `unpriced_steps`, never as $0."""
     steps = [r.get("index") or {} for r in rows]
     toks = sum(int(s.get("embed_tokens") or 0) for s in steps)
     by_mode: dict[str, dict[str, float]] = collections.defaultdict(
@@ -1114,7 +1120,8 @@ def index_cost(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         m["embed_tokens"] += int(s.get("embed_tokens") or 0)
     return {
         "embed_tokens": toks,
-        "embed_usd": round(toks / 1e6 * EMBED_USD_PER_MTOK, 2),
+        "embed_usd": round(sum(float(s.get("embed_usd") or 0.0) for s in steps), 2),
+        "unpriced_steps": sum(1 for s in steps if s.get("embed_unpriced") or "embed_usd" not in s),
         "wall_s": round(sum(float(s.get("wall_s") or 0.0) for s in steps), 1),
         "by_mode": {k: {**v, "wall_s": round(v["wall_s"], 1)} for k, v in by_mode.items()},
     }

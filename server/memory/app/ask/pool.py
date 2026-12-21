@@ -6,6 +6,7 @@ time."""
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from typing import Any
@@ -159,6 +160,21 @@ class _AskRun:
     old_late: list[Any] = dc_field(default_factory=list)  # superseded rows found by the final pass
     summary_hits: int = 0
     timeline_rows: int = 0  # dated rows in the computed timeline
+
+    def read_from(self, rows: Iterable[Any] = ()) -> set[str | tuple[str, str]]:
+        """Where the window's rows and `rows` were read from, for a model call handed them
+        (`endpoint_posture.carrying`): each row's namespace, which a search across
+        namespaces names ('' for the request's own), and the bound code index's (org,
+        namespace) for a code grounding row."""
+        from server.memory.app.code_grounding import _resolve_code_target
+
+        out: set[str | tuple[str, str]] = set()
+        for m in (*self.memories, *rows):
+            if getattr(m, "source", "") == "code_index":
+                out.add(_resolve_code_target(self.search_input, self.settings))
+            else:
+                out.add(str(getattr(m, "namespace", "") or ""))
+        return out
 
 
 def _ask_pool_size(

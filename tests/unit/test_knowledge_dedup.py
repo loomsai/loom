@@ -19,6 +19,7 @@ import pytest
 from server.core import pg
 from server.core.pg import PostgresUnavailableError
 from server.knowledge.domain.document_gate import DocumentAdmission
+from tests.unit.embedder_tokens import CountsTokens
 from tests.unit.source_claims_fake import claims as claims  # the fixture
 
 
@@ -29,7 +30,7 @@ def _content_sha256(text: str, title: str = "") -> str:
     return h(f"{title}\n{text}")
 
 
-class _FakeEmbedder:
+class _FakeEmbedder(CountsTokens):
     model_name = "fake-ngram-1024"
     dim = 1024
 
@@ -768,24 +769,21 @@ async def test_a_bulk_add_is_refused_before_it_embeds_anything(
     from server.knowledge.app import writes
     from server.knowledge.store import documents as documents_repo
 
-    embedded: list[int] = []
-
     async def no_priors(*a: Any, **kw: Any) -> list[Any]:
         return []
 
-    async def embed(embedder: Any, texts: list[str]) -> list[list[float]]:
-        embedded.append(len(texts))
-        return [[0.0] * 4 for _ in texts]
+    async def embed(*a: Any, **kw: Any) -> Any:
+        raise AssertionError("a refused bulk add embedded")
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(documents_repo, "get_many_by_uris", no_priors)
-    monkeypatch.setattr(writes, "_embed_inline_batch", embed)
+    monkeypatch.setattr(writes.vector_reuse, "embed_reusing", embed)
     entries = [{"source_uri": "a.md", "content": "A."}, {"source_uri": "b\x00.md", "content": "B."}]
     with pytest.raises(ValidationError, match="source_uri"):
         await writes.handle_knowledge_bulk_add(
             KnowledgeBulkAddInput(org="o", namespace="n", entries=entries)
         )
-    assert embedded == [] and stub_writes["chunks"] is None
+    assert stub_writes["chunks"] is None
 
 
 @pytest.mark.asyncio

@@ -265,6 +265,34 @@ test("no credential means no request", async () => {
   }
 });
 
+test("a token that is not printable ASCII is put on no request, and no request goes without a bearer in its place", async () => {
+  const s = await server(json(200, { ok: 1 }));
+  const write = process.stderr.write;
+  process.stderr.write = () => true;
+  try {
+    for (const odd of ["sk-madeéup-key", "sk-made\u0001up-key"]) {
+      process.env.LOOM_API_KEY = odd;
+      assert.equal(await postBounded("x.y", {}, { serverUrl: s.url }), null, JSON.stringify(odd));
+      assert.deepEqual(await postBoundedResult("x.y", {}, { serverUrl: s.url }), {
+        status: 0,
+        body: null,
+        code: "NO_TOKEN",
+      });
+      postFireAndForget("x.y", {}, { serverUrl: s.url });
+    }
+    // A request with a token of its own lands after them: the server saw it alone.
+    assert.deepEqual(await postBounded("x.after", {}, { token: "t", serverUrl: s.url }), { ok: 1 });
+    assert.deepEqual(
+      s.seen.map((r) => r.url),
+      ["/v1/x.after"],
+    );
+  } finally {
+    process.stderr.write = write;
+    delete process.env.LOOM_API_KEY;
+    await s.close();
+  }
+});
+
 test("a fire-and-forget post carries a request id and returns before the answer", async () => {
   const s = await server(() => {});
   try {

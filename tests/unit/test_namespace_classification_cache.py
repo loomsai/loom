@@ -70,6 +70,21 @@ async def test_error_without_snapshot_raises(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_both_reads_refuse_with_the_kind_of_the_failure(monkeypatch) -> None:
+    """With no snapshot, the read of one org and the read of several refuse with one
+    text, `caller_text` of the failure: for an error that is not Loom's, its kind and
+    none of its text."""
+    import server.core.ch as ch
+
+    monkeypatch.setattr(ch, "get_client", lambda: _Client(fail=True))
+    with pytest.raises(ClassificationUnavailable) as one:
+        await nc.restricted_set("clickhouse")
+    with pytest.raises(ClassificationUnavailable) as several:
+        await nc.restricted_sets(["clickhouse", "acme"])
+    assert str(one.value) == str(several.value) == "RuntimeError"
+
+
+@pytest.mark.asyncio
 async def test_is_restricted_consults_config_first(monkeypatch) -> None:
     import server.code.domain.index.repos as repos
     import server.core.ch as ch

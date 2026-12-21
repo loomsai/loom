@@ -113,7 +113,7 @@ def _checkout(tmp_path: Path, url: str) -> Path:
         ("https://made-up@git.example/api.git", "git.example/api"),
         ("https://ci@corp.example:made-up@git.example/api.git", "git.example/api"),
         ("helper::https://ci:made-up@git.example/api", "git.example/api"),
-        ("HTTPS://ci:made-up@Git.Example/Api.git", "Git.Example/Api"),
+        ("HTTPS://ci:made-up@Git.Example/Api.git", "git.example/api"),
         ("ssh://git@git.example/api.git", "git.example/api"),
     ],
 )
@@ -141,8 +141,10 @@ def test_an_origin_with_user_info_before_a_path_of_one_part_is_named_by_its_host
 
 def test_an_origin_with_a_path_of_two_parts_or_no_scheme_keeps_its_slug(tmp_path: Path) -> None:
     """Fails when the slug of an origin with an owner and a name changes with what its URL
-    holds before the host, when the SSH login name of `user@host:path` is cut (a path of
-    one part there names no repository), or when a checkout with no origin reads one."""
+    holds before the host, when the slug of `user@host:path` with a path of one part
+    holds its login, when an owner of digits alone after the `:` of `user@host:path` is
+    read as a port, when the slug of a path of more than two parts is not its last two,
+    or when a checkout with no origin reads one."""
     work = _checkout(tmp_path, "https://git.example/acme/api.git")
     for url, slug in (
         ("https://git.example/acme/api.git", "acme/api"),
@@ -151,9 +153,56 @@ def test_an_origin_with_a_path_of_two_parts_or_no_scheme_keeps_its_slug(tmp_path
         ("ssh://git@git.example:2222/acme/api.git", "acme/api"),
         ("helper::https://ci:made-up@git.example/acme/api", "acme/api"),
         ("git@git.example:acme/api.git", "acme/api"),
-        ("git@git.example:api.git", ""),
+        ("ci@git.example:api.git", "git.example/api"),
+        ("git@git.example:1234/api.git", "1234/api"),
+        ("ci:made-up@git.example/acme/api", "acme/api"),
+        ("ci@corp.example@git.example:acme/api.git", "acme/api"),
+        ("https://ci:made-up@git.example/acme/platform/api.git", "platform/api"),
     ):
         git(work, "remote", "set-url", "origin", url)
         assert dc._checkout_slug(work) == slug, url
     git(work, "remote", "remove", "origin")
     assert dc._checkout_slug(work) == ""
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://git.example/acme/api.git?name=made-up",
+        "https://git.example/acme/api#made-up",
+        "ci:made/up@git.example/acme/api",
+        "ci:made/up/more@git.example/acme/api",
+        "https://made/up@git.example/acme/api.git",
+        "https://git.example/acme/api@v2.git",
+        "/srv/git/team@corp/api.git",
+        "/srv/git/acme/api.git",
+        "C:\\Users\\ci\\acme\\api",
+        "https://git.example",
+    ],
+)
+def test_an_origin_that_names_no_repository_is_not_sent_or_printed(
+    tmp_path: Path, url: str
+) -> None:
+    """Fails when the doctor, in a checkout whose origin has no repository identity (a
+    path on the machine, or an `@`, a `?`, a `#` or a `\\` in a part of its reduction)
+    or names a host alone, reads a slug from it, asks `code.repos` with a credential of
+    the machine, or prints a `client:code-access` line other than the fixed one, which
+    holds no part of the origin."""
+    read = dc._checkout_slug(_checkout(tmp_path, url))
+    assert read is None
+    sent: list[dict[str, Any]] = []
+
+    def post(base: str, op: str, body: dict[str, Any], token: str, timeout: float):
+        sent.append(body)
+        return 200, {"repos": []}
+
+    checks = dc.code_access_check(read, "https://loom.test", [("plugin/hooks", "tok")], post)
+    assert sent == []
+    assert checks == [
+        (
+            "client:code-access",
+            "WARN",
+            "the origin of this checkout names no repository, so the code index was not "
+            "checked for it",
+        )
+    ]

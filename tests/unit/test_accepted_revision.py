@@ -23,7 +23,7 @@ REPORTED, CORRECTED = "The plan is $20 a month.", "The plan is $25 a month."
 
 def _head(value: Any = CORRECTED, **kw: Any) -> ReadableRow:
     row: dict[str, Any] = {"agent": "cli", "user_id": "-", "session_id": "-"}
-    row.update({"status": "active", "requires_review": False, **kw})
+    row.update({"status": "active", "requires_review": False, "source_trace": "", **kw})
     return ReadableRow(version=7, content_sha256=served_content_sha256(value), **row)
 
 

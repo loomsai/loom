@@ -8,7 +8,10 @@ source's own credential and compared with the contract here:
 
 - `REQUIRED` tables and columns: missing = the source does not serve
   (`ContractFailed` → `tracker_unavailable`, with the names of what is missing);
-- `OPTIONAL` tables: absent = the ops that read them say `not_provided`;
+- `OPTIONAL` tables: a source may lack them, and a read that checks says
+  `not_provided`; a present one meets its minimum, and every other column a
+  statement reads on it (`columns.COLUMNS_READ`) that the source lacks reads
+  its alias or default;
 - `FEATURES`: named optional column groups (the vector leg's `embedding`,
   the bisect scan's `diff`) reported present or absent;
 - `ALIASES`: the accepted forms of a contract column when
@@ -27,8 +30,17 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from server.tracker.domain.columns import COLUMNS_READ, INSTANCES
+from server.tracker.domain.current import (
+    CURRENT,
+    counted_text,
+    retired_from_state,
+    rule_counted,
+)
 
 # --- the contract ------------------------------------------------------------
 
@@ -129,6 +141,15 @@ OPTIONAL: dict[str, dict[str, str]] = {
     "cloud_instances": {"instance_id": "UInt"},
     "rel_instance_mentions": {"from_id": "UUID", "instance_id": "UInt"},
     "slack_incidents": {"incident_id": "String"},
+    # the cross-source bug view: issues, incidents and escalations by their `source`
+    "qa_bugs": {
+        "source_id": "String",
+        "title": "String",
+        "source": "String",
+        "created_at": "DateTime",
+    },
+    # a moved item's earlier `source_id`s: edges written under them stay its edges
+    "item_aliases": {"source_id": "String", "earlier_source_id": "String", "moved_at": "DateTime"},
 }
 
 # optional column groups on required tables, named for the op that needs them
@@ -139,6 +160,11 @@ FEATURES: dict[str, dict[str, dict[str, str]]] = {
     },
     "bisect": {"github_prs": {"diff": "String", "affected_file_paths": "Array(String)"}},
     "merge_time": {"github_prs": {"merged_at": "DateTime"}},
+    # the upstream's own item id, which a move or a visibility change keeps
+    "stable_ids": {
+        "github_issues": {"upstream_id": "String"},
+        "github_prs": {"upstream_id": "String"},
+    },
 }
 
 
@@ -218,13 +244,53 @@ ALIASES: dict[str, dict[str, tuple[Alias, ...]]] = {
     "core_incidents": {
         "severity_level": (Alias("''", note="incidents carry no severity upstream"),),
         "has_test": (_HAS_TEST_FROM_JSON, Alias("CAST(NULL AS Nullable(UInt8))", note="unknown")),
+        # The recorded root cause under its plain names. None has a default: without the
+        # columns an incident's root cause is not provided, never an empty one
+        "rca_confidence": (
+            Alias(
+                "root_cause_confidence",
+                {"root_cause_confidence": "String"},
+                "the source names it root_cause_confidence",
+            ),
+        ),
+        "rca_caused_by_prs": (
+            Alias(
+                "caused_by_prs",
+                {"caused_by_prs": "Array(String)"},
+                "the source names it caused_by_prs",
+            ),
+        ),
+        "rca_fix_prs": (
+            Alias("fix_prs", {"fix_prs": "Array(String)"}, "the source names it fix_prs"),
+        ),
+        "rca_notes": (
+            Alias(
+                "root_cause_notes",
+                {"root_cause_notes": "String"},
+                "the source names it root_cause_notes",
+            ),
+        ),
     },
-    # the cross-source bug view the answer route reads (not a contract table)
+    # `has_test` lies past the table's minimum; its type's default, 0, would read "no test"
+    "support_cases": {
+        "has_test": (_HAS_TEST_FROM_JSON, Alias("CAST(NULL AS Nullable(UInt8))", note="unknown")),
+    },
     "qa_bugs": {
         "severity_level": (
             Alias("severity", {"severity": "String"}, "the source names it `severity`"),
         ),
         "has_test": (_HAS_TEST_FROM_JSON, Alias("CAST(NULL AS Nullable(UInt8))")),
+    },
+    # No default: without either column no instance's current row can be told retired
+    INSTANCES: {
+        "is_retired": (
+            Alias(
+                retired_from_state("state"),
+                {"state": "String"},
+                "deleted, terminated and retired instances are retired; a stopped one "
+                "still runs its version",
+            ),
+        ),
     },
 }
 
@@ -282,6 +348,11 @@ class ContractReport:
     type_mismatches: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     optional_present: list[str] = field(default_factory=list)
     optional_incomplete: dict[str, list[str]] = field(default_factory=dict)
+    # A hidden catalogue is described table by table: the optional table the
+    # credential was refused a DESCRIBE of, not provided, and those a failed
+    # DESCRIBE left unknown, neither provided nor known to be absent
+    refused: list[str] = field(default_factory=list)
+    undescribed: list[str] = field(default_factory=list)
     features: dict[str, bool] = field(default_factory=dict)
     # Contract columns the source expresses another way
     # (table → column → expression), and those it does not provide at all
@@ -303,6 +374,18 @@ class ContractReport:
     stubbed: list[str] = field(default_factory=list)
     mapping_defaulted: dict[str, list[str]] = field(default_factory=dict)
     mapping_errors: list[str] = field(default_factory=list)
+    # feature → table → what a sample of its columns held: `real`, `zero`, `empty`,
+    # `no_rows`, or `unsampled: <error kind>` when the sample's read failed
+    feature_samples: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    @property
+    def unsampled(self) -> bool:
+        """Whether a feature's sample could not be read, so the verdict is kept briefly."""
+        return any(
+            v.startswith(UNSAMPLED)
+            for tables in self.feature_samples.values()
+            for v in tables.values()
+        )
 
     def provides(self, table: str) -> bool:
         if self.mode == "mapping":
@@ -322,6 +405,22 @@ class ContractReport:
         if have is None:  # a report built without its schema (a test, a remembered verdict)
             return table in REQUIRED or table in self.optional_present
         return column in have or column in self.aliased.get(table, {})
+
+    def tier_applies(self, table: str) -> bool:
+        """Whether the source holds real data for the tier column of `table`'s current
+        rule (`current.CURRENT`); without it every environment counts."""
+        rule = CURRENT.get(table)
+        return (
+            rule is not None and rule.tier is not None and self.has_column(table, rule.tier.column)
+        )
+
+    def current(self) -> dict[str, str]:
+        """How the reads count each snapshot table the source provides, in words."""
+        return {
+            t: counted_text(rule_counted(t, tier_applies=self.tier_applies(t)))
+            for t in CURRENT
+            if self.provides(t)
+        }
 
     def capabilities(self) -> dict[str, bool]:
         """What this tracker's data lets loom answer."""
@@ -445,15 +544,59 @@ class ContractReport:
             "type_mismatches": dict(self.type_mismatches),
             "optional_present": list(self.optional_present),
             "optional_incomplete": dict(self.optional_incomplete),
+            "refused": list(self.refused),
+            "undescribed": list(self.undescribed),
             "features": dict(self.features),
+            "feature_samples": {f: dict(t) for f, t in self.feature_samples.items()},
             "aliased": {t: dict(c) for t, c in self.aliased.items()},
             "defaulted": {t: dict(c) for t, c in self.defaulted.items()},
             "projected_columns": {t: len(c) for t, c in self.columns.items()},
+            "current": self.current(),
             "summary": self.summary(),
         }
 
 
 Described = dict[str, dict[str, str]]  # table → column → live type
+
+# --- what a read needs --------------------------------------------------------
+
+# A need on Loom's own setting rather than on the source: the restricted repository
+# whose numbers name a kind's records, `SETTING_INPUT + "incident"` or `+ "escalation"`
+SETTING_INPUT = "LOOM_TRACKER_RESTRICTED_REPOS_JSON."
+UNSAMPLED = "unsampled"
+
+
+def lacking_in(
+    report: ContractReport | None,
+    needs: Iterable[str],
+    *,
+    any_of: Sequence[Sequence[str]] = (),
+    unknown_lacks: bool = False,
+    settings_set: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Each of `needs`, and of the groups `any_of`, that the source does not hold, in
+    declaration order. A table is held when the report provides it; a `table.column`
+    when the report holds real data for it, so a column served only by a default is
+    lacking. A table the check left undescribed is held unless `unknown_lacks`. A
+    `SETTING_INPUT` need is held when it is in `settings_set`, with or without a report;
+    without one every other need is held. `any_of` adds nothing when one group is
+    wholly held, else every group's lacking inputs."""
+
+    def lacks(need: str) -> bool:
+        if need.startswith(SETTING_INPUT):
+            return need not in settings_set
+        if report is None:
+            return False
+        table, _, column = need.partition(".")
+        if table in report.undescribed:
+            return unknown_lacks
+        return not report.provides(table) or bool(column and not report.has_column(table, column))
+
+    out = [n for n in needs if lacks(n)]
+    groups = [[n for n in group if lacks(n)] for group in any_of]
+    if groups and all(groups):
+        out += [n for group in groups for n in group if n not in out]
+    return out
 
 
 def _check_columns(
@@ -484,6 +627,17 @@ def _resolve(
     return still
 
 
+def _default_missing(
+    rep: ContractReport, table: str, wanted: dict[str, str], have: dict[str, str]
+) -> None:
+    """Each column of `wanted` the live table lacks reads its alias, or else its type's
+    default: the statements that read it answer as for a row without it instead of
+    failing, and `has_column` is False for a default."""
+    for col in _resolve(rep, table, [c for c in wanted if c not in have], have):
+        rep.defaulted.setdefault(table, {})[col] = default_expr(wanted[col])
+        rep.columns[table] = list(have)
+
+
 def _renamed(
     rep: ContractReport, described: Described, columns: dict[str, dict[str, str]]
 ) -> Described:
@@ -510,12 +664,22 @@ def diff(
     database: str,
     described: Described,
     columns: dict[str, dict[str, str]] | None = None,
+    *,
+    refused: Iterable[str] = (),
+    undescribed: Iterable[str] = (),
 ) -> ContractReport:
     """Compare a described schema with the contract — pure. `columns` is the
     source's configured renames, table → {contract column: live column}: a live
-    column serves the contract column it names, verified like the column itself."""
+    column serves the contract column it names, verified like the column itself.
+    `refused` and `undescribed`: the optional tables `describe` was refused and
+    left unknown."""
     rep = ContractReport(
-        source=source, database=database, checked_at=time.monotonic(), described=described
+        source=source,
+        database=database,
+        checked_at=time.monotonic(),
+        described=described,
+        refused=list(refused),
+        undescribed=list(undescribed),
     )
     described = _renamed(rep, described, columns or {})
     for table, want in REQUIRED.items():
@@ -541,6 +705,7 @@ def diff(
             ]
         else:
             rep.optional_present.append(table)
+            _default_missing(rep, table, COLUMNS_READ[table], have)
     for table, cols in ALIASES.items():  # tables outside the contract a statement reads
         have = described.get(table)
         if have is None or table in REQUIRED or table in OPTIONAL:
@@ -553,16 +718,11 @@ def diff(
             and t in described
             for t, cols in tables.items()
         )
-        # A feature column the source lacks reads its alias, or else its type's default:
-        # the statements that read it answer as for a row without it instead of failing,
-        # and the feature stays absent (`has_column` is False for a default).
+        # the feature stays absent when one of its columns is a default
         for table, wanted in tables.items():
             have = described.get(table)
-            if have is None:
-                continue
-            for col in _resolve(rep, table, [c for c in wanted if c not in have], have):
-                rep.defaulted.setdefault(table, {})[col] = default_expr(wanted[col])
-                rep.columns[table] = list(have)
+            if have is not None:
+                _default_missing(rep, table, wanted, have)
     rep.ok = not rep.missing_tables and not rep.missing_columns and not rep.type_mismatches
     return rep
 
@@ -580,7 +740,6 @@ def diff_mapped(
     an empty stub. `ok` needs no mapping error and the core of each mapped
     table (`columns.CORE`), `github_issues` at least."""
     from server.tracker.domain import mapping as m
-    from server.tracker.domain.columns import COLUMNS_READ
 
     rep = ContractReport(
         source=source,
@@ -606,6 +765,8 @@ def diff_mapped(
                 rep.mapping_errors.append(str(e))
     rep.stubbed = sorted(t for t in COLUMNS_READ if t not in rep.mapped)
     rep.optional_present = sorted(t for t in rep.mapped if t in OPTIONAL)
+    for name, tables in FEATURES.items():
+        rep.features[name] = all(rep.has_column(t, c) for t, cols in tables.items() for c in cols)
     rep.ok = not rep.mapping_errors and not rep.missing_columns and "github_issues" in rep.mapped
     return rep
 
@@ -654,17 +815,23 @@ IDENTITY_COLUMNS: frozenset[str] = frozenset(
 )
 
 
-# An item's id is uuid5(NAMESPACE_DNS, "<kind>:<source_id>")
-# (namespaces.doc_id) — loom derives it locally and joins `edges` on it, so a
-# view must produce exactly that value. ClickHouse has no uuid5(); this is the
-# RFC 4122 v5 construction in SQL (SHA-1 of namespace bytes + name, version and
-# variant bits set), checked equal to Python's uuid.uuid5 on ClickHouse 26.5.
+# ClickHouse has no uuid5(); this is the RFC 4122 v5 construction in SQL (SHA-1 of
+# namespace bytes + name, version and variant bits set), checked equal to Python's
+# uuid.uuid5 on ClickHouse 26.5. The DNS namespace serves the older item id formula and
+# the ids of the types that are not issues or PRs; an issue's or PR's id is
+# `item_ids.item_id`, over its own namespace, and the forms a reader accepts are
+# `item_ids.py`'s.
 _NAMESPACE_DNS_HEX = "6ba7b8109dad11d180b400c04fd430c8"
 
 
-def uuid5_sql(name_expr: str) -> str:
-    """The ClickHouse expression of uuid5(NAMESPACE_DNS, <name_expr>)."""
-    h = f"SHA1(concat(unhex('{_NAMESPACE_DNS_HEX}'), {name_expr}))"
+def uuid5_sql(name_expr: str, *, namespace_hex: str = _NAMESPACE_DNS_HEX) -> str:
+    """The ClickHouse expression of uuid5(<namespace>, <name_expr>), the namespace given
+    as 32 hex digits (NAMESPACE_DNS by default)."""
+    return uuid5_digest_sql(f"SHA1(concat(unhex('{namespace_hex}'), {name_expr}))")
+
+
+def uuid5_digest_sql(h: str) -> str:
+    """The version-5 UUID of the SHA-1 digest expression `h` (namespace bytes + name)."""
     return (
         f"toUUID(UUIDNumToString(toFixedString(concat(substring({h}, 1, 6), "
         f"char(bitOr(bitAnd(reinterpretAsUInt8(substring({h}, 7, 1)), 15), 80)), "
@@ -674,25 +841,61 @@ def uuid5_sql(name_expr: str) -> str:
     )
 
 
-# the kinds an item table's rows are, public and private (namespaces.item_kinds)
-_ITEM_KIND = {"github_issues": "github_issue", "github_prs": "github_pr"}
-
-
 UUID5_FUNCTION = "loom_uuid5"
 
 
 def uuid5_function_sql() -> str:
-    """The one-time SQL function a team's views call for ids (idempotent)."""
+    """The one-time SQL function a team's views call for the ids of the types that are not
+    issues or PRs (idempotent)."""
     return f"CREATE FUNCTION IF NOT EXISTS {UUID5_FUNCTION} AS (name) -> {uuid5_sql('name')};"
 
 
-def derived_id_sql(table: str) -> str | None:
-    """`id` for an item table, from the view's own `source_id` and
-    `is_private` (aliases in the same SELECT); None for other tables."""
-    kind = _ITEM_KIND.get(table)
-    if kind is None:
+def derived_id_sql(table: str, *, upstream: bool) -> str | None:
+    """`id` for an item table, from the view's own `upstream_id` when it has one
+    (`upstream`), else its `source_id` (aliases in the same SELECT); None for other
+    tables."""
+    from server.tracker.domain.item_ids import FAMILY_OF_TABLE, ITEM_ID_FUNCTION
+
+    family = FAMILY_OF_TABLE.get(table)
+    if family is None:
         return None
-    return f"{UUID5_FUNCTION}(concat(if(is_private = 1, '{kind}_private:', '{kind}:'), source_id))"
+    key = "if(upstream_id != '', upstream_id, source_id)" if upstream else "source_id"
+    return f"{ITEM_ID_FUNCTION}('{family}', {key})"
+
+
+def _end_id_template(end: str) -> str:
+    """An edge end's `id` in a view template, from its type and the `<end>_source_id`
+    placeholder the view's author replaces: `item_ids.end_id_sql`, written with the
+    functions a team's views call."""
+    from server.tracker.domain.item_ids import ITEM_ID_FUNCTION, end_id_sql
+
+    return end_id_sql(
+        f"{end}_type",
+        f"<{end}_source_id>",
+        item=lambda family, key: f"{ITEM_ID_FUNCTION}('{family}', {key})",
+        other=lambda name: f"{UUID5_FUNCTION}({name})",
+    )
+
+
+def _functions_header(body: str) -> str:
+    """The statements that create the id functions a view template's `body` calls, under a
+    line that says why; '' when it calls none."""
+    from server.tracker.domain.item_ids import ITEM_ID_FUNCTION, item_id_function_sql
+
+    called = [
+        (name, sql)
+        for name, sql in (
+            (ITEM_ID_FUNCTION, item_id_function_sql()),
+            (UUID5_FUNCTION, uuid5_function_sql()),
+        )
+        if f"{name}(" in body
+    ]
+    if not called:
+        return ""
+    names = " and ".join(name for name, _ in called)
+    verb = "makes" if len(called) == 1 else "make"
+    statements = "\n".join(sql for _, sql in called)
+    return f"-- ids: loom derives them locally; {names} {verb} the same ones\n{statements}\n\n"
 
 
 def concrete_type(family: str) -> str:
@@ -711,11 +914,32 @@ def default_expr(family: str) -> str:
 
 # --- the contract as a person reads it ---------------------------
 
+# The relations the contract page names for `edges.rel_type`: relation registry names. A
+# view may write any spelling the namespace's registry maps to one of them (an alias), and
+# the readers answer the name (`relation_names`); a spelling the registry does not map is
+# not served.
+REL_FIXES = "fixes"
+REL_REFERENCES = "references"
+REL_DUPLICATE_OF = "duplicate_of"
+REL_CAUSED_BY = "caused_by"
+# from the backport PR to the PR it repeats
+REL_BACKPORT_OF = "backport_of"
+REL_REVERTS = "reverts"
+CONTRACT_RELATIONS: tuple[str, ...] = (
+    REL_FIXES,
+    REL_REFERENCES,
+    REL_DUPLICATE_OF,
+    REL_CAUSED_BY,
+    REL_BACKPORT_OF,
+    REL_REVERTS,
+)
+
 # What a column holds, in the words of docs/features/tracker/record-contract.md — shown
 # beside the column before anyone connects, so the view's author knows what
 # to map. A column without a note is self-explanatory from its name.
 COLUMN_NOTES: dict[str, str] = {
-    "id": "derived from source_id — the template's expression is exact; keep it",
+    "id": "derived from upstream_id when the view has it, else source_id; the template's "
+    "expression is exact, keep it",
     "source_id": "'Org/repo#number' — the repository must be one the tracker lists",
     "number": "the issue or PR number",
     "pr_number": "the PR number (= number)",
@@ -748,9 +972,9 @@ COLUMN_NOTES: dict[str, str] = {
     "from_id": "the item an edge starts at — the template derives it from that item's "
     "'Org/repo#number'",
     "to_id": "the item an edge ends at — derived the same way",
-    "from_type": "github_issue / github_pr / core_incident / support_case (+ _private)",
+    "from_type": "github_issue / github_pr / core_incident / support_case",
     "to_type": "as from_type",
-    "rel_type": "fixes / related_to / duplicate_of / caused_by / backport_of / reverts …",
+    "rel_type": " / ".join(CONTRACT_RELATIONS) + ", or an alias the namespace registers",
 }
 TABLE_NOTES: dict[str, str] = {
     "github_issues": "one row per issue",
@@ -758,6 +982,7 @@ TABLE_NOTES: dict[str, str] = {
     "edges": "the links between items: which PR fixes which issue, duplicates, backports",
     "core_incidents": "production incidents, with stack frames for the frames leg",
     "checks": "CI checks and the tests they ran",
+    "qa_bugs": "issues, incidents and escalations in one view, each row's class in `source`",
 }
 _TRIAGE_PREFIX = "triage_"
 
@@ -813,6 +1038,8 @@ def view_templates(
     default would make the row wrong (identity, text, an edge's ends) rather
     than merely empty. `<your_table>` is the owner's to fill in; loom never
     runs this SQL."""
+    from server.tracker.domain.item_ids import edge_type_sql
+
     out: dict[str, str] = {}
     failing = (
         tables
@@ -824,13 +1051,24 @@ def view_templates(
         if want is None:
             continue
         have = (rep.described if described is None else described).get(table) or {}
+        # a view that holds `upstream_id` keeps it, and its ids follow it
+        stable = FEATURES["stable_ids"].get(table, {})
+        upstream = bool(stable) and all(
+            c in have and family_ok(f, have[c]) for c, f in stable.items()
+        )
+        if upstream:
+            want = {**want, **stable}
         covered = rep.projection(table)
         items: list[tuple[str, str]] = []  # (expression, comment)
         for col, fam in want.items():
             if col in covered:
                 continue  # an alias loom applies itself
             if col in have and family_ok(fam, have[col]):
-                items.append((col, ""))
+                if table == "edges" and col in ("from_type", "to_type"):
+                    # a private issue or PR type names the public type's item
+                    items.append((f"{edge_type_sql(col)} AS {col}", "drops a `_private` suffix"))
+                else:
+                    items.append((col, ""))
             elif col in have:
                 items.append(
                     (
@@ -838,20 +1076,15 @@ def view_templates(
                         f"is {have[col]}, the contract reads {fam}",
                     )
                 )
-            elif col == "id" and derived_id_sql(table):
-                # Derived from source_id — exactly what loom computes
-                items.append(
-                    (
-                        f"{derived_id_sql(table)} AS id",
-                        "derived from source_id and is_private — keep as is",
-                    )
-                )
+            elif col == "id" and (derived := derived_id_sql(table, upstream=upstream)):
+                # exactly what loom computes
+                key = "upstream_id, else source_id" if upstream else "source_id"
+                items.append((f"{derived} AS id", f"derived from {key} — keep as is"))
             elif table == "edges" and col in ("from_id", "to_id"):
                 end = col.split("_")[0]
-                expr = f"{UUID5_FUNCTION}(concat({end}_type, ':', <{end}_source_id>))"
                 items.append(
                     (
-                        f"{expr} AS {col}",
+                        f"{_end_id_template(end)} AS {col}",
                         f"MUST map: replace <{end}_source_id> with the {end} item's "
                         "'Org/repo#number'",
                     )
@@ -872,14 +1105,8 @@ def view_templates(
         # DEFINER — the view reads with its creator's rights, so
         # loom's read-only user needs SELECT on the view only; a plain view reads
         # with the reader's rights and every read through it is ACCESS_DENIED
-        uses_fn = UUID5_FUNCTION in body
         out[table] = (
-            (
-                f"-- ids: loom derives uuid5 ids locally; this function makes the same ones\n"
-                f"{uuid5_function_sql()}\n\n"
-                if uses_fn
-                else ""
-            )
+            _functions_header(body)
             + f"-- <your_table>: the table the record lives in, never {rep.database}.{table}\n"
             f"CREATE OR REPLACE VIEW {rep.database}.{table}\n"
             "DEFINER = CURRENT_USER SQL SECURITY DEFINER AS\n"

@@ -22,6 +22,7 @@ from server.code.app.answers_entry import (
     normalize_question,
 )
 from server.code.store.index import CodeRepo, build_row
+from server.core import governance_journal
 from server.core.shielded import shielded
 from server.observability import degradations
 from server.settings import settings
@@ -336,7 +337,9 @@ def _exact_cached(llm: Any, org: str, ns: str) -> Any:
 async def _remember(ctx: _AskCtx, res: AskResult, llm: Any) -> None:
     """Store a memoizable answer, or a negative entry for an abstain. A partial answer,
     one served from a fallback (a note of the unit `ask` builds it in) and one whose read
-    was cut short (`degradations.unkeepable`) are not stored."""
+    was cut short (`degradations.unkeepable`) are not stored. Nor is an abstain on a
+    history read under the caller's tracker grant: a caller with the grant may be answered
+    from the tracker's records the asking caller could not read."""
     if res.partial or not degradations.keepable():
         return
     try:
@@ -344,6 +347,7 @@ async def _remember(ctx: _AskCtx, res: AskResult, llm: Any) -> None:
             if (
                 int(settings.code_ask_negative_cache_ttl_s)
                 and ctx.index_head
+                and not (res.retrieval is not None and res.retrieval.history_as_caller)
                 and not await _answer_may_be_gone(ctx, "", [])
             ):
                 row = _entry_row(ctx, kind="negative", abstain_reason=res.abstain_reason[:2000])
@@ -536,7 +540,8 @@ async def _tombstone_entry(repo: CodeRepo, entry: dict[str, Any]) -> bool:
             logger.warning("code.ask refused to tombstone an entry with no namespace")
             return False
         row = CodeRepo.tombstone_of("code_answers", entry)
-        await repo.insert_rows("code_answers", [row])
+        with governance_journal.not_journalled("code.answer_cache"):
+            await repo.insert_rows("code_answers", [row])
         return True
     except Exception as e:  # noqa: BLE001 — invalidation is best-effort
         logger.debug("code answer tombstone failed: %s", e)

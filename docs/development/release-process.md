@@ -10,12 +10,13 @@ Loom follows SemVer: the server, the Python and TypeScript SDKs, the web app, th
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Server                        | `server/__init__.py` (`__version__`), `pyproject.toml`, `uv.lock` and `server.json`                                                                                                                                                                                                     |
 | Python SDK                    | `sdk/python/pyproject.toml` and `sdk/python/loom/_version.py`                                                                                                                                                                                                                           |
-| Loom Lite                     | `lite/pyproject.toml`: its `version` and the `clickhouse-loom-server` release it installs                                                                                                                                                                                               |
+| Loom Lite                     | `lite/pyproject.toml`: its `version` and the `clickhouse-loom-server` release it installs, and the launcher version in `lite/npm/package.json`                                                                                                                                          |
 | TypeScript SDK                | `sdk/typescript/package.json`, `sdk/typescript/package-lock.json`, `sdk/typescript/src/version.ts`                                                                                                                                                                                      |
 | Web app                       | `frontend/package.json` and `frontend/package-lock.json`                                                                                                                                                                                                                                |
 | Root skills                   | `.claude-plugin/plugin.json`, `.cursor-plugin/plugin.json`, `plugin.json` and the `metadata.version` of `skills/loom/SKILL.md`, `skills/loom-memory/SKILL.md`, `skills/loom-code/SKILL.md` and `skills/loom-status/SKILL.md`; the last three also state it under the title              |
 | Gemini CLI extension          | `gemini-extension.json`                                                                                                                                                                                                                                                                 |
 | Install commands in the docs  | every `clickhouse-loom==`, `clickhouse-loom[<extras>]==` and `@clickhouse/loom@` install in `docs/features/integrations/frameworks.md`, and the `--ref vX.Y.Z` in `docs/features/integrations/mcp-clients.md` and `docs/features/integrations/gemini-cli.md`                            |
+| Example CronJob               | every `ghcr.io/clickhouse/loom:` image tag in `deploy/okf-sync/cronjob.yaml`                                                                                                                                                                                                            |
 | Helm chart                    | `deploy/helm/loom/Chart.yaml`: `appVersion` (the default tag of the server and extractor images, and the chart's `app.kubernetes.io/version` label) and the chart's own `version`: a minor for a major or minor release, a patch for a patch release                                    |
 | Rust SDK                      | `sdk/rust/Cargo.toml` (its own version; bump it by hand when `sdk/rust/` has changed since the last published crate, and check it with `scripts/release/rust_sdk.py check-version`)                                                                                                     |
 | Claude Code and Codex plugins | `integrations/claude-code-plugin/.claude-plugin/plugin.json`, `integrations/codex-plugin/.codex-plugin/plugin.json` (their own version; bump it on a behaviour change to any file the plugin ships: `hooks/`, `lib/`, `bin/`, `skills/`, `.mcp.json`, the Codex `plugin-defaults.json`) |
@@ -104,6 +105,14 @@ final's run reads it there.
 
 ## Cutting the release
 
+For the first release after 1.4, whose upgrade is a full stop, check one more thing first: a
+target that contains `code.paths_ingest` also contains the rest of the shipped index: the
+`code_paths_apply` worker, the freshness rule that labels an entry stale while a shipment is
+applied (`stale_reason: shipment_unfinished`), the `code_paths` jobs that keep the op's
+batches under the Postgres authority, `code.repo.add`'s `indexer` field and
+`loom code ship`. A release that ships the op without them would stage batches that nothing
+applies, or stage them in ClickHouse, where the next, rolling release could not move them.
+
 1. Check that a scheduled run of `.github/workflows/docker-smoke.yml` on `main` from the past week
    passed:
 
@@ -112,9 +121,9 @@ final's run reads it there.
    ```
 
    Or start a fresh one with `gh workflow run docker-smoke.yml -R ClickHouse/loom --ref main` and
-   read it with `--event workflow_dispatch` in place of `--event schedule`. It scans both images as
+   read it with `--event workflow_dispatch` in place of `--event schedule`. It scans every image as
    the release does, and a scheduled run's failure notifies only the last editor of its schedule.
-   The runs that gate a release build both images uncached and fail on a scan finding: a weekly or
+   The runs that gate a release build the images uncached and fail on a scan finding: a weekly or
    dispatched run, a pull request or pushed commit titled `Release X.Y.Z`, with or without ` (#N)`
    (the release pull request and its merge commit), and a pull request into a `release/X.Y` line and
    a push there (`scripts/gates/docker_smoke_gate.sh`). On other pull requests and pushes the scan
@@ -181,7 +190,7 @@ final's run reads it there.
    git push origin vX.Y.Z
    ```
 
-5. Follow the tag run. It publishes both images and the signed GitHub Release with the notes
+5. Follow the tag run. It publishes the images and the signed GitHub Release with the notes
    from the merged release pull request. After the outside installer and signature checks
    pass, the same run publishes PyPI, npm, crates.io and the MCP Registry, with no approval
    step: each registry environment deploys only from a `v*` tag. Watch the SDK install checks
@@ -241,11 +250,11 @@ in seconds, before any build, and names the fix for each one it finds missing:
 | Prerequisite                                                                                                                                                  | Checked by                                           |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | The repository is public                                                                                                                                      | `preflight`                                          |
-| `ghcr.io/clickhouse/loom` and `loom-extractor` give this repository Write access                                                                              | `preflight` (an upload session it opens and cancels) |
-| Both packages are public, since an install pulls without signing in                                                                                           | `preflight` (an anonymous pull token)                |
+| `ghcr.io/clickhouse/loom`, `loom-extractor` and `loom-transcriber` give this repository Write access                                                          | `preflight` (an upload session it opens and cancels) |
+| The three packages are public, since an install pulls without signing in                                                                                      | `preflight` (an anonymous pull token)                |
 | A `pypi` environment and a PyPI trusted publisher for `release.yml`                                                                                           | the `pypi` job                                       |
 | A `pypi-lite` environment and a PyPI trusted publisher for `release.yml` on `clickhouse-loom-server` and `clickhouse-loom-lite`                               | the `pypi-lite` job                                  |
-| An `npm` environment and an npm trusted publisher for `release.yml`                                                                                           | the `npm` job                                        |
+| An `npm` environment and an npm trusted publisher for `release.yml` on each of `@clickhouse/loom` and `@clickhouse/loom-lite`                                 | the `npm` and `npm-lite` jobs                        |
 | A `crates-io` environment and a [crates.io trusted publisher](https://crates.io/docs/trusted-publishing) for `ClickHouse/loom`, `release.yml` and `crates-io` | the `crates-io` job                                  |
 | An `mcp-registry` environment                                                                                                                                 | the `mcp-registry` job                               |
 | The `pypi`, `pypi-lite`, `npm`, `crates-io` and `mcp-registry` environments deploy only from `v*` tags, with no required reviewer                             | nothing                                              |
@@ -254,8 +263,21 @@ in seconds, before any build, and names the fix for each one it finds missing:
 | `release/**` branches take changes only through pull requests and cannot be deleted or force-pushed                                                           | nothing                                              |
 
 Only a push creates a ghcr.io package, and it creates it private. For an image no release has pushed
-yet, `preflight` warns instead of failing, and that run's `docker-smoke` jobs fail to pull it: set
-the package's visibility to public in its settings, then re-run the failed jobs.
+yet, `preflight` warns instead of failing, and that run's anonymous pulls fail: `docker-smoke` for
+the server and extractor images, `release-check`'s signature check for every image. Set the
+package's visibility to public in its settings, then re-run the failed jobs.
+
+npm requires a package to exist before it accepts a trusted publisher. For the
+first `@clickhouse/loom-lite` release, an npm organization administrator waits
+for `pypi-lite` to publish both wheels, then downloads the `lite-npm` artifact
+from that same successful Lite build on the final tag. Publish the tested
+tarball with `npm publish ./clickhouse-loom-lite-X.Y.Z.tgz --access public --tag latest`
+for the highest final. Use `--tag release-X.Y` for an older line. Re-run the
+failed `npm-lite` job so it can confirm the published version.
+
+Within 48 hours before the next release, register `ClickHouse/loom`, workflow
+`release.yml`, environment `npm`, as the package's trusted publisher with
+direct `npm publish` allowed. An unvalidated registration expires after 48 hours.
 
 Until a release has been signed, make the next tag a release candidate (`vX.Y.Z-rc.1`). Its run
 signs the images and verifies them from outside, and a candidate never moves `:latest`, so a fault
@@ -311,16 +333,17 @@ there costs a candidate number, not a final version.
    from the lockfile it resolves), checks the crate names the tag's commit
    (`scripts/release/rust_sdk.py verify-package`) and refuses a version crates.io lists as yanked;
 6. `docker` builds `ghcr.io/clickhouse/loom` (with the tag's commit as `LOOM_BUILD_COMMIT`,
-   what `/v1/health` reports as `build_commit`) and `ghcr.io/clickhouse/loom-extractor`
-   (the document extractor service), each for linux/amd64 and linux/arm64 on that
+   what `/v1/health` reports as `build_commit`), `ghcr.io/clickhouse/loom-extractor`
+   (the document extractor service) and `ghcr.io/clickhouse/loom-transcriber` (the extractor
+   Dockerfile's `stt` target), each for linux/amd64 and linux/arm64 on that
    architecture's own runner and without the build cache (so from the package archives as
    they are that day), with provenance and an SBOM, pushes each by digest and scans it;
-   `docker-tag` joins each image's two digests under its tags, and tags neither image until
-   all four builds and `rust-package` have passed (a failure there can leave one tagged, and re-running it tags both);
+   `docker-tag` joins each image's two digests under its tags, and tags no image until
+   all six builds and `rust-package` have passed (a failure there can leave one tagged, and re-running it tags each);
    `sign` then signs, by digest, the index `docker-tag` made for each image, with a keyless
    signature (cosign, with the run's GitHub identity, so the certificate names `release.yml`
    and the tag); a run on a tag whose images are out signs nothing. Every run then verifies
-   both images' signatures as users do, so the GitHub Release, PyPI, npm, crates.io and the MCP
+   every image's signature as users do, so the GitHub Release, PyPI, npm, crates.io and the MCP
    Registry wait for a signature that checks ([a failed tag or signature](#a-failed-tag-or-signature));
 7. `docker-smoke` installs the bundle with those images, on the ClickHouse release it
    names, on amd64 and arm64, checks the server image names the tag's commit, then runs
@@ -329,7 +352,7 @@ there costs a candidate number, not a final version.
    one's own `sh` and `awk`, and an upgrade over the previous final release's
    installer, or, in a dry run of a commit after its version's release, over that
    release's own; `scripts/gates/installer_rehearsal.py`);
-8. `github-release` creates the GitHub Release once both images exist and are verified and
+8. `github-release` creates the GitHub Release once every image exists and is verified and
    `rust-package` has passed, with the
    reviewed [release notes](#release-notes) above notes generated from the commits since the
    previous final release (`prepare.py previous`, an output of `version`; a candidate's notes
@@ -352,7 +375,7 @@ there costs a candidate number, not a final version.
    or accepting the downgrade:
    `gh workflow run release.yml --ref vX.Y.Z -f allow_clickhouse_downgrade=true`.
    When neither is taken, move `:latest` (if it moved) and, for a final, `:X.Y` back to the
-   previous release on both images, as in [a failed tag or signature](#a-failed-tag-or-signature);
+   previous release on every image, as in [a failed tag or signature](#a-failed-tag-or-signature);
 9. `sign-files` downloads every file the release now serves, as users do
    (`scripts/release/download_release_files.sh`), and signs each one that is byte-identical to
    this run's build with a keyless signature like the images', into a Sigstore bundle
@@ -367,14 +390,14 @@ there costs a candidate number, not a final version.
    `attach-signatures` finish, the tag run's Sigstore bundles do not verify the replaced files;
 10. `release-check` runs `.github/workflows/release-check.yml` against what
     was just published, signed in to nothing: the one-liner from github.com in the same clean
-    containers, pulling both images anonymously, and verifies the signatures of both images and
+    containers, pulling the server and extractor images anonymously, and verifies the signatures of every image and
     of every release file, which must come from `release.yml` on that tag, as a user does
     ([container images](../operations/deployment.md#container-images),
     [release files](../operations/deployment.md#release-files)); a file without its
     `.sigstore.json` fails. A release published before the release workflow signed its images,
     or its files, lacks those signatures, so a check of it fails its `signatures` job.
 
-The server and extractor images are published before the GitHub Release, so an installer
+Every image is published before the GitHub Release, so an installer
 shown on the release page never points at a missing image.
 
 After `release-check` verifies the signed files and rehearses a clean install and upgrade,
@@ -385,6 +408,7 @@ the same tag run publishes:
 | `pypi`         | `clickhouse-loom` to PyPI                                   | Publishes the verified wheel and sdist with OIDC once `pypi-lite` published a final's Lite, since a final's SDK runs it, or at once while PyPI says the chdb-core release Lite pins is not there. Skips files already accepted. |
 | `pypi-lite`    | `clickhouse-loom-server` and `clickhouse-loom-lite` to PyPI | Publishes the wheels `lite` (`lite.yml`, called at the tag) built, scanned and smoke-tested, with OIDC. Runs only on finals, and only once the chdb-core release Lite pins is on PyPI.                                          |
 | `npm`          | `@clickhouse/loom` to npm                                   | Publishes the verified tarball with OIDC and provenance. Uses `latest` for the highest final, `next` for a candidate and `release-X.Y` for an older line's patch.                                                               |
+| `npm-lite`     | `@clickhouse/loom-lite` to npm                              | Publishes the tarball tested by `lite` with OIDC and provenance after `pypi-lite` publishes the matching wheels. Uses `latest` for the highest final and `release-X.Y` for an older line.                                       |
 | `crates-io`    | `clickhouse-loom` to crates.io                              | Publishes the independent version in `sdk/rust/Cargo.toml` with OIDC and the verified dependency lock. Skips versions already published and runs only on finals.                                                                |
 | `mcp-registry` | `server.json` to the MCP Registry                           | Uses GitHub OIDC and a pinned publisher. Skips listed versions and runs only on finals.                                                                                                                                         |
 
@@ -418,7 +442,7 @@ signature](#a-failed-tag-or-signature) recovers.
 
 **Why publish the verified files.** A job that rebuilt its own artifact could ship unchecked bytes. Publishing what `verify` passed means the GitHub Release and the registries carry the same bytes. The crate is the exception: `cargo publish` packs it again from the tag's source and the lockfile `rust-package` resolved, and a crate version crates.io already has is skipped, so a change under `sdk/rust/` reaches crates.io only with a new crate version.
 
-**Why the server wheel is on PyPI.** A team runs the server from the image. One user runs the same wheel as Loom Lite (`clickhouse-loom-lite`, which pins it), so a final release publishes both from `pypi-lite`, after `release-check` as the SDK and once the chdb-core release Lite pins is on PyPI, and a tag whose run fails before then publishes neither. When PyPI does not answer `lite`'s check for that chdb-core release, the job fails and the Python SDK waits with it: re-running the run's failed jobs asks again. The `pypi`, `pypi-lite` and `npm` jobs need trusted publishers registered for this repository (their GitHub environments).
+**Why the server wheel is on PyPI.** A team runs the server from the image. One user runs the same wheel as Loom Lite (`clickhouse-loom-lite`, which pins it), so a final release publishes both from `pypi-lite`, after `release-check` as the SDK and once the chdb-core release Lite pins is on PyPI, and a tag whose run fails before then publishes neither. When PyPI does not answer `lite`'s check for that chdb-core release, the job fails and the Python SDK waits with it: re-running the run's failed jobs asks again. The `pypi`, `pypi-lite`, `npm` and `npm-lite` jobs need trusted publishers registered for this repository (their GitHub environments).
 
 ### A failed tag or signature
 
@@ -437,7 +461,7 @@ A failed `docker-tag` (one image tagged, not the other) or a failed `sign` (Sigs
   on a published tag verifies signatures but cannot make them. Release a new version.
 
 Until that version is out, the build's moving tags still name it. Point `:latest` (if it moved) and,
-for a final, `:X.Y` back at the previous release that carried each, for both images. An `X.Y.0` has
+for a final, `:X.Y` back at the previous release that carried each, for every image. An `X.Y.0` has
 no earlier release carrying `:X.Y`, which names this build until `X.Y.1` is out. When the build is
 also the Latest release, point Latest at the highest final below it
 (`gh release edit v<previous> -R ClickHouse/loom --latest`), and from then on never dispatch or
@@ -555,6 +579,7 @@ Agents and people find Loom through these listings. Each reads files in this rep
 | MCP Registry, and the directories that copy it | `server.json`: its metadata and a remote at `https://{loom_host}/mcp` with an optional secret `Authorization` header                                                                 | the `mcp-registry` job on each final release                                                                                                                                                                                                 |
 | PyPI page of `clickhouse-loom`                 | the `[project]` metadata of `sdk/python/pyproject.toml`, and `sdk/python/README.md` as the page body                                                                                 | the `pypi` job on each release; the page shows the highest final version, or the highest candidate before the first final                                                                                                                    |
 | npm page of `@clickhouse/loom`                 | the metadata of `sdk/typescript/package.json`, and `sdk/typescript/README.md` as the page body                                                                                       | the `npm` job on each release; the page shows the version tagged `latest`, which the job sets only for the highest final                                                                                                                     |
+| npm page of `@clickhouse/loom-lite`            | `lite/npm/package.json` and `lite/npm/README.md`                                                                                                                                     | `npm-lite` after the matching Python release                                                                                                                                                                                                 |
 | crates.io page of `clickhouse-loom`            | the `[package]` metadata of `sdk/rust/Cargo.toml`, and `sdk/rust/README.md` as the page body                                                                                         | the `crates-io` job on each final release whose crate version crates.io does not have                                                                                                                                                        |
 | Claude plugin directory                        | `integrations/claude-code-plugin/.claude-plugin/plugin.json` (`displayName`, `description`, `keywords`, `icon`, `documentationUrl`, `supportUrl`, `privacyPolicyUrl`) and the README | submitted once in the developer portal; later versions are picked up from the tracked branch. The icon is read only on the first submission                                                                                                  |
 | Claude Code plugin suggestions                 | the `relevance` block of the `loom` entry in `.claude-plugin/marketplace.json`: the `loom` command, Loom's config files, an SDK dependency in a manifest                             | read from the marketplace on the default branch; shown only where an administrator allowlists the marketplace (`pluginSuggestionMarketplaces`)                                                                                               |

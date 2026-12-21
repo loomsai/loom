@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 import pytest
+import table_fakes
 from loom_source_worker import service_backend, sync, sync_main
 from loom_source_worker._startup import StartupError
 from loom_source_worker.loom_client import ClaimLost, HttpLoom, LoomError, LoomOps, OpsUnavailable
@@ -113,6 +114,46 @@ def test_a_profile_digest_is_canonical_and_check_prints_it(
 
     feeds = parse_profile(b'{"reader": "feeds"}').digest
     assert capsys.readouterr().out == f"{feeds}  feeds.json\n{profile.digest}  wiki.json\n"
+
+
+def test_check_prints_how_many_paths_a_field_profile_keeps_and_redacts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = _settings(tmp_path)
+    fields = {"keep": ["item_id", "title", "contact.email"], "redact": {"contact.email": "mask"}}
+    password = table_fakes.secret(tmp_path / "password", "table-password")
+    for name, keys in (("plain.json", {}), ("profiled.json", {"fields": fields})):
+        (tmp_path / "profiles" / name).write_text(
+            json.dumps(table_fakes.document(password, **keys))
+        )
+    _run_main(monkeypatch, tmp_path, settings, "--check")
+
+    def digest(**keys: Any) -> str:
+        return parse_profile(json.dumps(table_fakes.document(password, **keys)).encode()).digest
+
+    assert capsys.readouterr().out == (
+        f"{digest()}  plain.json\n{digest(fields=fields)}  profiled.json  fields keep=3 redact=1\n"
+    )
+
+
+def test_check_reads_the_field_profile_of_a_reader_that_does_not_run_here(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when `--check` counts a field profile no reader read, or prints a line for
+    a profile whose field profile does not load."""
+    settings = _settings(tmp_path)
+    profile = {"reader": "pages", "origin": "https://docs.example.com"}
+    path = tmp_path / "profiles" / "pages.json"
+    path.write_text(json.dumps({**profile, "fields": {"keep": ["a", "b"]}}))
+    _run_main(monkeypatch, tmp_path, settings, "--check")
+    digest = parse_profile(path.read_bytes()).digest
+    assert capsys.readouterr().out == f"{digest}  pages.json  fields keep=2 redact=0\n"
+    for fields in ({"keep": ["a"], "redact": {"a": "hash"}}, {"keep": "a"}, {"redact": {}}):
+        path.write_text(json.dumps({**profile, "fields": fields}))
+        with pytest.raises(SystemExit) as stopped:
+            _run_main(monkeypatch, tmp_path, settings, "--check")
+        assert stopped.value.code == "loom-source-sync: invalid reader profile"
+        assert capsys.readouterr().out == ""
 
 
 def test_a_profile_its_reader_does_not_admit_stops_the_process(
@@ -432,3 +473,40 @@ def test_the_sync_worker_loads_no_listener() -> None:
         [sys.executable, "-c", script], capture_output=True, text=True, check=False
     )
     assert (ran.returncode, ran.stdout, ran.stderr) == (0, "loaded: \n", "")
+
+
+@pytest.mark.parametrize(
+    ("command", "names"),
+    [("qualify", ("--offline", "--live", "--fixtures-digest")), ("spec-check", ("--profile",))],
+)
+def test_a_subcommand_reads_no_settings_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    names: tuple[str, ...],
+) -> None:
+    """Fails when `qualify` or `spec-check` reads the settings file, which an operator
+    checking a spec on a laptop has none of, or its help names none of its options."""
+    monkeypatch.setenv(sync_main.CONFIG_VARIABLE, str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sys, "argv", ["loom-source-sync", command, "--help"])
+    with pytest.raises(SystemExit) as exited:
+        sync_main.main()
+    assert exited.value.code == 0
+    out = capsys.readouterr().out
+    assert all(name in out for name in names)
+
+
+def test_an_unknown_subcommand_exits_2_with_a_usage_naming_each_subcommand(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when an unknown subcommand serves, reads the settings file or exits
+    without the usage line that names `qualify` and `spec-check`."""
+    monkeypatch.setenv(sync_main.CONFIG_VARIABLE, str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sys, "argv", ["loom-source-sync", "qualfy"])
+    with pytest.raises(SystemExit) as exited:
+        sync_main.main()
+    assert exited.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("usage: loom-source-sync")
+    assert "qualify" in err and "spec-check" in err

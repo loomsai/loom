@@ -33,7 +33,7 @@ query FeedIssues($team: ID!, $since: DateTimeOrDuration!, $until: DateTimeOrDura
   issues(filter: { team: { id: { eq: $team } }, updatedAt: { gte: $since, lte: $until } },
          orderBy: updatedAt, first: $first, after: $after, includeArchived: true) {
     nodes {
-      number title description priority createdAt updatedAt completedAt canceledAt trashed
+      id number title description priority createdAt updatedAt completedAt canceledAt trashed
       team { id }
       state { type }
       creator { displayName }
@@ -69,7 +69,9 @@ async def _query(api_key: str, query: str, variables: dict[str, Any]) -> dict[st
     try:
         # not a setting: fixed per-request ceiling inside the operator CLI turn
         async with asyncio.timeout(15):
-            return await linear.graphql(
+            # The operator's feed holds no source credential and paces its own pages
+            # (`linear.pause`), so it draws from no upstream budget.
+            return await linear.graphql_undrawn(
                 api_key, query, variables, "tracker feed", max_bytes=PAGE_MAX_BYTES, strict=True
             )
     except linear.LinearError as exc:

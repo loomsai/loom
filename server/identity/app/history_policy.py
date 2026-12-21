@@ -308,6 +308,7 @@ async def rules_for(org: str, namespace: str, ch: Any | None = None) -> list[Pol
     if hit is not None:
         return hit
     started = time.monotonic()
+    generation = _cache.generation  # an `invalidate` while the read runs voids its put
     from server.core.ch import sequential_reads
 
     with sequential_reads():  # a rule another replica just stored
@@ -325,7 +326,7 @@ async def rules_for(org: str, namespace: str, ch: Any | None = None) -> list[Pol
                 str(e)[:200],
             )
             continue
-    _cache.put((org, namespace), rules, started=started)
+    _cache.put((org, namespace), rules, started=started, generation=generation)
     return rules
 
 

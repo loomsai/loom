@@ -97,6 +97,16 @@ def test_register_sends_each_review_setting_only_when_given() -> None:
     assert not set(REVIEW_SETTINGS) & set(plain)
 
 
+def test_register_sends_tags_only_when_given() -> None:
+    """Omitted tags keep the stored ones on the server, the `auto-registered` marker among
+    them; an empty list clears them."""
+    assert "tags" not in _body(lambda a: a.namespaces.register(owner_email="ops@example.com"))
+    tagged = _body(lambda a: a.namespaces.register(owner_email="ops@example.com", tags=["t"]))
+    assert tagged["tags"] == ["t"]
+    cleared = _body(lambda a: a.namespaces.register(owner_email="ops@example.com", tags=[]))
+    assert cleared["tags"] == []
+
+
 def test_audit_list_sends_fields_only_when_given() -> None:
     body = _body(lambda a: a.audit.list(fields=["event_type", "actor"]))
     assert body["fields"] == ["event_type", "actor"]

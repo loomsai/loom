@@ -1,10 +1,23 @@
 import { cleanup, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "../api";
+import { ApiError, type CodeRepoSummary, listCodeRepos } from "../api";
 import { listLegalHolds, placeLegalHold, updateLegalHold, type LegalHold } from "../api/legalHolds";
 import { listKnowledgeSources } from "../api/knowledgeSources";
-import { NOT_IN_RELEASE, NOT_READY, PlaceLegalHoldDialog, placeErrorCopy } from "./PlaceLegalHoldDialog";
+import {
+  coverageLine,
+  NOT_IN_RELEASE,
+  NOT_READY,
+  PlaceLegalHoldDialog,
+  placeErrorCopy,
+  repositoriesIn,
+  TARGETS_NOT_READY,
+} from "./PlaceLegalHoldDialog";
+
+vi.mock("../api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api")>()),
+  listCodeRepos: vi.fn(),
+}));
 
 vi.mock("../api/legalHolds", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/legalHolds")>()),
@@ -39,7 +52,11 @@ const source = (name: string, extra: Record<string, unknown> = {}) =>
 const refusal = (status: number, code: string, detail: Record<string, unknown>, message = "server words") =>
   new ApiError({ status, code, message, detail });
 
+const repo = (namespace: string, docs: Record<string, unknown> | null) =>
+  ({ namespace, repo: "acme/handbook", repo_key: "git.example/acme/handbook", documents: docs }) as never;
+
 beforeEach(() => {
+  vi.mocked(listCodeRepos).mockResolvedValue([]);
   vi.mocked(listKnowledgeSources).mockResolvedValue({
     sources: [
       source("weekly-planning"),
@@ -110,6 +127,22 @@ describe("PlaceLegalHoldDialog", () => {
     }
   });
 
+  // Fails when the dry run's count of documents an exclusion rule matched is not said
+  // beside the retention count before the hold is placed.
+  it("warns of the documents an exclusion rule matched the hold would keep", async () => {
+    vi.mocked(placeLegalHold).mockResolvedValueOnce({
+      hold: { ...DRAFT, conflicts: { past_retention: 3, rule_matched: 1 } },
+      placed: false,
+    });
+    const { user, dialog } = await fillIn();
+    await user.click(within(dialog).getByRole("button", { name: "Check coverage" }));
+    expect(
+      await within(dialog).findByText(
+        "3 of these documents are past their source's retention and 1 matches an exclusion rule. The hold keeps them until it is released; then they are deleted.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it.each([
     [refusal(409, "PRECONDITION_FAILED", { reason: "holds_not_in_release" }), NOT_IN_RELEASE],
     [refusal(503, "OVERLOADED", { reason: "holds_not_ready", retry_after_s: 30 }), NOT_READY],
@@ -177,5 +210,82 @@ describe("PlaceLegalHoldDialog", () => {
     await user.click(await within(dialog).findByRole("button", { name: "Add to hold" }));
     await waitFor(() => expect(onPlaced).toHaveBeenCalledWith(expect.objectContaining({ hold_id: "H-7" })));
     expect(placeLegalHold).not.toHaveBeenCalled();
+  });
+});
+
+describe("PlaceLegalHoldDialog: mirrored sources and repository documents", () => {
+  // Fails when a source synced into the namespace's mirror cannot be held, or when a
+  // repository whose documents live in the namespace is not offered as a target.
+  it("offers a mirrored source and the namespace's repository documents", async () => {
+    vi.mocked(listKnowledgeSources).mockResolvedValue({
+      sources: [source("drive", { access: "mirrored", kind: "gdrive" }), source("mirror", { access: "mirrored" })],
+      enabled: true,
+    });
+    vi.mocked(listCodeRepos).mockResolvedValue([
+      repo("eng", { repo_id: "9dc8f06881", namespace: "eng", count: 12 }),
+      repo("eng-feature", { repo_id: "9dc8f06881", namespace: "eng", count: 12 }),
+      repo("other", { repo_id: "0123456789", namespace: "other", count: 3 }),
+    ]);
+    const hold: LegalHold = {
+      ...DRAFT,
+      targets: [
+        { kind: "source", value: "drive", source_state: "live", title: "" },
+        { kind: "repository", value: "9dc8f06881", title: "" },
+      ],
+      coverage: [
+        { target: "source:drive", documents: 0, mirrored: true },
+        { target: "repository:9dc8f06881", documents: 12, mirrored: false },
+      ],
+      documents: 12,
+    };
+    vi.mocked(placeLegalHold).mockResolvedValueOnce({ hold, placed: false });
+    const user = userEvent.setup();
+    render(<PlaceLegalHoldDialog org="acme" namespace="eng" onClose={() => {}} onPlaced={() => {}} />);
+    const dialog = await screen.findByRole("dialog", { name: "New legal hold" });
+    await user.type(within(dialog).getByLabelText("Matter or reason"), "Matter 2026-14");
+    await user.click(await within(dialog).findByLabelText("drive (copies in the mirror)"));
+    expect(within(dialog).getByLabelText("mirror (its copies live elsewhere)")).toBeDisabled();
+    await user.click(await within(dialog).findByLabelText("git.example/acme/handbook (12 documents)"));
+    expect(within(dialog).queryByText(/0123456789|3 documents/)).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Check coverage" }));
+    expect(vi.mocked(placeLegalHold).mock.calls[0][1]).toEqual({
+      reason: "Matter 2026-14",
+      targets: [
+        { kind: "source", value: "drive" },
+        { kind: "repository", value: "repo:9dc8f06881" },
+      ],
+      dry_run: true,
+    });
+    expect(
+      await within(dialog).findByText(
+        "Covers 12 documents: drive: copies in the mirror are kept (not counted), git.example/acme/handbook 12",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("offers no repository where none keeps its documents, or when the read fails", async () => {
+    vi.mocked(listCodeRepos).mockRejectedValueOnce(new Error("forbidden"));
+    render(<PlaceLegalHoldDialog org="acme" namespace="eng" onClose={() => {}} onPlaced={() => {}} />);
+    const dialog = await screen.findByRole("dialog", { name: "New legal hold" });
+    await within(dialog).findByLabelText("weekly-planning");
+    expect(within(dialog).queryByText("Repository documents")).toBeNull();
+    expect(
+      repositoriesIn(
+        [repo("eng", null), repo("eng", { repo_id: "", namespace: "eng", count: 1 })] as CodeRepoSummary[],
+        "eng",
+      ),
+    ).toEqual([]);
+  });
+
+  it("words the fleet refusal of the new targets without blocking the others", () => {
+    const copy = placeErrorCopy(refusal(503, "OVERLOADED", { reason: "rollout_incomplete", retry_after_s: 30 }));
+    expect(copy).toEqual({ text: TARGETS_NOT_READY, blocks: false });
+    expect(
+      coverageLine({
+        ...DRAFT,
+        coverage: [{ target: "repository:9dc8f06881", documents: 2 }],
+        documents: 2,
+      }),
+    ).toBe("Covers 2 documents: repository 9dc8f06881 2");
   });
 });

@@ -127,6 +127,7 @@ def mirror(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
         discovery_sources=sources,
         discovery_reader=None,
         current=lambda _item: True,
+        discoverable=lambda _item: True,
     )
 
     def add(uri: str, dated_at: datetime, tags: tuple[str, ...] = ()) -> None:

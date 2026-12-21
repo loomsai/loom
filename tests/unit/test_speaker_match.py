@@ -3,6 +3,7 @@ email, Slack member id or a name no participant ties to another person's email."
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, datetime
 
 import pytest
@@ -69,6 +70,11 @@ def test_a_slack_member_id_matches_in_a_chat_and_not_in_a_meeting() -> None:
     assert _match(person, chat, text).basis == "slack_id"
     meeting, text = _map([("ana", "", "U0123ABC")], [("ana", 0, "hi")])
     assert _match(person, meeting, text).basis == ""
+    # An issue thread is a chat whose store ids are its tracker's: an id equal to the
+    # person's Slack id is not theirs.
+    issue = dataclasses.replace(chat, item_type="issue_thread")
+    found = _match(person, issue, text)
+    assert (found.basis, found.turn_ids, found.participants) == ("", (), ())
 
 
 def test_a_name_another_persons_email_holds_is_not_matched() -> None:
@@ -173,16 +179,21 @@ def test_a_turn_hash_ignores_spacing_and_case_and_not_a_word() -> None:
 
 
 def test_the_preview_hash_ignores_key_order() -> None:
-    a = sm.preview_sha256(
-        {"eng": {"u1": ["Ana", "Ana R."], "u2": []}, "ops": {"u3": ["Ana"]}},
-        {"eng": {"u1": ["h2", "h1"]}, "ops": {"u3": ["h3"]}},
+    eng = sm.preview_namespace_sha256({"u1": ["n1", "n2"], "u2": []}, {"u1": ["h2", "h1"]})
+    ops = sm.preview_namespace_sha256({"u3": ["n1"]}, {"u3": ["h3"]})
+    a = sm.preview_sha256({"eng": eng, "ops": ops})
+    assert eng == sm.preview_namespace_sha256(
+        {"u2": [], "u1": ["n2", "n1"]}, {"u1": ["h1", "h2"], "u2": []}
     )
-    b = sm.preview_sha256(
-        {"ops": {"u3": ["Ana"]}, "eng": {"u2": [], "u1": ["Ana R.", "Ana"]}},
-        {"ops": {"u3": ["h3"]}, "eng": {"u1": ["h1", "h2"]}},
-    )
-    assert a == b
-    assert a != sm.preview_sha256({"eng": {"u1": ["Ana"]}}, {"eng": {"u1": ["h1"]}})
+    assert a == sm.preview_sha256({"ops": ops, "eng": eng})
+    assert a != sm.preview_sha256({"eng": eng})
+    assert eng != sm.preview_namespace_sha256({"u1": ["n1"], "u2": []}, {"u1": ["h1", "h2"]})
+
+
+def test_a_label_hash_is_keyed_by_the_org_and_blank_for_a_blank_label() -> None:
+    assert sm.label_hash("acme", "Ana Ruiz") == ph.person_hash("acme", "name", "Ana Ruiz")
+    assert sm.label_hash("acme", "Ana Ruiz") != sm.label_hash("globex", "Ana Ruiz")
+    assert sm.label_hash("acme", "  ") == ""
 
 
 def test_a_decision_quotes_the_person_from_eight_words_on() -> None:
@@ -320,3 +331,102 @@ def test_a_document_no_longer_listed_at_the_same_revision_did_not_change() -> No
     """Other identifiers, or the cap, left it out: its sources did not move."""
     gone = sm.GoneDoc(title="Board prep", revision=1, item_time=None, deleted=False)
     assert sm.change_lines({"u": ["a", "b"]}, {"u": 1}, {}, {"u": gone}) == []
+
+
+def test_removed_turn_keys_are_sorted_distinct_prefixes_of_the_turn_hashes() -> None:
+    m, text = _map(
+        [("Ana Ruiz", "ana@acme.com", "")],
+        [
+            ("Ana Ruiz", 0, "We ship on Friday"),
+            ("Ana Ruiz", 0, "We ship on Friday"),
+            ("Ana Ruiz", 0, "Done"),
+        ],
+    )
+    keys = sm.removed_turn_keys(m, text, {1, 2, 3})
+    assert len(keys) == 2
+    assert list(keys) == sorted(keys)
+    assert all(len(k) == sm.REMOVED_KEY_CHARS and int(k, 16) >= 0 for k in keys)
+    assert sm.turn_sha256("Ana Ruiz", "We ship on Friday")[: sm.REMOVED_KEY_CHARS] in keys
+
+
+def test_a_removed_turn_key_ignores_spacing_and_case_and_not_a_word() -> None:
+    m, text = _map([], [("Ana Ruiz", 0, "We ship on Friday")])
+    spaced, spaced_text = _map([], [("ana  ruiz", 0, "we  SHIP on friday")])
+    other, other_text = _map([], [("Ana Ruiz", 0, "We ship on Monday")])
+    key = sm.removed_turn_keys(m, text, {1})
+    assert sm.removed_turn_keys(spaced, spaced_text, {1}) == key
+    assert sm.removed_turn_keys(other, other_text, {1}) != key
+    assert sm.removed_turn_keys(m, text, set()) == ()
+
+
+_EIGHT = "one two three four five six seven eight"
+
+
+def test_a_leaked_window_is_an_eight_word_run_of_a_removed_turn_only() -> None:
+    assert sm.leaked_windows([f"x {_EIGHT} y"], [_EIGHT], []) == 1
+    assert sm.leaked_windows(["one two three four five six seven"], [_EIGHT], []) == 0
+    # Another speaker said the same words: they stay with that speaker's turn.
+    assert sm.leaked_windows([f"x {_EIGHT} y"], [_EIGHT], [f"said {_EIGHT}"]) == 0
+
+
+def test_a_leaked_window_in_a_title_or_topic_counts() -> None:
+    assert sm.leaked_windows(["clean body", _EIGHT, ""], [_EIGHT], []) == 1
+    assert sm.leaked_windows(["clean body", "Meeting", _EIGHT], [_EIGHT], []) == 1
+
+
+def _entry(selected: dict[str, frozenset[str]]) -> sm.SuppressionEntry:
+    return sm.SuppressionEntry(
+        entry_id="sx_1",
+        erasure_id="er_1",
+        reference="",
+        person=sm.HashedPerson("o", frozenset(), frozenset(), frozenset()),
+        retitle_later=True,
+        retitled=frozenset(),
+        selected=selected,
+        kept_titles=frozenset(),
+        decision_reach=("eng",),
+        include_naming_decisions=False,
+        state="active",
+    )
+
+
+def test_selected_for_is_none_when_not_narrowed_and_empty_when_deselected() -> None:
+    entry = _entry({"a1": frozenset(), "a2": frozenset({"h"})})
+    assert entry.selected_for("a0") is None
+    assert entry.selected_for("a1") == frozenset()
+    assert entry.selected_for("a2") == frozenset({"h"})
+
+
+def test_an_entry_reaches_the_namespaces_of_its_decision_reach() -> None:
+    assert _entry({}).reaches("eng")
+    assert not _entry({}).reaches("sales")
+    with pytest.raises(ValueError):
+        dataclasses.replace(_entry({}), decision_reach=None).reaches("eng")
+    assert dataclasses.replace(_entry({}), decision_reach=("*",)).reaches("sales")
+
+
+def test_receipt_spellings_are_the_persons_values_lower_cased() -> None:
+    """Of the values receipts and ledger rows name people by, the person's: an unmapped
+    id by its chat member id or address, any other value by its address, a `user:`
+    audience entry's included. Each as the erasure predicates bind it."""
+    person = sm.HashedPerson(
+        "acme",
+        frozenset({ph.person_hash("acme", "email", "ana@acme.com")}),
+        frozenset({ph.person_hash("acme", "slack_id", "U0ACME42")}),
+        frozenset(),
+    )
+    values = [
+        "unmapped:U0ACME42",
+        "user:unmapped:u0acme42",
+        "unmapped:ana@acme.com",
+        "Ana@Acme.com",
+        "user:ANA@acme.com",
+        "unmapped:U0OTHER",
+        "ben@acme.com",
+        "U0ACME42",  # no prefix and no address: never a receipt's spelling of the person
+        "user:",
+        "unmapped:",
+    ]
+    unmapped, addresses = sm.receipt_spellings(person, values)
+    assert unmapped == {"unmapped:u0acme42", "unmapped:ana@acme.com"}
+    assert addresses == {"ana@acme.com"}

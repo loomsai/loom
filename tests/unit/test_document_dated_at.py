@@ -1,5 +1,5 @@
 """`dated_at` holds a document's date: its source date when its metadata holds one the
-column can read, else its write time. The migration's own statements run on
+column can read, else its write time. The migrations' own statements run on
 clickhouse-local over rows written before them (the columns are computed on read) and
 after them (computed by an insert that names neither column, as a build that predates
 them makes)."""
@@ -15,7 +15,8 @@ from tests.unit.clickhouse_local import CLICKHOUSE, migration, run
 
 pytestmark = pytest.mark.skipif(not CLICKHOUSE, reason="clickhouse binary not installed")
 
-MIGRATION = "142_document_source_columns.sql"
+# The columns, then the range check that also holds on ClickHouse 26.8.
+MIGRATIONS = ("142_document_source_columns.sql", "293_dated_at_before_1970.sql")
 WRITTEN = "2024-01-02 03:04:05"
 LINK = "https://pages.example.com/page-1?tab=2"
 
@@ -43,6 +44,7 @@ CASES: dict[str, tuple[Any, str, str]] = {
     "not-text": ({"source_modified_at": {"at": 1}}, WRITTEN, ""),
     "year-0001": ({"source_modified_at": "0001-01-01T00:00:00+00:00"}, WRITTEN, ""),
     "year-1969": ({"source_modified_at": "1969-12-31T23:59:59+00:00"}, WRITTEN, ""),
+    "fraction-1969": ({"source_modified_at": "1969-12-31T23:59:59.500000+00:00"}, WRITTEN, ""),
     "year-2100": ({"source_modified_at": "2100-01-01T00:00:00+00:00"}, WRITTEN, ""),
     "year-2101": ({"source_modified_at": "2101-06-01T00:00:00+00:00"}, WRITTEN, ""),
     "year-9999": ({"source_modified_at": "9999-12-31T23:59:59+00:00"}, WRITTEN, ""),
@@ -69,8 +71,9 @@ def _setup() -> list[str]:
     ]
     before = [_insert(table, column, "before") for table, column in tables]
     after = [_insert(table, column, "after") for table, column in tables]
-    # Twice: a boot that runs the migration again changes nothing.
-    return [*created, *before, *migration(MIGRATION), *migration(MIGRATION), *after]
+    migrated = [statement for name in MIGRATIONS for statement in migration(name)]
+    # Twice: a boot that runs the migrations again changes nothing.
+    return [*created, *before, *migrated, *migrated, *after]
 
 
 @pytest.mark.parametrize("table", ["chunks", "documents"])

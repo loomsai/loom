@@ -1,9 +1,10 @@
 """An org's own end-user token issuers against a real Postgres (server/auth/org_issuers.py,
 the org_token_issuers migration), on a database of the test's own (LOOM_PG_DSN): a row
 written and read back field by field, a change that keeps every field it leaves out, a
-change of an issuer the org does not have, the index of orgs with an enabled issuer, the cap
-on an org's issuers with a create waiting on another's, the delete, and an org's deletion
-leaving none of its rows and every other org's."""
+change of an issuer the org does not have, required claim conditions set, kept, cleared and
+read as unreadable when the stored value is not one, the index of orgs with an enabled
+issuer, the cap on an org's issuers with a create waiting on another's, the delete, and an
+org's deletion leaving none of its rows and every other org's."""
 
 from __future__ import annotations
 
@@ -42,7 +43,12 @@ async def dsn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
 
 
 async def _write(org: str = "acme", issuer: str = ISSUER, **kw: object) -> object:
-    fields: dict[str, object] = {"jwks_url": JWKS, "audiences": None, "enabled": None}
+    fields: dict[str, object] = {
+        "jwks_url": JWKS,
+        "audiences": None,
+        "enabled": None,
+        "required_claims": None,
+    }
     return await org_issuers.write(org, issuer, **(fields | kw))  # type: ignore[arg-type]
 
 
@@ -79,6 +85,48 @@ async def test_an_issuer_is_written_read_back_and_changed(dsn: str) -> None:
     # A change of an issuer the org does not have writes nothing.
     assert await _write(issuer="https://other.example", jwks_url=None, enabled=True) is None
     assert await org_issuers.rows("acme") == (again,)
+
+
+async def test_required_claims_are_set_kept_and_cleared(dsn: str) -> None:
+    assert (await _write()).required_claims == ()
+    conditions = {"azp": "app-1", "aud": "chat*"}
+    written = await _write(required_claims=conditions)
+    assert written == org_issuers.OrgIssuer(
+        org="acme",
+        issuer=ISSUER,
+        jwks_url=JWKS,
+        audiences=(),
+        enabled=True,
+        version=2,
+        required_claims=(("aud", "chat*"), ("azp", "app-1")),
+    )
+    assert await org_issuers.rows("acme") == (written,)
+    # A change that leaves them out keeps them, with or without a jwks_url.
+    kept = await _write(jwks_url=None, enabled=False)
+    assert kept.required_claims == written.required_claims
+    kept = await _write(audiences=["chat"])
+    assert kept.required_claims == written.required_claims
+    cleared = await _write(jwks_url=None, required_claims={})
+    assert (cleared.required_claims, cleared.version) == ((), 5)
+    stored = await pg.fetchval(
+        "SELECT required_claims FROM loom.org_token_issuers WHERE org = $1", "acme"
+    )
+    assert stored == {}
+
+
+async def test_a_stored_value_that_is_no_condition_reads_as_unreadable(dsn: str) -> None:
+    await _write(required_claims={"azp": "app-1"})
+    await pg.execute(
+        "UPDATE loom.org_token_issuers SET required_claims = $2::jsonb WHERE org = $1",
+        "acme",
+        {"azp": 5},
+    )
+    org_issuers.note_change("acme")
+    (row,) = await org_issuers.rows("acme")
+    assert row.required_claims is None
+    # A set that names them again replaces it.
+    again = await _write(required_claims={"azp": "app-1"})
+    assert again.required_claims == (("azp", "app-1"),)
 
 
 async def test_the_index_lists_the_orgs_with_an_enabled_issuer(dsn: str) -> None:
@@ -120,7 +168,7 @@ async def test_an_org_has_at_most_max_per_org_issuers(dsn: str) -> None:
         await tx.start()
         await other.execute(org_issuers._LOCK, "acme")
         last = "https://last.acme.example"
-        args = ("acme", last, JWKS, None, None, most)
+        args = ("acme", last, JWKS, None, None, most, None)
         assert await other.fetchrow(org_issuers._UPSERT, *args) is not None
         refused = asyncio.create_task(_write())
         await _waits_on_an_advisory_lock(watcher)

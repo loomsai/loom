@@ -81,7 +81,7 @@ from typing import Any, Protocol
 from server.core import cell, deployment_config, election_fence, instances, pg, readiness
 from server.core.election_fence import Term
 from server.core.errors import error_kind
-from server.core.leases import RowLease, default_holder, has_live_holder
+from server.core.leases import RowLease, default_holder, has_live_holder, renew_on_thread
 from server.core.schema.migrate_lease import (
     KeeperLock,
     LeaseConfig,
@@ -181,6 +181,9 @@ class SupervisorLease:
         self.error = ""
         self.given_up = ""
         self._given_up_at = 0.0
+        # A Keeper key lost between the thread's renewal and the round that stops the
+        # workers: latched so no round takes a new term until this one's workers stopped.
+        self._loss_latched = False
 
     def step(self) -> None:
         """Acquire when free, renew when held. Blocking: run it in a thread."""
@@ -231,6 +234,13 @@ class SupervisorLease:
             self.reason = f"{self.name}: {aside}"
             return
         if not lock.held:
+            if self._loss_latched:
+                # The thread found the key lost and the workers of that term have not
+                # stopped yet: this round takes no new term, so the old pass cannot
+                # continue into a new term.
+                self.held, self.error = False, ""
+                self.reason = f"{self.name}: its key was lost; the workers stop first"
+                return
             lock.acquire()
         self.held = bool(lock.held)
         self.error = "" if self.held else lock.error
@@ -251,6 +261,42 @@ class SupervisorLease:
             log.warning("supervisor lease: %s; stopping the workers", self.reason)
             return
         lock.release()
+
+    def renews_on_thread(self) -> bool:
+        """Whether `keep_lease` runs `renew` on a thread: only a KeeperMap lock does. A
+        `RowElection` keeps its renewals on the serving loop's own steps, unchanged."""
+        if self.mode != "auto":
+            return False
+        lock = self._lock
+        return lock is None or lock.kind == "keeper"
+
+    def renew(self) -> None:
+        """Renew a held KeeperMap lease when it is due. Blocking, called from `keep_lease`'s
+        thread so that a loop that stalls (a long step of some worker) is not read as a
+        lease that went unrenewed. A renewal that finds the key lost clears `held` at once
+        and latches the loss, so no round takes a new term before the workers of the lost
+        one stopped; a `RowElection` is left to its own steps, which end the term before
+        any new one is taken."""
+        if self.mode != "auto":
+            return
+        with self._mutex:
+            lock = self._lock
+            if lock is None or lock.kind != "keeper" or not lock.held:
+                return
+            lost = lock.renew_if_due()
+            if lost or not lock.held:
+                self.held, self.error = False, ""
+                self._loss_latched = True
+                self.reason = f"{self.name}: its key was lost"
+
+    def loss_stopped(self) -> None:
+        """The workers of a latched loss have stopped: a later round may take a new term."""
+        self._loss_latched = False
+
+    def renew_period_s(self) -> float:
+        """How often `renew` looks: twice per renewal interval."""
+        lock = self._lock
+        return max(0.05, lock.cfg.renew_after / 2) if lock is not None else 1.0
 
     def advertised(self) -> str:
         """The lease this process's instance row names: '' unless it contends."""
@@ -589,7 +635,31 @@ async def keep_lease(
     supervisor when that changes. While the workers run, every wait (the
     sleep, a blocked renewal) is cut at the lease's deadline, and the workers
     stop then. `auto` mode, and `on` mode under the Postgres authority, whose cell
-    gate is its only lease; cancelled on shutdown."""
+    gate is its only lease; cancelled on shutdown. Under ClickHouse-only a thread renews
+    a held KeeperMap lock beside the loop's own steps: a renewal that waits for the event
+    loop is overdue whenever a step of some worker holds the loop for `lose_after` (T/2),
+    and the deadline would then stop every worker with the pass in flight. Under Postgres
+    the `RowElection` renewals stay on the loop's steps, unchanged. A renewal that fails
+    still lets the deadline stop them."""
+    stop = threading.Event()
+    if lease.renews_on_thread():
+        stop = renew_on_thread(
+            lease.renew,
+            lease.renew_period_s,
+            name="supervisor-lease-renew",
+            on_error=lambda e: log.warning("supervisor lease: renewal: %s", describe_error(e)),
+        )
+    try:
+        await _keep_lease(lease, on_acquired, on_lost)
+    finally:
+        stop.set()
+
+
+async def _keep_lease(
+    lease: SupervisorLease,
+    on_acquired: Callable[[], None],
+    on_lost: Callable[[], Awaitable[None]],
+) -> None:
     running = lease.held  # the lifespan started the supervisor when held at boot
     while True:
         running = await _until_done(asyncio.sleep(_period_s(lease.held)), lease, running, on_lost)
@@ -605,6 +675,9 @@ async def keep_lease(
             log.warning("supervisor lease: lost — %s; stopping the workers", lease.reason)
             await _stop(on_lost)
             running = False
+        if not running:
+            # The workers of any lost term have stopped: a later round may take a new one.
+            lease.loss_stopped()
 
 
 async def _until_done(

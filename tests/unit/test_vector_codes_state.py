@@ -14,7 +14,7 @@ import pytest
 from server.core import ch as _ch
 from server.core.schema.vector_codec_ddl import CODEC_SETTINGS_SQL
 from server.core.vectors import codes_state as vector_codes_state
-from server.core.vectors import patch_parts, quantized_setting
+from server.core.vectors import patch_parts
 from server.core.vectors import search_settings as search_sql
 from server.settings import settings
 from tests.unit.codec_states import SHAPES, STATES, USABLE, dict_rows
@@ -27,11 +27,8 @@ _real_probe = _ch._probe_vector_state
 
 
 @pytest.fixture(autouse=True)
-def _codes_supported(monkeypatch: pytest.MonkeyPatch):
-    quantized_setting.set_quantized_codes_supported(True)
+def _codes_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
-    yield
-    quantized_setting.set_quantized_codes_supported(None)
 
 
 class _FakeCH:
@@ -55,8 +52,6 @@ class _FakeCH:
             raise RuntimeError("boom")
         if sql == CODEC_SETTINGS_SQL:
             return dict_rows(enable_quantized_codec=self.codec)
-        if "clusterAllReplicas" in sql:
-            return [{"replicas": 3, "with_setting": 3}]
         if "system.columns" in sql:
             return [
                 {
@@ -104,14 +99,16 @@ def test_a_patched_table_gets_no_flag_until_its_patches_merge_away() -> None:
     assert _FLAG in search_sql.vector_search_settings(limit=60, table="loom.chunks")
 
 
-def test_explicit_quantized_and_the_replica_probe_still_win() -> None:
+def test_explicit_quantized_and_the_deployment_switch_still_win(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     vector_codes_state.set_coded(set())
     # the main fact leg decides for itself
     assert _FLAG in search_sql.vector_search_settings(
         limit=60, table="loom.memory_embeddings", quantized=True
     )
     vector_codes_state.set_coded({"loom.chunks.embedding"})
-    quantized_setting.set_quantized_codes_supported(False)
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
     assert _FLAG not in search_sql.vector_search_settings(limit=60, table="loom.chunks")
 
 
@@ -434,10 +431,9 @@ async def test_connect_probes_once_per_process(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.asyncio
 async def test_ensure_probed_skips_what_is_known_and_never_raises() -> None:
-    quantized_setting.set_quantized_codes_supported(None)
     ch = _FakeCH(coded=[("chunks", "embedding")], patches={})
     await vector_codes_state.ensure_probed(ch)
-    assert quantized_setting.quantized_codes_state() is True
+    assert vector_codes_state.codes_apply("loom.chunks", "embedding")
     n = len(ch.calls)
     await vector_codes_state.ensure_probed(ch)
     assert len(ch.calls) == n

@@ -34,9 +34,12 @@ _STATUSES = (
 )
 _HISTORIES = 1_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-# The start of a read and the ledger's clock margin, as the server binds them for the
-# erasure fence the statement applies.
-_FENCE = {"since_s": int(datetime.now(UTC).timestamp()), "margin_s": 60}
+
+
+def _fence() -> dict[str, int]:
+    """The start of a read, now, and the ledger's clock margin, as the server binds them
+    for the erasure fence the statement applies."""
+    return {"since_s": int(datetime.now(UTC).timestamp()), "margin_s": 60}
 
 
 @pytest.fixture
@@ -193,7 +196,7 @@ async def test_sql_reduction_agrees_with_function(store_client, ch_client) -> No
             scope=WHOLE_NAMESPACE,
             after=None,
             limit=_HISTORIES + 1,
-            **_FENCE,
+            **_fence(),
             ch=store_client,
         )
         listed = {r.key[3]: r.head_version for r in got}
@@ -236,7 +239,7 @@ async def test_scope_too_large_refused_on_the_count(
                 scope=WHOLE_NAMESPACE,
                 after=None,
                 limit=10,
-                **_FENCE,
+                **_fence(),
                 ch=store_client,
             )
 
@@ -310,7 +313,7 @@ async def test_a_key_whose_head_rows_differ_is_returned_for_the_caller_to_judge(
             scope=WHOLE_NAMESPACE,
             after=None,
             limit=10,
-            **_FENCE,
+            **_fence(),
             ch=store_client,
         )
         if before == held():  # no merge folded rows while the statement ran
@@ -371,7 +374,7 @@ async def test_the_as_of_set_holds_a_key_whose_head_rows_differ(store_client, ch
         served=("active", "conflicted"),
         excluded_types=("episodic",),
     )
-    as_of = as_of_set(search, version + 999, scope=WHOLE_NAMESPACE, **_FENCE)
+    as_of = as_of_set(search, version + 999, scope=WHOLE_NAMESPACE, **_fence())
     for _ in range(5):
         before = held()
         rows = await store_client.query_all(as_of.by_version(), as_of.params)
@@ -455,7 +458,7 @@ async def test_head_rows_that_differ_in_a_filtered_column_are_returned_and_flagg
                 scope=WHOLE_NAMESPACE,
                 after=None,
                 limit=10,
-                **_FENCE,
+                **_fence(),
                 ch=store_client,
             )
             if before == held():  # no merge folded rows while the statement ran
@@ -517,7 +520,7 @@ async def test_the_keys_of_a_user_under_an_unfinished_erasure_are_not_named(
             scope=WHOLE_NAMESPACE,
             after=None,
             limit=10,
-            **_FENCE,
+            **_fence(),
             ch=store_client,
         )
         return [(r.key[1], r.key[3]) for r in got]

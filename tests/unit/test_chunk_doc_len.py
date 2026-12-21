@@ -69,7 +69,12 @@ class _Recorder:
     def __init__(self) -> None:
         self.sqls: list[str] = []
 
-    async def query_all(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
+    async def query_all(
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        settings: dict[str, Any] | None = None,
+    ) -> list[Any]:
         self.sqls.append(" ".join(sql.split()))
         return []
 

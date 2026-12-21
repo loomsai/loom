@@ -29,6 +29,104 @@ function choose(label: string, option: string) {
 }
 
 describe("Models & keys", () => {
+  it.each(["local", "none"])("keeps the environment's %s LLM when changing only the embedder", async (provider) => {
+    const onSave = vi.fn();
+    const onValidate = vi.fn().mockResolvedValue({ ready: true, checks: [] });
+    render(
+      <ModelsForm
+        status={{ ...status, llm_provider: provider, llm_model: provider === "local" ? "custom:3b" : "" }}
+        onValidate={onValidate}
+        onSave={onSave}
+      />,
+    );
+    expect(screen.getByLabelText("LLM provider")).toHaveTextContent(provider === "local" ? "local" : "No LLM");
+    expect(screen.getByText(provider === "local" ? /custom:3b/ : /fact extraction/)).toBeInTheDocument();
+    expect(screen.queryByLabelText("LLM model")).toBeNull();
+    choose("Embedding provider", "Local model on this server (no key)");
+    fireEvent.click(screen.getByRole("button", { name: "Test & apply" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const expected = {
+      embedding: { provider: "local", model: "local", dimensions: 384 },
+      keys: {},
+      expected_version: status.version,
+    };
+    expect(onValidate).toHaveBeenCalledWith(expected);
+    expect(onSave).toHaveBeenCalledWith(expected);
+  });
+
+  it("can return to the environment's no-LLM mode without resetting the embedder", async () => {
+    const onSave = vi.fn();
+    const saved: ModelStatus = {
+      ...status,
+      source: "dashboard",
+      llm_provider: "openai",
+      llm_model: "gpt-test",
+      environment_llm_provider: "none",
+      embedding_provider: "local",
+      embedding_model: "local",
+      embedding_dimensions: 384,
+    };
+    render(
+      <ModelsForm status={saved} onValidate={vi.fn().mockResolvedValue({ ready: true, checks: [] })} onSave={onSave} />,
+    );
+    choose("LLM provider", "No LLM (server environment)");
+    expect(screen.getByText(/Let the extraction queue drain/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Test & apply" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onSave.mock.calls[0][0]).not.toHaveProperty("llm");
+    expect(onSave.mock.calls[0][0].embedding.provider).toBe("local");
+  });
+
+  it("saves a local server without sending the endpoint to a hosted provider", async () => {
+    const onSave = vi.fn();
+    render(
+      <ModelsForm
+        status={status}
+        onValidate={vi.fn().mockResolvedValue({ ready: true, checks: [] })}
+        onSave={onSave}
+      />,
+    );
+    choose("LLM provider", "Local model server (no key)");
+    fireEvent.change(screen.getByLabelText("LLM model"), { target: { value: "custom:3b" } });
+    fireEvent.change(screen.getByLabelText("LLM API base URL"), { target: { value: "http://localhost:8080/v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Test & apply" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onSave.mock.calls[0][0].llm).toMatchObject({
+      provider: "local",
+      model: "custom:3b",
+      base_url: "http://localhost:8080/v1",
+      verification_models: [],
+    });
+    choose("LLM provider", "OpenAI");
+    expect(screen.queryByLabelText("LLM API base URL")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Test & apply" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+    expect(onSave.mock.calls[1][0].llm).not.toHaveProperty("base_url");
+  });
+
+  it("preserves advanced choices between hosted providers and clears them for a local server", () => {
+    render(<ModelsForm status={status} onValidate={vi.fn()} onSave={vi.fn()} />);
+    const override = screen.getByLabelText("Memory answers");
+    fireEvent.change(override, { target: { value: "claude-custom" } });
+    choose("LLM provider", "Anthropic (Claude)");
+    expect(override).toHaveValue("claude-custom");
+    choose("LLM provider", "Local model server (no key)");
+    expect(override).toHaveValue("");
+  });
+
+  it("reopens a saved local model and endpoint", () => {
+    const saved: ModelStatus = {
+      ...status,
+      source: "dashboard",
+      llm_provider: "local",
+      llm_model: "custom:3b",
+      llm_base_url: "http://localhost:8080/v1",
+    };
+    render(<ModelsForm status={saved} onValidate={vi.fn()} onSave={vi.fn()} />);
+    expect(screen.getByLabelText("LLM model")).toHaveValue(saved.llm_model);
+    expect(screen.getByLabelText("LLM API base URL")).toHaveValue(saved.llm_base_url);
+  });
+
   it("submits a compatible endpoint with its own embedding key", async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(
@@ -141,7 +239,7 @@ describe("Models & keys", () => {
       embedding_model: "gemini-custom",
       embedding_dimensions: 768,
     });
-    expect(config.llm.model).toBe("claude-custom");
+    expect(config.llm?.model).toBe("claude-custom");
     expect(config.embedding).toEqual({ provider: "gemini", model: "gemini-custom", dimensions: 768 });
     expect(config.expected_version).toBe(status.version);
   });

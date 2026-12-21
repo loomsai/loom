@@ -314,9 +314,9 @@ async def test_health_reports_conflicted_from_the_review_count(monkeypatch, revi
 
     reads: list[tuple[str, str]] = []
 
-    async def count_review(org: str, namespace: str, **_: object) -> tuple[int, int]:
+    async def count_review(org: str, namespace: str, **_: object) -> tuple[int, int, int]:
         reads.append((org, namespace))
-        return 4, 2
+        return 4, 2, 3
 
     monkeypatch.setattr(conflicts_repo, "count_review", count_review)
     out, _ = await _health(monkeypatch)
@@ -331,7 +331,7 @@ async def test_health_answers_without_conflicted_when_the_count_fails(
     from server.memory.store import conflicts as conflicts_repo
     from server.observability import degradations
 
-    async def count_review(*_: object, **__: object) -> tuple[int, int]:
+    async def count_review(*_: object, **__: object) -> tuple[int, int, int]:
         raise ConnectionError("ClickHouse is down")
 
     monkeypatch.setattr(conflicts_repo, "count_review", count_review)

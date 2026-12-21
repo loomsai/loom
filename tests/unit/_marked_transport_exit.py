@@ -248,8 +248,8 @@ def assert_row(world, transport, *, success=False, joined=False):
         row["llm_calls"],
     ) == (13, 17, 19, 3 if joined else 2)
     assert row["model"] == "fake-echo-1"
-    assert "private query nonce" not in json.dumps(
-        row
-    ) and "private answer nonce" not in json.dumps(row)
+    # `cost_by_model` carries its costs as the Decimals the driver writes.
+    said = json.dumps(row, default=str)
+    assert "private query nonce" not in said and "private answer nonce" not in said
     if not success:
         assert "error" not in row["args"] and "error_class" not in row["args"]

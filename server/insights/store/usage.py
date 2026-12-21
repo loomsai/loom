@@ -13,7 +13,9 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
 
-from server.core import ch_names, pg
+from clickhouse_connect.driver.external import ExternalData
+
+from server.core import ch_names, pg, pg_mirrors
 from server.core.ch_errors import error_code
 from server.core.repo_base import _CHClient
 from server.core.schema.preflight import CLUSTER_DOESNT_EXIST
@@ -21,7 +23,7 @@ from server.insights.domain import usage_cost
 from server.observability import usage_meter
 from server.settings import settings
 
-_CPU = "ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']"
+CPU_SQL = "ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']"
 
 # One hour of every replica's statements, grouped by the quota key's org, by kind (a
 # publication lane's statement carries no org; a worker pass's names `worker.<name>`)
@@ -40,7 +42,7 @@ SELECT splitByChar(':', quota_key)[1] AS org,
        multiIf(org = '' AND startsWith(log_comment, {{lane:String}}), '{usage_cost.LANE}',
                startsWith(log_comment, 'worker.'), '{usage_cost.WORKER}', '') AS kind,
        if(wrote AND has(tables, named), named, '') AS target,
-       toInt64(sum({_CPU})) AS cpu_us,
+       toInt64(sum({CPU_SQL})) AS cpu_us,
        toInt64(sumIf(read_bytes, query_kind = 'Select')) AS read_bytes,
        toInt64(countIf(query_kind = 'Select')) AS reads,
        toInt64(countIf(query_kind = 'Insert')) AS inserts,
@@ -57,7 +59,7 @@ _INSERT_INTO = r"^\s*(?i:INSERT\s+INTO)\s+(?i:TABLE\s+)?([^\s(]+)"
 
 # One hour of every replica's merges in the schema's database, by table.
 _MERGES_SQL = f"""
-SELECT concat(database, '.', table) AS target, toInt64(sum({_CPU})) AS cpu_us
+SELECT concat(database, '.', table) AS target, toInt64(sum({CPU_SQL})) AS cpu_us
 FROM {{source}}
 WHERE event_date >= toDate(toDateTime({{lo:UInt32}}))
   AND event_date <= toDate(toDateTime({{hi:UInt32}}))
@@ -116,9 +118,9 @@ WHERE location != ''
 GROUP BY org
 """
 
-# The tables whose rows each org keeps in Postgres: its memory heads, revisions and
-# journal, and its document heads.
-_HELD_PG_TABLES = ("memory_current", "memory_revisions", "memory_journal", "knowledge_heads")
+# The tables whose rows each org keeps in Postgres: its memory heads and journal, and its
+# document heads.
+_HELD_PG_TABLES = ("memory_current", "memory_journal", "knowledge_heads")
 
 _PG_COLUMNS_SQL = """
 SELECT c.relname AS name, array_agg(quote_ident(a.attname) ORDER BY a.attnum) AS columns
@@ -163,24 +165,31 @@ SETTINGS optimize_aggregation_in_order = 1
 """
 
 
-async def _on_every_replica(
-    ch: _CHClient, sql: str, table: str, params: dict[str, Any]
+async def on_every_replica(
+    ch: _CHClient,
+    sql: str,
+    table: str,
+    params: dict[str, Any],
+    *,
+    external_data: ExternalData | None = None,
 ) -> list[dict[str, Any]]:
     """`sql` over `table` on every replica of LOOM_CH_CLUSTER (`clusterAllReplicas`), or
     on the connected server alone when no cluster is set or the server does not know it.
-    A replica that does not answer fails the read: an hour read without it would be
-    short."""
+    A replica that does not answer fails the read: an hour read without it would be short.
+    `external_data` goes with the read (`cost.scan_table`)."""
     cluster = settings.ch_cluster
     if cluster:
         source = f"clusterAllReplicas({{cluster:String}}, {table})"
         try:
             return await ch.query_all(
-                sql.replace("{source}", source), {**params, "cluster": cluster}
+                sql.replace("{source}", source),
+                {**params, "cluster": cluster},
+                external_data=external_data,
             )
         except Exception as e:
             if error_code(e) != CLUSTER_DOESNT_EXIST:
                 raise
-    return await ch.query_all(sql.replace("{source}", table), params)
+    return await ch.query_all(sql.replace("{source}", table), params, external_data=external_data)
 
 
 async def read_log(
@@ -193,7 +202,7 @@ async def read_log(
         "lane": lane,
         "insert_into": _INSERT_INTO,
     }
-    rows = await _on_every_replica(ch, _LOG_SQL, "system.query_log", params)
+    rows = await on_every_replica(ch, _LOG_SQL, "system.query_log", params)
     return [
         usage_cost.LogRow(
             org=str(r["org"]),
@@ -212,7 +221,7 @@ async def read_log(
 async def read_merges(ch: _CHClient, lo: datetime, hi: datetime) -> dict[str, float]:
     """Merge CPU of [lo, hi), µs, by table (`db.table`)."""
     params = {"lo": int(lo.timestamp()), "hi": int(hi.timestamp()), "db": ch_names.database()}
-    rows = await _on_every_replica(ch, _MERGES_SQL, "system.part_log", params)
+    rows = await on_every_replica(ch, _MERGES_SQL, "system.part_log", params)
     return {str(r["target"]): float(r["cpu_us"]) for r in rows}
 
 
@@ -274,21 +283,32 @@ async def write(
 
 async def held_ch_bytes(ch: _CHClient) -> dict[str, int]:
     """Each org's bytes in the schema's tables: per table, its rows by org times the
-    table's mean bytes a row on disk. Rows of no org count under UNATTRIBUTED."""
+    table's mean bytes a row on disk. Rows of no org count under UNATTRIBUTED. A security
+    mirror is counted as it stands, with no barrier: a stale row holds as many bytes."""
     db = ch_names.database()
     held: dict[str, float] = {}
-    for t in await ch.query_all(_ORG_TABLES_SQL, {"db": db}):
-        per_row = int(t["bytes"]) / int(t["rows"])
-        table = f"{ch_names.quote(db)}.{ch_names.quote(str(t['table']))}"
-        for r in await ch.query_all(f"SELECT org, count() AS n FROM {table} GROUP BY org"):
-            org = _org(str(r["org"]))
-            held[org] = held.get(org, 0.0) + int(r["n"]) * per_row
+    tables = await ch.query_all(_ORG_TABLES_SQL, {"db": db})
+    with pg_mirrors.source_read():
+        for t in tables:
+            per_row = int(t["bytes"]) / int(t["rows"])
+            table = f"{ch_names.quote(db)}.{ch_names.quote(str(t['table']))}"
+            for r in await ch.query_all(f"SELECT org, count() AS n FROM {table} GROUP BY org"):
+                org = _org(str(r["org"]))
+                held[org] = held.get(org, 0.0) + int(r["n"]) * per_row
     return {org: round(n) for org, n in held.items()}
+
+
+# Under the Postgres authority the catalog is Postgres's, one row per original.
+_PG_BUCKET_SQL = (
+    "SELECT org, sum(size)::bigint AS bytes FROM loom.document_catalog "
+    "WHERE location <> '' GROUP BY org"
+)
 
 
 async def held_bucket_bytes(ch: _CHClient) -> dict[str, int]:
     """Each org's originals in the document bucket, bytes."""
-    return {_org(str(r["org"])): int(r["bytes"]) for r in await ch.query_all(_BUCKET_SQL)}
+    rows = await (pg.fetch(_PG_BUCKET_SQL) if pg.enabled() else ch.query_all(_BUCKET_SQL))
+    return {_org(str(r["org"])): int(r["bytes"]) for r in rows}
 
 
 async def held_pg_bytes(timeout_s: float) -> dict[str, int]:

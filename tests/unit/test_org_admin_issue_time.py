@@ -251,7 +251,7 @@ async def test_a_dashboard_sign_in_reads_the_role_after_its_issue_time(
     """The callback resolved the identity, then the removal landed before the mint."""
     revoked_at: list[int] = []
 
-    async def _not_revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def _not_revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         revoked_at.append(issued_at)
         return False
 

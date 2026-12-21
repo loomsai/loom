@@ -6,7 +6,7 @@ import pytest
 
 from server.knowledge.api.models_worker_setup import WorkerProfilesInput
 from server.knowledge.app import mcp_worker_setup_profiles as setup
-from server.knowledge.app.mcp_worker_routes import WorkerProfile, open_worker_routes
+from server.knowledge.app.mcp_worker_routes import ProfileFields, WorkerProfile, open_worker_routes
 from tests.unit.test_mcp_worker_routes import _PROFILE, _route
 
 
@@ -205,6 +205,29 @@ async def test_an_active_approval_shows_as_active_whatever_the_provision_allows(
         ("6", True, []),  # the provision dropped snapshot: still active, so revocable
         ("7", False, []),
         ("8", True, []),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_profile_lists_the_field_profile_its_operator_states(monkeypatch):
+    stated = ProfileFields(("contact.email", "id"), ("contact.email: domain",))
+    live = frozenset({"live"})
+    route = replace(
+        _route(),
+        profiles=(
+            WorkerProfile("org", "a" * 64, live, fields=stated),
+            WorkerProfile("org", "b" * 64, live),
+        ),
+    )
+    _admin(monkeypatch)
+    monkeypatch.setattr(setup.approvals, "page_after", _store({}))
+    async with open_worker_routes((route,)) as directory:
+        monkeypatch.setattr(setup, "current_routes", lambda: directory)
+        page = await setup.handle_worker_profiles(WorkerProfilesInput(org="org", namespace="docs"))
+    shown = [None if p.fields is None else p.fields.model_dump() for p in page.profiles]
+    assert shown == [
+        {"keep": ["contact.email", "id"], "redact": ["contact.email: domain"]},
+        None,
     ]
 
 

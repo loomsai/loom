@@ -80,7 +80,7 @@ async def test_the_tracker_registrar_writes_under_the_account_claim(
     monkeypatch.setattr(qa_intel, "configured", lambda: True)
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces",
-        lambda: {"qa-p": SimpleNamespace(org=ORG, restricted=True)},
+        lambda: [SimpleNamespace(org=ORG, namespace="qa-p", restricted=True)],
     )
     assert await tracker_registry.ensure_configured_tracker_namespaces(ch=client) == ["qa-p"]
     assert client.held_at_insert == [{_account("qa-p")}]
@@ -104,7 +104,7 @@ async def test_a_namespace_skipped_at_boot_is_registered_on_a_later_try(
     monkeypatch.setattr(qa_intel, "configured", lambda: True)
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces",
-        lambda: {"qa-p": SimpleNamespace(org=ORG, restricted=True)},
+        lambda: [SimpleNamespace(org=ORG, namespace="qa-p", restricted=True)],
     )
     monkeypatch.setattr(sources, "refresh_db_sources", _refresh)
     monkeypatch.setattr(leader, "leads_deployment", lambda: leads[0])

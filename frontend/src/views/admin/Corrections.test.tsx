@@ -25,19 +25,12 @@ vi.mock("../../api", async (importOriginal) => ({
   listDocumentDuplicates: vi.fn(async () => ({ doc_clusters: [] })),
   listMine: vi.fn(async () => []),
 }));
-vi.mock("../../api/audit", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../api/audit")>()),
-  hasAutoResolved: vi.fn(async () => false),
-}));
-vi.mock("../../api/skillDrafts", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../api/skillDrafts")>()),
-  countSkillDrafts: vi.fn(async () => 0),
-}));
 
 const QUEUE = "/admin/review_queue";
 const ID = "cor-0123456789abcdef0123-01";
 const REPORT = "0123456789abcdef0123456789abcdef";
-const REPORT_CHIP = "Report 0123456789ab";
+/** The filter's chip: the report it names, by what it is about. */
+const REPORT_CHIP = "Outdated: policy/refund-window";
 const WAIT = { timeout: 5000 };
 const address = () => window.location.pathname + window.location.search;
 
@@ -71,8 +64,30 @@ function seed(role: MyNamespaceEntry["role"]) {
   });
 }
 
+/** The report a listed correction was opened on, and the name its row shows from the report
+ *  queue's answer (`REPORTS`). */
+const reportOf = (id: string) => `rep-${id.slice(4, 5)}`;
+const nameOf = (id: string) => `Incorrect: fact-${id.slice(4, 5)}`;
+const report = (report_id: string, over: Record<string, unknown> = {}) => ({
+  report_id,
+  version: 1,
+  kind: "incorrect",
+  state: "open",
+  target_kind: "memory",
+  target_key: `fact-${report_id.slice(4, 5)}`,
+  reporter: "ana",
+  created_at: "2026-01-01 00:00:00",
+  updated_at: "2026-01-01 00:00:00",
+  ...over,
+});
+const REPORTS = [
+  ...["0", "a", "b", "c", "d", "e", "f"].map((c) => report(`rep-${c}`)),
+  report(REPORT, { kind: "outdated", target_key: "policy/refund-window" }),
+];
+
 const row = (id: string, over: Partial<CorrectionRow> = {}): CorrectionRow => ({
   correction_id: id,
+  report_ids: [reportOf(id)],
   state: "open",
   result: "",
   plan_state: "",
@@ -104,9 +119,11 @@ const found = (correction: CorrectionDetail) => json({ found: true, correction }
 type Op = "list" | "get" | "cancel";
 
 /** Answers each correction op's calls in turn. A call past an op's last answer lists
- *  nothing, finds no correction, or cancels the one on hand. */
+ *  nothing, finds no correction, or cancels the one on hand. The report queue lists
+ *  `REPORTS`. */
 function stubOps(answers: Partial<Record<Op, Response[]>> = {}) {
   const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (String(url).endsWith("/v1/knowledge.reports.list")) return json({ reports: REPORTS });
     const op = /\/v1\/knowledge\.corrections\.(list|get|cancel)$/.exec(String(url))?.[1] as Op | undefined;
     const next = op && answers[op]?.shift();
     if (next) return next;
@@ -128,7 +145,9 @@ const sent = (fetchMock: ReturnType<typeof stubOps>, op: Op) =>
       return body;
     });
 
-const rowOf = (id: string) => screen.getByRole("button", { name: id }).closest("tr") as HTMLElement;
+const rowOf = (id: string) => document.querySelector(`[data-key="${id}"]`)?.closest("tr") as HTMLElement;
+/** The ids of the rows on screen, in the order drawn. */
+const shownIds = () => [...document.querySelectorAll("[data-row-open]")].map((el) => el.getAttribute("data-key"));
 
 describe("The Review queue's Corrections tab", () => {
   beforeEach(() => {
@@ -159,8 +178,7 @@ describe("The Review queue's Corrections tab", () => {
     seed("writer");
     const { container } = render(<CorrectionsPanel />);
     await screen.findByRole("table", { name: "Corrections" });
-    // One read: the namespace, the page size and nothing else.
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // One read of the list: the namespace, the page size and nothing else.
     expect(sent(fetchMock, "list")).toEqual([{ org: "acme", namespace: "team", limit: 50 }]);
 
     const stopped = rowOf("cor-aaaaaaaaaaaaaaaaaaaa-01");
@@ -187,15 +205,67 @@ describe("The Review queue's Corrections tab", () => {
     expect(within(unknown).getByText("handed_over")).toBeInTheDocument();
     expect(within(unknown).getByText("on_hold")).toBeInTheDocument();
     // The rows in the order served.
-    expect(screen.getAllByRole("button", { name: /^cor-/ }).map((b) => b.textContent?.slice(4, 5))).toEqual([
-      "a",
-      "b",
-      "c",
-      "d",
-      "e",
+    expect(shownIds()).toEqual([
+      "cor-aaaaaaaaaaaaaaaaaaaa-01",
+      "cor-bbbbbbbbbbbbbbbbbbbb-01",
+      "cor-cccccccccccccccccccc-02",
+      "cor-dddddddddddddddddddd-01",
+      "cor-eeeeeeeeeeeeeeeeeeee-01",
     ]);
     expect(screen.queryByRole("button", { name: /Load more|Retry/ })).toBeNull();
     expect(await axeViolations(container)).toEqual([]);
+  });
+
+  // Fails if two rows to different corrections read the same: two first attempts on one
+  // report from two openers.
+  it("adds the head of the id to two rows that would read the same", async () => {
+    stubOps({
+      list: [
+        page([
+          row("cor-aaaaaaaaaaaaaaaaaaaa-01", { report_ids: ["rep-a"] }),
+          row("cor-ffffffffffffffffffff-01", { report_ids: ["rep-a"] }),
+        ]),
+      ],
+    });
+    seed("writer");
+    render(<CorrectionsPanel />);
+    expect(await screen.findByRole("button", { name: "Incorrect: fact-a · cor-aaaaaaaa" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Incorrect: fact-a · cor-ffffffff" })).toBeVisible();
+  });
+
+  // Fails if a row is named by its id in place of the report it was opened on, the names
+  // are read a report at a time, or a later attempt, a second report or a correction on no
+  // report is not said.
+  it("names each row by the report it was opened on", async () => {
+    const fetchMock = stubOps({
+      list: [
+        page([
+          row("cor-aaaaaaaaaaaaaaaaaaaa-01"),
+          row("cor-bbbbbbbbbbbbbbbbbbbb-01", { report_ids: ["rep-b", "rep-c"] }),
+          row("cor-cccccccccccccccccccc-02", { attempt: 2 }),
+          row("cor-dddddddddddddddddddd-01", { report_ids: ["rep-unlisted"] }),
+          row("cor-eeeeeeeeeeeeeeeeeeee-01", { report_ids: [] }),
+        ]),
+      ],
+    });
+    seed("writer");
+    render(<CorrectionsPanel />);
+    expect(await screen.findByRole("button", { name: "Incorrect: fact-a" })).toBeVisible();
+    const names = [...document.querySelectorAll("[data-row-open]")].map((el) => el.textContent);
+    expect(names).toEqual([
+      "Incorrect: fact-a",
+      "Incorrect: fact-b and 1 more",
+      "Incorrect: fact-c, attempt 2",
+      // A report the queue's answer does not list: the head of its id.
+      "Report rep-unlisted",
+      // A correction opened on no report: the head of its own id.
+      "Correction cor-eeeeeeee",
+    ]);
+    expect(screen.queryByText(/cor-[0-9a-f]{9}/)).toBeNull();
+    // One read of the report queue names every row: every state and kind, the most it lists.
+    const asked = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/v1/knowledge.reports.list"));
+    expect(asked).toHaveLength(1);
+    expect(JSON.parse(String(asked[0][1]?.body))).toMatchObject({ states: [], kinds: [], limit: 200 });
   });
 
   // Fails if a role below writer reads the list, sees an error in place of the role the
@@ -263,17 +333,17 @@ describe("The Review queue's Corrections tab", () => {
     });
     seed("admin");
     render(<CorrectionsPanel />);
-    await screen.findByRole("button", { name: "cor-aaaaaaaaaaaaaaaaaaaa-01" });
+    await screen.findByRole("button", { name: nameOf("cor-aaaaaaaaaaaaaaaaaaaa-01") });
 
     await userEvent.click(screen.getByRole("button", { name: "Awaiting review" }));
-    await screen.findByRole("button", { name: "cor-cccccccccccccccccccc-01" });
-    expect(screen.queryByRole("button", { name: "cor-aaaaaaaaaaaaaaaaaaaa-01" })).toBeNull();
+    await screen.findByRole("button", { name: nameOf("cor-cccccccccccccccccccc-01") });
+    expect(screen.queryByRole("button", { name: nameOf("cor-aaaaaaaaaaaaaaaaaaaa-01") })).toBeNull();
 
     await userEvent.click(screen.getByRole("button", { name: "Interrupted" }));
     // No row matches: said of the filter, with the way back to every correction.
     expect(await screen.findByText(/No corrections match/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    await screen.findByRole("button", { name: "cor-aaaaaaaaaaaaaaaaaaaa-01" });
+    await screen.findByRole("button", { name: nameOf("cor-aaaaaaaaaaaaaaaaaaaa-01") });
 
     // Closed is every correction that is no longer open, whatever became of its plan.
     await userEvent.click(screen.getByRole("button", { name: "Closed" }));
@@ -287,6 +357,46 @@ describe("The Review queue's Corrections tab", () => {
       scope,
       { ...scope, states: ["closed", "cancelled"] },
     ]);
+  });
+
+  // Fails if a page with no match that still goes on reads as no match at all, or drops
+  // the cursor, so the matches past it cannot be reached.
+  it("offers the next page after a page that holds no match", async () => {
+    const fetchMock = stubOps({ list: [page([]), page([], "after-1"), page([row(ID)])] });
+    seed("admin");
+    const { container } = render(<CorrectionsPanel />);
+    expect(await screen.findByText("No corrections")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Interrupted" }));
+    expect(await screen.findByText(/No correction on this page matches/)).toBeInTheDocument();
+    expect(screen.queryByText(/No corrections match/)).toBeNull();
+    expect(await axeViolations(container)).toEqual([]);
+    await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByRole("button", { name: nameOf(ID) });
+    expect(screen.queryByText(/No correction on this page matches/)).toBeNull();
+    const asked = { org: "acme", namespace: "team", limit: 50, states: ["open"], interrupted: true };
+    expect(sent(fetchMock, "list")).toEqual([
+      { org: "acme", namespace: "team", limit: 50 },
+      asked,
+      { ...asked, cursor: "after-1" },
+    ]);
+  });
+
+  // Fails if the last page after a page with no match, itself holding none, leaves the
+  // focus on nothing once Load more leaves.
+  it("hands the focus to the heading when the last page holds no match either", async () => {
+    stubOps({ list: [page([]), page([], "after-1"), page([])] });
+    seed("admin");
+    // In <main>, as App draws the page: its heading is where the focus goes.
+    render(
+      <main id="main">
+        <ReviewQueue />
+      </main>,
+    );
+    expect(await screen.findByText("No corrections", {}, WAIT)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Interrupted" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByText(/No corrections match/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Review queue" })).toHaveFocus();
   });
 
   // Fails if a link to a report's corrections lists every correction, if boot drops the
@@ -307,13 +417,13 @@ describe("The Review queue's Corrections tab", () => {
         <ReviewQueue />
       </main>,
     );
-    await screen.findByRole("button", { name: ID }, WAIT);
+    await screen.findByRole("button", { name: nameOf(ID) }, WAIT);
     const scope = { org: "acme", namespace: "team", limit: 50 };
     expect(sent(fetchMock, "list")).toEqual([{ ...scope, report_id: REPORT }]);
     expect(screen.getByText(REPORT_CHIP)).toBeVisible();
 
     await userEvent.click(screen.getByRole("button", { name: "Remove the report filter" }));
-    await screen.findByRole("button", { name: "cor-bbbbbbbbbbbbbbbbbbbb-01" });
+    await screen.findByRole("button", { name: nameOf("cor-bbbbbbbbbbbbbbbbbbbb-01") });
     expect(new URLSearchParams(window.location.search).has("for_report")).toBe(false);
     expect(sent(fetchMock, "list")).toEqual([{ ...scope, report_id: REPORT }, scope]);
     expect(screen.queryByText(REPORT_CHIP)).toBeNull();
@@ -333,11 +443,11 @@ describe("The Review queue's Corrections tab", () => {
     window.history.replaceState(null, "", `${QUEUE}?tab=corrections&for_report=${REPORT}`);
     seed("admin");
     render(<CorrectionsPanel />);
-    await screen.findByRole("button", { name: ID });
+    await screen.findByRole("button", { name: nameOf(ID) });
     await userEvent.click(screen.getByRole("button", { name: "Closed" }));
-    await screen.findByRole("button", { name: "cor-bbbbbbbbbbbbbbbbbbbb-01" });
+    await screen.findByRole("button", { name: nameOf("cor-bbbbbbbbbbbbbbbbbbbb-01") });
     await userEvent.click(screen.getByRole("button", { name: "Load more" }));
-    await screen.findByRole("button", { name: "cor-cccccccccccccccccccc-01" });
+    await screen.findByRole("button", { name: nameOf("cor-cccccccccccccccccccc-01") });
     const scope = { org: "acme", namespace: "team", limit: 50 };
     const closed = { ...scope, states: ["closed", "cancelled"], report_id: REPORT };
     expect(sent(fetchMock, "list")).toEqual([
@@ -358,7 +468,7 @@ describe("The Review queue's Corrections tab", () => {
     expect(await screen.findByText(/No corrections match/)).toBeInTheDocument();
     expect(screen.queryByText("No corrections")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    await screen.findByRole("button", { name: ID });
+    await screen.findByRole("button", { name: nameOf(ID) });
     expect(address()).toBe(`${QUEUE}?tab=corrections`);
     expect(screen.queryByText(REPORT_CHIP)).toBeNull();
     const scope = { org: "acme", namespace: "team", limit: 50 };
@@ -371,7 +481,7 @@ describe("The Review queue's Corrections tab", () => {
     window.history.replaceState(null, "", `${QUEUE}?tab=corrections&for_report=${REPORT}`);
     seed("admin");
     render(<ReviewQueue />);
-    await screen.findByRole("button", { name: ID }, WAIT);
+    await screen.findByRole("button", { name: nameOf(ID) }, WAIT);
     await userEvent.click(screen.getByRole("tab", { name: /Duplicates/ }));
     expect(address()).toBe(`${QUEUE}?tab=duplicates`);
   });
@@ -393,7 +503,7 @@ describe("The Review queue's Corrections tab", () => {
     const fetchMock = stubOps({ list: [page([row(ID)]), page([row(ID)])], get: [found(detail()), found(detail())] });
     seed("writer");
     const first = render(<CorrectionsPanel />);
-    await userEvent.click(await screen.findByRole("button", { name: ID }));
+    await userEvent.click(await screen.findByRole("button", { name: nameOf(ID) }));
     expect(address()).toBe(`${QUEUE}?tab=corrections&correction=${ID}`);
     await screen.findByRole("heading", { name: "Stages" });
     expect(screen.queryByRole("table", { name: "Corrections" })).toBeNull();
@@ -408,9 +518,41 @@ describe("The Review queue's Corrections tab", () => {
     await userEvent.click(screen.getByRole("button", { name: "Back to corrections" }));
     expect(address()).toBe(`${QUEUE}?tab=corrections`);
     // The list that was read when the tab opened, and the row the correction was opened from.
-    const opener = await screen.findByRole("button", { name: ID });
+    const opener = await screen.findByRole("button", { name: nameOf(ID) });
     expect(document.activeElement).toBe(opener);
     expect(sent(fetchMock, "list")).toHaveLength(2);
+  });
+
+  // Fails if an opened correction links a report by its id in place of the name the tab
+  // read for it: its input, a report its plan resolves and one an accept settled.
+  it("names the reports an opened correction links", async () => {
+    stubOps({
+      get: [
+        found(
+          detail({
+            inputs: [{ ref: "report:rep-0", kind: "report", revision_text: "4", changed_since: false }],
+            state: "closed",
+            result: "awaiting_review",
+            plan_state: "applied",
+            plan_items: 1,
+            applied_items: 1,
+            plan: [{ item: "fix", action: "revise", proposed: "14 days", readers: "namespace", resolves: [REPORT] }],
+            reports: [{ report_id: REPORT, state: "resolved", resolution_revision: "7" }],
+            actions: [],
+          }),
+        ),
+      ],
+    });
+    window.history.replaceState(null, "", `${QUEUE}?tab=corrections&correction=${ID}`);
+    seed("admin");
+    render(<CorrectionsPanel />);
+    expect(await screen.findByRole("link", { name: nameOf(ID) })).toHaveAttribute(
+      "href",
+      expect.stringContaining("report=rep-0"),
+    );
+    expect(await screen.findAllByRole("link", { name: REPORT_CHIP })).toHaveLength(2);
+    for (const id of ["report:rep-0", "Report rep-0", "Report 0123456789ab", REPORT])
+      expect(screen.queryByText(id)).toBeNull();
   });
 
   // Fails if a link that carries a correction and no tab opens another tab, reads no
@@ -428,8 +570,6 @@ describe("The Review queue's Corrections tab", () => {
     expect(address()).toBe(`${QUEUE}?correction=${ID}&tab=corrections`);
     await userEvent.click(screen.getByRole("button", { name: "Back to corrections" }));
     expect(address()).toBe(`${QUEUE}?tab=corrections`);
-    // The tab stands last.
-    expect(screen.getAllByRole("tab").at(-1)).toHaveTextContent("Corrections");
   });
 
   // Fails if a correction stays in the address of a tab that opens none.
@@ -456,7 +596,7 @@ describe("The Review queue's Corrections tab", () => {
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(screen.queryByText("No corrections")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("button", { name: ID })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: nameOf(ID) })).toBeInTheDocument();
     expect(sent(fetchMock, "list")).toHaveLength(2);
     first.unmount();
 
@@ -548,8 +688,8 @@ describe("The Review queue's Corrections tab", () => {
     });
     seed("admin");
     render(<CorrectionsPanel />);
-    const table = await screen.findByRole("table", { name: "Corrections" });
-    const shown = () => [...table.querySelectorAll("[data-row-open]")].map((el) => el.textContent);
+    await screen.findByRole("table", { name: "Corrections" });
+    const shown = shownIds;
     expect(shown()).toEqual(["cor-aaaaaaaaaaaaaaaaaaaa-01", "cor-bbbbbbbbbbbbbbbbbbbb-01"]);
 
     await userEvent.click(screen.getByRole("button", { name: "Load more" }));
@@ -562,7 +702,7 @@ describe("The Review queue's Corrections tab", () => {
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
 
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("button", { name: "cor-ffffffffffffffffffff-01" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: nameOf("cor-ffffffffffffffffffff-01") })).toBeInTheDocument();
     expect(shown()).toEqual([
       "cor-aaaaaaaaaaaaaaaaaaaa-01",
       "cor-bbbbbbbbbbbbbbbbbbbb-01",

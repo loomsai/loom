@@ -29,7 +29,6 @@ from server.core.datetimes import as_aware_utc, utc_now
 from server.core.errors import AsOfAmbiguousError, PastTimeUnsupportedError, ValidationError
 from server.core.past_time import (
     KIND_LEVELS,
-    Coverage,
     Gap,
     GapReason,
     Instants,
@@ -41,11 +40,12 @@ from server.core.past_time import (
     resolve_instants,
     settled_at,
 )
+from server.core.read_envelope import Coverage
 from server.core.repo_base import _default_client
 from server.embedding import get_embedder
 from server.embedding.bound import bounded_embed
 from server.erasure.app import ledger_reads
-from server.erasure.domain.scopes import may_cover
+from server.erasure.domain.scopes import may_cover_documents
 from server.identity.app.registration import namespace_retention_days
 from server.knowledge.api.models_knowledge import (
     DocumentPassage,
@@ -210,7 +210,8 @@ async def _fenced(org: str, namespace: str, user_id: str, oldest: datetime) -> b
         ledger_reads.LEDGER_CLOCK_MARGIN_S,
     )
     return any(
-        may_cover(str(row["scope_type"]), str(row["scope_value"]), namespace) for row in rows
+        may_cover_documents(str(row["scope_type"]), str(row["scope_value"]), namespace)
+        for row in rows
     )
 
 
@@ -532,6 +533,7 @@ async def search_past(input: KnowledgeSearchInput) -> KnowledgeSearchOutput:
     by meaning), and when an unfinished erasure may cover it. The legs read the chunks
     stored under today's embedding model: when an ingestion under another model would
     have passed the same filters and the same drops, the block lists `cut` (`_left_out`)."""
+    from server.knowledge.app import hit_evidence
     from server.knowledge.app import knowledge_search as live
 
     assert input.known_as_of is not None
@@ -557,12 +559,13 @@ async def search_past(input: KnowledgeSearchInput) -> KnowledgeSearchOutput:
                 cut=restores.cut,
             )
             kept, heads = await _kept(input, asked, query.embedding_model, hits, restores)
-            results = live._as_search_hits([(ns, kept)])
+            results = live._as_search_hits([(ns, kept)], literal=input.contains is not None)
             results.sort(key=lambda hit: (hit.score, hit.similarity), reverse=True)
-            reranked_by = ""
+            reranked_by, ordered = "", 0
             if endpoint and len(results) > 1:
-                results, reranked = await live._rerank(endpoint, input.query, results, pool)
-                reranked_by = endpoint if reranked else ""
+                results, ordered = await live._rerank(endpoint, input.query, results, pool)
+                reranked_by = endpoint if ordered else ""
+            hit_evidence.label_ranking(results, reranked_by, ordered)
             if input.collapse_sections:
                 results = live._collapse_by_section(results)
             top = live.noise_last(results)[: input.top_k]
@@ -572,6 +575,8 @@ async def search_past(input: KnowledgeSearchInput) -> KnowledgeSearchOutput:
             await discussion_hits.attach_discussion(
                 org, top, include_turns=input.include_turns, narrow=input.narrow_spans
             )
+            for hit in top:
+                hit.next = hit_evidence.default_next(hit, input.known_as_of)
             undone = sorted(restores.in_second)
             found.in_second = len(undone) + await store.retired_in_second(
                 org, ns, asked.k_s, besides=undone
@@ -606,6 +611,7 @@ def _query_at(
         top_k=live.page_rows(input, pool),
         tags=list(input.tags or []),
         tags_every=input.tags_every,
+        exclude_tags=list(input.exclude_tags),
         since_seconds=input.since_seconds,
         dated=date_range(input.since, input.until),
         uri_prefixes=list(input.uri_prefix or []),
@@ -614,7 +620,7 @@ def _query_at(
         formats=list(input.formats),
         block_types=list(input.block_types),
         every_token=words if input.match == "all" else [],
-        contains=input.contains or "",
+        docset=live.docset_of(input),
         tokens=words if input.search_mode != "semantic" else [],
         keys=query_keys(input.query) if input.search_mode == "hybrid" else [],
         record_ns=asked.k,

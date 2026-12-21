@@ -7,6 +7,7 @@ import pytest
 from server.auth import authz, scim
 from server.cli import cell_scim
 from server.settings import settings
+from tests.unit.test_scim_people import arm as arm
 from tests.unit.test_scim_people import people as people
 
 
@@ -99,6 +100,44 @@ async def test_invalid_primary_refuses_before_memo_or_reads(people, monkeypatch,
 
     monkeypatch.setattr(authz, "_remembered", no_memo)
     assert await scim.refuses_subject(subject, org="acme") is True
+    assert not people.reads
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize(
+    "home",
+    [None, [], {}, 1, "x" * 65537, "é" * 32769, "\x00", "\ud800"],
+    ids=["none", "list", "dict", "number", "characters", "utf8", "nul", "surrogate"],
+)
+async def test_an_invalid_token_org_refuses_before_memo_or_reads(
+    people, arm, monkeypatch, home, required
+):
+    monkeypatch.setattr(settings, "cell", "first" if required else "")
+
+    async def no_memo(*_, **__):
+        pytest.fail("invalid decision inputs must refuse before constructing a memo key")
+
+    monkeypatch.setattr(authz, "_remembered", no_memo)
+    assert await scim.refuses_subject("owner", org="acme", home=home) is True
+    assert not people.reads
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("home", ["", "acme", "globex"], ids=["none", "own", "another"])
+@pytest.mark.parametrize(
+    "issued_at", ["1700000000", 1700000000.0, True], ids=["string", "float", "bool"]
+)
+async def test_an_issue_time_that_is_no_integer_refuses_before_memo_or_reads(
+    people, arm, monkeypatch, issued_at, home, required
+):
+    monkeypatch.setattr(settings, "cell", "first" if required else "")
+
+    async def no_memo(*_, **__):
+        pytest.fail("invalid decision inputs must refuse before constructing a memo key")
+
+    monkeypatch.setattr(authz, "_remembered", no_memo)
+    refused = await scim.refuses_subject("owner", org="acme", home=home, issued_at=issued_at)
+    assert refused is True
     assert not people.reads
 
 

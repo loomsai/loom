@@ -18,6 +18,7 @@ from server.insights.domain import usage_cost as uc
 from server.insights.store import usage
 from server.insights.workers import usage_cost_rollup as rollup
 from server.llm import customer
+from server.llm.identity import NAMES_NONE
 from server.observability import usage_meter
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
 
@@ -238,7 +239,7 @@ def test_a_retired_orgs_meters_go_under_no_org() -> None:
 
 
 def test_not_an_org_is_the_model_calls_set() -> None:
-    assert uc.NO_ORG == customer.NOT_AN_ORG
+    assert uc.NO_ORG == NAMES_NONE
 
 
 # -- the month read on real SQL ---------------------------------------------
@@ -636,7 +637,7 @@ def test_a_requests_own_quota_key_is_kept() -> None:
 
 @pytest.mark.usefixtures("postgres")
 def test_a_call_for_no_org_sets_no_quota_key() -> None:
-    for org in customer.NOT_AN_ORG:
+    for org in NAMES_NONE:
         with customer.for_org(org):
             assert ch_module.query_settings().get("quota_key") is None
 

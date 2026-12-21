@@ -13,6 +13,7 @@ import { ApiError } from "../../lib/errors";
 import { errorLine } from "../../lib/errorWords";
 import { useAbortableEffect, useMounted } from "../../lib/hooks";
 import { REPORT_REASON_WORDS, resolveFailureWords, TARGET_UNREADABLE } from "../../lib/reportReasons";
+import { reviewDecided } from "../../lib/state";
 import {
   CHANGED_ELSEWHERE,
   RESOLVE_LEAVES_OPEN,
@@ -182,6 +183,7 @@ export function ReportResolveDialog({
         ...(reason ? { reason } : {}),
         expected_version: report.version,
       });
+      reviewDecided();
       // Said only on the report it is about: the dialog under this one may have left it.
       if (mounted.current) {
         toast("Resolved", "ok");

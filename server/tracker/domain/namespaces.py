@@ -5,27 +5,29 @@ data. Each `namespaces` entry of `LOOM_TRACKER_SOURCES_JSON` names the source it
 reads, the repositories it may name in a predicate (`"repos": ["Org/repo"]`) and
 whether it is `restricted`, which decides the credential it reads with:
 
-- a standard namespace's every statement carries `is_private = 0` — loom's
-  predicate is the wall (one credential serves every
-  namespace, so there is no upstream row policy behind it);
-- a restricted namespace reads its own repositories only, and the restricted
-  class (incidents, escalations, customers, Slack, instances) is refused on
-  a standard namespace before any read.
+- every statement reads only the namespace's repositories, and a standard
+  namespace's carries `is_private = 0` — loom's predicate is the wall (one
+  credential serves every namespace, so there is no upstream row policy behind
+  it);
+- a restricted namespace also reads the private rows and the restricted class
+  (incidents, escalations, customers, Slack, instances) its declared `audience`
+  reaches, and serves nothing until it declares one; the restricted class is
+  refused on a standard namespace before any read (`scope.py`).
 
-A namespace in neither the sources JSON nor the self-service registry
-(merged by `server/tracker/domain/sources.py`) is unknown to the tracker plane
-and every read answers empty. A namespace's `source` names the credential it
-reads with and the database its statements name.
+A tracker namespace belongs to one org: `(org, namespace)` keys it, and a request
+reads only its own org's bindings. A namespace in neither the sources JSON nor the
+self-service registry (merged by `server/tracker/domain/sources.py`) is unknown to the
+tracker plane and every read answers empty. A namespace's `source` is the key of the
+source it reads: its credential and the database its statements name.
 """
 
 from __future__ import annotations
 
 import logging
-import uuid
 from dataclasses import dataclass, field
 
-from server.settings import settings
 from server.tracker.domain import sources as _sources
+from server.tracker.domain.scope import scope_digest
 
 log = logging.getLogger("loom.tracker.namespaces")
 
@@ -38,7 +40,13 @@ class TrackerNamespace:
     namespace: str
     repos: tuple[str, ...] = field(default_factory=tuple)
     restricted: bool = False
-    source: str = CREDENTIAL  # The source (and credential) it reads
+    source: str = CREDENTIAL  # The key of the source (and credential) it reads
+    # A restricted namespace's declared audience; one without it serves nothing
+    audience_declared: bool = False
+    aud_containers: tuple[str, ...] = ()
+    aud_values: tuple[str, ...] = ()
+    # `scope.scope_digest` of the repositories and audience: the cached reads' key
+    scope_key: str = ""
 
     @property
     def credential(self) -> str:
@@ -50,43 +58,50 @@ class TrackerNamespace:
         ep = _sources.endpoint(self.source)
         return ep.database if ep is not None else ""  # No default database
 
-    @property
-    def is_private(self) -> int:
-        return 1 if self.restricted else 0
 
-
-def repo_namespaces() -> dict[str, str]:
-    """The allowlist repository → namespace over every source. Invalid JSON
+def repo_namespaces(org: str) -> dict[str, str]:
+    """One org's allowlist repository → namespace over every source. Invalid JSON
     = no entries from that setting (loud once, never a guess)."""
     out: dict[str, str] = {}
-    for entry in _sources.namespace_entries().values():
+    for entry in _sources.namespace_entries_for(org).values():
         for repo in entry.repos:
             out[repo] = entry.namespace
     return out
 
 
-def restricted_namespaces() -> frozenset[str]:
-    """The namespaces the source map flags `restricted`."""
-    return frozenset(ns for ns, e in _sources.namespace_entries().items() if e.restricted)
+def _namespace_of(e: _sources.NamespaceEntry) -> TrackerNamespace:
+    return TrackerNamespace(
+        org=e.org,
+        namespace=e.namespace,
+        repos=e.repos,
+        restricted=e.restricted,
+        source=e.source,
+        audience_declared=e.audience is not None,
+        aud_containers=tuple(e.audience.containers) if e.audience else (),
+        aud_values=tuple(e.audience.values) if e.audience else (),
+        scope_key=scope_digest(e.repos, e.restricted, e.audience),
+    )
 
 
-def configured_namespaces() -> dict[str, TrackerNamespace]:
-    """Namespace → its source, repositories and classification, from the
-    merged sources map (the self-service registry under the sources JSON)."""
-    org = settings.tracker_org
-    return {
-        ns: TrackerNamespace(
-            org=org, namespace=ns, repos=e.repos, restricted=e.restricted, source=e.source
-        )
-        for ns, e in _sources.namespace_entries().items()
-    }
+def configured_namespaces() -> list[TrackerNamespace]:
+    """Every org's tracker namespaces, sorted by (org, namespace), from the merged sources
+    map: for workers and the boot registration, which act in each one's own org. A request
+    reads its org's alone (`org_namespaces`, `tracker_namespace`)."""
+    entries = _sources.namespace_entries()
+    return [_namespace_of(entries[k]) for k in sorted(entries)]
+
+
+def org_namespaces(org: str) -> dict[str, TrackerNamespace]:
+    """One org's tracker namespaces: namespace → its source, repositories,
+    classification and audience."""
+    return {ns: _namespace_of(e) for ns, e in _sources.namespace_entries_for(org).items()}
 
 
 def tracker_namespace(org: str, namespace: str) -> TrackerNamespace | None:
-    """The configured tracker namespace, or None when (org, namespace) is not one."""
-    if org != settings.tracker_org:
-        return None
-    return configured_namespaces().get(namespace)
+    """The configured tracker namespace, or None when (org, namespace) is not one: another
+    org's namespace of the same name is not this org's."""
+    entry = _sources.namespace_entry(org, namespace)
+    return _namespace_of(entry) if entry is not None else None
 
 
 def split_source_id(source_id: str) -> tuple[str, int]:
@@ -102,28 +117,13 @@ def ref_of(repo: str, number: int) -> str:
     return f"{repo}#{int(number)}"
 
 
-def doc_id(kind: str, source_id: str) -> str:
-    """The upstream document UUID for a `kind` and `source_id`, computed
-    locally — a graph read needs no lookup of its own end."""
-    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{kind}:{source_id}"))
-
-
-def item_kinds(private: bool) -> tuple[str, str]:
-    """The issue and PR kinds of a namespace's repositories."""
-    if private:
-        return ("github_issue_private", "github_pr_private")
-    return ("github_issue", "github_pr")
-
-
 __all__ = [
-    "doc_id",
-    "item_kinds",
     "CREDENTIAL",
     "TrackerNamespace",
     "configured_namespaces",
-    "tracker_namespace",
+    "org_namespaces",
     "ref_of",
     "repo_namespaces",
-    "restricted_namespaces",
     "split_source_id",
+    "tracker_namespace",
 ]

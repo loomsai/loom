@@ -8,13 +8,15 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from server.operations.reply_shape import ReplyChars
+
 InventoryPlane = Literal["memories", "records", "documents", "runs", "integrations"]
 ObservedPopulation = Literal["agents", "authors", "subjects"]
 Population = Literal["members", "agents", "authors", "subjects"]
 ReadScope = Literal["namespace", "own_user", "own_session"]
 
 
-class NamespaceInventoryInput(BaseModel):
+class NamespaceInventoryInput(ReplyChars):
     """What one namespace holds and who appears in it, with what was not counted.
 
     Live counts and newest write per plane (memories, records, documents, runs,

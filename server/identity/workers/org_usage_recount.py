@@ -15,7 +15,9 @@ corrected and counted in `loom.org_usage.recount_drift`. A count past
 `org_usage_recount_timeout_s` is rolled back and counted in
 `loom.org_usage.recount_timeouts`; the org keeps its counters (and, if never counted, stays
 unchecked), this process passes it over for `org_usage_recount_interval_s`, and
-`loom org-usage recount --org` counts it with no bound.
+`loom org-usage recount --org` counts it with no bound. At most every `NEAR_EVERY_S` a
+pass past the older-build gate publishes how many orgs hold `org_quota.NEAR_RATIO` or more
+of a memories or documents limit (`loom.quota.orgs_near`, which `LoomQuotaNear` reads).
 """
 
 from __future__ import annotations
@@ -25,9 +27,9 @@ import time
 
 import asyncpg
 
-from server.core import usage_counts
+from server.core import org_quota, usage_counts
 from server.core.ch import get_client
-from server.observability import metrics
+from server.observability import metrics, metrics_gauges
 from server.settings import settings
 from server.workers import pass_context
 from server.workers.status import record_pass
@@ -38,9 +40,13 @@ WORKER = "org_usage_recount"
 # No recount starts this long into a pass (a first timed-out recount aside).
 PASS_BUDGET_S = 60  # not a setting: the registry's pass deadline allows for it
 PAIRS_PER_PASS = 50  # not a setting: bounds one pass's reads with the time above
+# Each near-limit count groups the whole usage table.
+NEAR_EVERY_S = 300  # not a setting: a third of LoomQuotaNear's 15 minutes
 
 # (org, unit) → when this process may try again a recount that timed out (monotonic).
 _passed_over: dict[tuple[str, str], float] = {}
+# When this process counts the orgs near a limit next (monotonic).
+_near_due = 0.0
 
 
 async def run_pass() -> int:
@@ -98,6 +104,7 @@ async def run_pass() -> int:
                 drift_total += abs(drift)
                 metrics.record_org_usage_recount_drift(unit, abs(drift))
                 log.warning("org usage of %s %s was off by %d; corrected", org, unit, drift)
+        await _publish_near()
         rec.outcome = {
             "counted": counted,
             "drift": drift_total,
@@ -105,3 +112,16 @@ async def run_pass() -> int:
             "uncounted": uncounted,
         }
     return counted
+
+
+async def _publish_near() -> None:
+    """Publish the orgs near a limit, unless this process did within `NEAR_EVERY_S`; a
+    count that fails is tried again an interval later."""
+    global _near_due
+    if time.monotonic() < _near_due:
+        return
+    _near_due = time.monotonic() + NEAR_EVERY_S
+    try:
+        metrics_gauges.set_quota_near(await org_quota.near_counts())
+    except Exception as e:  # noqa: BLE001 — a failed near count must not fail the recount pass
+        log.warning("org usage recount: the near-limit count failed (%s)", type(e).__name__)

@@ -12,7 +12,10 @@ counted.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 from server.auth.context import current_auth
+from server.core.ch import sequential_reads
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import ValidationError
 from server.identity.api.models_worklist import (
@@ -25,11 +28,12 @@ from server.identity.api.models_worklist import (
 )
 from server.identity.app.request_scope import request_scope
 from server.knowledge.app.drafts import open_draft_out
-from server.memory.app import worklist
+from server.memory.app import link_suggestions, worklist
 from server.memory.app.decision_trust import apply_page_trust
 from server.memory.app.search import pg_validation
 from server.memory.domain.worklist import (
     GRADED_COVERS,
+    LINK_SUGGESTION,
     SERVED_COVERS,
     UPSTREAM_CHANGED,
     Caller,
@@ -65,24 +69,32 @@ async def handle_namespace_worklist(input: NamespaceWorklistInput) -> NamespaceW
             field="upstream_key",
         )
     caller = await caller_on(input.org, input.namespace)
-    async with pg_validation.published_reads(input.org, [input.namespace]):
-        computed_at = naive_utc_now_seconds()
-        found = await worklist.waiting(
-            input.org,
-            input.namespace,
-            input.window_days,
-            input.limit,
-            request_scope(),
-            caller=caller,
-            kinds=input.kinds,
-            upstream_key=input.upstream_key,
-            count_only=input.count_only,
+    # A count asked right after a decision (`fresh`) reads sequentially, so whichever
+    # replica answers holds the decision.
+    with sequential_reads() if input.fresh else nullcontext():
+        async with pg_validation.published_reads(input.org, [input.namespace]):
+            computed_at = naive_utc_now_seconds()
+            found = await worklist.waiting(
+                input.org,
+                input.namespace,
+                input.window_days,
+                input.limit,
+                request_scope(),
+                caller=caller,
+                kinds=input.kinds,
+                upstream_key=input.upstream_key,
+                count_only=input.count_only,
+            )
+            items = [WorklistItem(**vars(item)) for item in found.items]
+            await worklist.apply_kind_states(input.org, input.namespace, items, request_scope())
+        # A decision's trust fields, one read for the page; the items are the namespace's.
+        await apply_page_trust(
+            input.org, [(i, {**vars(i), "namespace": input.namespace}) for i in items]
         )
-        items = [WorklistItem(**vars(item)) for item in found.items]
-        await worklist.apply_kind_states(input.org, input.namespace, items, request_scope())
-    # A decision's trust fields, one read for the page; the items are the namespace's.
-    await apply_page_trust(
-        input.org, [(i, {**vars(i), "namespace": input.namespace}) for i in items]
+    paused = (
+        await link_suggestions.paused_reason(input.org, input.namespace)
+        if any(c.kind.kind == LINK_SUGGESTION for c in found.kinds)
+        else None
     )
     return NamespaceWorklistOutput(
         org=input.org,
@@ -100,6 +112,8 @@ async def handle_namespace_worklist(input: NamespaceWorklistInput) -> NamespaceW
                 listing_role=c.kind.listing_role,
                 capped=c.capped,
                 groups_total=c.groups,
+                open_conflicts=c.open_conflicts,
+                paused_reason=paused if c.kind.kind == LINK_SUGGESTION else None,
             )
             for c in found.kinds
         ],

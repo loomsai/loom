@@ -11,6 +11,7 @@ import pytest
 from server.core import diagnostics, request_work
 from server.insights.app import mentor
 from server.settings import settings
+from tests.unit.mentor_seed import seed_profile
 
 
 @pytest.fixture
@@ -29,9 +30,10 @@ def world(monkeypatch):
     monkeypatch.setattr(settings, "mentor_ttl_seconds", 3600)
     monkeypatch.setattr(settings, "mentor_max_hints_per_session", 10)
     mentor._cache.clear()
+    mentor._reads.clear()
     mentor._sessions.clear()
     monkeypatch.setattr(mentor, "CALL_RULES", (rule,))
-    monkeypatch.setattr(mentor, "warm_profile", lambda *identity: warmed.append(identity))
+    monkeypatch.setattr(mentor, "warm_profile", lambda *identity, **_k: warmed.append(identity))
 
     def call():
         return mentor.call_hint(
@@ -49,7 +51,8 @@ def world(monkeypatch):
 
 def cache_state():
     """How many profiles are cached, and the reader's profile and shown codes."""
-    kept = mentor._cache.get(("org-a", "team-a", "reader", mentor.WINDOW_SECONDS_DEFAULT))
+    key = ("org-a", "team-a", "reader", mentor.WINDOW_SECONDS_DEFAULT, None, "")
+    kept = mentor._cache.get(key)
     return len(mentor._cache), kept and (kept.profile, set(kept.shown))
 
 
@@ -74,7 +77,7 @@ def privacy(kind):
 def test_mentor_never_inspects_or_warms_private_request_advice(world, kind, cached):
     if cached:
         profile = SimpleNamespace(facts={}, hints=(), hint=lambda code: None)
-        mentor._cache_put(("org-a", "team-a", "reader"), 1000.0, profile)
+        seed_profile(("org-a", "team-a", "reader"), 1000.0, profile)
     original_cache = cache_state()
 
     def exercise():
@@ -84,7 +87,7 @@ def test_mentor_never_inspects_or_warms_private_request_advice(world, kind, cach
             assert result == ("test-advice", "Use the ordinary advice")
             assert world.inspected == ["result"] and len(world.evaluated) == 1
             assert world.warmed == ([] if cached else [("org-a", "team-a", "reader")])
-            session = mentor._sessions.get(("org-a", "team-a", "-", "session-a"))
+            session = mentor._sessions.get(("org-a", "team-a", "", "-", "session-a"))
             assert session is not None
             assert session["shown"] == {"test-advice"} and session["count"] == 1
         else:

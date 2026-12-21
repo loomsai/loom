@@ -95,12 +95,51 @@ async def test_a_plain_write_that_is_not_a_proposal_lands_active(
     store: MemoryStore, announced: list[str], fields: dict[str, str]
 ) -> None:
     """Fails when a plain write that sent no `proposed` is stored pending, answers a
-    status or is not announced."""
+    status other than its row's or is not announced."""
     out = await _set("drinks", "likes oolong tea", **fields)
     head = store.head(memory_key="drinks", agent="a")
     assert head is not None
     assert (head["status"], head["requires_review"]) == ("active", 0)
-    assert out.status == "" and announced == ["memory.written"]
+    assert out.status == "active" and announced == ["memory.written"]
+
+
+@pytest.mark.parametrize("memory_type", ["semantic", "episodic"])
+async def test_a_proposed_write_says_who_accepts_it(
+    store: MemoryStore, announced: list[str], memory_type: str
+) -> None:
+    """Fails when a proposal's answer leaves `next` empty: the writer must learn that an
+    admin of the namespace decides the row and which reads return it until then."""
+    out = await _set("drinks", "likes oolong tea", memory_type=memory_type, proposed=True)
+    assert out.status == "proposed"
+    assert out.next == (
+        "status=proposed: an admin of namespace 'n' accepts or rejects this row "
+        "(memory.proposal_decide); until then memory.search returns it only with "
+        "include_proposed, and memory.get by key returns it."
+    )
+    plain = await _set("food", "likes oolong dumplings", memory_type=memory_type)
+    assert plain.next == ""
+
+
+async def test_a_write_the_review_rule_holds_says_who_accepts_it(
+    store: MemoryStore, announced: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a write that the namespace's review rule stores as a proposal leaves
+    `next` empty, as a write that sent `proposed` does not."""
+    from server.memory.domain import review_policy
+    from server.memory.store import review_gate
+
+    async def _rule(_ch: Any, org: str, namespaces: Any) -> dict[str, str]:
+        return dict.fromkeys(namespaces, review_policy.INDEPENDENT)
+
+    monkeypatch.setattr(review_gate, "_writer", lambda: "process:bot")
+    monkeypatch.setattr(review_gate, "read", _rule)
+    # The rule covers a shared write: no user, no session.
+    shared = {**IDENTITY, "user_id": "-", "session_id": "-"}
+    out = await write_mod.handle_memory_set(
+        MemorySetInput(**shared, memory_key="drinks", value="likes oolong tea", classify=False)
+    )
+    assert out.status == "proposed"
+    assert out.next.startswith("status=proposed: an admin of namespace 'n' accepts")
 
 
 async def _written_rows(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:

@@ -104,7 +104,7 @@ describe("The Library at a record time", () => {
   // document changed or restored since is drawn unmarked, if today's title is not named
   // as today's, or if the panel of then offers a write.
   it("reads the panel at the time, marks the document and takes no write", async () => {
-    const dialog = await openHandbook(`/library?known_as_of=${THEN}`);
+    const dialog = await openHandbook(`/documents?known_as_of=${THEN}`);
     expect(api.getKnowledge).toHaveBeenLastCalledWith(expect.objectContaining({ namespace: "team" }), URI, {
       knownAsOf: THEN,
     });
@@ -136,7 +136,7 @@ describe("The Library at a record time", () => {
     });
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const dialog = await openHandbook(`/library?known_as_of=${THEN}`);
+      const dialog = await openHandbook(`/documents?known_as_of=${THEN}`);
       const passages = within(dialog).getByRole("list", { name: "Passages recorded then" });
       expect(within(passages).getAllByRole("listitem")).toHaveLength(2);
       expect(within(passages).getByText("Passage 1 · revision 1")).toBeInTheDocument();
@@ -151,7 +151,7 @@ describe("The Library at a record time", () => {
   // Fails if the list is not read for the one document, if a retired ingestion reads as
   // live, or if choosing a row asks for a time instead of that revision.
   it("lists the revisions and opens the one chosen", async () => {
-    const dialog = await openHandbook(`/library?known_as_of=${THEN}`);
+    const dialog = await openHandbook(`/documents?known_as_of=${THEN}`);
     // Read when the list is opened, not with the panel.
     expect(api.documentRevisions).not.toHaveBeenCalled();
     const list = within(dialog).getByRole("region", { name: "Revisions" });
@@ -188,7 +188,7 @@ describe("The Library at a record time", () => {
       ],
       coverage: COVERAGE,
     });
-    history.replaceState(null, "", `/library?known_as_of=${THEN}`);
+    history.replaceState(null, "", `/documents?known_as_of=${THEN}`);
     render(<Documents />);
     await settle();
     fireEvent.click(screen.getAllByRole("button", { name: "Find a passage" })[0]);
@@ -245,7 +245,7 @@ describe("The Library at a record time", () => {
   // reads as a document that has no revision.
   it("says when the revisions could not be read", async () => {
     api.documentRevisions.mockResolvedValue(null);
-    const dialog = await openHandbook(`/library?known_as_of=${THEN}`);
+    const dialog = await openHandbook(`/documents?known_as_of=${THEN}`);
     const list = within(dialog).getByRole("region", { name: "Revisions" });
     fireEvent.click(within(list).getByRole("button", { name: "Revisions" }));
     await settle();
@@ -257,7 +257,7 @@ describe("The Library at a record time", () => {
   // the time) is drawn as the document of then.
   it("shows nothing of an answer that carries no coverage", async () => {
     api.getKnowledge.mockResolvedValue({ found: true, source_uri: URI, content: "today's text" });
-    const dialog = await openHandbook(`/library?known_as_of=${THEN}`);
+    const dialog = await openHandbook(`/documents?known_as_of=${THEN}`);
     expect(toastError).toHaveBeenCalledWith("Open failed", expect.objectContaining({ message: NOT_ANSWERED }), {
       read: true,
     });
@@ -268,7 +268,7 @@ describe("The Library at a record time", () => {
   // The control: with no time the panel is today's read and its writes are offered.
   it("reads today's document and offers the writes with no time set", async () => {
     api.getKnowledge.mockResolvedValue({ found: true, source_uri: URI, content: "today's text" });
-    const dialog = await openHandbook("/library");
+    const dialog = await openHandbook("/documents");
     expect(api.getKnowledge).toHaveBeenLastCalledWith(expect.objectContaining({ namespace: "team" }), URI, {});
     expect(api.fetchKnowledgePreview).toHaveBeenCalled();
     expect(within(dialog).getByRole("button", { name: "Edit content" })).not.toHaveAttribute("aria-disabled");

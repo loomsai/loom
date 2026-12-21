@@ -55,3 +55,13 @@ def acting_as(auth: AuthInfo | None) -> Iterator[AuthInfo | None]:
         yield auth
     finally:
         current_auth_var.reset(token)
+
+
+@contextmanager
+def over_http(value: bool = True) -> Iterator[None]:
+    """The op call in flight came over the HTTP op transport, as `invocation.http_call`
+    binds it: a person's own call when its token is theirs. False: over MCP."""
+    from server.observability import invocation
+
+    with invocation.bind({"transport": "http" if value else "mcp"}):
+        yield

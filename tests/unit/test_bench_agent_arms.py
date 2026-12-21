@@ -32,6 +32,7 @@ from bench.agent_arms import (
     HARNESS_FIELDS,
     HOOK_VARIABLES_LEFT_OUT,
     ISOLATED_OPS,
+    RECORDING_MISS,
     SHIPPED_SYSTEM_PROMPT,
     WRITE_REFUSAL,
     HookEnv,
@@ -39,7 +40,11 @@ from bench.agent_arms import (
     Listing,
     McpDispatcher,
     McpSession,
-    ShippedDispatcher,
+    RecordedDispatcher,
+    Recording,
+    RecordingError,
+    SearchedDispatcher,
+    SystemTool,
     anthropic_tools,
     chunk_sessions_in,
     claude_code,
@@ -53,8 +58,11 @@ from bench.agent_arms import (
     hook_variables,
     listed_descriptor,
     listing_diff,
+    load_recordings,
     memory_keys_in,
+    normalized_args,
     op_tool,
+    recording_key,
     refs_in,
     run_event,
     tool_ops,
@@ -378,7 +386,11 @@ def test_tool_search_select_and_keywords() -> None:
     ]
     assert [t["name"] for t in out.loads] == [PREFIX + "loom_op", PREFIX + "loom_search"]
     assert out.note == FIXTURE["tool_search"]["loaded_note"]
-    assert out.trace == {"tool_search": "select", "found": 2}
+    assert out.trace == {
+        "tool_search": "select",
+        "found": 2,
+        "loaded": [PREFIX + "loom_op", PREFIX + "loom_search"],
+    }
     # A keyword query ranks name hits first, then description hits.
     out = tool_search_result({"query": "memory things", "max_results": 2}, tools)
     assert [r["tool_name"] for r in out.text][0] == PREFIX + "loom_memory_get"
@@ -390,7 +402,8 @@ def test_tool_search_unknown_name_answers_recorded_text() -> None:
     tools = anthropic_tools([_descriptor("loom_search")], PREFIX)
     out = tool_search_result({"query": "select:loom_no_such_tool"}, tools)
     assert out.text == FIXTURE["tool_search"]["no_match_text"] and not out.is_error
-    assert out.loads == [] and out.trace == {"tool_search": "select", "found": 0}
+    assert out.loads == []
+    assert out.trace == {"tool_search": "select", "found": 0, "loaded": []}
 
 
 class _Api:
@@ -669,7 +682,9 @@ def test_shipped_emulation_matches_fixture() -> None:
         async with httpx.AsyncClient(transport=transport) as client:
             session = _mcp_session(client)
             await session.open()
-            dispatcher = ShippedDispatcher(McpDispatcher(session, namespace="lme-1"), listing)
+            dispatcher = SearchedDispatcher(
+                McpDispatcher(session, namespace="lme-1"), listing.deferred()
+            )
             return await run_loop(
                 client,
                 model=MODEL,
@@ -721,7 +736,7 @@ def test_tool_search_not_charged_to_loom_budget() -> None:
     class _Loom:
         calls = 0
 
-        async def call(self, name: str, args: dict[str, Any]) -> ToolOutcome:
+        async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
             _Loom.calls += 1
             return ToolOutcome("found", is_error=False, op="search.query")
 
@@ -733,7 +748,7 @@ def test_tool_search_not_charged_to_loom_budget() -> None:
                 system=SHIPPED_SYSTEM_PROMPT,
                 tools=listing.offered(),
                 first_user=[{"type": "text", "text": "q"}],
-                dispatcher=ShippedDispatcher(_Loom(), listing),  # type: ignore[arg-type]
+                dispatcher=SearchedDispatcher(_Loom(), listing.deferred()),
                 limits=LoopLimits(tool_calls=2, tool_search_calls=3),
                 model_sem=asyncio.Semaphore(1),
             )
@@ -991,3 +1006,147 @@ def test_session_start_primer_matches_fixture(tmp_path: Path) -> None:
     for event, kind in (("SessionStart", "session_start"), ("UserPromptSubmit", "prompt_submit")):
         recorded = sections[kind]["text"].replace("<session_id>", "sess-1")
         assert _block_ids(outs[event].text) == _block_ids(recorded)
+
+
+# ---------------------------------------------------------------- replayed arms
+
+TICKETS = SystemTool("tickets", "read", {"name": "tickets_search", "description": "d"})
+QUOTA = SystemTool("tickets", "read", {"name": "tickets_get", "description": "d"})
+
+
+def test_recording_key_drops_empty_values_and_normalises_strings() -> None:
+    sent = {"q": " Cafe\u0301 ", "limit": None, "team": "", "tags": ["a", None, ""], "f": {}}
+    assert normalized_args(sent) == {"q": "Café", "tags": ["a"], "f": {}}
+    assert recording_key("tickets_search", sent) == recording_key(
+        "tickets_search", {"f": {}, "tags": ["a"], "q": "Café"}
+    )
+    assert recording_key("tickets_search", sent) != recording_key("wiki_search", sent)
+    assert recording_key("tickets_search", {"q": "a"}) != recording_key(
+        "tickets_search", {"q": "b"}
+    )
+
+
+def _recordings(tmp_path: Path, *rows: dict[str, Any] | str) -> Path:
+    path = tmp_path / "recordings.jsonl"
+    lines = [r if isinstance(r, str) else json.dumps(r) for r in rows]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def test_load_recordings_collapses_repeats_and_refuses_two_results(tmp_path: Path) -> None:
+    row = {"tool": "tickets_search", "args": {"q": "export"}, "text": "3 tickets"}
+    path = _recordings(tmp_path, row, {**row, "args": {"q": " export "}})
+    recordings = load_recordings(path, tools={"tickets_search"})
+    assert list(recordings.values()) == [Recording("tickets_search", {"q": "export"}, "3 tickets")]
+    path = _recordings(tmp_path, row, "", {**row, "text": "4 tickets"})
+    with pytest.raises(RecordingError) as e:
+        load_recordings(path, tools={"tickets_search"})
+    assert str(e.value) == (
+        "recordings: recordings.jsonl: lines 1 and 3: tool tickets_search answers one request "
+        "with two results; one snapshot answers each request once"
+    )
+
+
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        (
+            {"tool": "crm_search", "args": {}, "text": "x"},
+            "tool crm_search is not one of the cohort's per-system tools",
+        ),
+        (
+            {"tool": "tickets_search", "args": [], "text": "x"},
+            "tool tickets_search: args is not an object or text not a string",
+        ),
+        (
+            {"tool": "tickets_search", "text": "x", "error_kind": "timeout"},
+            "tool tickets_search: is_error (true or false), error_kind ('', 'quota', "
+            "'upstream') or latency_ms (whole ms) is malformed",
+        ),
+        ("[1]", "not a JSON object"),
+        ("{", "not JSON"),
+    ],
+)
+def test_load_recordings_names_the_line_of_a_bad_row(
+    tmp_path: Path, row: dict[str, Any] | str, reason: str
+) -> None:
+    path = _recordings(tmp_path, {"tool": "tickets_search", "text": "ok"}, row)
+    with pytest.raises(RecordingError) as e:
+        load_recordings(path, tools={"tickets_search"})
+    assert str(e.value) == f"recordings: recordings.jsonl: line 2: {reason}"
+
+
+def test_recorded_dispatcher_replays_text_errors_and_latency() -> None:
+    rows = [
+        Recording("tickets_search", {"q": "export"}, "3 tickets", latency_ms=840),
+        Recording("tickets_get", {"id": "T-1"}, "quota exceeded", True, "quota"),
+    ]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    dispatcher = RecordedDispatcher(
+        {recording_key(r.tool, r.args): r for r in rows},
+        tools={t.name: t for t in (TICKETS, QUOTA)},
+        sleep=sleep,
+    )
+
+    async def go() -> list[ToolOutcome]:
+        return [
+            await dispatcher.call("tickets_search", {"q": "export ", "limit": None}),
+            await dispatcher.call("tickets_get", {"id": "T-1"}),
+            await dispatcher.call("tickets_search", {"q": "refunds"}),
+            await dispatcher.call("wiki_search", {"q": "export"}),
+        ]
+
+    found, quota, miss, unknown = asyncio.run(go())
+    assert (found.text, found.is_error) == ("3 tickets", False)
+    assert found.trace == {
+        "system": "tickets",
+        "kind": "read",
+        "recorded_latency_ms": 840,
+        "error_kind": "",
+    }
+    assert slept == [0.84, 0.0]  # a miss answers at once
+    assert quota.is_error and quota.trace["error_kind"] == "quota"
+    assert (miss.text, miss.is_error) == (RECORDING_MISS, True)
+    assert miss.trace == {"system": "tickets", "kind": "read", "recording_miss": True}
+    assert unknown.is_error and unknown.text == "Unknown tool: wiki_search"
+
+
+def test_mcp_dispatcher_declares_run_ids_and_keeps_ignored_args() -> None:
+    structured = {"results": [], "ignored_args": ["since"]}
+    mcp = _Mcp({"loom_search": {"content": [], "structuredContent": structured}})
+    meta = {"prompt_id": "rs-1:c01:b:1", "benchmark_run_id": "rs-1"}
+
+    async def go() -> ToolOutcome:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mcp.handle)) as client:
+            session = _mcp_session(client)
+            await session.open()
+            dispatcher = McpDispatcher(session, namespace="lme-1", meta=meta)
+            return await dispatcher.call(PREFIX + "loom_search", {"query": "x"}, call_id="toolu_1")
+
+    out = asyncio.run(go())
+    assert _sent_calls(mcp)[0]["_meta"] == {"loom": {**meta, "tool_call_id": "toolu_1"}}
+    assert out.trace["ignored_args"] == ["since"]
+
+
+def test_searched_dispatcher_loads_from_its_deferred_tools_and_forwards_the_rest() -> None:
+    seen: list[tuple[str, str]] = []
+
+    class _Inner:
+        async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
+            seen.append((name, call_id))
+            return ToolOutcome("ok", is_error=False)
+
+    deferred = [{"name": "wiki_page", "description": "d", "defer_loading": True}]
+    dispatcher = SearchedDispatcher(_Inner(), deferred)
+
+    async def go() -> tuple[ToolOutcome, ToolOutcome]:
+        found = await dispatcher.call(TOOL_SEARCH, {"query": "select:wiki_page"}, call_id="t1")
+        return found, await dispatcher.call("tickets_search", {"q": "x"}, call_id="t2")
+
+    found, forwarded = asyncio.run(go())
+    assert found.trace["loaded"] == ["wiki_page"] and found.loads == deferred
+    assert seen == [("tickets_search", "t2")] and forwarded.text == "ok"

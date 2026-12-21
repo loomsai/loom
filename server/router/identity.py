@@ -33,6 +33,7 @@ from typing import Any
 
 from server.core import mail_domains
 from server.core.hashing import index_email
+from server.core.listed_names import quoted_name
 from server.router import directory, orgs
 from server.settings import settings
 
@@ -113,7 +114,7 @@ async def _refuse_unplaced(conn: Any, cell_name: str, wanted: set[str], *, lock:
     )
     if missing := wanted - {str(r["org"]) for r in found}:
         raise orgs.OrgRefused(
-            f"org {min(missing)!r} is not placed on cell {cell_name!r}, or is deleted",
+            f"org {quoted_name(min(missing))} is not placed on cell {cell_name!r}, or is deleted",
             status=409,
             code="ORG_NOT_PLACED",
         )

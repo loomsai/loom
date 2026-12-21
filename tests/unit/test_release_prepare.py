@@ -106,6 +106,7 @@ def test_a_bump_moves_every_version_and_nothing_else(tmp_path: Path) -> None:
     prepare.bump(target, prepare.planned_chart(target, current, chart, root), root)
     assert prepare.check(root=root) == []
     assert prepare.read(prepare.SERVER, root) == target
+    assert json.loads((root / "lite/npm/package.json").read_text())["version"] == target
     for path in {pin.path for pin in prepare.PINS}:
         before = (ROOT / path).read_text().splitlines()
         after = (root / path).read_text().splitlines()

@@ -3,13 +3,15 @@ namespace's generation row only in its one write statement, while the row still 
 the generation the commit judged (`pg_memory._JUDGE`, `pg_memory._WRITE`). A write that
 misses judges again holding the row, and rolls back to before the judgement to wait for
 a head another commit holds; a redaction locks the key's head before it advances the
-row. On a Postgres database of the test's own (LOOM_PG_DSN)."""
+row. A commit names the time by which its deliveries are due (`Committed.due`). On a
+Postgres database of the test's own (LOOM_PG_DSN)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import hashlib
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -128,7 +130,7 @@ def _around_writes(
 async def _seqs() -> dict[str, int]:
     """Each request's last revision seq."""
     rows = await pg.fetch(
-        "SELECT request_id, max(seq) AS seq FROM loom.memory_revisions "
+        "SELECT request_id, max(seq) AS seq FROM loom.memory_journal "
         "WHERE org = $1 AND namespace = $2 GROUP BY request_id",
         ORG,
         NS,
@@ -392,6 +394,8 @@ async def test_a_redaction_waits_on_the_head_a_commit_judged_and_the_commit_land
             when=datetime.now(UTC),
             reason_blob="",
             head=(memory_id, version),
+            delivered=[],
+            profiles=[],
         )
     )
     try:
@@ -425,6 +429,8 @@ async def test_a_commit_that_judged_before_a_redaction_judges_again(
                 when=datetime.now(UTC),
                 reason_blob="",
                 head=(memory_id, version),
+                delivered=[],
+                profiles=[],
             )
 
     _around_writes(monkeypatch, before)
@@ -455,6 +461,8 @@ async def test_a_copy_whose_source_a_redaction_scrubs_before_its_write_is_refuse
             when=datetime.now(UTC),
             reason_blob="",
             head=(memory_id, version),
+            delivered=[],
+            profiles=[],
         )
 
     _around_writes(monkeypatch, before)
@@ -464,3 +472,28 @@ async def test_a_copy_whose_source_a_redaction_scrubs_before_its_write_is_refuse
     assert writes == ["copy"]
     assert await _seqs() == {"k": 1}
     assert await pg_memory.generation(ORG, NS) == 2
+
+
+@pytest.mark.parametrize("held_s", [0.0, 2 * pg_memory.DUE_AFTER_S])
+async def test_a_commit_names_when_its_deliveries_come_due(
+    dsn: str, monkeypatch: pytest.MonkeyPatch, held_s: float
+) -> None:
+    """A delivery is due `DUE_AFTER_S` after its commit's transaction began, and by
+    `Committed.due` Postgres holds it due, as a lane's claim reads it. A commit whose write
+    took longer than that returns with it due already."""
+
+    async def before(request: str) -> None:
+        await asyncio.sleep(held_s)
+
+    _around_writes(monkeypatch, before)
+    committed = await _commit("k")
+    if held_s:
+        assert committed.due <= time.monotonic()
+    await asyncio.sleep(max(0.0, committed.due - time.monotonic()))
+    due = await pg.fetch(
+        "SELECT lease_until < now() AS due FROM loom.memory_deliveries "
+        "WHERE org = $1 AND namespace = $2",
+        ORG,
+        NS,
+    )
+    assert [r["due"] for r in due] == [True]

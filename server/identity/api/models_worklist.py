@@ -13,10 +13,13 @@ from server.knowledge.api.models_anchors import OpenDraftOut
 from server.memory.api.models_kinds import KindStateOptional
 from server.memory.api.models_trust import DecisionTrustOptional
 from server.memory.api.models_upstream import UpstreamChange
+from server.memory.domain.record_kinds import Kind
 from server.memory.domain.worklist import STALE_SECTION
+from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 
-class NamespaceWorklistInput(BaseModel):
+class NamespaceWorklistInput(ReplyChars):
     """List what waits for a person's decision in one namespace, by kind.
 
     An item names one memory row and carries no memory value; an entry names one waiting
@@ -40,17 +43,22 @@ class NamespaceWorklistInput(BaseModel):
     # asks: the answer leaves out every other kind, and reads no item, entry or served
     # read (`served_total` 0). Default off.
     count_only: bool = False
+    # Read with sequential consistency, so a count asked right after a decision includes
+    # it on whichever replica answers: the dashboard asks after a decision taken in the
+    # Review queue, a draft review or a skill's page. Default off.
+    fresh: bool = Field(default=False, json_schema_extra=MCP_HIDDEN)
 
 
 class WorklistKind(BaseModel):
     kind: str
     # Everything of the kind that waits, listed or not.
     total: int
-    # True when the kind holds more than `limit` lists.
+    # True when the kind holds more than `limit`, or, on an assistant connection, when rows
+    # of it were dropped to fit the tool result bound.
     truncated: bool
     # Why a row of this kind waits.
     reason: str
-    # The operation that settles a row of this kind, and the role it takes.
+    # The operation that settles a row of this kind, and the role that settles one.
     settle_op: str
     settle_role: str
     # The lowest role that may list the kind: `viewer`, `writer` or `admin`.
@@ -60,6 +68,16 @@ class WorklistKind(BaseModel):
     # Under `upstream_changed`, the changed upstream keys with an open note, a floor when
     # `capped`; None under every other kind.
     groups_total: int | None = None
+    # Under `conflict`, the open conflicts, what a person decides: two conflicted rows that
+    # name each other are one, and a conflicted row that none names back is one on its own.
+    # None under every other kind.
+    open_conflicts: int | None = None
+    # Under `link_suggestion`, why no new suggestions are being made: `off` (switched off,
+    # or no model call can be made) or `cost_cap` (the suggestions' cost limit is reached:
+    # their share of the namespace's daily cost cap, the cap's last share spent by other
+    # work, or, with no cap, the fallback cap); None when they are, and under every other
+    # kind.
+    paused_reason: str | None = None
 
 
 class WorklistItem(DecisionTrustOptional, KindStateOptional):
@@ -134,7 +152,8 @@ class WorklistEntry(BaseModel):
 
     kind: str
     # What waits: `memory`, `document`, `definition`, `skill`, `suite`, `report`,
-    # `correction` or `task`.
+    # `correction`, `task`, `channel` (its key is the Slack source) or `ontology` (a
+    # vocabulary term; its key is `<kind>/<name>`).
     target_kind: str
     target_key: str
     # The target's agent; '-' when it has none.
@@ -164,7 +183,7 @@ class WorklistEntry(BaseModel):
     steward_problem: str | None = ""
     # Under `upstream_changed`, the rest of the row's writer identity: with `target_key`
     # and `agent` it addresses the row that rests on the change, whose id is `ref`. This
-    # field and the three after it are absent under every other kind.
+    # field and the six after it are absent under every other kind.
     user_id: str | None = None
     session_id: str | None = None
     # Under `upstream_changed`, the newest change on the edge the entry names: the
@@ -177,6 +196,12 @@ class WorklistEntry(BaseModel):
     # Under `upstream_changed`, how many entries the upstream key's change raises for the
     # caller, listed or not, a floor when the kind is `capped`.
     upstream_dependents_flagged: int | None = None
+    # Under `upstream_changed`, the resting row's kind when it is a requirement, hypothesis,
+    # experiment or decision; absent otherwise.
+    dependent_kind: Kind | None = None
+    # Under `upstream_changed`, the resting row's own state when it is refuted or set
+    # aside; absent otherwise.
+    dependent_state: Literal["refuted", "set_aside"] | None = None
     # On a `stale_section` entry, to a writer of the namespace: the document's open
     # drafts, each with the sections publishing it clears (leave those to the draft).
     # Null to another reader and when the drafts could not be read; absent under every
@@ -190,6 +215,9 @@ class WorklistEntry(BaseModel):
         if self.upstream is None:
             for name in _UPSTREAM_FIELDS:
                 data.pop(name, None)
+        for name in _UNLESS_SET:
+            if data.get(name) is None:
+                data.pop(name, None)
         if self.kind != STALE_SECTION:
             data.pop("open_drafts", None)
         return data
@@ -201,7 +229,12 @@ _UPSTREAM_FIELDS = (
     "upstream",
     "upstream_changed_rows",
     "upstream_dependents_flagged",
+    "dependent_kind",
+    "dependent_state",
 )
+# Upstream fields absent from an entry when unset, so a row of no kind answers the JSON a
+# server without them answers.
+_UNLESS_SET = ("dependent_kind", "dependent_state")
 
 
 class WorklistNotListed(BaseModel):

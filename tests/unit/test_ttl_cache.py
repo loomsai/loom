@@ -1,6 +1,7 @@
 """The process cache: an entry lives its TTL, a put may name a shorter one, the least
 recently used entry goes past the bound, `evicted` counts only the live entries the
-bound drops, and `clear_all` empties every cache."""
+bound drops, a drop voids the put of a read begun before it, and `clear_all` empties every
+cache."""
 
 from __future__ import annotations
 
@@ -129,6 +130,52 @@ def test_pop_where_drops_by_key_or_by_value(clock: list[float]) -> None:
     assert ("o1", "a") in c and ("o1", "b") not in c and ("o2", "a") not in c
 
 
+def test_a_drop_voids_a_put_from_a_read_begun_before_it(clock: list[float]) -> None:
+    c: TtlCache[str, int] = TtlCache(10.0, name="test", maxsize=1)
+    for drop in (lambda: c.pop("a"), lambda: c.pop_where(lambda *_: False), c.clear):
+        generation = c.generation
+        drop()  # nothing held: the read that missed "a" is still under way
+        c.put("a", 1, generation=generation)
+        assert "a" not in c
+    # An expiry, a replacing put and the bound's drop invalidate nothing.
+    generation = c.generation
+    c.put("b", 1, ttl_s=1.0)
+    clock[0] += 2
+    assert c.get("b") is None
+    c.put("b", 2)
+    c.put("b", 3)
+    c.put("c", 4)
+    c.evict("c")
+    c.put("a", 1, generation=generation)
+    assert c.get("a") == 1 and c.generation == generation
+
+
+def test_keys_where_lists_live_keys_least_recently_used_first(clock: list[float]) -> None:
+    """The keys the test keeps, in the order the bound would drop them: a read and a put
+    again move a key to the recent end, and an expired key is not listed. The listing
+    reads nothing as used: it drops and moves no key, so the listing after it answers the
+    order the keys had, and a key it listed is as stale afterwards as it was."""
+    c: TtlCache[tuple[str, str], int] = TtlCache(10.0, name="test", fresh_s=3.0)
+    for key in (("o1", "a"), ("o2", "a"), ("o1", "b"), ("o1", "c")):
+        c.put(key, 1)
+    c.put(("o1", "old"), 1, ttl_s=1.0)
+    clock[0] += 2
+    assert c.get(("o1", "a")) == 1
+    c.put(("o1", "b"), 2)
+
+    def of_o1(key: tuple[str, str]) -> bool:
+        return key[0] == "o1"
+
+    # Listed first: had the listing moved these two, `o1`'s keys would end with `a` below.
+    assert c.keys_where(lambda key: key[1] == "a") == [("o2", "a"), ("o1", "a")]
+    assert c.keys_where(of_o1) == [("o1", "c"), ("o1", "a"), ("o1", "b")]
+    assert c.keys_where(of_o1) == [("o1", "c"), ("o1", "a"), ("o1", "b")]
+    assert c.keys_where(lambda _key: False) == [] and len(c) == 5
+    clock[0] += 2
+    c.evict(("o2", "a"))  # last used 4 s ago, at its put: the listings did not use it
+    assert c.evicted == 0
+
+
 def test_evicted_counts_each_live_entry_the_bound_drops(clock: list[float]) -> None:
     c: TtlCache[str, int] = TtlCache(10.0, name="test", maxsize=2)
     for key in "abcd":
@@ -141,6 +188,23 @@ def test_evicted_counts_each_live_entry_the_bound_drops(clock: list[float]) -> N
     assert "x" not in c  # an expiry
     c.clear()
     assert c.evicted == 2
+
+
+def test_evict_drops_a_key_and_counts_it_as_the_bound_does(clock: list[float]) -> None:
+    """A drop for a bound the cache's owner keeps under the cap counts when the cap's
+    would: for a live entry used within its freshness, not for an absent, stale or
+    expired one."""
+    c: TtlCache[str, str] = TtlCache(math.inf, name="test", fresh_s=1.0, weigh=len)
+    c.put("live", "v")
+    c.put("stale", "v")
+    c.put("short", "v", ttl_s=1.5, fresh_s=60.0)
+    c.evict("live")
+    c.evict("absent")
+    assert (c.evicted, len(c), c.weight) == (1, 2, 2) and "live" not in c
+    clock[0] += 2
+    c.evict("stale")  # unused for 2 s
+    c.evict("short")  # expired
+    assert (c.evicted, len(c), c.weight) == (1, 0, 0)
 
 
 def test_expired_entries_leave_at_a_put_and_are_not_counted(clock: list[float]) -> None:
@@ -182,6 +246,41 @@ def test_a_live_head_dropped_before_an_expired_entry_counts(clock: list[float]) 
     clock[0] += 2
     c.put("new", 1)  # the head is live, so the bound drops it
     assert c.evicted == 1 and "new" in c and "live" not in c
+
+
+def test_a_voided_entry_is_treated_as_expired(clock: list[float]) -> None:
+    c: TtlCache[str, int] = TtlCache(10.0, name="test", maxsize=2)
+    void: set[str] = set()
+    c.is_voided = lambda key, _: key in void
+    c.put("a", 1)
+    c.put("b", 1)
+    void.add("a")
+    c.put("c", 1)  # the voided head leaves first, not counted
+    assert c.evicted == 0 and len(c) == 2 and "b" in c and "c" in c
+    void.add("b")
+    assert c.keys_where(lambda _: True) == ["c"]
+    assert c.get("b") is None and len(c) == 1  # the read dropped it
+    void.add("c")
+    assert c.pop("c") is None
+    c.put("d", 1)
+    void.add("d")
+    c.evict("d")
+    assert c.evicted == 0 and len(c) == 0
+
+
+def test_the_bound_does_not_count_a_voided_entry_behind_a_live_head(
+    clock: list[float],
+) -> None:
+    cap = [2]
+    c: TtlCache[str, int] = TtlCache(10.0, name="test", maxsize=lambda: cap[0])
+    void: set[str] = set()
+    c.is_voided = lambda key, _: key in void
+    c.put("live", 1)
+    c.put("b", 1)
+    void.add("b")
+    cap[0] = 1
+    c.put("new", 1)  # the head is live, so the bound drops it and then "b" behind it
+    assert c.evicted == 1 and c.keys_where(lambda _: True) == ["new"]
 
 
 def test_weight_drops_and_counts_the_least_recent_but_keeps_one_entry(

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	fileatomic "github.com/natefinch/atomic"
 	"golang.org/x/net/idna"
@@ -44,7 +46,9 @@ type credentialFile struct {
 	profiles map[string]json.RawMessage
 }
 
-func readCredentialFile(path string) (*credentialFile, error) {
+// readCredentialFile reads the credentials file at path. signIn is the sign-in command
+// the error of a malformed file names.
+func readCredentialFile(path, signIn string) (*credentialFile, error) {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return &credentialFile{fields: make(map[string]json.RawMessage), profiles: make(map[string]json.RawMessage)}, nil
@@ -55,19 +59,21 @@ func readCredentialFile(path string) (*credentialFile, error) {
 	data := &credentialFile{}
 	if json.Unmarshal(raw, &data.fields) != nil || data.fields == nil ||
 		json.Unmarshal(data.fields["profiles"], &data.profiles) != nil || data.profiles == nil {
-		return nil, authInvalid("invalid credentials file; run loom login again")
+		return nil, authInvalid("invalid credentials file; run `" + signIn + "` again")
 	}
 	return data, nil
 }
 
-func (d *credentialFile) entry(profile string) (sessionEntry, bool, error) {
+// entry returns the session stored under profile and whether one is. signIn is the
+// sign-in command the error of a malformed entry names.
+func (d *credentialFile) entry(profile, signIn string) (sessionEntry, bool, error) {
 	raw, present := d.profiles[profile]
 	if !present {
 		return sessionEntry{}, false, nil
 	}
 	var entry sessionEntry
 	if json.Unmarshal(raw, &entry) != nil || entry.Server == "" || !validCredentialToken(entry.AccessToken) || entry.ExpiresAt <= 0 {
-		return entry, true, authInvalid("invalid session credentials; run loom login again")
+		return entry, true, authInvalid("invalid session credentials; run `" + signIn + "` again")
 	}
 	return entry, true, nil
 }
@@ -82,16 +88,24 @@ func resolveCredentials(cfg Config, baseURL, path string) (string, string, *stor
 	if !explicit {
 		profile = firstNonBlank(os.Getenv("LOOM_PROFILE"), "default")
 	}
-	data, err := readCredentialFile(path)
+	// The sign-in an error names: the profile, at the server the client holds. With
+	// Config.Profile that is Config.BaseURL alone: the client takes the stored session's
+	// server, whatever LOOM_BASE_URL says.
+	server := baseURL
+	if explicit {
+		server = strings.TrimSpace(cfg.BaseURL)
+	}
+	signIn := loginCommand(profile, server)
+	data, err := readCredentialFile(path, signIn)
 	if err != nil {
 		return baseURL, "", nil, err
 	}
-	entry, found, err := data.entry(profile)
+	entry, found, err := data.entry(profile, signIn)
 	if err != nil {
 		return baseURL, "", nil, err
 	}
 	if explicit && !found {
-		return baseURL, "", nil, authInvalid("profile is not signed in; run loom login")
+		return baseURL, "", nil, authInvalid("profile is not signed in; run `" + signIn + "`")
 	}
 	given := baseURL
 	if explicit {
@@ -101,6 +115,11 @@ func resolveCredentials(cfg Config, baseURL, path string) (string, string, *stor
 		baseURL = entry.Server
 	}
 	if found && sameCredentialServer(baseURL, entry.Server) {
+		if strings.Contains(server, "@") {
+			// No session is taken for a given address that holds an "@": the client keeps
+			// that address, and a call on it returns the address option's error.
+			return server, "", nil, nil
+		}
 		u, _ := url.Parse(baseURL)
 		u.RawQuery, u.ForceQuery = "", false
 		baseURL = u.String()
@@ -147,20 +166,25 @@ func sameCredentialServer(a, b string) bool {
 		strings.TrimRight(u.EscapedPath(), "/") == strings.TrimRight(v.EscapedPath(), "/")
 }
 
+// signIn returns the sign-in command an error of the session names: its profile at
+// its server.
+func (s *storedSession) signIn() string { return loginCommand(s.profile, s.server) }
+
 func (s *storedSession) read() (*credentialFile, sessionEntry, error) {
-	data, err := readCredentialFile(s.path)
+	signIn := s.signIn()
+	data, err := readCredentialFile(s.path, signIn)
 	if err != nil {
 		return nil, sessionEntry{}, err
 	}
-	entry, found, err := data.entry(s.profile)
+	entry, found, err := data.entry(s.profile, signIn)
 	if err != nil {
 		return nil, entry, err
 	}
 	if !found || !sameCredentialServer(entry.Server, s.server) {
-		return nil, entry, authInvalid("profile is missing or changed server; run loom login")
+		return nil, entry, authInvalid("profile is missing or changed server; run `" + signIn + "`")
 	}
 	if !validCredentialToken(entry.RefreshToken) {
-		return data, entry, authInvalid("session has no usable refresh token; run loom login")
+		return data, entry, authInvalid("session has no usable refresh token; run `" + signIn + "`")
 	}
 	return data, entry, nil
 }
@@ -372,7 +396,7 @@ func (s *storedSession) exchange(ctx context.Context, endpoint string, entry ses
 			if attempt == 0 && notSent && ctx.Err() == nil {
 				continue
 			}
-			failure := authUnavailable("session exchange failed; run loom login if it persists", notSent)
+			failure := authUnavailable("session exchange failed; run `"+s.signIn()+"` if it persists", notSent)
 			failure.authUnspent = notSent
 			failure.cause = credentialRequestCause(err)
 			return refreshedTokens{}, false, failure
@@ -387,7 +411,7 @@ func (s *storedSession) exchangeResponse(resp *http.Response, entry sessionEntry
 	_, marked := resp.Header[http.CanonicalHeaderKey("Loom-Sessions")]
 	if entry.Marked && resp.StatusCode >= 400 && resp.StatusCode < 500 && !marked {
 		// A previous build cannot consume a session token it does not recognize.
-		failure := authUnavailable("server build predates this session; retry or run loom login if it persists", true)
+		failure := authUnavailable("server build predates this session; retry or run `"+s.signIn()+"` if it persists", true)
 		failure.authUnspent = true
 		return refreshedTokens{}, false, failure
 	}
@@ -402,13 +426,25 @@ func (s *storedSession) exchangeResponse(resp *http.Response, entry sessionEntry
 	var code string
 	_ = json.Unmarshal(fields["error"], &code)
 	if resp.StatusCode == 400 && code == "invalid_grant" {
-		err := authInvalid("session ended; run loom login")
+		err := authInvalid("session ended; run `" + s.signIn() + "`")
 		err.authForget = true
 		return refreshedTokens{}, false, err
 	}
 	if resp.StatusCode != 200 {
+		if resp.StatusCode == 403 && marked && code == "access_denied" {
+			// The server refuses this before it spends the token, and refuses a new
+			// sign-in too: the token is put back and the error names no sign-in.
+			reason := code
+			var description string
+			if json.Unmarshal(fields["error_description"], &description) == nil && description != "" {
+				reason = description
+			}
+			failure := authInvalid("session renewal was refused: " + reason)
+			failure.authUnspent = true
+			return refreshedTokens{}, false, failure
+		}
 		if resp.StatusCode == 401 || resp.StatusCode == 403 {
-			return refreshedTokens{}, false, authInvalid("session was refused; run loom login")
+			return refreshedTokens{}, false, authInvalid("session was refused; run `" + s.signIn() + "`")
 		}
 		// A proxy's 503 does not establish whether the token was spent.
 		unspent := resp.StatusCode == 503 && marked && code == "temporarily_unavailable"
@@ -480,9 +516,69 @@ func (s *storedSession) write(data *credentialFile, lock *credentialLock) error 
 		return err
 	}
 	if err := fileatomic.ReplaceFile(tmp.Name(), s.path); err != nil {
-		return authUnavailable("cannot persist refreshed credentials; run loom login", false)
+		return authUnavailable("cannot persist refreshed credentials; run `"+s.signIn()+"`", false)
 	}
 	return nil
+}
+
+// shellBare holds the characters a POSIX shell reads as themselves in a bare word.
+const shellBare = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-"
+
+// loginCommand returns the `loom login` that signs profile in at server, as an error
+// names it: loom login --server <address> --profile <profile>, the line the Python and
+// TypeScript clients write for the same words. A POSIX shell splits it back into those
+// words. A value that begins with "-" is joined to its option by "=": as a word of its
+// own a parser reads it as an option. A character that is not printable is written as
+// its escape. The profile is always named: the shell that runs the line need not hold
+// this process's LOOM_PROFILE. An empty server is a client that holds none, and the
+// line names the profile alone. The server is shown by shownAddress, so the line names
+// a host outside ASCII in the ASCII form this client connects to, and by
+// serverURLPlaceholder when it is no http or https URL: no call is sent to such an
+// address, and no error holds a part of it.
+func loginCommand(profile, server string) string {
+	words := []string{"loom", "login"}
+	option := func(flag, value string) {
+		if strings.HasPrefix(value, "-") {
+			words = append(words, flag+"="+value)
+			return
+		}
+		words = append(words, flag, value)
+	}
+	if server != "" {
+		shown := serverURLPlaceholder
+		if u, err := url.Parse(server); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+			shown = shownAddress(server)
+		}
+		option("--server", shown)
+	}
+	option("--profile", profile)
+	for i, word := range words {
+		// A word that is empty or holds any other character goes between single quotes.
+		if word == "" || strings.Trim(word, shellBare) != "" {
+			words[i] = "'" + strings.ReplaceAll(word, "'", `'"'"'`) + "'"
+		}
+	}
+	var line strings.Builder
+	// A byte that is no UTF-8 is read as U+FFFD, so the line is valid UTF-8.
+	for _, r := range strings.Join(words, " ") {
+		switch {
+		case unicode.IsPrint(r):
+			line.WriteRune(r)
+		case r == '\n':
+			line.WriteString(`\n`)
+		case r == '\r':
+			line.WriteString(`\r`)
+		case r == '\t':
+			line.WriteString(`\t`)
+		case r < 0x100:
+			fmt.Fprintf(&line, `\x%02x`, r)
+		case r < 0x10000:
+			fmt.Fprintf(&line, `\u%04x`, r)
+		default:
+			fmt.Fprintf(&line, `\U%08x`, r)
+		}
+	}
+	return line.String()
 }
 
 func authInvalid(message string) *Error {

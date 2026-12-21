@@ -238,6 +238,7 @@ def test_admin_consumers_reports_claimed_rows_and_the_claim_bound_share_of_tagge
         limit: int,
         *,
         orgs: list[str] | None = None,
+        hidden: Any = (),
         operator: bool = False,
         ch: Any = None,
     ) -> list[dict[str, Any]]:
@@ -291,7 +292,7 @@ def test_admin_consumers_reports_claimed_rows_and_the_claim_bound_share_of_tagge
         ]
 
     async def _outcomes(
-        since: int, limit: int, *, orgs: list[str] | None = None, ch: Any = None
+        since: int, limit: int, *, orgs: list[str] | None = None, hidden: Any = (), ch: Any = None
     ) -> list[dict[str, Any]]:
         return []
 

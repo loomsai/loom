@@ -1203,6 +1203,35 @@ def parse_verdict(text: str) -> tuple[str, str]:
     return verdict, reason[:300]
 
 
+async def judge_one(
+    client: Any, api_key: str, q: Question, answer: str, cites: str
+) -> tuple[str, str]:
+    """The pinned judge's verdict on one answer and its cited lines, and its rationale."""
+    # The audited alternates are files a developer would accept as the answer; the judge
+    # is told so, or it rejects a correct answer for naming the other route to the mechanism
+    hints = list(q.gold.get("paths", [])) + list(q.gold.get("alternates") or [])
+    prompt = (
+        f"Question: {q.query}\n\n"
+        f"Hint paths (mechanism lives here): {hints}\n\n"
+        f"Answer:\n{answer}\n\nCited: {cites}"
+    )
+    jr = await client.post(
+        "https://api.openai.com/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "model": _JUDGE_MODEL,
+            "temperature": 0,
+            "max_tokens": 200,
+            "messages": [
+                {"role": "system", "content": _JUDGE_SYSTEM},
+                {"role": "user", "content": prompt},
+            ],
+        },
+    )
+    jr.raise_for_status()
+    return parse_verdict(jr.json()["choices"][0]["message"]["content"].strip())
+
+
 async def judge_answers(
     questions: list[Question],
     base_url: str,
@@ -1258,33 +1287,9 @@ async def judge_answers(
             cites = ", ".join(
                 f"{c.get('path')}:{c.get('start_line')}" for c in (data.get("citations") or [])[:8]
             )
-            # The audited alternates are files a developer
-            # would accept as the answer; the judge is told so, or it rejects
-            # a correct answer for naming the other route to the mechanism
-            hints = list(q.gold.get("paths", [])) + list(q.gold.get("alternates") or [])
-            prompt = (
-                f"Question: {q.query}\n\n"
-                f"Hint paths (mechanism lives here): {hints}\n\n"
-                f"Answer:\n{data['answer']}\n\nCited: {cites}"
-            )
             row["answer"] = str(data["answer"])[:6000]
             row["citations"] = cites
-            jr = await oa.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {judge_key}"},
-                json={
-                    "model": _JUDGE_MODEL,
-                    "temperature": 0,
-                    "max_tokens": 200,
-                    "messages": [
-                        {"role": "system", "content": _JUDGE_SYSTEM},
-                        {"role": "user", "content": prompt},
-                    ],
-                },
-            )
-            jr.raise_for_status()
-            text = jr.json()["choices"][0]["message"]["content"].strip()
-            row["verdict"], row["reason"] = parse_verdict(text)
+            row["verdict"], row["reason"] = await judge_one(oa, judge_key, q, data["answer"], cites)
             verdicts.append(row)
     graded = [v for v in verdicts if v["verdict"] != "error"]
     accepted = sum(1 for v in graded if v["verdict"] == "accept")

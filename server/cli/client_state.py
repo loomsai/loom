@@ -67,7 +67,7 @@ _BARE_TAIL = re.compile(r"[\s,:;.!?—–-]*")
 # The plugin's VERBATIM and VERBATIM_MAX: `save "<text>"`, the text from the first quote to
 # the last, kept when it holds 1 to _VERBATIM_MAX code points once stripped.
 _VERBATIM = re.compile(r"save\s+[\"“](.*)[\"”]\s*", re.IGNORECASE)
-_VERBATIM_MAX: Final = 2_000
+_VERBATIM_MAX: Final = 2_000  # not a setting: equals the plugin's VERBATIM_MAX
 # The plugin's WORK_ARG and WORK_TAIL: `work` not run into another word, then one word, or
 # `new` and one word.
 _WORK_ARG = re.compile(r"work(?![A-Za-z0-9_-])([^\r\u2028\u2029]*)", re.IGNORECASE | re.ASCII)

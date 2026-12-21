@@ -55,7 +55,7 @@ for (const [width, docked] of [
       }
     });
 
-    for (const path of ["/memories", "/library"]) {
+    for (const path of ["/memories", "/documents"]) {
       test(`${path}: the search bar stays opaque over the rows that scroll under it`, async ({ page }) => {
         await memories(page);
         if (path !== "/memories") await page.goto(path);
@@ -97,7 +97,7 @@ for (const [width, docked] of [
         await memories(page);
         await expect(page.locator(".animate-view-in")).toHaveCount(0);
         const sections = page.getByRole("navigation", { name: "Sections" });
-        await sections.getByRole("link", { name: "Library", exact: true }).click();
+        await sections.getByRole("link", { name: "Documents", exact: true }).click();
         if (path === "/memories") {
           await sections.getByRole("link", { name: "Memories", exact: true }).click();
         }
@@ -173,7 +173,7 @@ test.describe("phone library", () => {
   test.use({ viewport: { width: 375, height: 800 } });
   test("a library row keeps its title readable", async ({ page }) => {
     await installApi(page, { knowledgeRows: 6 });
-    await page.goto("/library");
+    await page.goto("/documents");
     const row = page.locator("[data-doc-row]").first();
     await expect(row).toBeVisible();
     const title = row.getByRole("button", { name: /^Preview / });
@@ -191,10 +191,67 @@ test("a click on a row's padding opens it, on Memories and in the Library", asyn
   await page.mouse.click(box.x + box.width - 6, box.y + box.height - 4);
   await expect(page.locator("footer").filter({ has: page.getByRole("button", { name: "Delete" }) })).toBeVisible();
   await page.keyboard.press("Escape");
-  await page.goto("/library");
+  await page.goto("/documents");
   const doc = page.locator("[data-doc-row]").first();
   const d = await doc.boundingBox();
   if (!d) throw new Error("no document row");
   await page.mouse.click(d.x + d.width / 2, d.y + d.height - 4);
   await expect(page.getByRole("dialog")).toBeVisible();
 });
+
+// The Memories toolbar stays one 48 px row whatever the page's width: beside the Ask AI dock
+// at its default width, on a 1024 px window and on a wide one, no two of its parts overlap,
+// none leaves the bar and the search has room for its placeholder. Where the page is too
+// narrow for the filters, Filters opens them under the bar.
+for (const [width, dock, folded] of [
+  [1400, 420, true],
+  [1024, 0, true],
+  [1400, 0, false],
+] as const) {
+  test(`at ${width} px${dock ? " beside the Ask AI dock" : ""} the memories toolbar's parts never overlap`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 800 });
+    if (dock)
+      await page.addInitScript(
+        (w) => localStorage.setItem("loom_assistant_panel", JSON.stringify({ open: true, width: w })),
+        dock,
+      );
+    await installApi(page, { memoryRows: 17 });
+    await page.goto("/memories");
+    await expect(page.locator("[data-memory-key]").first()).toBeVisible();
+    const bar = page.getByRole("search", { name: "Search and filters" });
+    expect((await bar.boundingBox())?.height).toBe(48);
+    const problems = await bar.evaluate((el) => {
+      const out: string[] = [];
+      const outer = el.getBoundingClientRect();
+      const parts = [...el.querySelectorAll<HTMLElement>(":scope > div > *, :scope > span")]
+        .map((e) => ({ e, r: e.getBoundingClientRect() }))
+        .filter(({ r }) => r.width > 0);
+      for (const { e, r } of parts)
+        if (r.left < outer.left - 1 || r.right > outer.right + 1) out.push(`${e.textContent} leaves the bar`);
+      for (let i = 0; i < parts.length; i++)
+        for (let j = i + 1; j < parts.length; j++) {
+          const [a, b] = [parts[i].r, parts[j].r];
+          if (a.left < b.right - 1 && b.left < a.right - 1)
+            out.push(`${parts[i].e.textContent} over ${parts[j].e.textContent}`);
+        }
+      const input = el.querySelector("input");
+      if (!input) return [...out, "no search"];
+      const ctx = document.createElement("canvas").getContext("2d");
+      const style = getComputedStyle(input);
+      if (ctx) ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      const needs = ctx?.measureText(input.placeholder).width ?? 0;
+      if (input.clientWidth < needs) out.push(`search ${input.clientWidth}px for a ${Math.ceil(needs)}px placeholder`);
+      return out;
+    });
+    expect(problems).toEqual([]);
+    // The status filter in view: in the bar on a wide page, under it once Filters opens it.
+    const status = page.getByLabel("Status", { exact: true }).filter({ visible: true });
+    if (folded) {
+      await expect(status).toHaveCount(0);
+      await bar.getByRole("button", { name: "Filters" }).click();
+    } else await expect(bar.getByRole("button", { name: "Filters" })).toBeHidden();
+    await expect(status).toHaveCount(1);
+  });
+}

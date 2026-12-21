@@ -40,6 +40,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from server.llm import customer
+from server.llm.identity import NAMES_NONE
 from server.observability import metrics
 from server.settings import settings
 
@@ -134,7 +135,7 @@ def count_published(org: str, n: int) -> None:
 def add(org: str, meter: str, value: int, *, day: date | None = None) -> None:
     """Add `value` to `org`'s `meter` for `day`, by default today (UTC, by this process's
     clock)."""
-    if value <= 0 or org in customer.NOT_AN_ORG:
+    if value <= 0 or org in NAMES_NONE:
         return
     day = day or _today()
     key = (org, day, meter)
@@ -204,7 +205,7 @@ def count_spend(dollars: float, *, estimated: bool) -> None:
     if not org:
         admitted = request_work.admitted_scope()
         org = admitted[0] if admitted is not None else ""
-    if org in customer.NOT_AN_ORG:
+    if org in NAMES_NONE:
         reason = SYSTEM if customer.is_system() else NO_ORG
     else:
         auth = current_auth()
@@ -405,6 +406,7 @@ def _give_up() -> None:
         log.error("usage_meter: final flush failed: %s", json.dumps(record, sort_keys=True))
 
 
-os.register_at_fork(after_in_child=reset)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=reset)
 # A no-op when nothing is pending, and in a forked child it flushes only what the child added.
 atexit.register(flush_final)

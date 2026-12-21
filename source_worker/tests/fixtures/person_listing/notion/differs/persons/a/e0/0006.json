@@ -1,0 +1,46 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/pages/a8267622-4d09-5cbf-acf3-89ef2fe37142",
+    "query": {}
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "page",
+      "id": "a8267622-4d09-5cbf-acf3-89ef2fe37142",
+      "created_time": "2026-03-02T09:00:00.000Z",
+      "last_edited_time": "2026-03-02T09:00:00.000Z",
+      "parent": {
+        "type": "workspace",
+        "workspace": true
+      },
+      "in_trash": false,
+      "properties": {
+        "title": {
+          "id": "title",
+          "type": "title",
+          "title": [
+            {
+              "type": "text",
+              "text": {
+                "content": "Shared",
+                "link": null
+              },
+              "plain_text": "Shared",
+              "href": null
+            }
+          ]
+        },
+        "Related": {
+          "id": "rel",
+          "type": "relation",
+          "relation": [],
+          "has_more": false
+        }
+      },
+      "url": "https://pages.example.test/a8267622-4d09-5cbf-acf3-89ef2fe37142",
+      "public_url": null
+    }
+  }
+}

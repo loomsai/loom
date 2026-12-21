@@ -20,7 +20,7 @@ from server.memory.app.ask import cascade, handler, pipeline
 from server.memory.app.ask.context_blocks import AskBlock
 from server.observability import cost_accumulator
 from server.observability.genai import current_stage
-from tests.unit.test_ask_synth_accounting import _ask, make_env
+from tests.unit.memory_ask_world import ask_memory, make_env
 
 
 def _passage(name):
@@ -289,7 +289,7 @@ async def test_public_ask_rebuilds_the_whole_ordinary_answer_after_loss(world, p
         deep_first=phase == "mid-verify",
     )
     acc = cost_accumulator.begin_op()
-    late = await _ask(**options)
+    late = await ask_memory(**options)
     assert state.fired and not state.live
     assert acc.by_model[state.model][0] == len(state.calls)
     assert all(_snapshot(run) == frozen for run, frozen in state.runs)
@@ -300,7 +300,7 @@ async def test_public_ask_rebuilds_the_whole_ordinary_answer_after_loss(world, p
     assert late.synth_cached_input_tokens == late.synth_cache_write_tokens == 0
     charged = len(state.calls)
     state.phase, state.calls = None, []
-    initial = await _ask(**options)
+    initial = await ask_memory(**options)
     assert late.model_dump() == initial.model_dump()
     assert charged > len(state.calls)
     assert not state.live and all(_snapshot(run) == frozen for run, frozen in state.runs)
@@ -310,7 +310,7 @@ async def test_public_ask_rebuilds_the_whole_ordinary_answer_after_loss(world, p
 async def test_no_admitted_mirrors_uses_one_generation_without_a_retry(world):
     state, _settings = world
     state.allowed = False
-    output = await _ask(depth="excerpt", knowledge=True)
+    output = await ask_memory(depth="excerpt", knowledge=True)
     assert output.source == "synthesized" and output.knowledge_hits == 1
     assert len(state.calls) == 1 and not state.live and state.resolutions == 1
 
@@ -333,7 +333,7 @@ async def test_marked_ask_bypasses_response_cache_precedents_and_deferred_judge(
         monkeypatch.setattr(CachedLLMClient, name, forbidden)
     for name in ("fast_reuse", "reuse", "schedule_store"):
         monkeypatch.setattr("server.memory.app.precedents." + name, forbidden)
-    output = await _ask(
+    output = await ask_memory(
         depth="excerpt", knowledge=True, llm_cache=True, precedents=True, consistency="deferred"
     )
     assert output.source == "synthesized" and output.llm_cache_hits == 0
@@ -344,7 +344,7 @@ async def test_ordinary_retry_failure_never_returns_the_private_answer_or_retrie
     state, _settings = world
     state.phase = "retry-error"
     with pytest.raises(RuntimeError, match="ordinary retry refused"):
-        await _ask(depth="excerpt", knowledge=True)
+        await ask_memory(depth="excerpt", knowledge=True)
     assert len(state.calls) == 2 and not state.live
     assert state.resolutions == 1 and len(state.searches) == 2
 
@@ -352,7 +352,7 @@ async def test_ordinary_retry_failure_never_returns_the_private_answer_or_retrie
 async def test_repeated_request_cancellation_joins_the_provider_cleanup(world):
     state, _settings = world
     state.phase = "cancel"
-    request = asyncio.create_task(_ask(depth="excerpt", knowledge=True))
+    request = asyncio.create_task(ask_memory(depth="excerpt", knowledge=True))
     try:
         await asyncio.wait_for(state.entered.wait(), 1)
         request.cancel()

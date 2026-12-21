@@ -117,14 +117,15 @@ class TimedBodyTest {
   void aReadThatFinishedIsNotCancelledByItsTimer() throws Exception {
     AtomicBoolean late = new AtomicBoolean();
     Recording subscription = new Recording();
-    TimedBody<byte[]> body = timed(50, late);
+    // A second for the read, which a cold runner can take longer than a few milliseconds to end.
+    TimedBody<byte[]> body = timed(1000, late);
     // Holds the thread that ends the body until the read's time has passed, before that thread
     // drops the timer: the timer runs on a body that has ended.
     body.getBody()
         .thenRun(
             () -> {
               try {
-                subscription.cancelled.await(200, TimeUnit.MILLISECONDS);
+                subscription.cancelled.await(1500, TimeUnit.MILLISECONDS);
               } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
               }

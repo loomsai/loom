@@ -1,5 +1,7 @@
 """The shared reply-size and budget helpers of the code ops (`server/code/domain/units.py`):
-the tokenizer note, the MCP reply length, and the first-fit budget fill."""
+the tokenizer note, the MCP reply length, the first-fit budget fill, and the MCP bundle
+budget (`server/code/domain/bundle.py`), which follows the request's reply budget and the
+live ceiling."""
 
 from __future__ import annotations
 
@@ -9,15 +11,17 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from server.code.domain import units
+from server.code.domain import bundle, units
 from server.code.domain.units import (
     CHARS_PER_TOKEN,
-    MCP_REPLY_MAX_CHARS,
-    RESULT_SIZE_HINT_CHARS,
     TOKENIZER_NOTE,
     fill_budget,
     reply_chars,
+    reply_max_chars,
+    result_size_hint_chars,
 )
+from server.core.read_envelope import ReplyBudget, bind_budget
+from server.settings import settings as loom_settings
 from server.transport.lean_results import lean_result, tool_text
 
 
@@ -29,16 +33,47 @@ def test_the_tokenizer_note_names_every_rate_and_the_claude_margin():
 
 
 def test_the_reply_limits_leave_a_margin_under_the_size_hint():
-    assert MCP_REPLY_MAX_CHARS == 48_000
-    assert RESULT_SIZE_HINT_CHARS == 100_000
-    assert MCP_REPLY_MAX_CHARS < 50_000 < RESULT_SIZE_HINT_CHARS
+    assert loom_settings.mcp_reply_max_chars == 48_000
+    assert reply_max_chars() == 48_000
+    assert result_size_hint_chars() == 100_000
+    assert reply_max_chars() < 50_000 < result_size_hint_chars()
     assert set(units.LARGE_REPLY_TOOLS) == {"loom_code_read", "loom_code_rename_plan", "loom_op"}
 
 
-def test_reply_chars_is_the_length_of_the_text_block_the_transport_writes():
-    payload = {"path": "src/ü.py", "body": 'def f():\n    return "x"\n', "count": 3, "ok": True}
-    assert lean_result(payload, {}) == payload, "nothing here for the transport to lean"
-    assert reply_chars(payload) == len(tool_text(None, payload))
+def test_a_code_reply_fits_the_request_budget_and_follows_the_live_ceiling(monkeypatch):
+    with bind_budget(ReplyBudget(9_000, "call")):
+        assert reply_max_chars() == 9_000
+    monkeypatch.setattr(loom_settings, "mcp_reply_max_chars", 20_000)
+    assert reply_max_chars() == 20_000
+    assert result_size_hint_chars() == 44_000
+
+
+def test_an_mcp_bundle_plans_within_the_request_reply_budget():
+    default = bundle.budget_for(bundle.MCP_MAX, mcp=True)
+    assert default.max_chars == 48_000 and default.effective == 12_000
+    with bind_budget(ReplyBudget(9_000, "connection")):
+        bound = bundle.budget_for(bundle.MCP_MAX, mcp=True)
+    assert bound.max_chars == 9_000 and bound.effective == 9_000 // 4 and bound.clamped
+    assert bundle.budget_for(bundle.MCP_MAX, mcp=False).max_chars is None
+
+
+def test_an_mcp_bundle_follows_a_changed_ceiling_with_no_reload(monkeypatch):
+    assert bundle.effective_max() == 12_000
+    monkeypatch.setattr(loom_settings, "mcp_reply_max_chars", 20_000)
+    assert bundle.effective_max() == 5_000
+    assert bundle.budget_for(bundle.MCP_MAX, mcp=True).effective == 5_000
+
+
+def test_reply_chars_bounds_the_text_block_the_transport_writes():
+    """Fails when the text block of a payload is longer than `reply_chars`, in characters
+    or in UTF-8 bytes: the code ops fit their replies to it."""
+    ascii_ = {"path": "src/a.py", "body": 'def f():\n    return "x"\n', "count": 3, "ok": True}
+    wide = {**ascii_, "path": "src/ü.py", "body": "# 日本 \U0001f600\u202e\n"}
+    for payload in (ascii_, wide):
+        assert lean_result(payload, {}) == payload, "nothing here for the transport to lean"
+    assert reply_chars(ascii_) == len(tool_text(None, ascii_))
+    text = tool_text(None, wide)
+    assert len(text.encode()) < reply_chars(wide) and len(text) < reply_chars(wide)
 
 
 def test_fill_budget_skips_what_does_not_fit_and_goes_on():

@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from server.core.errors import NotFoundError, PreconditionFailedError, ValidationError
+from server.core.listed_names import quoted_name, quoted_scope
 from server.memory.api.models_crud import MemorySetInput
 from server.memory.api.models_procedure import (
     ProcedureEvolveInput,
@@ -772,7 +773,8 @@ async def _assert_can_read_namespace(org: str, namespace: str) -> str:
         )
     if not await row_in_scope(org, namespace, Role.VIEWER):
         raise await scope_refusal(
-            f"{subject!r} cannot read {org}/{namespace}; cannot fork from it",
+            f"{quoted_name(subject)} cannot read {quoted_scope(org, namespace)}; "
+            "cannot fork from it",
             Role.VIEWER,
             org,
             namespace,

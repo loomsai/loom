@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import pytest
 
-from server.core.vectors.quantized_setting import set_quantized_codes_supported
 from server.memory.app.retrieval import vector_search
 from tests.unit.test_memory_search_service import StubCH, _hit, _q
 
@@ -18,10 +17,8 @@ def _pinned(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(settings, "memory_search_key_axis", "off")
     monkeypatch.setattr(settings, "memory_search_fact_codes_first", "off", raising=False)
-    set_quantized_codes_supported(True)
     patch_parts.reset()
     yield
-    set_quantized_codes_supported(None)
     patch_parts.reset()
 
 

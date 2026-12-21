@@ -607,3 +607,91 @@ async def test_a_resume_always_runs_the_census_again(monkeypatch) -> None:
         and out.verified_at is not None
         and out.purge is True
     )
+
+
+def _speaker_row() -> dict[str, Any]:
+    """A failed speaker saga's ledger row: its stored scope, ticket id and counts."""
+    from server.erasure.domain import scopes
+    from tests.unit import speaker_world as sw
+
+    value = scopes.hash_speaker_scope(
+        sw.ORG,
+        scopes.parse_speaker_scope(json.dumps(sw.request())),
+        preview_sha256="0" * 64,
+        narrowed={},
+        decisions_reach="scope",
+    )
+    return {
+        "id": sw.ERASURE_ID,
+        "org": sw.ORG,
+        "scope_type": "speaker",
+        "scope_value": value,
+        "requester": "ops@acme.com",
+        "actor": "human:ada",
+        "urgency": "normal",
+        "attempts": 2,
+        "requested_at": _now(),
+        "failure_reason": "verify.residue: …",
+        "steps_completed": [
+            "speaker.suppress",
+            "speaker.decisions",
+            "speaker.rewrite",
+            "speaker.purge_versions",
+        ],
+        "residue": json.dumps({"decisions:loom.memory": 2}),
+        "reference": "T-1",
+        "detail": json.dumps({"counts": {"documents_rewritten": 3}}),
+    }
+
+
+def _speaker_census(monkeypatch, residue: dict[str, int]) -> list[dict[str, Any]]:
+    """The speaker saga's own census answering `residue`; the `run_saga` calls made."""
+    from server.erasure.app import speaker_saga
+
+    ran: list[dict[str, Any]] = []
+
+    async def start_run(org, erasure_id, scope_value, row):
+        return SimpleNamespace(org=org, erasure_id=erasure_id)
+
+    async def speaker_residue(run):
+        return dict(residue)
+
+    async def run_saga(**kw):
+        ran.append(kw)
+        return SimpleNamespace(status="completed", residue_count=0, residue={})
+
+    monkeypatch.setattr(speaker_saga, "start_run", start_run)
+    monkeypatch.setattr(speaker_saga, "speaker_residue", speaker_residue)
+    monkeypatch.setattr(h, "run_saga", run_saga)
+    return ran
+
+
+async def test_a_speaker_re_verify_reports_its_own_census_and_runs_nothing(
+    monkeypatch, capsys
+) -> None:
+    from server.cli import hygiene
+
+    ran = _speaker_census(monkeypatch, {"loom.discussion_turns": 2})
+    assert await hygiene._re_verify_speaker(_speaker_row(), resume=False) == 1
+    assert '"loom.discussion_turns": 2' in capsys.readouterr().out
+    ran += _speaker_census(monkeypatch, {})
+    assert await hygiene._re_verify_speaker(_speaker_row(), resume=False) == 0
+    assert ran == []
+
+
+async def test_a_speaker_resume_reopens_both_censuses_and_keeps_its_reference_and_counts(
+    monkeypatch,
+) -> None:
+    """The fresh census reopens what owns its keys, the ledger's census what owns its
+    own; the resumed row keeps the ticket id and the saga's counts, so its next
+    checkpoint blanks neither."""
+    from server.cli import hygiene
+
+    row = _speaker_row()
+    ran = _speaker_census(monkeypatch, {"versions:loom.documents": 1})
+    assert await hygiene._re_verify_speaker(row, resume=True) == 0
+    [kw] = ran
+    assert kw["previously_completed"] == {"speaker.suppress", "speaker.rewrite"}
+    assert (kw["row"]["reference"], kw["row"]["detail"]) == (row["reference"], row["detail"])
+    assert (kw["row"]["attempts"], kw["row"]["actor"]) == (3, "human:ada")
+    assert kw["input"].scope_value == row["scope_value"] and kw["input"].reference == "T-1"

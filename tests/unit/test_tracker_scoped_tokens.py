@@ -83,7 +83,6 @@ async def test_the_listing_refreshes_the_registry_and_fresh_forces_a_consistent_
 
     monkeypatch.setattr("server.core.ch.get_client", lambda: _Ch())
     monkeypatch.setattr(registry_sources.settings, "tracker_self_service_enabled", True)
-    monkeypatch.setattr(registry_sources.settings, "tracker_org", "clickhouse")
     monkeypatch.setattr(h, "current_caller", lambda: ("", None))
     registry_sources.reset_for_tests()
     await h.handle_tracker_source_list(TrackerSourceListInput(org="clickhouse"))

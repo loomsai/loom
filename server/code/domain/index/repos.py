@@ -46,6 +46,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any
 
+from server.core.diagnostics import public_diagnostics
 from server.core.errors import BackendUnavailableError, ValidationError
 from server.settings import Settings, settings
 from server.settings.catalog import GIT_PROXY_IDENTITY
@@ -250,7 +251,8 @@ def checkout_for(cfg: RepoConfig, producer: str) -> str:
     producer it names, a sibling `<checkout>.<producer>` for any other, so two tiers
     never move one tree. An entry that names none keeps its checkout for scip-clang,
     which needs it to be a configured build tree. The dot keeps a sibling from being
-    another entry's `checkout-<namespace>`: an entry's namespace has no dots."""
+    another entry's checkout: a checkout's name is `checkout-<namespace>`, with a digest
+    after it for a registry entry, and neither holds a dot."""
     base = cfg.scip_checkout_dir or settings.code_scip_checkout_dir
     if producer == (cfg.scip_producer or "clang"):
         return base
@@ -290,10 +292,15 @@ _config_evaluated = False
 
 
 def _publish_config_errors(errors: dict[str, str]) -> None:
+    """Each error logged once per process, but not where diagnostics are not public, which
+    drops the line: it keeps no key there, and the next public read logs it. The gauge's
+    state is set either way."""
     global _config_evaluated
     for key, msg in errors.items():
         if key in _config_errors_logged:
             logger.debug("%s (still holding)", msg)
+            continue
+        if not public_diagnostics():
             continue
         _config_errors_logged.add(key)
         logger.error(
@@ -368,6 +375,19 @@ def set_registry_repos(entries: list[RepoConfig], page: frozenset[tuple[str, str
     )
     _page_namespaces = page
     _registry_loaded = True  # last: no reader sees a first read before all of it
+
+
+def replace_registry_orgs(
+    orgs: frozenset[str], entries: list[RepoConfig], page: frozenset[tuple[str, str]]
+) -> None:
+    """Replace the snapshot's entries and page namespaces of `orgs` with a fresh read of
+    those orgs alone, keeping every other org's entries as they were built, in the order a
+    whole read lists them."""
+    kept = [c for c in _registry_repos if c.org not in orgs]
+    set_registry_repos(
+        sorted(kept + list(entries), key=lambda c: (c.org, c.namespace)),
+        frozenset(p for p in _page_namespaces if p[0] not in orgs) | page,
+    )
 
 
 def page_namespaces() -> frozenset[tuple[str, str]]:
@@ -488,7 +508,8 @@ def _with_registry(env_repos: list[RepoConfig]) -> list[RepoConfig]:
     out: list[RepoConfig] = []
     for c in env_repos:
         if (c.org, c.namespace) in taken:
-            if c.label not in _skipped_logged:
+            # Where diagnostics are not public the line is dropped: it keeps no key.
+            if c.label not in _skipped_logged and public_diagnostics():
                 _skipped_logged.add(c.label)
                 logger.warning(
                     "code repo %s skipped: its namespace was added or retired on the "

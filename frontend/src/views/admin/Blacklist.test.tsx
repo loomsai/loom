@@ -1,11 +1,11 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../../test/rtl";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "../../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BlacklistRow, PatternType } from "../../api";
 import { toastError } from "../../components/Toast";
 import { useStore } from "../../lib/state";
 import { axeViolations, unlabeledControls } from "../../test/axe";
-import { Blacklist, PrivacyFilterHits, PrivacyFilters, addScopes } from "./Blacklist";
+import { PrivacyFilterHits, PrivacyFilters, addScopes } from "./Blacklist";
 
 const listBlacklist = vi.fn();
 const addBlacklist = vi.fn();
@@ -76,51 +76,14 @@ describe("privacy filters, a failed read", () => {
       .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
     render(<PrivacyFilters />);
     expect(await screen.findByText("Couldn't load privacy filters")).toBeInTheDocument();
-    expect(screen.queryByText("No patterns")).toBeNull();
+    expect(screen.queryByText("No patterns yet.")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     // While Retry reads, the list is loading, not empty.
     await waitFor(() => expect(screen.queryByText("Couldn't load privacy filters")).toBeNull());
-    expect(screen.queryByText("No patterns")).toBeNull();
+    expect(screen.queryByText("No patterns yet.")).toBeNull();
     expect(screen.getByLabelText("Loading privacy filters")).toBeInTheDocument();
     answer({ rows: [row({})] });
     expect(await screen.findByText("sk-")).toBeInTheDocument();
-  });
-});
-
-describe("privacy filters under the store's identity", () => {
-  afterEach(() => {
-    cleanup();
-    useStore.setState({ identity: null, whoami: null });
-  });
-
-  // The count's live region is mounted before the read, so the count is announced.
-  it("announces how many patterns it holds", async () => {
-    useStore.setState({
-      identity: { org: "dev", namespace: "ns", agent: "loom-ui" },
-      whoami: { authenticated: true, subject: "a@x", org: "dev", roles: ["ADMIN"], namespaces: ["ns"] },
-    });
-    listBlacklist.mockResolvedValueOnce({ rows: [row({}), row({ pattern_id: "p2", pattern: "pk-" })] });
-    render(<PrivacyFilters />);
-    await waitFor(() => expect(screen.getByText("2 patterns")).toHaveAttribute("aria-live", "polite"));
-  });
-
-  it("never draws the old namespace's patterns under the new one", async () => {
-    useStore.setState({
-      identity: { org: "dev", namespace: "ns", agent: "loom-ui" },
-      whoami: { authenticated: true, subject: "a@x", org: "dev", roles: ["ADMIN"], namespaces: ["ns", "other"] },
-    });
-    listBlacklist.mockResolvedValueOnce({ rows: [row({})] }).mockReturnValueOnce(new Promise(() => {}));
-    // The page keys the list by namespace, so a switch mounts a fresh one.
-    render(<Blacklist />);
-    expect(await screen.findByText("sk-")).toBeInTheDocument();
-    act(() => useStore.setState({ identity: { org: "dev", namespace: "other", agent: "loom-ui" } }));
-    expect(screen.queryByText("sk-")).toBeNull();
-    await waitFor(() =>
-      expect(listBlacklist).toHaveBeenLastCalledWith(
-        expect.objectContaining({ namespace: "other" }),
-        expect.anything(),
-      ),
-    );
   });
 });
 
@@ -163,7 +126,7 @@ describe("the add form's pattern type", () => {
   // A regular expression sent as text is stored as a text no value contains.
   it("adds a pattern as the chosen type", async () => {
     render(<PrivacyFilters />);
-    await screen.findByText("No patterns");
+    await screen.findByText("No patterns yet.");
     await matchAs("regex");
     await userEvent.type(screen.getByLabelText("Regular expression to block"), "tok-\\d+");
     await userEvent.click(screen.getByRole("button", { name: "Add" }));
@@ -215,13 +178,12 @@ describe("the add form's pattern type", () => {
     expect(screen.queryByLabelText("Text to block")).toBeNull();
   });
 
-  // Both shapes: the Settings tab's compact one and the Guardrails page's.
-  it.each([true, false])("says how exact text and stored values match (compact: %s)", async (compact) => {
-    render(<PrivacyFilters compact={compact} />);
-    await screen.findByText(compact ? "No patterns yet." : "No patterns");
+  it("says how exact text and stored values match", async () => {
+    render(<PrivacyFilters />);
+    await screen.findByText("No patterns yet.");
     expect(
       screen.getByText(
-        "Contains text matches wherever the text appears, capitals included. A regular expression uses RE2 syntax, at most 256 characters.",
+        "Contains text matches wherever the text appears, in any case: in a stored value its ASCII letters, in plain text every letter. A regular expression uses RE2 syntax, at most 256 characters, and matches as written: start it with (?i) to match any case.",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText(/^A pattern is matched against the value as Loom stores it/)).toHaveTextContent(
@@ -233,7 +195,7 @@ describe("the add form's pattern type", () => {
     const refusal = new Error("regex longer than 256 characters (300)");
     addBlacklist.mockRejectedValueOnce(refusal);
     render(<PrivacyFilters />);
-    await screen.findByText("No patterns");
+    await screen.findByText("No patterns yet.");
     await matchAs("regex");
     await userEvent.type(screen.getByLabelText("Regular expression to block"), "a+b");
     await userEvent.type(screen.getByLabelText("Reason"), "keys");
@@ -246,7 +208,7 @@ describe("the add form's pattern type", () => {
 
   it("names every control of the form, the type select included", async () => {
     const { container } = render(<PrivacyFilters />);
-    await screen.findByText("No patterns");
+    await screen.findByText("No patterns yet.");
     expect(screen.getByLabelText("Match as")).toBeEnabled();
     expect(unlabeledControls(container)).toEqual([]);
     expect(await axeViolations(container)).toEqual([]);

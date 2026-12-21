@@ -17,7 +17,7 @@ from typing import Final, Literal
 from server.knowledge.domain.discussion import TimePrecision, TurnMap, clock_text, offset_text
 from server.memory.domain.context_layout import label_part
 from server.memory.domain.decision_extract import quote_range
-from server.memory.domain.lineage import QUOTES_MAX, Quote, cut_quote
+from server.memory.domain.lineage import QUOTES_MAX, CheckFlag, Quote, cut_quote
 
 # A transcript section heading `mm:ss–mm:ss: <first words>`
 # (server/knowledge/domain/transcripts.py), at the start of a section path or after a `/`.
@@ -70,6 +70,17 @@ def precision_of(origin: str, quote: Quote) -> TimePrecision:
     if origin == "chat" or quote.offset_end_ms is not None:
         return "turn"
     return "marker"
+
+
+def flag_quote(flag: CheckFlag, quotes: Sequence[Quote]) -> Quote | None:
+    """The quote a check flag's time comes from: its own quote for a `quote` flag, else
+    (and for an index past the quotes) the outcome quote; None without quotes."""
+    if not quotes:
+        return None
+    i = flag.quote_index
+    if flag.field == "quote" and i is not None and 0 <= i < len(quotes):
+        return quotes[i]
+    return quotes[0]
 
 
 def section_window(section: str) -> tuple[int, int] | None:

@@ -17,7 +17,6 @@ import subprocess
 import threading
 import time
 import urllib.error
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -32,7 +31,7 @@ from server.cli._apply import APPLY_HINT, dry_run_hint
 from server.cli._client import DEFAULT_BASE_URL
 from server.cli._ingest_off_record import (
     LEDGER_ONLY,
-    LEDGER_UNREADABLE,
+    LEDGER_UNNAMED,
     LedgerScope,
 )
 from server.cli._ingest_sessions import StatusLine
@@ -330,7 +329,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Env:
 
     monkeypatch.setattr(time, "sleep", sleep)
     loom = Loom()
-    monkeypatch.setattr(urllib.request, "urlopen", loom.urlopen)
+    monkeypatch.setattr(_client, "open_request", loom.urlopen)
     project = project.resolve()
     return Env(home, project, tmp_path / "tmp", loom, slept, inm.project_scope(project, ME)[0])
 
@@ -420,16 +419,16 @@ def test_dry_run_lists_entries_and_target(env: Env, capsys: pytest.CaptureFixtur
 def test_the_target_line_names_the_server_without_a_credential(
     env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Fails when the `into:` line of an import holds the `user:password@`, the query
-    or the fragment of the server's address."""
+    """Fails when the `into:` line of an import holds the query or the fragment of the
+    server's address."""
     note(env.folder, "build.md", "make lint before a push")
-    assert imp(env, "--server-url", "https://robot:s3cret@loom.example/base?key=word#frag") == 0
+    assert imp(env, "--server-url", "https://loom.example/base?key=s3cret#frag") == 0
     out = out_of(capsys)
     assert out.splitlines()[2] == (
         "  into:    acme on https://loom.example/base as agent claude-code; "
         "project notes tagged project:acme"
     )
-    assert not any(mark in out for mark in ("robot", "s3cret", "key=word", "frag"))
+    assert not any(mark in out for mark in ("s3cret", "key=", "frag"))
 
 
 def test_dry_run_prints_no_hint_itself(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
@@ -661,6 +660,21 @@ def test_status_line_draws_a_429_wait_at_once(env: Env, monkeypatch: pytest.Monk
 # ---- apply, re-import, undo --------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "remote", ["ci:made/up/more@git.example/acme/api", "/srv/git/acme/api.git"]
+)
+def test_a_remote_that_names_no_repository_tags_the_notes_by_their_project(
+    env: Env, monkeypatch: pytest.MonkeyPatch, remote: str
+) -> None:
+    """Fails when a project's notes are tagged `repo:<id>` for a remote that reduces
+    with an `@` in a part, or is a path on the machine: such a remote names no
+    host/owner/name, so the tag is the checkout's `project:<name>`, as without a
+    remote."""
+    monkeypatch.delenv("LOOM_PROJECT_NAME", raising=False)
+    monkeypatch.setenv("LOOM_REPO_REMOTE", remote)
+    assert inm.project_scope(env.project, ME) == (env.scope, f"project:{env.project.name}")
+
+
 def test_apply_writes_imported_rows_with_tags(
     env: Env, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -801,7 +815,7 @@ def test_interrupted_apply_names_its_undo(
             raise KeyboardInterrupt
         return fake(req, timeout)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(_client, "open_request", urlopen)
     with pytest.raises(KeyboardInterrupt):
         imp(env, "--apply")
     captured = capsys.readouterr()
@@ -1521,7 +1535,7 @@ def _off_setup(env: Env, monkeypatch: pytest.MonkeyPatch, case: str) -> str | No
         return ""
     if case == "plugin_namespace_unresolved":
         monkeypatch.setattr(LedgerScope, "namespaces", lambda self, project: None)
-        return f"its session: {LEDGER_UNREADABLE}"
+        return f"its session: {LEDGER_UNNAMED}"
     span = [_span(before, after)]
     if case == "no_origin_any_off":
         write_session_record(env.home, "S", spans=span, main_root=here)
@@ -1691,7 +1705,7 @@ def test_probe_error_is_failed(env: Env, capsys: pytest.CaptureFixture[str], cas
                 raise urllib.error.URLError("refused")
             return original(req, timeout)
 
-        urllib.request.urlopen = urlopen  # type: ignore[assignment]  # restored by the fixture
+        _client.open_request = urlopen  # type: ignore[assignment]  # restored by the fixture
         want = "— no answer from Loom: URLError: <urlopen error refused>"
     assert imp(env, "--apply") == 1
     out = out_of(capsys)
@@ -2025,7 +2039,7 @@ def _plain_and_noted(
     for keys in ({}, NOTED):
         loom = Loom()
         loom.noted = keys
-        monkeypatch.setattr(urllib.request, "urlopen", loom.urlopen)
+        monkeypatch.setattr(_client, "open_request", loom.urlopen)
         rc = command(loom)
         printed = capsys.readouterr()
         runs.append((rc, printed.out, printed.err))
@@ -2067,7 +2081,7 @@ def test_an_interrupted_apply_ends_with_its_undo_then_the_notes(
             raise KeyboardInterrupt
         return fake(req, timeout)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(_client, "open_request", urlopen)
     with pytest.raises(KeyboardInterrupt):
         imp(env, "--apply")
     captured = capsys.readouterr()

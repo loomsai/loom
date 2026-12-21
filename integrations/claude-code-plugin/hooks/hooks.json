@@ -182,6 +182,17 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/loom-subagent-recall.mjs", "SubagentStart"]
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "*",

@@ -81,7 +81,6 @@ const detail = (namespace: string, runId: string): RunGetResponse => ({
   } as unknown as RunRow,
   recalled: 0,
   recalled_keys: [],
-  memories_written: [],
   observations: 0,
   turns: 0,
   cost_usd: 0,
@@ -156,7 +155,7 @@ describe("the Runs page's tabs", () => {
       within(statuses)
         .getAllByRole("button")
         .map((b) => b.textContent),
-    ).toEqual(["All", "Completed", "Failed", "Cancelled"]);
+    ).toEqual(["All", "Ended", "Failed", "Cancelled"]);
   });
 
   // Fails when a tab choice is a navigation, or the default tab is written into the address.

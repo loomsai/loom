@@ -4,7 +4,7 @@ The rationale cites their decisions as `run_rows`, deduplicated against its path
 among themselves, and neither its verdict nor a token budget reads them; the reading
 order's steps carry path rows only. The runs are read beside the rationale and the reading
 order; a narrowed token, an unreadable run, an unread repository registry and a failed
-read add nothing."""
+read add nothing. A narrowed token's rationale reads no decision row either."""
 
 from __future__ import annotations
 
@@ -20,19 +20,30 @@ from server.code.api.models_review import CodeReviewBriefInput
 from server.code.app import run_links
 from server.code.app.index import review_brief as rb
 from server.code.domain.index import repos
-from server.identity.domain.read_scope import ReadFilters, read_filters_bound
+from server.identity.domain.read_scope import (
+    ReadFilters,
+    clear_request_read_filters,
+    read_filters_bound,
+)
+from server.memory.api.models_for_file import MemoryForFileOutput, _MemoryForFileHit
+from server.memory.app import code_plane_reads
 from server.observability import degradations
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
 from server.tasks.app import linked_runs
+from server.transport import gates
 from server.transport.arg_check import response_body
 from tests.unit.principals import acting_as, principal
 from tests.unit.test_linked_runs import Reads, _head, _link
+from tests.unit.test_review_brief_rationale import DECISION, DIFF, _listing
 
 ORG, NS = "acme", "code-widgets"
 REPO_ID = "0a1b2c3d4e"
 OP = OPERATIONS_BY_NAME["code.review_brief"]
 HEAD = "f" * 40
+# the reader itself: the `wired` fixture puts a stand-in in its place
+_REAL_READER = code_plane_reads.decisions_for_paths
+SYMBOL = {"qualified_name": "a", "path": "src/a.py", "start_line": 1, "tier": "treesitter"}
 
 
 def _payload(**over: Any) -> dict[str, Any]:
@@ -92,7 +103,6 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """A stored brief of PR 7 in a namespace whose trunk is itself, one decision on its
     file (`design/a`), and runs `r1` (in `team`) and `r2` (in `ops`) linked to the PR."""
     from server.code.app import memory_links
-    from server.memory.app import code_plane_reads
 
     state: dict[str, Any] = {"repo": _Repo(_payload()), "path_rows": [_path_row("design/a")]}
     monkeypatch.setattr(h, "require_code_intel", lambda: None)
@@ -263,8 +273,7 @@ async def test_reading_steps_carry_path_rows_and_the_runs_decisions_stay_in_run_
     wired: dict[str, Any],
 ) -> None:
     payload = _payload()
-    symbol = {"qualified_name": "a", "path": "src/a.py", "start_line": 1, "tier": "treesitter"}
-    payload["sections"]["symbols"] = rb.section(rb.SERVED, verdict="touched", rows=[symbol])
+    payload["sections"]["symbols"] = rb.section(rb.SERVED, verdict="touched", rows=[SYMBOL])
     wired["repo"] = _Repo(payload)
     wired["path_rows"][0]["found_on"] = ["src/a.py"]
     out, _ = await _brief(order="reading")
@@ -313,6 +322,152 @@ async def test_a_narrowed_token_gets_no_runs_and_no_run_rows(wired: dict[str, An
     assert wired["link_reads"] == []
 
 
+def _real_reader(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The real reader in place of the fixture's stand-in, over a trunk whose one decision
+    (`design/spill`) the PR's diff goes against. Returns the reads it makes, by name:
+    `grant` for the trunk's grant and the path of each per-path read."""
+    from server.memory.app import code_link_reads, for_file
+
+    made: list[str] = []
+
+    async def _readable(org: str, nss: set[str]) -> set[str]:
+        made.append("grant")
+        return nss
+
+    async def _for_file(inp: Any) -> MemoryForFileOutput:
+        made.append(inp.path)
+        hit = _MemoryForFileHit(
+            memory_key="design/spill",
+            memory_type="decision",
+            value=json.dumps(DECISION),
+            tags=["decision"],
+            namespace=NS,
+        )
+        return MemoryForFileOutput(path=inp.path, total=1, hits=[hit])
+
+    async def _diff(*a: Any, **kw: Any) -> tuple[str, bool]:
+        return DIFF, False
+
+    monkeypatch.setattr(code_plane_reads, "decisions_for_paths", _REAL_READER)
+    monkeypatch.setattr(code_link_reads, "readable_namespaces", _readable)
+    monkeypatch.setattr(for_file, "listing_rows", _listing(_for_file))
+    monkeypatch.setattr(h, "_pr_diff", _diff)
+    return made
+
+
+def _settled(**sections: dict[str, Any]) -> dict[str, Any]:
+    """A stored brief of one changed source file with one touched definition, every stored
+    check settled, so the rationale alone decides the brief's verdict; a keyword replaces
+    a section."""
+    payload = _payload()
+    settled = {"tests": "covered", "history": "clean", "settings": "none"}
+    payload["sections"] |= {
+        n: rb.section(rb.SERVED, verdict=v, rows=[]) for n, v in settled.items()
+    }
+    payload["sections"]["symbols"] = rb.section(rb.SERVED, verdict="touched", rows=[SYMBOL])
+    payload["sections"] |= sections
+    return payload
+
+
+async def _gated(auth: Any, **inp: Any) -> Any:
+    """The brief of a call `auth` sends through the read-scope gate, as a transport does:
+    the gate binds the call's scope and names the input the handler runs with."""
+    try:
+        with acting_as(auth):
+            admitted = gates.read_scope(OP, auth, CodeReviewBriefInput(pr_number=7, **inp))
+            return await h.handle_code_review_brief(admitted)
+    finally:
+        clear_request_read_filters()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claims",
+    [{"read_user_id": "u1"}, {"read_scope": "own_session"}],
+    ids=["pinned_user", "own_session"],
+)
+async def test_a_narrowed_token_gets_no_rationale_rows(
+    wired: dict[str, Any], monkeypatch: pytest.MonkeyPatch, claims: dict[str, str]
+) -> None:
+    """With the real reader over a trunk whose one decision the diff goes against, each
+    call sent through the read-scope gate: a token that reads the whole namespace gets the
+    row, a brief with that gap and the decision on its file's reading step. A token pinned
+    to a user, and an `own_session` token, whose scope the gate binds as a refusal, makes
+    neither the grant read nor the per-path read, has no row, says the rationale is
+    `unknown` for that cause and notes no failed read, so the brief is `unsettled` on the
+    rationale alone; its reading step has no decisions."""
+    made = _real_reader(monkeypatch)
+    wired["repo"] = _Repo(_settled())
+    whole = principal("viewer", org=ORG, namespaces=(NS, "team", "ops"))
+    wide = await _gated(whole)
+    assert [r["memory_key"] for r in wide.sections["rationale"]["rows"]] == ["design/spill"]
+    assert (wide.verdict, wide.verdict_causes) == ("gaps", ["rationale_check"])
+    (step,) = (await _gated(whole, order="reading")).sections["symbols"]["steps"]
+    assert [d["memory_key"] for d in step["decisions"]] == ["design/spill"]
+    assert made == ["grant", "src/a.py"] * 2
+
+    made.clear()
+    degradations.begin()
+    auth = principal("viewer", org=ORG, namespaces=(NS, "team", "ops"), **claims)
+    out = await _gated(auth)
+    symbols = (await _gated(auth, order="reading")).sections["symbols"]
+    rationale = out.sections["rationale"]
+    assert made == []
+    assert rationale["rows"] == [] and rationale["rows_total"] == 0
+    assert rationale["verdict"] == "unknown" and rationale["causes"] == ["read_scope_narrowed"]
+    assert not any("rationale_unread" in note for note in degradations.current())
+    assert (out.verdict, out.verdict_causes) == ("unsettled", ["rationale:unknown"])
+    assert [(s["path"], s["decisions"]) for s in symbols["steps"]] == [("src/a.py", [])]
+    assert symbols["reading_causes"] == ["decisions_unread"]
+
+
+@pytest.mark.asyncio
+async def test_a_narrowed_brief_with_no_source_change_says_so(
+    wired: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The brief's verdict tries `no_source_change` before it reads the rationale: a
+    narrowed token's brief of a pull request that changes a test alone has the rationale
+    `unknown` for `read_scope_narrowed` and says `no_source_change`, with no cause."""
+    made = _real_reader(monkeypatch)
+    test_file = {"path": "tests/test_a.py", "class": "test"}
+    payload = _settled(
+        paths=rb.section(rb.SERVED, verdict="test_only", rows=[test_file]),
+        symbols=rb.section(rb.SERVED, verdict="touched", rows=[]),
+        tests=rb.section(rb.SERVED, verdict="no_subjects", rows=[]),
+    )
+    wired["repo"] = _Repo(payload)
+    out = await _gated(principal("viewer", org=ORG, namespaces=(NS,), read_user_id="u1"))
+    rationale = out.sections["rationale"]
+    assert made == []
+    assert rationale["verdict"] == "unknown" and rationale["causes"] == ["read_scope_narrowed"]
+    assert (out.verdict, out.verdict_causes) == ("no_source_change", [])
+
+
+@pytest.mark.asyncio
+async def test_a_narrowed_rationale_names_no_cause_of_a_read_that_was_not_made(
+    wired: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A brief that stores more changed paths than the rationale reads, of a list that may
+    be cut: a request that reads the whole namespace is told both. A narrowed request, for
+    which no path was read, is told `read_scope_narrowed` alone."""
+    monkeypatch.setattr(settings, "code_review_brief_rationale_paths", 1)
+    payload = _payload()
+    stored = [{"path": f"src/{name}.py"} for name in "abc"]
+    payload["sections"]["paths"] = rb.section(rb.SERVED, verdict="src", rows=stored)
+    payload["sections"]["paths"]["rows_total"] = 5
+    wired["repo"] = _Repo(payload)
+    wide, _ = await _brief()
+    assert wide.sections["rationale"]["causes"] == ["paths_maybe_cut", "paths_not_read:2"]
+
+    async def _not_read(*a: Any, **kw: Any) -> Any:
+        return code_plane_reads.DecisionRows([], [], narrowed=True)
+
+    monkeypatch.setattr(code_plane_reads, "decisions_for_paths", _not_read)
+    out, _ = await _brief()
+    rationale = out.sections["rationale"]
+    assert rationale["verdict"] == "unknown" and rationale["causes"] == ["read_scope_narrowed"]
+
+
 @pytest.mark.asyncio
 async def test_a_failed_link_read_serves_the_brief_without_runs(wired: dict[str, Any]) -> None:
     wired["fail"] = {"links"}
@@ -355,8 +510,6 @@ async def test_the_runs_are_read_beside_the_rationale(
 ) -> None:
     """The link read waits for the rationale read to start and the rationale read for the
     link read: read one after the other, neither would finish."""
-    from server.memory.app import code_plane_reads
-
     started = {"links": asyncio.Event(), "rationale": asyncio.Event()}
     for_prs, paths = run_links.for_prs, code_plane_reads.decisions_for_paths
 

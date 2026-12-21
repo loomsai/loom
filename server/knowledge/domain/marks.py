@@ -17,7 +17,7 @@ import uuid
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol, TypedDict, cast, get_args
+from typing import Any, Final, Literal, Protocol, TypedDict, cast, get_args
 
 from server.code.domain.index.repo_documents import BODY_MARKS_DEFAULT
 from server.code.domain.index.repo_documents import BodyMarks as BodyMarksOption
@@ -60,6 +60,17 @@ INTERRUPTED = "interrupted"
 CODE_ORDER: tuple[PartState, ...] = ("returned", "moved", "changed", "unresolved", "missing")
 SOURCE_ORDER: tuple[PartState, ...] = ("revised", "deleted", "gone")
 DECISION_ORDER: tuple[PartState, ...] = ("revised", "deleted", "gone")
+# how a decision change (`decision_links.ChangeKind`) reads as a part state
+DECISION_STATE: dict[str, PartState] = {
+    "superseded": "deleted",
+    "retired": "deleted",
+    "expired": "deleted",
+    "revised": "revised",
+    "outcome_recorded": "revised",
+}
+# The key prefix of a decision part whose decision holds no row: `erased:<i>`, `i` the
+# part's index in its mark, so keys stay unique and the open row and its episode agree.
+ERASED_KEY: Final = "erased:"
 _ORDER: dict[Cause, tuple[PartState, ...]] = {
     "code": CODE_ORDER,
     "source": SOURCE_ORDER,
@@ -454,6 +465,27 @@ def close_parts(mark: Mark, keys: Collection[str], close: Close) -> Mark | None:
         changed_at=close.at,
         **closed,
     )
+
+
+def scrub_parts(parts: Sequence[Part], gone: Collection[str]) -> tuple[Part, ...]:
+    """`parts` with every part whose key is in `gone`, open or closed, keyed
+    `erased:<i>` (`i` its index) and every successor in `gone` blanked: what a mark keeps
+    of a decision that holds no row, so it stops naming its namespace and key."""
+    out: list[Part] = []
+    for i, p in enumerate(parts):
+        fields: dict[str, Any] = {}
+        if p["key"] in gone:
+            fields["key"] = f"{ERASED_KEY}{i}"
+        if p["successor"] and p["successor"] in gone:
+            fields["successor"] = ""
+        out.append(cast(Part, {**p, **fields}) if fields else p)
+    return tuple(out)
+
+
+def scrub_addresses(mark: Mark, gone: Collection[str]) -> Mark:
+    """`mark` with `scrub_parts` applied; the same mark when no part names `gone`."""
+    parts = scrub_parts(mark.parts, gone)
+    return mark if parts == mark.parts else replace(mark, parts=parts)
 
 
 def interrupted(mark: Mark) -> Mark:

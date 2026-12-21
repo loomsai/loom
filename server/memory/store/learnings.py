@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from server.core import pg
+from server.core import governance_journal, pg
 from server.core.repo_base import _CHClient, _default_client
 from server.memory.domain.curator import REWRITTEN_PREFIX
 from server.memory.domain.definitions import CURATOR_DRAFT_KIND, PRIVATE_CANDIDATE_KINDS
@@ -144,6 +144,67 @@ async def open_curator_draft_rows(
             """,
             params={"org": org, "ns": namespace, "kind": CURATOR_DRAFT_KIND, "lim": int(limit)},
         )
+
+
+# What a learning that waits is, for the worklist's count and list: a pending candidate of
+# a seeder `excluded` does not name. The worklist names the curator, whose drafted answers
+# wait as a kind of their own, and below admin the seeders of the private candidates, as
+# `learnings.list` leaves them out.
+_OPEN_LEARNING_SQL = (
+    "org = {org:String} AND namespace = {ns:String} "
+    "AND source_kind NOT IN {excluded:Array(String)} AND status = 'pending'"
+)
+
+
+async def open_learnings(
+    org: str,
+    namespace: str,
+    *,
+    excluded: Sequence[str],
+    limit: int,
+    ch: _CHClient | None = None,
+) -> int:
+    """The namespace's pending candidates of the seeders `excluded` does not name
+    (`_OPEN_LEARNING_SQL`), counted up to `limit`."""
+    if pg.enabled():
+        return await pg_learnings.open_learnings(org, namespace, excluded=excluded, limit=limit)
+    row = await (ch or _default_client()).query_one(
+        f"""
+        SELECT count() AS n FROM (
+            SELECT 1 FROM loom.learnings_queue FINAL
+            WHERE {_OPEN_LEARNING_SQL}
+            LIMIT {{lim:UInt32}}
+        )
+        """,
+        params={"org": org, "ns": namespace, "excluded": list(excluded), "lim": int(limit)},
+    )
+    return int(row["n"]) if row else 0
+
+
+async def open_learning_rows(
+    org: str,
+    namespace: str,
+    *,
+    excluded: Sequence[str],
+    limit: int,
+    ch: _CHClient | None = None,
+) -> list[dict[str, Any]]:
+    """The rows `open_learnings` counts, the newest proposed first as `learnings.list`
+    lists them, at most `limit`: each with its candidate id, key, agent, seeder and the
+    time it was proposed. No proposed value leaves the statement."""
+    if pg.enabled():
+        return await pg_learnings.open_learning_rows(org, namespace, excluded=excluded, limit=limit)
+    return await (ch or _default_client()).query_all(
+        f"""
+        SELECT toString(candidate_id) AS candidate_id, memory_key, agent, source_kind,
+               proposed_at
+        FROM loom.learnings_queue FINAL
+        WHERE {_OPEN_LEARNING_SQL}
+        ORDER BY proposed_at DESC, candidate_id DESC
+        LIMIT {{lim:UInt32}}
+        """,
+        params={"org": org, "ns": namespace, "excluded": list(excluded), "lim": int(limit)},
+    )
 
 
 # A decided draft is rewritten when its row is rejected and its reason is the reserved
@@ -596,10 +657,18 @@ async def private_candidates_after(org: str, namespace: str, after: str) -> list
 
 async def scrub_private_candidate(org: str, namespace: str, candidate_id: str) -> None:
     """Blank all versions, including the row a previous status copied. Under the Postgres
-    authority the row's text, at the next version."""
+    authority the row's text, at the next version. A candidate the boot copied from
+    ClickHouse has its rows there too: those are blanked first, so a failed blank leaves
+    the Postgres text, by which the redaction's retry finds the candidate again."""
     if pg.enabled():
+        if await pg_learnings.copied(org, namespace, candidate_id):
+            await _scrub_clickhouse(org, namespace, candidate_id)
         await pg_learnings.scrub_private_candidate(org, namespace, candidate_id)
         return
+    await _scrub_clickhouse(org, namespace, candidate_id)
+
+
+async def _scrub_clickhouse(org: str, namespace: str, candidate_id: str) -> None:
     await _default_client().execute(
         "ALTER TABLE loom.learnings_queue UPDATE proposed_value = '', "
         "rationale = '', decision_reason = '', evidence = '' "
@@ -615,13 +684,14 @@ async def scrub_private_candidate(org: str, namespace: str, candidate_id: str) -
 
 
 async def delete_candidate_through(org: str, namespace: str, cid: str, version: int) -> None:
-    if pg.enabled():
-        await pg_learnings.delete_candidate_through(org, namespace, cid, version)
-        return
-    await _default_client().execute(
-        "DELETE FROM loom.learnings_queue WHERE org = {org:String} "
-        "AND namespace = {ns:String} "
-        "AND candidate_id = {cid:UUID} AND version <= {v:UInt64} "
-        "SETTINGS lightweight_deletes_sync = 2",
-        params={"org": org, "ns": namespace, "cid": cid, "v": version},
-    )
+    with governance_journal.not_journalled("store.settled"):
+        if pg.enabled():
+            await pg_learnings.delete_candidate_through(org, namespace, cid, version)
+            return
+        await _default_client().execute(
+            "DELETE FROM loom.learnings_queue WHERE org = {org:String} "
+            "AND namespace = {ns:String} "
+            "AND candidate_id = {cid:UUID} AND version <= {v:UInt64} "
+            "SETTINGS lightweight_deletes_sync = 2",
+            params={"org": org, "ns": namespace, "cid": cid, "v": version},
+        )

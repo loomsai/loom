@@ -90,8 +90,9 @@ _DEFAULT_BRANCH: TtlCache[str, str] = TtlCache(600, name="code.mirror_default_br
 
 
 def _groups(cfgs: list[Any]) -> dict[str, list[Any]]:
-    """Entries by mirror: the branches of one repository share it. An entry another
-    Loom instance indexes has none, so no loop of the host sees it."""
+    """Entries by mirror: the branches of one repository share it, in one org for an
+    entry of the registry. An entry another Loom instance indexes has none, so no loop
+    of the host sees it."""
     out: dict[str, list[Any]] = {}
     for cfg in cfgs:
         if cfg.git_dir and not repos.externally_indexed(cfg):
@@ -378,7 +379,8 @@ async def host_round() -> None:
             async with _host_lock(f"{git_dir}.gc-lock") as held:
                 if held:
                     await gc_if_due(git_dir)
-    await sweep()  # derives the entries itself: it reads the errors of that derivation
+    # Each sweep derives the entries itself: it reads the errors of that derivation.
+    await sweep()
     await sweep_caches()
     await _publish_mirror_bytes(entries)
 
@@ -596,30 +598,32 @@ async def _publish_mirror_bytes(cfgs: list[Any]) -> None:
 # ---- the sweep ----------------------------------------------------------------
 
 
-async def _active_entries(label: str) -> tuple[list[Any], list[dict[str, Any]]] | None:
-    """The operator's entries and the active registry rows this host keeps; None when
-    they are not known for sure (the registry unreadable, the operator's JSON broken),
-    so the caller removes nothing. An access row's entry uses its own clone, so it is
-    left out. An entry another Loom instance indexes is not among `local_repos`: what is
-    left from the time this deployment indexed it is swept. A workers pod in Postgres
-    mode leaves out the entries it has not kept for the shards' grace, and the rows whose
-    mirror they are: another pod owns them now."""
+async def _active_entries(
+    label: str,
+) -> tuple[list[Any], list[tuple[dict[str, Any], str]]] | None:
+    """The operator's entries and the active registry rows this host keeps, each row with
+    its mirror's directory; None when they are not known for sure (the registry
+    unreadable, a row whose mirror cannot be named, the operator's JSON broken), so the
+    caller removes nothing. An access row's entry uses its own clone, so it is left out.
+    An entry another Loom instance indexes is not among `local_repos`: what is left from
+    the time this deployment indexed it is swept. A workers pod in Postgres mode leaves
+    out the entries it has not kept for the shards' grace, and the rows whose mirror they
+    are: another pod owns them now."""
     cfgs = repos.local_repos()
     if repos.config_error_count():
         return None
     try:
         rows = [
-            r
+            (r, repo_registry.row_git_dir(r))
             for r in await code_store.CodeRepo().registry_rows()
             if r.get("active") and r.get("row_kind") != "access"
         ]
-    except Exception as e:  # noqa: BLE001 — unknown registry: sweep nothing
+    except Exception as e:  # noqa: BLE001 — an unreadable registry or row: sweep nothing
         logger.info("%s skipped: registry unreadable (%s)", label, e)
         return None
     gone = {shards.mirror_key(c) for c in await shards.long_unkept(cfgs)}
     cfgs = [c for c in cfgs if shards.mirror_key(c) not in gone]
-    rows = [r for r in rows if repo_registry.git_dir_for(str(r["repo"])) not in gone]
-    return cfgs, rows
+    return cfgs, [(r, mirror) for r, mirror in rows if mirror not in gone]
 
 
 async def _named_paths() -> tuple[set[str], set[str]] | None:
@@ -629,7 +633,7 @@ async def _named_paths() -> tuple[set[str], set[str]] | None:
     if active is None:
         return None
     cfgs, rows = active
-    mirrors = {c.git_dir for c in cfgs} | {repo_registry.git_dir_for(str(r["repo"])) for r in rows}
+    mirrors = {c.git_dir for c in cfgs} | {mirror for _, mirror in rows}
     # An entry naming no producer runs whichever tiers its tree calls for, so every
     # tier's tree is named; one naming its producer runs that tier and its extras.
     checkouts = {
@@ -641,8 +645,8 @@ async def _named_paths() -> tuple[set[str], set[str]] | None:
             else (*TIER_PRODUCERS, *c.scip_extra_producers)
         )
     }
-    for r in rows:
-        base = repo_registry.checkout_dir_for(str(r["namespace"]))
+    for r, _ in rows:
+        base = repo_registry.checkout_dir_for(str(r["org"]), str(r["namespace"]))
         checkouts |= {base, *(repos.sibling_checkout(base, p) for p in TIER_PRODUCERS)}
     return mirrors, checkouts
 
@@ -651,8 +655,9 @@ async def sweep() -> list[str]:
     """Remove from `code_repos_root` the mirrors, `checkout-*` trees and mirror lock
     files no active entry names (a removed repository, restricted ones included, on
     every host, not only the one `code.repo.remove` reached) and clones a killed
-    process left half done. Returns what it removed. One process per host sweeps at
-    a time."""
+    process left half done. A mirror whose clone, fetch or gc lock another process holds
+    is left to that job; a checkout is removed under no lock. Returns what it removed.
+    One process per host sweeps at a time."""
     if not settings.code_self_service_enabled:
         return []
     root = settings.code_repos_root
@@ -684,8 +689,10 @@ def _sweep_root(root: str, named_mirrors: set[str], named_checkouts: set[str]) -
         elif (mirror := partial_mirror(path)) is not None:
             gone = _remove_under_lock(path, f"{mirror}.clone-lock")
         elif name.endswith(".git") and path not in mirrors:
-            gone = _remove_under_lock(path, f"{path}.clone-lock")
-        elif name.startswith("checkout-") and path not in checkouts:
+            gone = _remove_under_lock(path, *(f"{path}{suffix}" for suffix in _LOCK_SUFFIXES))
+        # A mirror's name starts with its repository's, which can start `checkout-`: a
+        # named mirror is no checkout.
+        elif name.startswith("checkout-") and path not in checkouts and path not in mirrors:
             shutil.rmtree(path, ignore_errors=True)
             gone = True
         else:
@@ -704,7 +711,7 @@ async def _named_entries() -> set[tuple[str, str]] | None:
         return None
     cfgs, rows = active
     return {(c.org, c.namespace) for c in cfgs} | {
-        (str(r["org"]), str(r["namespace"])) for r in rows
+        (str(r["org"]), str(r["namespace"])) for r, _ in rows
     }
 
 
@@ -788,16 +795,21 @@ def _real_dirs(path: str) -> list[os.DirEntry[str]]:
         return []
 
 
-def _remove_under_lock(path: str, lock: str) -> bool:
-    """Remove `path` while holding `lock` (a clone holds it), False when it is held."""
-    fd = try_lock(lock)
-    if fd is None:
-        return False
+def _remove_under_lock(path: str, *locks: str) -> bool:
+    """Remove `path` while holding every one of `locks` (a clone, a fetch and a gc each
+    hold theirs while they write in a mirror), False when another process holds one."""
+    fds: list[int] = []
     try:
+        for lock in locks:
+            fd = try_lock(lock)
+            if fd is None:
+                return False
+            fds.append(fd)
         shutil.rmtree(path, ignore_errors=True)
         return True
     finally:
-        os.close(fd)
+        for fd in fds:
+            os.close(fd)
 
 
 def _remove_lock(path: str, mirrors: set[str]) -> bool:

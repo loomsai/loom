@@ -1,0 +1,13 @@
+{
+  "op": "knowledge.source.inspect",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "name": "parity-source"
+  },
+  "refusal": {
+    "status": 404,
+    "code": "SOURCE_NOT_FOUND",
+    "why": "The test registers no document source, so the source this names does not exist."
+  }
+}

@@ -2,11 +2,13 @@
 to an empty database under LOOM_STORAGE_AUTHORITY=postgres, and the memory tables and the
 tenant tables without a vector index end with no partition key and the files' sort keys.
 
-The migration runner reads no Postgres, so the case needs only a ClickHouse. Skips cleanly
-when LOOM_CH_HOST is unset."""
+`loom migrate` applies Postgres's files first, and the lock that fences ClickHouse's is a
+Postgres row, so the case runs on an empty Postgres database of its own beside the empty
+ClickHouse one. Skips cleanly when LOOM_CH_HOST or LOOM_PG_DSN is unset."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import subprocess
@@ -19,6 +21,7 @@ import pytest
 
 from server.core.paths import MIGRATIONS_DIR
 from server.core.schema.partition_layout import TENANT_PARTITIONED, UNPARTITIONED
+from tests.integration._pg_database import create_database, drop_database
 from tests.unit.schema_ddl import ddl
 
 pytestmark = [
@@ -27,6 +30,10 @@ pytestmark = [
     pytest.mark.skipif(
         not os.environ.get("LOOM_CH_HOST"),
         reason="LOOM_CH_HOST not set — integration tests require a live CH",
+    ),
+    pytest.mark.skipif(
+        not os.environ.get("LOOM_PG_DSN"),
+        reason="LOOM_PG_DSN not set: the Postgres authority's migrate needs a Postgres",
     ),
 ]
 
@@ -45,6 +52,8 @@ def _dumped(table: str, clause: str) -> str:
 def test_a_new_postgres_deployment_creates_the_tables_unpartitioned(ch_client: Any) -> None:
     tag = uuid.uuid4().hex[:8]
     schema, telemetry = f"loomitest_layout_{tag}", f"loomitest_layout_{tag}_telemetry"
+    admin_dsn = os.environ["LOOM_PG_DSN"]
+    pg_name, pg_dsn = asyncio.run(create_database(admin_dsn))
     env = {
         **os.environ,
         "PYTHONPATH": str(ROOT),
@@ -52,6 +61,7 @@ def test_a_new_postgres_deployment_creates_the_tables_unpartitioned(ch_client: A
         "LOOM_CH_DATABASE": schema,
         "LOOM_CH_TELEMETRY_DATABASE": telemetry,
         "LOOM_STORAGE_AUTHORITY": "postgres",
+        "LOOM_PG_DSN": pg_dsn,
     }
     try:
         ch_client.command(f"CREATE DATABASE {schema}")
@@ -83,3 +93,4 @@ def test_a_new_postgres_deployment_creates_the_tables_unpartitioned(ch_client: A
     finally:
         ch_client.command(f"DROP DATABASE IF EXISTS {schema} SYNC")
         ch_client.command(f"DROP DATABASE IF EXISTS {telemetry} SYNC")
+        asyncio.run(drop_database(admin_dsn, pg_name))

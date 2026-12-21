@@ -16,13 +16,14 @@ from typing import Any
 import pytest
 
 from server.core import ch as ch_mod
-from server.core.vectors import codes_state, quantized_setting
+from server.core.vectors import codes_state
 from server.knowledge.api.models_knowledge import KnowledgeSearchInput
 from server.knowledge.app import bm25 as knowledge_bm25
 from server.knowledge.app import knowledge_search, lexical_leg, search_legs
 from server.knowledge.app.search import ChunkHit, HybridSearchQuery, _common_where, keys_search
 from server.knowledge.store import lexical
 from server.observability import degradations
+from server.settings import settings
 from tests import keys_leg_reference
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 
@@ -272,7 +273,7 @@ async def test_the_group_statement_sizes_its_short_list_from_the_leg_s_page(
     """Fails when the short list of the compact-code read shrinks with the places the
     group fills: three places of a page of twenty are cut from the 200 rows that twenty
     places are, and one place of a page of 300 from ClickHouse's largest multiplier."""
-    monkeypatch.setattr(quantized_setting, "_quantized_codes_supported", True)
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
     monkeypatch.setattr(codes_state, "codes_apply", lambda table, column: True)
     sent: list[str] = []
 
@@ -324,7 +325,7 @@ async def _answer(monkeypatch: pytest.MonkeyPatch, rows: list[Row], top_k: int) 
     async def named(org: str, namespace: str, names: list[str]) -> list[str]:
         return names
 
-    async def every_pass(input: Any, namespaces: list[str], run: Any) -> Any:
+    async def every_pass(input: Any, namespaces: list[str], run: Any, **_kw: Any) -> Any:
         return await run(namespaces)
 
     table = Chunks(rows)

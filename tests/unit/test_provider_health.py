@@ -126,6 +126,19 @@ def test_recording_marks_the_outcome_and_ignores_a_cancellation() -> None:
     assert "gemini:embeddings" not in ph.status()["providers"]
 
 
+def test_an_egress_refusal_leaves_the_provider_healthy() -> None:
+    """A host the outbound host allowlist refuses (a credential refresh to an unlisted
+    token host) is a setting to fix, which `egress_refused` reports, not a failing provider."""
+    from server.core.errors import EgressRefused
+
+    with ph.recording("vertex:generateContent"):
+        pass
+    with pytest.raises(EgressRefused), ph.recording("vertex:generateContent"):
+        raise EgressRefused("oauth2.example.com is not on the outbound host allowlist")
+    assert ph.status()["providers"]["vertex:generateContent"]["failing"] is False
+    assert ph.status()["degraded"] is False
+
+
 def test_every_provider_client_records_through_the_one_wrapper() -> None:
     import inspect
 

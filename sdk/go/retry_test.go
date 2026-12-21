@@ -75,6 +75,7 @@ func TestRetryStatusDecisionUsesOperationMetadata(t *testing.T) {
 		{"knowledge.ingest", 408, "", "capacity", 3},
 		{"memory.set", 503, "SCHEMA_PENDING", "configuration", 1},
 		{"memory.set", 503, "PUBLICATION_PENDING", "dependency", 1},
+		{"memory.set", 503, "RETRY_BUDGET_EXHAUSTED", "dependency", 1},
 		{"memory.set", 500, "MODEL_CALL_UNATTRIBUTED", "internal", 1},
 		{"memory.set", 403, "AUTH_INSUFFICIENT", "auth", 1},
 		{"memory.set", 409, "PRECONDITION_FAILED", "input", 1},

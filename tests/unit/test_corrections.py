@@ -48,6 +48,7 @@ from server.knowledge.app import corrections as corrections_app
 from server.knowledge.app import record_writes, report_refs
 from server.knowledge.app.report_refs import Inspected, RefRead
 from server.knowledge.domain import corrections as rules
+from server.knowledge.domain.corrections import CorrectionPage
 from server.knowledge.store import corrections as corrections_store
 from server.memory.app.provenance import acting_actor
 from server.memory.domain.provenance import CURATOR_ACTOR
@@ -98,7 +99,7 @@ class _Store:
         are its own and run as SQL in test_corrections_list_sql.py."""
         self.listings.append(asked)
         rows = sorted(self.rows.values(), key=lambda r: r["correction_id"], reverse=True)
-        return [{**r, "interrupted": False} for r in rows][: asked["limit"]]
+        return CorrectionPage([{**r, "interrupted": False} for r in rows][: asked["limit"]])
 
     async def read_each(
         self, scope: dict[str, Any], refs: list[str], *, admin: bool, person: str | None
@@ -135,6 +136,11 @@ class _Store:
 
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch) -> _Store:
+    return installed_store(monkeypatch)
+
+
+def installed_store(monkeypatch: pytest.MonkeyPatch) -> _Store:
+    """A `_Store` in place of the store, the leases and the reference reads."""
     s = _Store()
     for name in ("latest", "newest_attempt", "insert_version", "list_corrections"):
         monkeypatch.setattr(corrections_store, name, getattr(s, name))
@@ -551,6 +557,7 @@ def test_a_memory_is_read_by_id_without_being_served(monkeypatch: pytest.MonkeyP
         session_id="-",
         status="active",
         requires_review=False,
+        source_trace="correction:c1:price",
         sensitivity="",
         expires_at=None,
     )
@@ -567,6 +574,8 @@ def test_a_memory_is_read_by_id_without_being_served(monkeypatch: pytest.MonkeyP
     found = asyncio.run(handlers.readable_by_id(ORG, NS, "live"))
     assert found is not None and (found.version, found.user_id) == (9, "carol")
     assert found.content_sha256 == served_content_sha256(live.value)
+    # The provenance pointer a correction plan's read matches its own write by.
+    assert found.source_trace == "correction:c1:price"
     # A tombstoned or absent row, and a `high` row past its retention, read as nothing.
     assert asyncio.run(handlers.readable_by_id(ORG, NS, "absent")) is None
     assert asyncio.run(handlers.readable_by_id(ORG, NS, "expired")) is None

@@ -26,6 +26,7 @@ from server.operations import registry
 from server.settings import settings
 from server.transport import mcp, mcp_auth, mcp_identity
 from server.transport.mcp_config import _TRANSPORT_ERROR_ID, INVALID_REQUEST
+from server.transport.mcp_runs import CallerSession, caller_session
 from tests.unit.nesting_transports import IDENT, probe, tool, wire
 
 _PING = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
@@ -102,7 +103,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         seen["read"].append(ns)
         return ns == IDENT["namespace"], False
 
-    async def _closed(session_id: Any, _org: str, _subject: str) -> bool:
+    async def _closed(session_id: Any, _org: str, _subject: str, _pinned_user: str) -> bool:
         seen["closed"].append(session_id)
         return False
 
@@ -115,7 +116,12 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(mcp, "_call_tool", _called)
     monkeypatch.setattr(mcp_auth, "_may_read", _read)
     monkeypatch.setattr(mcp._mcp_runs, "close_session", _closed)
-    return {"client": wired.http, "write": write, **seen}
+    return {"client": wired.http, "write": write, "auth": wired.auth, **seen}
+
+
+def _session(env: dict[str, Any], session_id: str) -> CallerSession:
+    """The session `session_id` names for the harness's token."""
+    return caller_session(env["auth"], session_id)
 
 
 def _write(env: dict[str, Any], req_id: Any = None, **arguments: Any) -> dict[str, Any]:
@@ -218,12 +224,11 @@ def test_a_session_header_outside_its_rule_names_no_session(env: dict[str, Any],
     assigned = _post(client, _initialize("Cursor"), header).headers["mcp-session-id"]
     try:
         assert re.fullmatch(_ASSIGNED, assigned)
-        assert mcp._MCP_AGENT_BY_SESSION.get(assigned) == "cursor"
-        assert (sent if isinstance(sent, str) else sent.decode("latin-1")) not in (
-            mcp._MCP_AGENT_BY_SESSION
-        )
+        assert mcp._MCP_AGENT_BY_SESSION.get(_session(env, assigned)) == "cursor"
+        named = sent if isinstance(sent, str) else sent.decode("latin-1")
+        assert _session(env, named) not in mcp._MCP_AGENT_BY_SESSION
     finally:
-        mcp._MCP_AGENT_BY_SESSION.pop(assigned, None)
+        mcp._MCP_AGENT_BY_SESSION.pop(_session(env, assigned), None)
     assert _post(client, _write(env, 1), header).json()["result"]["isError"] is False
     assert env["sessions"] == [""]
     ended = client.delete("/mcp", headers=header)
@@ -237,14 +242,14 @@ def test_a_session_header_within_its_rule_is_kept(env: dict[str, Any], sent: str
     try:
         for body in (_PING, b"{", _initialize("Cursor")):
             assert _post(client, body, header).headers["mcp-session-id"] == sent
-        assert mcp._MCP_AGENT_BY_SESSION.get(sent) == "cursor"
+        assert mcp._MCP_AGENT_BY_SESSION.get(_session(env, sent)) == "cursor"
         assert _post(client, _write(env, 1), header).json()["result"]["isError"] is False
         assert env["sessions"] == [sent]
         ended = client.delete("/mcp", headers=header)
         assert ended.json() == {"session_id": sent, "run_closed": False}
         assert env["closed"] == [sent]
     finally:
-        mcp._MCP_AGENT_BY_SESSION.pop(sent, None)
+        mcp._MCP_AGENT_BY_SESSION.pop(_session(env, sent), None)
     # An empty header is no header.
     assert "mcp-session-id" not in _post(client, _PING, {"Mcp-Session-Id": ""}).headers
 
@@ -274,7 +279,7 @@ def test_a_client_name_that_cannot_be_listed_names_no_client(
     for module in (mcp, mcp_identity):
         monkeypatch.setattr(module, "_client_name_to_agent", _measured)
     assigned = _post(env["client"], _initialize(name)).headers["mcp-session-id"]
-    mcp._MCP_AGENT_BY_SESSION.pop(assigned, None)
+    mcp._MCP_AGENT_BY_SESSION.pop(_session(env, assigned), None)
     assert re.fullmatch(r"[0-9a-f]{32}", assigned)
     assert max(slugged) <= 2046
 
@@ -284,7 +289,7 @@ def test_a_client_name_within_its_rule_names_its_agent(
     env: dict[str, Any], name: str, suffix: str
 ) -> None:
     assigned = _post(env["client"], _initialize(name)).headers["mcp-session-id"]
-    mcp._MCP_AGENT_BY_SESSION.pop(assigned, None)
+    mcp._MCP_AGENT_BY_SESSION.pop(_session(env, assigned), None)
     assert re.fullmatch(_ASSIGNED, assigned) and assigned[32:] == suffix
 
 
@@ -302,8 +307,10 @@ _UNLISTED: dict[str, Any] = {
 def test_a_namespace_that_cannot_be_listed_is_refused_without_its_name(
     env: dict[str, Any], via: str, namespace: Any
 ) -> None:
-    """One answer for every such name on every tool, before the gate is asked: fixed
-    words, no `namespace` field, and the one row of a refused namespace."""
+    """One answer for every such name on every tool, before the gate is asked, and the
+    one row of a refused namespace. A string is longer than a call may send and is refused
+    for its length, by two sizes; a value that is no string, whose text cannot be listed,
+    by the screen's fixed words with no `namespace` field."""
     op_name, call = env["write"].name, _write(env, 1, namespace=namespace)
     if via == "loom_op":
         inner = call["params"]["arguments"]
@@ -316,29 +323,29 @@ def test_a_namespace_that_cannot_be_listed_is_refused_without_its_name(
     result = answer.json()["result"]
     body = result["structuredContent"]
     assert result["isError"] is True
-    assert result["content"] == [{"type": "text", "text": _NOT_LISTED + _CLASS_LINE}]
-    # No `namespace` and no `next`: the error, its code and the class every refusal has.
-    assert body == {
-        "error": _NOT_LISTED,
-        "code": "NAMESPACE_NOT_ACCESSIBLE",
-        "category": "auth",
-        "retryable": False,
-    }
+    if isinstance(namespace, str):
+        code = "VALIDATION_FAILED"
+        told = f"namespace name is {len(namespace)} characters; the maximum is 128"
+        assert (body["code"], body["field"]) == (code, "namespace")
+        assert body["message"] == f"`namespace`: {told}"
+        assert told in result["content"][0]["text"]
+    else:
+        code = "NAMESPACE_NOT_ACCESSIBLE"
+        assert result["content"] == [{"type": "text", "text": _NOT_LISTED + _CLASS_LINE}]
+        # No `namespace` and no `next`: the error, its code and the class every refusal has.
+        assert body == {"error": _NOT_LISTED, "code": code, "category": "auth", "retryable": False}
     (row,) = env["rows"]
-    assert (row.operation, row.success, row.error_code) == (
-        op_name,
-        False,
-        "NAMESPACE_NOT_ACCESSIBLE",
-    )
+    assert (row.operation, row.success, row.error_code) == (op_name, False, code)
     assert (row.org, row.namespace) == ("o", "-")
     assert (env["ran"], env["read"]) == ([], [])
 
 
-@pytest.mark.parametrize("name", ["x" * 2044, "a\nb"], ids=["longest-listed", "line-break"])
+@pytest.mark.parametrize("name", ["x" * 128, "a\nb"], ids=["longest-sent", "line-break"])
 def test_a_namespace_that_can_be_listed_is_refused_by_its_name(
     env: dict[str, Any], name: str
 ) -> None:
-    """The gate decides, and the refusal names the namespace whole, quoted in its text."""
+    """The gate decides, and the refusal names the namespace whole, quoted in its text:
+    the longest a call may send (128 characters) among them."""
     body = _post(env["client"], _write(env, 1, namespace=name)).json()["result"][
         "structuredContent"
     ]

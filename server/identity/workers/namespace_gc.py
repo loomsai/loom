@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from server.core import governance_journal
 from server.identity.domain.census import BenchGcCandidate
 from server.settings import settings
 from server.workers.status import record_pass
@@ -67,7 +68,7 @@ async def run_pass(cfg: GcConfig | None = None, *, ch: Any | None = None) -> GcR
     result = GcResult()
     from server.identity.store import namespace_census
 
-    with record_pass("namespace_gc") as rec:
+    with record_pass("namespace_gc") as rec, governance_journal.not_journalled("namespace.gc"):
         cands = await namespace_census.bench_gc_candidates(
             idle_hours=cfg.idle_hours,
             org=cfg.org,

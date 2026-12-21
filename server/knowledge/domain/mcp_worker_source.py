@@ -122,6 +122,29 @@ def _matches_row(source: KnowledgeSource, config: WorkerSourceConfig) -> bool:
         return False
 
 
+def _config(raw_config: dict[str, Any]) -> WorkerSourceConfig:
+    """The registration a row's parsed `config_json` holds; a ValueError for anything else."""
+    payload = raw_config.get(WORKER_REGISTRATION)
+    if (
+        set(raw_config) != {WORKER_REGISTRATION}
+        or not isinstance(payload, str)
+        or len(payload.encode("utf-8")) > _MAX_CONFIG_BYTES
+    ):
+        raise WorkerSourceRefused("worker source unavailable")
+    return WorkerSourceConfig.model_validate_json(payload)
+
+
+def worker_config(config_json: str) -> WorkerSourceConfig:
+    """The registration of a stored worker source from its `config_json` column alone, a
+    removed or paused one included; WorkerSourceRefused for anything else. It says what
+    the registration pins, never that the row is a current registration: only
+    `decode_worker_source` says that, from the whole row."""
+    try:
+        return _config(json_object(config_json))
+    except (ValueError, TypeError, RecursionError):
+        raise WorkerSourceRefused("worker source unavailable") from None
+
+
 def decode_worker_source(
     source: KnowledgeSource,
 ) -> tuple[WorkerSourceConfig, tuple[ResourceIdentity, ...]]:
@@ -147,15 +170,11 @@ def decode_worker_source(
         or source.crawl_generation
         or source.crawl_customer_id
         or source.crawl_credential_hash
-        or set(raw_config) != {WORKER_REGISTRATION}
         or not 0 < len(raw_items) <= 1000
     ):
         raise WorkerSourceRefused("worker source unavailable")
     try:
-        payload = raw_config[WORKER_REGISTRATION]
-        if not isinstance(payload, str) or len(payload.encode("utf-8")) > _MAX_CONFIG_BYTES:
-            raise WorkerSourceRefused("worker source unavailable")
-        config = WorkerSourceConfig.model_validate_json(payload)
+        config = _config(raw_config)
         items = _Items.validate_python(tuple(raw_items), strict=True)
         if len(_Items.dump_json(items)) > _MAX_SELECTION_BYTES:
             raise WorkerSourceRefused("worker source unavailable")

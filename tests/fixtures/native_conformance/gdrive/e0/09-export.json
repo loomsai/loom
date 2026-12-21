@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/drive/v3/files/1AcmeDocTravel000003/export",
+    "query": {
+      "mimeType": "text/markdown"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/markdown"
+    },
+    "body": "# Travel booking\n\nBooking travel for work.\n"
+  }
+}

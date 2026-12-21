@@ -234,6 +234,9 @@ def test_a_generated_name_holds_the_day_and_differs_per_token() -> None:
         {"role": "viewer"},
         {"namespaces": []},
         {"namespaces": "a"},
+        {"namespaces": [""]},
+        {"namespaces": ["a", " "]},
+        {"namespaces": [7]},
     ],
 )
 async def test_a_role_beside_star_or_a_malformed_list_is_a_422(

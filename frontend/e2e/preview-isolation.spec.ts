@@ -157,7 +157,7 @@ async function expectNothingRan(page: Page, probe: Probe) {
 
 test("active and mismatched uploads never run script in the preview", async ({ page }) => {
   const probe = await setup(page);
-  await page.goto("/library", { waitUntil: "domcontentloaded" });
+  await page.goto("/documents", { waitUntil: "domcontentloaded" });
 
   // HTML and SVG: no frame, no image, a download prompt.
   for (const f of FIXTURES.slice(0, 2)) {
@@ -211,7 +211,7 @@ test("the download URL opened on its own cannot run script", async ({ page }) =>
       body: HTML,
     }),
   );
-  await page.goto("/library", { waitUntil: "domcontentloaded" });
+  await page.goto("/documents", { waitUntil: "domcontentloaded" });
   const standalone = await page.context().newPage();
   await standalone.goto("/v1/knowledge.download?org=dev&namespace=bench&source_uri=docs/html-page&inline=true");
   await expectNothingRan(standalone, probe);

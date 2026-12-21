@@ -18,9 +18,10 @@ from starlette.background import BackgroundTask
 from starlette.responses import PlainTextResponse
 
 from server.core import diagnostics, request_work
-from server.observability import otel, otel_langfuse
+from server.observability import otel, otel_exporters, otel_langfuse
 from server.observability.otel_privacy import asgi_meter_provider, public_span_processor
 from server.transport.request_scope import HTTPApplication
+from tests.unit.insert_encoding import OtelEncodingClient
 
 
 @pytest.fixture(autouse=True)
@@ -142,6 +143,33 @@ def test_operation_metrics_keep_ordinary_values_and_drop_marked(monkeypatch, tra
                 "loom.status_class": "server",
             },
         )
+
+
+def test_root_log_handler_flushes_only_public_records_on_shutdown(monkeypatch):
+    # The SDK allows only one global provider per process. The handler uses its own.
+    monkeypatch.setattr("opentelemetry._logs.set_logger_provider", Mock())
+    for name in ("_logger_provider", "_log_handler", "_tracer_provider", "_meter_provider"):
+        monkeypatch.setattr(otel, name, None)
+    client = OtelEncodingClient()
+    monkeypatch.setattr(client, "close", Mock())
+    monkeypatch.setattr(otel_exporters, "_make_ch_client_for_otel", lambda: client)
+    exporter = otel_exporters._make_clickhouse_log_exporter("loom")
+    logger = logging.getLogger(__name__)
+    otel._attach_log_handler(Resource({}), exporter)
+    handler = otel._log_handler
+    try:
+        assert handler in logging.getLogger().handlers
+        with request_work.http_owner({}):
+            mark()
+            logger.warning("private-canary")
+        logger.warning("ordinary")
+    finally:
+        otel.shutdown()
+
+    assert handler not in logging.getLogger().handlers
+    client.close.assert_called_once_with()
+    rows = [row for table, batch in client.inserts if table == "otel_logs" for row in batch]
+    assert [row["Body"] for row in rows if row["ScopeName"] == __name__] == ["ordinary"]
 
 
 def test_batch_export_after_owner_reset_contains_only_ordinary_spans(local_traces):

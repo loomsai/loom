@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
 
-# The declared-id rule (server/observability/invocation.py `_ID`); a test holds them equal.
-ID_RE = r"^[a-zA-Z0-9_.:-]{1,128}$"
+from server.core.naming import DECLARED_ID
+
+# The declared-id rule, anchored for a field `pattern`.
+ID_RE = f"^{DECLARED_ID.pattern}$"
 
 # The Claude Code and Codex code hooks ship with the Loom plugin; the others are installed
 # by `loom install --client <id>`.

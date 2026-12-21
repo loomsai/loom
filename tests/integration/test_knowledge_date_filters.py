@@ -1,7 +1,8 @@
 """knowledge.search and knowledge.list filter by a document's date and search can
-require every tag, against a running server and its ClickHouse: the bounds are
-inclusive, a document without a source date is filtered by its write time, a filtered
-search fills its page from the documents inside the range, an empty range is refused,
+require every tag or leave tagged documents out, against a running server and its
+ClickHouse: the bounds are inclusive, a document without a source date is filtered by
+its write time, a filtered search fills its page from the documents inside the range
+or outside the excluded tags, an empty range is refused,
 and while documents are rewritten across the boundary no search returns a chunk dated
 outside what it asked for."""
 
@@ -179,6 +180,40 @@ async def test_search_requires_every_tag_as_written(control_plane_url: str) -> N
         asked = {"tags": ["billing", "open"], "top_k": 20}
         assert _uris(await _search(c, org, **asked, tags_every=True)) == {"both"}
         assert _uris(await _search(c, org, **asked)) == {"both", "one", "other-case"}
+
+
+@pytest.mark.asyncio
+async def test_search_leaves_out_an_excluded_tag_as_written(control_plane_url: str) -> None:
+    """Fails when an excluded tag is matched in another case, applied after the ranking
+    so that a page comes back short, ignored beside `tags`, or left out of a search
+    ordered by date or of a search at a past record time."""
+    org = unique_org("exclude-tags")
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=60) as c:
+        await _write(
+            c,
+            org,
+            [
+                *(_entry(f"draft-{i}", tags=["draft"]) for i in range(8)),
+                _entry("billing-draft", tags=["billing", "draft"]),
+                _entry("other-case", tags=["Draft"]),
+                _entry("billing", tags=["billing"]),
+                *(_entry(f"kept-{i}") for i in range(3)),
+            ],
+        )
+        kept = {"other-case", "billing", *(f"kept-{i}" for i in range(3))}
+        left_out = {"exclude_tags": ["draft"]}
+
+        # Nine of fourteen documents carry the tag and a page of five is asked for.
+        assert _uris(await _search(c, org, top_k=5, **left_out)) == kept
+        assert _uris(await _search(c, org, top_k=20, **left_out)) == kept
+        assert _uris(await _search(c, org, top_k=20, tags=["billing"], **left_out)) == {"billing"}
+        recent = await _search(c, org, top_k=20, search_mode="lexical", order="recent", **left_out)
+        assert _uris(recent) == kept
+
+        # A record time a second after the write, which a past-time read takes as settled.
+        await asyncio.sleep(1.1)
+        at = datetime.now(UTC).isoformat()
+        assert _uris(await _search(c, org, top_k=20, known_as_of=at, **left_out)) == kept
 
 
 @pytest.mark.asyncio

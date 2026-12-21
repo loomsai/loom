@@ -43,9 +43,37 @@ def test_a_set_for_other_content_or_an_earlier_revision_is_outdated() -> None:
 
 
 def test_counts_are_of_the_candidate_outcomes() -> None:
-    counts = suite_state.counts(["pass", "fail", "unavailable", "pass"])
+    counts = suite_state.counts_excluding(
+        ["a", "b", "c", "d"], ["pass", "fail", "unavailable", "pass"], ()
+    )
     assert counts == Counts(passed=2, failed=1, unavailable=1)
-    assert suite_state.counts([]) == Counts(0, 0, 0)
+    assert suite_state.counts_excluding([], [], ()) == Counts(0, 0, 0)
+
+
+def test_a_drifted_case_leaves_the_outcome_counts() -> None:
+    """A case whose pinned evidence changed is no evidence: its outcome, pass or fail,
+    is counted only as drifted."""
+    counts = suite_state.counts_excluding(
+        ["a", "b", "c", "d"], ["pass", "fail", "unavailable", "pass"], {"b", "x"}
+    )
+    assert counts == Counts(passed=2, failed=0, unavailable=1, drifted=1)
+    assert suite_state.counts_excluding(["a"], ["pass"], set()) == Counts(1, 0, 0)
+
+
+def test_a_stored_set_is_recounted_only_when_a_case_drifted() -> None:
+    """Fails when `results` and the checks count a stored set apart: without drift the
+    stored counts decide, which a counts read without case ids answers; with drift the
+    outcomes are counted again."""
+    stored = {"passed": 2, "failed": 1, "unavailable": 0}
+    assert suite_state.deciding_counts(stored, frozenset()) == Counts(2, 1, 0)
+    row = {**stored, "case_ids": ["a", "b", "c"], "candidate": ["pass", "fail", "pass"]}
+    assert suite_state.deciding_counts(row, {"b"}) == Counts(2, 0, 0, drifted=1)
+
+
+def test_a_set_with_a_drifted_case_is_never_satisfied() -> None:
+    assert suite_state.set_state(Counts(passed=3, failed=0, unavailable=0, drifted=1)) == "missing"
+    assert suite_state.set_state(Counts(passed=2, failed=1, unavailable=0, drifted=1)) == "failed"
+    assert suite_state.set_state(Counts(passed=3, failed=0, unavailable=0)) == "satisfied"
 
 
 @pytest.mark.parametrize(
@@ -78,7 +106,7 @@ def test_unavailable_is_neither_fixed_nor_regressed(baseline: str, candidate: st
     """An outage on either side is not a regression, a fix or a failure."""
     assert suite_state.change(baseline, candidate) == "unavailable"
     if candidate == "unavailable":
-        counts = suite_state.counts([candidate, "pass"])
+        counts = suite_state.counts_excluding(["a", "b"], [candidate, "pass"], ())
         assert counts.failed == 0 and suite_state.state(counts, other_set=False) == "missing"
 
 

@@ -43,6 +43,7 @@ from server.code.domain.extract.py_notebooks import is_notebook_path
 from server.code.domain.scope import current_code_scope
 from server.code.domain.symbol_documentation import description_repeats_body
 from server.code.domain.units import estimate_json_tokens
+from server.core.invisible_chars import json_literal
 from server.settings import settings
 
 # Accounting counters and ranking internals no agent acts on.
@@ -440,7 +441,7 @@ def _grep_continuation(
         if any(_grep_contract_cut(item.span, contexts) for item in selected)
         else _GREP_READ
     )
-    out["next"] = lead + json.dumps(params, separators=(",", ":"))
+    out["next"] = lead + json_literal(params, separators=(",", ":"))
 
 
 _GREP_READ = "For the full source, call loom_code_read with "
@@ -524,13 +525,11 @@ def _containing_grep_body(child: _GrepBody, candidates: list[_GrepBody]) -> str:
 
 
 def _grep_reference_is_smaller(body: str, symbol_id: str) -> bool:
-    reference = {"body_in_symbol_id": symbol_id}
-    source = {"body": body}
-    if len(json.dumps(reference)) >= len(json.dumps(source)):
-        return False
-    reference_json = json.dumps(reference, ensure_ascii=False)
-    source_json = json.dumps(source, ensure_ascii=False)
+    reference_json = json.dumps({"body_in_symbol_id": symbol_id}, ensure_ascii=False)
+    source_json = json.dumps({"body": body}, ensure_ascii=False)
     # Clients can measure structured results in UTF-8 bytes or JavaScript string length.
+    # The text block (`json_literal`) writes the hex reference the same way and the source
+    # no shorter, so it shrinks too.
     return all(
         len(reference_json.encode(encoding)) < len(source_json.encode(encoding))
         for encoding in ("utf-8", "utf-16-le")
@@ -832,6 +831,11 @@ def _structured_chars(value: dict[str, Any]) -> int:
     return len(rendered.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
+def _text_chars(value: Any) -> int:
+    # The MCP text block writes a result through `json_literal` (`tool_text`).
+    return len(json_literal(value))
+
+
 def _shared_excerpt(
     path: str, body: str, definitions: list[Any], locations: list[tuple[int, int]]
 ) -> dict[str, Any]:
@@ -865,10 +869,10 @@ def _share_edit_test_source(out: dict[str, Any]) -> dict[str, Any]:
         if len(locations) < 2:
             continue
         pointer = f"#/test_sources/0/excerpts/{len(sources)}/text"
-        text_size = len(json.dumps({"text": body}))
-        ref_size = len(json.dumps({"text_ref": pointer}))
+        text_size = _text_chars({"text": body})
+        ref_size = _text_chars({"text_ref": pointer})
         excerpt = _shared_excerpt(path, body, definitions, locations)
-        if len(locations) * text_size > len(json.dumps(excerpt)) + len(locations) * ref_size:
+        if len(locations) * text_size > _text_chars(excerpt) + len(locations) * ref_size:
             sources.append(excerpt)
             references.update(dict.fromkeys(locations, pointer))
     if not sources:
@@ -889,7 +893,7 @@ def _share_edit_test_source(out: dict[str, Any]) -> dict[str, Any]:
         context = {key: value for key, value in example["context"].items() if key != "text"}
         updated[i]["examples"][j] = {**example, "context": {**context, "text_ref": pointer}}
     packed = {**shared, **out, "definitions": updated}
-    return packed if len(json.dumps(packed)) < len(json.dumps(out)) else out
+    return packed if _text_chars(packed) < _text_chars(out) else out
 
 
 _PER_OP = {

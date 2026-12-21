@@ -441,8 +441,7 @@ class SearchMixin(CodeRepoBase):
         read: with the `Quantized('rabitq')` codec on `code_chunks.embedding`
         the scan becomes codes-first plus a full-precision rescore of LIMIT x
         multiplier candidates — 254 -> 120 ms p50 and 2,034 -> 959 MB read at
-        recall@200 0.999; without the codec, or on a replica that does not
-        know the setting (the client strips it on code 115), a no-op."""
+        recall@200 0.999; without the codec, a no-op."""
         from server.core.vectors.code_tables import code_vector_table
         from server.core.vectors.search_settings import vector_search_settings
 

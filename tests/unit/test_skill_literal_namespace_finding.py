@@ -20,6 +20,7 @@ from tests.unit.skill_store import save_input
 ALICE = principal("writer", subject="alice@example.com", service_account=False)
 FRONT = "---\nname: deploy-notes\ndescription: How this team deploys.\n---\n\n"
 CODE = "literal_namespace"
+LEAVE_IT = ". Where the word on this line is not the namespace, nothing needs to change"
 
 
 def _skill(body: str) -> SkillFile:
@@ -38,8 +39,9 @@ async def _check(files: list[SkillFile], namespace: str = NAMESPACE) -> list[Ski
 
 async def test_skill_literal_namespace_finding(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fails when the name inside a longer word or inside the token is reported, a
-    whole-word occurrence is missed, the finding refuses a save, or a three-character
-    name is searched."""
+    whole-word occurrence is missed, the finding refuses a save, its message does not
+    say that a line where the word means something else needs no change, or a
+    three-character name is searched."""
     assert len(NAMESPACE) == 4
     longer = _skill(
         f"The work{NAMESPACE} keeps {NAMESPACE}ping lists, a {NAMESPACE}-floor, "
@@ -64,6 +66,8 @@ async def test_skill_literal_namespace_finding(monkeypatch: pytest.MonkeyPatch) 
     ]
     assert found[0].message.startswith("SKILL.md line 6: ")
     assert all(NAMESPACE_TOKEN in n.message and NAMESPACE not in n.message for n in found)
+    # A namespace's name is often a word of the text too: the finding says when to leave it.
+    assert all(n.message.endswith(LEAVE_IT) for n in found)
 
     # The token, and no name written out: nothing to report.
     assert await _check([_skill(f"Save the tag to {NAMESPACE_TOKEN}.\n")]) == []

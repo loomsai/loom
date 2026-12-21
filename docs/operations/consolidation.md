@@ -56,7 +56,8 @@ vector search once the worker's walk over every memory reaches them, one slice o
 
 1. Finish the source's erasures: the export refuses while one has not completed. Under
    the Postgres memory authority it also refuses while a selected namespace has
-   documents waiting for publication.
+   documents waiting for publication, and until the upgrade's one-time steps have passed
+   (`loom migrate` runs them).
 2. Stop writes to the source. The bundle holds the rows at the moment each section is
    read. An erasure requested while the export reads refuses the export at its end,
    which removes what it wrote. One the source runs after the export does not reach the
@@ -90,8 +91,10 @@ vector search once the worker's walk over every memory reaches them, one slice o
    loom instance import --bundle ./acme-bundle --map map.yaml
    ```
 
-   Each problem says what settles it. Where a map entry does, the run prints the entries
-   as YAML to copy into the map. The dry run builds every memory the bundle brings into a
+   Under the Postgres memory authority the import refuses, like the export, until the
+   upgrade's one-time steps have passed on the target (`loom migrate` runs them). Each
+   problem says what settles it. Where a map entry does, the run prints the entries as
+   YAML to copy into the map. The dry run builds every memory the bundle brings into a
    namespace it lands, as the run would write it, so one the target cannot store (a date
    past 2106, a value nested more than 100 arrays and objects deep, text the Postgres
    memory authority refuses, or in a merge a value past its `char_limit`) is named here,
@@ -353,8 +356,9 @@ and a map naming more than 10,000 orgs, counting those prefixes.
       names it, or a setting such as `LOOM_PLATFORM_ADMINS` does;
     - a handle in use there with no namespace row: a namespace of that name holds data,
       or a grant, a source, an erasure or a setting names it;
-    - a handle the target revoked outright, in any org, which no token would sign in as,
-      unless the source revoked that account too;
+    - a handle the target revoked outright, in any org or by the target org's own SCIM
+      token, which no token would sign in as there, unless the source revoked that account
+      too;
     - an email that already signs in on the target, as the owner of an active row whose
       contact it is;
     - an email another account of the bundle lands with, which single sign-on would
@@ -384,9 +388,12 @@ and a map naming more than 10,000 orgs, counting those prefixes.
     address SCIM deactivated, whatever account it reaches; one whose active account (the
     row naming it as its contact) is revoked by its name or owner; and, where no active
     row names it, one a revoked row names, deleted rows too, in any org of the source,
-    as the export cannot tell which org single sign-on makes accounts in there. An
-    enforced cell with SCIM on also refuses an address SCIM never provisioned; the
-    bundle does not carry that rule, so the target's own provisioning decides.
+    as the export cannot tell which org single sign-on makes accounts in there. An org's own
+    SCIM token revokes and deactivates in that org alone, and so does the bundle: an account
+    it revoked, an address it deactivated and an address whose account in the org it revoked
+    are refused in that org of the bundle and nowhere else. An enforced cell with SCIM on
+    also refuses an address SCIM never provisioned; the bundle does not carry that rule, so
+    the target's own provisioning decides.
   - **Revoked after a landing.** When the source revoked an account after an earlier
     bundle landed it as one that signs in, the plan refuses, whatever the map now does
     with it, until the target revokes that account

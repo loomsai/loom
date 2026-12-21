@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from server.auth.public_url import host_header_allowed, is_loopback_host, public_base_url
+from server.auth.public_url import host_header_allowed, public_base_url
+from server.core.hosts import is_loopback_host
 
 
 def _req(headers: dict[str, str], scheme: str = "http") -> SimpleNamespace:
@@ -68,13 +69,16 @@ def test_the_oauth_issuer_follows_the_public_address(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.parametrize(
-    "host", ["127.0.0.1", "127.8.9.1", "::1", "[::1]", "localhost", "LOCALHOST"]
+    "host",
+    ["127.0.0.1", "127.8.9.1", "::1", "[::1]", "[::ffff:127.0.0.1]", "localhost", "LOCALHOST"],
 )
 def test_loopback_hosts(host: str) -> None:
     assert is_loopback_host(host)
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "10.0.0.5", "loom.example", ""])
+@pytest.mark.parametrize(
+    "host", ["0.0.0.0", "::", "10.0.0.5", "64:ff9b::7f00:1", "api.localhost", "loom.example", ""]
+)
 def test_non_loopback_hosts(host: str) -> None:
     assert not is_loopback_host(host)
 

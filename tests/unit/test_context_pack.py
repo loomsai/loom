@@ -23,6 +23,7 @@ def test_ordered_section_names_honors_valid_custom_order_and_appends_rest() -> N
         "namespace_health",
         "namespace_guide",
         "mentor",
+        "vocabulary",
         "memory_stack",
         "taken_up_memories",
         "procedures",
@@ -97,7 +98,8 @@ def test_context_pack_section_order_is_independent_of_completion_order(
     # `namespace_health` renders only for an unhealthy namespace, `namespace_guide`
     # only for one with a guide, `other_namespaces` only for a caller who took up
     # another namespace, `skills` only where a skill is published, `taken_up_memories`
-    # only for a pack that asks with `namespace_scope`.
+    # only for a pack that asks with `namespace_scope`, `vocabulary` only for a namespace
+    # with team vocabulary.
     skipped = (
         "runs",
         "namespace_health",
@@ -106,6 +108,7 @@ def test_context_pack_section_order_is_independent_of_completion_order(
         "other_namespaces",
         "skills",
         "taken_up_memories",
+        "vocabulary",
     )
     order = [n for n in _DEFAULT_SECTION_ORDER if n not in skipped]
     delay = {name: (len(order) - i) * 0.01 for i, name in enumerate(order)}
@@ -781,3 +784,50 @@ def test_a_meet_export_passage_links_its_drive_file() -> None:
     assert f" link={drive}] Ben: ship it" in st.sections["knowledge"]
     [entry] = out.discussion
     assert entry.discussion.title == "Weekly sync" and entry.discussion.item_time is not None
+
+
+async def test_the_pack_counts_the_copies_its_knowledge_section_withheld_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pack's coverage counts the copies its knowledge section's reads left out for
+    their state, and none the memory stack's document reads left out: those are no part
+    of the knowledge leg. Fails when the pack's tally is open around every section."""
+    from types import SimpleNamespace as NS
+
+    from server.knowledge.app import coverage_tally
+    from server.memory.api.models_context import ContextPackInput
+    from server.memory.app.context_pack import handle_context_pack
+
+    async def stack(_input: Any) -> Any:
+        coverage_tally.add_withheld("unverified_copy", [("ns", "stack-copy")])
+        return NS(entries=[], tokens_used=0, tokens_budget=100, truncated=False)
+
+    async def knowledge(_input: Any) -> Any:
+        coverage_tally.add_withheld("unverified_copy", [("ns", "doc-copy")])
+        hit = _SearchHit(
+            namespace="ns",
+            source_uri="doc://1",
+            content="deploy on fridays",
+            score=0.9,
+            chunk_idx=0,
+            tags=[],
+            distance=0.1,
+            similarity=0.9,
+        )
+        return NS(results=[hit])
+
+    install_pack_stack(monkeypatch, stack)
+    install_pack_knowledge(monkeypatch, knowledge)
+    out = await handle_context_pack(
+        ContextPackInput(
+            org="o",
+            namespace="ns",
+            agent="a",
+            query="deploy",
+            include_knowledge=True,
+            only_sections=["memory_stack", "knowledge"],
+        )
+    )
+    assert out.coverage is not None
+    assert [leg.leg for leg in out.coverage.legs] == ["memory_stack", "knowledge"]
+    assert out.coverage.withheld == {"unverified_copy": 1}

@@ -3,7 +3,8 @@
 A token bound to one end user, a namespace that is not a memory namespace, a fleet
 with a replica that could not erase a skill, and a note or a source over its bound or
 breaking a content rule. These tests fail when any of them reaches the insert, when a
-refusal quotes the value it refuses, or when a busy claim writes.
+refusal quotes the value it refuses, or when a busy claim writes. A source's `repo` is
+stored and answered as a repository reference is read: without the user info of a URL.
 """
 
 from __future__ import annotations
@@ -14,7 +15,8 @@ from typing import Any
 import pytest
 
 from server.core.errors import OverloadedError, ValidationError
-from server.identity.app import skill_save
+from server.identity.api.models_skills import SkillGetInput
+from server.identity.app import skill_save, skills
 from server.identity.app.skill_save import handle_skill_save
 from server.identity.domain import skill_drafts
 from tests.unit import skill_store
@@ -24,6 +26,9 @@ from tests.unit.skill_store import Skills, folder, save_input
 ALICE = principal("writer", subject="alice@example.com", service_account=False)
 # A string the secret rule refuses, assembled so that this file holds no such line.
 SECRET = "aws_access_key_id = " + "AKIA" + "IOSFODNN7EXAMPLE"[::-1]
+# A made-up token of a forge's shape, assembled the same way.
+TOKEN = "gh" + "p_" + "a1B2c3D4e5F6" * 3
+NAMED = "https://git.example/acme/api.git"
 
 
 @pytest.fixture()
@@ -114,6 +119,73 @@ async def test_a_note_and_a_source_at_their_bounds_are_stored(store: Skills) -> 
     row = store.rows[-1]
     assert row["note"] == "n" * 500
     assert json.loads(row["origin"]) == {"source": source}
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "https://ci:made-up@git.example/acme/api.git",
+        f"https://x-access-token:{TOKEN}@git.example/acme/api.git",
+        "https://git.example/acme/\U000e0041api.git",
+    ],
+    ids=["user-and-password", "token-shaped-user-info", "tag-character"],
+)
+async def test_a_source_repo_is_stored_and_answered_as_read(store: Skills, sent: str) -> None:
+    """Fails when the stored origin or the answer of `skill.get` holds the user info of
+    the source's URL, whatever its shape, or a character that renders as nothing."""
+    with acting_as(ALICE):
+        out = await handle_skill_save(save_input(folder(), source={"repo": sent}))
+        got = await skills.handle_skill_get(
+            SkillGetInput(org=ORG, namespace=NAMESPACE, name=out.name, revision=out.revision)
+        )
+    assert out.written
+    assert json.loads(store.rows[-1]["origin"])["source"]["repo"] == NAMED
+    assert got.origin.source.repo == NAMED
+
+
+async def test_a_stored_source_repo_with_user_info_is_answered_without_it(store: Skills) -> None:
+    """Fails when `skill.get` answers the user info a stored row's source holds."""
+    with acting_as(ALICE):
+        out = await handle_skill_save(save_input(folder(), source={"repo": NAMED}))
+        stored = {"source": {"repo": "https://ci:made-up@git.example/acme/api.git"}}
+        store.rows[-1]["origin"] = json.dumps(stored)
+        got = await skills.handle_skill_get(
+            SkillGetInput(org=ORG, namespace=NAMESPACE, name=out.name, revision=out.revision)
+        )
+    assert got.origin.source.repo == NAMED
+    assert "made-up" not in got.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "repo",
+    [
+        "ci:made-up@git.example/acme/api",
+        "https:///ci:made-up@git.example/acme/api",
+        "https:///made-up@git.example/acme/api",
+        "https://git.example/acme/" + "a" * 1000,
+    ],
+    ids=[
+        "user-info-with-no-scheme",
+        "user-info-past-the-scheme",
+        "login-after-an-empty-authority",
+        "over-the-cap",
+    ],
+)
+async def test_a_stored_origin_the_type_refuses_is_answered_empty(store: Skills, repo: str) -> None:
+    """Fails when `skill.get` answers a stored `origin.source.repo` that the wire type of
+    a repository reference refuses (a value that, as read, may still hold user info,
+    with no scheme at its start, past the scheme it starts with or after an empty
+    authority, or one over the cap) as written, fails on it, or answers the source's
+    `path` or `commit` otherwise than stored."""
+    source = {"repo": repo, "path": "skills/review", "commit": "a" * 40}
+    with acting_as(ALICE):
+        out = await handle_skill_save(save_input(folder(), source={"repo": NAMED}))
+        store.rows[-1]["origin"] = json.dumps({"source": source})
+        got = await skills.handle_skill_get(
+            SkillGetInput(org=ORG, namespace=NAMESPACE, name=out.name, revision=out.revision)
+        )
+    assert got.origin.source.model_dump() == {**source, "repo": ""}
+    assert "made-up" not in got.model_dump_json()
 
 
 async def test_a_save_with_no_source_stores_an_empty_origin(store: Skills) -> None:

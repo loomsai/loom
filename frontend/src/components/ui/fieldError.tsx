@@ -10,3 +10,10 @@ export function fieldError(id: string, message: ReactNode) {
   if (!message) return {};
   return { error: <span id={id}>{message}</span>, "aria-invalid": true, "aria-describedby": id };
 }
+
+/** A field's error with its hint: spread `{...described("x-hint", fieldError("x-error", message))}`
+ *  so both describe the input, the hint first. */
+export function described(hint: string, error: ReturnType<typeof fieldError>) {
+  const ids = "aria-describedby" in error ? `${hint} ${error["aria-describedby"]}` : hint;
+  return { ...error, "aria-describedby": ids };
+}

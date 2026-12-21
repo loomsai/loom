@@ -31,6 +31,7 @@ from server.knowledge.domain.mark_notes import BRANCH_FIX_ONCE, TEMPLATES
 from server.knowledge.store.documents import PageDocument
 from server.memory.app.loom_search import fanout
 from server.observability.event_args import request_work_columns
+from tests.unit._search_plan import NO_DEADLINE, search_plan
 from tests.unit._served_marks import check, mark
 from tests.unit.checked_repo_search_fakes import install_repo_search
 from tests.unit.test_loom_search_repo_decisions import BASE, _output, _stub_side_legs
@@ -53,7 +54,11 @@ def _row(uri: str) -> PageDocument:
         metadata="{}",
         version=1,
         content_sha256="sha",
+        format="",
         protected_by="",
+        revision=1,
+        hidden_json="",
+        hidden_visible=(),
     )
 
 
@@ -152,21 +157,24 @@ async def _loom_search(monkeypatch: pytest.MonkeyPatch, hits: list[_SearchHit]) 
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory_leg)
     install_repo_search(monkeypatch, knowledge_leg)
     request_work.begin()
-    payload = await fanout.search_sections(
-        org=ORG,
-        namespace=NS,
-        agent="a",
-        query=BASE.query,
-        top_k=5,
-        tags=[],
-        kinds_first=[],
-        namespace_scope="this",
-        recipe="",
-        bodies="excerpt",
-        page="",
-        explain=False,
-        repo_namespace="",
-        tracker_plan=None,
+    payload, _ = await fanout.search_sections(
+        await search_plan(
+            org=ORG,
+            namespace=NS,
+            agent="a",
+            query=BASE.query,
+            top_k=5,
+            tags=[],
+            kinds_first=[],
+            namespace_scope="this",
+            recipe="",
+            bodies="excerpt",
+            page="",
+            explain=False,
+            repo_namespace="",
+            tracker_plan=None,
+        ),
+        NO_DEADLINE,
     )
     return payload["knowledge"]
 

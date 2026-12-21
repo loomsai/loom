@@ -4,6 +4,8 @@
 import { post } from "../api";
 import type {
   SourceMapping,
+  TrackerAudience,
+  TrackerAudienceResult,
   TrackerContractCatalogue,
   TrackerInspectResult,
   TrackerSourceAddResult,
@@ -35,7 +37,7 @@ export interface TrackerSection {
   access?: string;
   params: Record<string, unknown>;
   why?: string;
-  /** served | empty | restricted_required | tracker_unavailable | planned */
+  /** served | empty | restricted_required | not_provided | tracker_unavailable | planned */
   status: string;
   cites?: string;
   rows: Record<string, unknown>[];
@@ -240,4 +242,22 @@ export async function setTrackerMapping(
   dryRun = false,
 ): Promise<{ name: string; contract: TrackerSourceCheckResult["contract"]; dry_run: boolean; written: boolean }> {
   return post("/v1/tracker.source.set_mapping", { org, name, mapping, dry_run: dryRun });
+}
+
+/** Declare which private rows one private namespace of a registered tracker reads (null
+ *  removes it, and the namespace then serves nothing). A dry run checks and writes nothing. */
+export async function setTrackerAudience(
+  org: string,
+  name: string,
+  namespace: string,
+  audience: TrackerAudience | null,
+  dryRun = false,
+): Promise<TrackerAudienceResult> {
+  return post<TrackerAudienceResult>("/v1/tracker.source.set_audience", {
+    org,
+    name,
+    namespace,
+    audience,
+    dry_run: dryRun,
+  });
 }

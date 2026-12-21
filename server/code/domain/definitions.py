@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from server.code.domain.anchor import Definition
+from server.code.domain.anchor_state import fingerprint
 from server.code.domain.declaration import Declarations, Member, Prints
 
 
@@ -39,6 +40,9 @@ def definitions(
                     m = Member.unparsed(text, text)
                 members.append(m)
             prints = Prints.over(members)
+        heads = prints.member_heads
+        members_sig = fingerprint([f"{n}\0{h}" for n, h, _ in heads])  # '' with no members
+        member_lines = tuple(line for _, _, line in heads)
         out.extend(
             Definition(
                 path=path,
@@ -55,6 +59,8 @@ def definitions(
                 doc_blind_hash=prints.doc_blind,
                 own_hash=prints.own,
                 member_prints=prints.members,
+                members_sig=members_sig,
+                member_lines=member_lines,
             )
             for b, s in zip(starts, syms, strict=True)
         )

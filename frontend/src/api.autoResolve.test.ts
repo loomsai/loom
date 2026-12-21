@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   UNSUPERSEDED_MAX_PAGES,
   autoResolveReasonText,
-  hasAutoResolved,
   listAutoResolved,
   listUnsuperseded,
   restoreMemory,
@@ -115,23 +114,6 @@ describe("listAutoResolved", () => {
   });
 });
 
-describe("hasAutoResolved", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it("reads the newest five and answers whether any row came back", async () => {
-    const bodies = stubAudit([{ rows: [retirement("a")] }, { rows: [], next_cursor: "c2" }]);
-    expect(await hasAutoResolved({ org: "o", namespace: "n" })).toBe(true);
-    expect(await hasAutoResolved({ org: "o", namespace: "n" })).toBe(false);
-    expect(bodies).toHaveLength(2);
-    expect(bodies[0]).toMatchObject({ org: "o", namespace: "n", limit: 50 });
-    const since = Date.parse(String(bodies[0]?.["since"]));
-    expect(Date.now() - since).toBeGreaterThan(29 * 24 * 3600 * 1000);
-    expect(Date.now() - since).toBeLessThan(31 * 24 * 3600 * 1000);
-  });
-});
-
 describe("listUnsuperseded", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -217,6 +199,8 @@ describe("autoResolveReasonText", () => {
     expect(autoResolveReasonText("newest_wins_contradiction")).toBe(autoResolveReasonText("same_key_newest_wins"));
     // A person's keep in review retired it, and the words say so.
     expect(autoResolveReasonText("kept_in_review")).toBe("Replaced by a session memory kept in review");
+    // A decision.record that named it in `supersedes` retired it.
+    expect(autoResolveReasonText("decision_supersedes")).toBe("Replaced by a decision that supersedes it");
     expect(autoResolveReasonText("toString")).toBeNull();
   });
 });

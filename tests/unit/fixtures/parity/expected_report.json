@@ -1,0 +1,722 @@
+{
+  "complete": true,
+  "finished": 24,
+  "format": "loom-parity-report/1",
+  "gates": [
+    {
+      "cell": "bot/identifier_only",
+      "gate": "identifier_recall",
+      "threshold": 1.0,
+      "value": 0.8333,
+      "verdict": "fail"
+    },
+    {
+      "cell": "bot/identifier_with_meaning",
+      "gate": "identifier_recall",
+      "threshold": 1.0,
+      "value": 1.0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "person/identifier_only",
+      "gate": "identifier_recall",
+      "threshold": 1.0,
+      "value": 1.0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "person/identifier_with_meaning",
+      "gate": "identifier_recall",
+      "threshold": 1.0,
+      "value": 1.0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "bot/all_words",
+      "gate": "literal_overlap",
+      "threshold": 0.95,
+      "value": 1.0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "bot/identifier_only",
+      "gate": "literal_overlap",
+      "threshold": 0.95,
+      "value": 0.8333,
+      "verdict": "fail"
+    },
+    {
+      "cell": "bot/identifier_with_meaning",
+      "gate": "literal_overlap",
+      "threshold": 0.95,
+      "value": 1.0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "person/all_words",
+      "gate": "literal_overlap",
+      "threshold": 0.95,
+      "value": 1.0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "person/identifier_only",
+      "gate": "literal_overlap",
+      "threshold": 0.95,
+      "value": 1.0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "person/identifier_with_meaning",
+      "gate": "literal_overlap",
+      "threshold": 0.95,
+      "value": 1.0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "all",
+      "gate": "not_comparable",
+      "threshold": 0,
+      "value": 2,
+      "verdict": "fail"
+    },
+    {
+      "cell": "all",
+      "gate": "not_found",
+      "threshold": 0,
+      "value": 0,
+      "verdict": "pass"
+    },
+    {
+      "cell": "all",
+      "gate": "reach_loss",
+      "threshold": 0,
+      "value": 1,
+      "verdict": "fail"
+    },
+    {
+      "cell": "all",
+      "gate": "unmapped",
+      "threshold": 0,
+      "value": 1,
+      "verdict": "fail"
+    }
+  ],
+  "identifiers": {
+    "decoys": [
+      {
+        "address": "doc:i2-z",
+        "identifier": 0,
+        "principal": "bot",
+        "query_id": "i2",
+        "rank": 3
+      },
+      {
+        "address": "doc:m1-d",
+        "identifier": 0,
+        "principal": "bot",
+        "query_id": "m1",
+        "rank": 3
+      }
+    ],
+    "misses": [
+      {
+        "address": "doc:i2-c",
+        "principal": "bot",
+        "query_id": "i2",
+        "rank": 3
+      }
+    ]
+  },
+  "inputs": {
+    "as_of": null,
+    "classes": [
+      "semantic",
+      "identifier_only",
+      "identifier_with_meaning",
+      "all_words",
+      "filter_heavy",
+      "chat_history"
+    ],
+    "identifier_gate": false,
+    "k": 3,
+    "map_sha256": "b56abcdbfcbbb22d561816ff16187b0f0d1a756dc33c1e086dbf9034f6f9286b",
+    "queries": 24,
+    "reach_measured": true,
+    "recording_sha256": "2149592525693ecb78c17b7bdb1ffeee71db077f4e44d2cf9f01b0ff3493149f",
+    "sample": null,
+    "seed": 0,
+    "selected": 24,
+    "show_queries": false,
+    "single_principal": false
+  },
+  "phase": 2,
+  "phase1": [
+    {
+      "class": "all_words",
+      "deleted_upstream": 1,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 5,
+      "principal": "bot",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "chat_history",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 6,
+      "principal": "bot",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "filter_heavy",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 5,
+      "principal": "bot",
+      "reasons": {},
+      "unmapped": 1
+    },
+    {
+      "class": "identifier_only",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 6,
+      "principal": "bot",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "identifier_with_meaning",
+      "deleted_upstream": 0,
+      "hits": 5,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 5,
+      "principal": "bot",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "semantic",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {
+        "excluded": 1
+      },
+      "not_found_gaps": {},
+      "present": 5,
+      "principal": "bot",
+      "reasons": {
+        "excluded/policy": 1
+      },
+      "unmapped": 0
+    },
+    {
+      "class": "all_words",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 6,
+      "principal": "person",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "chat_history",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 6,
+      "principal": "person",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "filter_heavy",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {
+        "not_readable": 1
+      },
+      "not_found_gaps": {},
+      "present": 5,
+      "principal": "person",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "identifier_only",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 6,
+      "principal": "person",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "identifier_with_meaning",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {
+        "waived": 1
+      },
+      "not_found_gaps": {},
+      "present": 5,
+      "principal": "person",
+      "reasons": {},
+      "unmapped": 0
+    },
+    {
+      "class": "semantic",
+      "deleted_upstream": 0,
+      "hits": 6,
+      "map_stale": 0,
+      "missing": {},
+      "not_found_gaps": {},
+      "present": 6,
+      "principal": "person",
+      "reasons": {},
+      "unmapped": 0
+    }
+  ],
+  "phase2": [
+    {
+      "class": "all_words",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "bot",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "chat_history",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "bot",
+      "queries": 2,
+      "rbo": 0.9775,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "filter_heavy",
+      "gaps": {},
+      "measured": 1,
+      "no_expected": 0,
+      "not_comparable": 1,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "bot",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 1.0,
+      "unmapped_found_by_link": 1
+    },
+    {
+      "class": "identifier_only",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 0.8333,
+      "principal": "bot",
+      "queries": 2,
+      "rbo": 0.865,
+      "recall": 0.8333,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "identifier_with_meaning",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "bot",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "semantic",
+      "gaps": {
+        "retention_window": 1
+      },
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 0.75,
+      "principal": "bot",
+      "queries": 2,
+      "rbo": 0.91,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "all_words",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "person",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "chat_history",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "person",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "filter_heavy",
+      "gaps": {},
+      "measured": 1,
+      "no_expected": 0,
+      "not_comparable": 1,
+      "not_readable": 0,
+      "overlap": 0.6667,
+      "principal": "person",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 0.6667,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "identifier_only",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "person",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "identifier_with_meaning",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "person",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    },
+    {
+      "class": "semantic",
+      "gaps": {},
+      "measured": 2,
+      "no_expected": 0,
+      "not_comparable": 0,
+      "not_readable": 0,
+      "overlap": 1.0,
+      "principal": "person",
+      "queries": 2,
+      "rbo": 1.0,
+      "recall": 1.0,
+      "unmapped_found_by_link": 0
+    }
+  ],
+  "principals": [
+    {
+      "label": "bot",
+      "token": "mapped"
+    },
+    {
+      "label": "person",
+      "token": "mapped"
+    },
+    {
+      "label": "reference",
+      "token": "mapped"
+    }
+  ],
+  "queries": [
+    {
+      "class": "semantic",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "s1",
+      "request_ids": [
+        "parity-bc1c2492f172135046b2c993"
+      ]
+    },
+    {
+      "class": "semantic",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "s2",
+      "request_ids": [
+        "parity-6a93912f46d16a51e82d5ff4"
+      ]
+    },
+    {
+      "class": "semantic",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "s3",
+      "request_ids": [
+        "parity-a05e8c7d09d22168c013fdf2"
+      ]
+    },
+    {
+      "class": "semantic",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "s4",
+      "request_ids": [
+        "parity-e161b73e5eb7492cbc4c6e20"
+      ]
+    },
+    {
+      "class": "identifier_only",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "i1",
+      "request_ids": [
+        "parity-b4dfd5ed25f385514a2c603c"
+      ]
+    },
+    {
+      "class": "identifier_only",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "i2",
+      "request_ids": [
+        "parity-9f4f90a64f6d2715811ca215"
+      ]
+    },
+    {
+      "class": "identifier_only",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "i3",
+      "request_ids": [
+        "parity-f35acfef7389dd2e749f0987"
+      ]
+    },
+    {
+      "class": "identifier_only",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "i4",
+      "request_ids": [
+        "parity-e5d6d9c08a84ad2b628524a1"
+      ]
+    },
+    {
+      "class": "identifier_with_meaning",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "m1",
+      "request_ids": [
+        "parity-06e6f8065545c6cb170d16e4"
+      ]
+    },
+    {
+      "class": "identifier_with_meaning",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "m2",
+      "request_ids": [
+        "parity-80e3bc7ba56c57a01bc2f075"
+      ]
+    },
+    {
+      "class": "identifier_with_meaning",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "m3",
+      "request_ids": [
+        "parity-14386b2c44a4a856dfa5aeb3"
+      ]
+    },
+    {
+      "class": "identifier_with_meaning",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "m4",
+      "request_ids": [
+        "parity-256dc14c3520897f35c06f4b"
+      ]
+    },
+    {
+      "class": "all_words",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "w1",
+      "request_ids": [
+        "parity-d1ea895154999bdc83b90c11"
+      ]
+    },
+    {
+      "class": "all_words",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "w2",
+      "request_ids": [
+        "parity-96403b018a94db44c200d492"
+      ]
+    },
+    {
+      "class": "all_words",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "w3",
+      "request_ids": [
+        "parity-f3745dcff5680e0f46792a0d"
+      ]
+    },
+    {
+      "class": "all_words",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "w4",
+      "request_ids": [
+        "parity-0884f89d99dc382888269f66"
+      ]
+    },
+    {
+      "class": "filter_heavy",
+      "outcome": "not_comparable:filter_not_applied",
+      "principal": "bot",
+      "query_id": "f1",
+      "request_ids": [
+        "parity-1d3f5721381818abbe9b729e"
+      ]
+    },
+    {
+      "class": "filter_heavy",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "f2",
+      "request_ids": [
+        "parity-488b85aa04e957d2f97e0d04"
+      ]
+    },
+    {
+      "class": "filter_heavy",
+      "outcome": "not_comparable:filter_unsupported",
+      "principal": "person",
+      "query_id": "f3",
+      "request_ids": []
+    },
+    {
+      "class": "filter_heavy",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "f4",
+      "request_ids": [
+        "parity-4ccfea193e55cd5e86d7e3e0"
+      ]
+    },
+    {
+      "class": "chat_history",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "c1",
+      "request_ids": [
+        "parity-5f7bf01d31546e198f089112"
+      ]
+    },
+    {
+      "class": "chat_history",
+      "outcome": "measured",
+      "principal": "bot",
+      "query_id": "c2",
+      "request_ids": [
+        "parity-752d1f728e9efd955ee51b28",
+        "parity-74da3af6cda269730775826b"
+      ]
+    },
+    {
+      "class": "chat_history",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "c3",
+      "request_ids": [
+        "parity-47d6bf60162ce0cf4bb5dfe5"
+      ]
+    },
+    {
+      "class": "chat_history",
+      "outcome": "measured",
+      "principal": "person",
+      "query_id": "c4",
+      "request_ids": [
+        "parity-08b0b5c13a331ba9daca1c29"
+      ]
+    }
+  ],
+  "reach": [
+    {
+      "addresses": [
+        "doc:f4-c"
+      ],
+      "class": "filter_heavy",
+      "lost": 1,
+      "principal": "person"
+    }
+  ],
+  "verdict": "fail"
+}

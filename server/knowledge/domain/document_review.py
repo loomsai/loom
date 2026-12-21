@@ -120,6 +120,8 @@ ROUTES: tuple[Route, ...] = (
             "knowledge.source.worker.claim",
             "knowledge.source.remove",
             "knowledge.source.exclude",
+            "knowledge.source.set_rules",
+            "knowledge.source.held",
             "instance.import",
             "internal:repo-documents",
             "internal:source-sync",
@@ -131,9 +133,13 @@ ROUTES: tuple[Route, ...] = (
             "internal:retention",
             "internal:privacy-removal",
             "internal:namespace-delete",
+            "internal:attribution-opt-out",
+            "internal:held-release",
+            "internal:held-purge",
         ),
         "the text's owner (a source, the repository mirror, an operator command, erasure, "
-        "retention, a privacy removal, namespace deletion) or a rewrite of the stored "
+        "retention, a privacy removal, namespace deletion, an attribution opt-out, a "
+        "namespace admin's release or purge of a held value) or a rewrite of the stored "
         "revision's own text: never refused",
     ),
 )
@@ -148,11 +154,16 @@ _CONFIGURES = (
 )
 _READS = "reads only, behind a writer or admin role, an audit row or a model call"
 _HOLDS = "records, changes or releases a legal hold, which keeps documents and writes none"
+_RETENTION = (
+    "sets a source's retention: the governance pass, exempt from review "
+    "(internal:retention), deletes the documents past it"
+)
 
 NO_DOCUMENT_CHANGE: Mapping[str, str] = {
     **dict.fromkeys(
         (
             "knowledge.reports.submit",
+            "knowledge.reports.request_removal",
             "knowledge.reports.update",
             "knowledge.reports.evidence",
             "knowledge.corrections.open",
@@ -188,6 +199,7 @@ NO_DOCUMENT_CHANGE: Mapping[str, str] = {
             "knowledge.source.worker_unlink",
             "knowledge.source.worker_disconnect",
             "knowledge.source.worker_register",
+            "knowledge.source.import_archive",
             "knowledge.vector_search_set",
             "knowledge.ingest_cancel",
         ),
@@ -195,6 +207,7 @@ NO_DOCUMENT_CHANGE: Mapping[str, str] = {
     ),
     **dict.fromkeys(
         (
+            "knowledge.access.explain",
             "knowledge.dedup_list",
             "knowledge.synthesize",
             "knowledge.corrections.get",
@@ -221,6 +234,11 @@ NO_DOCUMENT_CHANGE: Mapping[str, str] = {
             "knowledge.legal_hold.release",
         ),
         _HOLDS,
+    ),
+    "knowledge.source.set_retention": _RETENTION,
+    "knowledge.source.worker.renew": (
+        "renews a worker turn's share of its source's upstream budget; the turn's put, "
+        "exempt from review, writes its documents"
     ),
 }
 

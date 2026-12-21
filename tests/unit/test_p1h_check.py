@@ -12,14 +12,16 @@ import pytest
 
 from scripts.gates import p1h_check as p1h
 from scripts.gates.cell_reads import on_every_replica
-from server.core import org_registry
+from server.core import org_registry, pg
 from server.core.vectors.index import domain as vi
+from server.core.vectors.index import pg_state
 from server.core.vectors.index.build import MAX_PASS_SECONDS
 from server.core.vectors.index.domain import IndexState
 from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.memory.domain.vector_index import MEMORY_INDEX
 from server.settings import settings
 from tests.unit import clickhouse_local
+from tests.unit.pg_state_fake import FakePg, stamp
 
 NOW_MS = 1_800_000_000_000
 REFUSED_ORGS = p1h.refused_orgs  # the autouse fixture stubs it
@@ -213,13 +215,30 @@ def test_a_replica_that_loads_a_graph_again_fails() -> None:
     assert check.lines[-1] == "over: r1 (misses 13 > 12 loads)"
 
 
-def test_a_cache_too_small_build_fails() -> None:
+def test_a_build_held_for_the_budget_fails() -> None:
+    held = state(
+        "big",
+        build=vi.HELD,
+        detail={"reason": vi.REASON_BUDGET, "limit": "vector_index_memory_org_share_max"},
+    )
+    check = p1h.check_cache(
+        [replica()], churn=0, states={DOCUMENT_INDEX: [ready(), held]}, hours=24
+    )
+    assert check.verdict == p1h.FAIL
+    assert "held builds 1" in check.lines
+    assert any(
+        "acme/big" in line and "held by vector_index_memory_org_share_max" in line
+        for line in check.lines
+    )
+
+
+def test_a_build_the_release_before_failed_for_the_cache_reads_as_held() -> None:
     failed = state("big", build=vi.FAILED, detail={"reason": vi.CACHE_TOO_SMALL})
     check = p1h.check_cache(
         [replica()], churn=0, states={DOCUMENT_INDEX: [ready(), failed]}, hours=24
     )
     assert check.verdict == p1h.FAIL
-    assert any("acme/big" in line for line in check.lines)
+    assert any("acme/big" in line and "the index cache" in line for line in check.lines)
 
 
 def test_the_memory_build_reads_count_in_the_whole_check() -> None:
@@ -233,7 +252,7 @@ def test_the_memory_build_reads_count_in_the_whole_check() -> None:
 
 
 def test_the_bytes_a_cache_holds_are_recorded_not_judged() -> None:
-    # a loaded graph outweighs its bytes on disk: a full cache missing once a part passes
+    # a full cache missing once a part passes
     full = replica("r1", cache_bytes=50 << 20, held_bytes=49 << 20, graph_parts=1, search_misses=1)
     check = p1h.check_cache([full], churn=0, states={DOCUMENT_INDEX: [ready()]}, hours=24)
     assert check.verdict == p1h.PASS
@@ -708,3 +727,34 @@ def test_every_statement_parses() -> None:
         bound = {k: v for k, v in params.items() if "{" + k + ":" in sql}
         for text in (sql, on_every_replica(sql, "default")):
             assert clickhouse_local.run([], f"SELECT explain FROM (EXPLAIN AST {text})", bound)
+
+
+def test_under_the_postgres_authority_the_document_states_are_postgres_s(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the Postgres authority the run reads the document index's state from
+    Postgres, as the build does, and prints what it prints from ClickHouse's rows of the
+    same state. Fails when it reads ClickHouse's table or another Postgres statement."""
+    assert p1h.main(["--documents"], ch=FakeCH()) == 0
+    clickhouse = capsys.readouterr().out
+
+    async def closed() -> None:
+        return None
+
+    db = FakePg(clock=lambda: NOW_MS).install(monkeypatch)
+    monkeypatch.setattr(pg, "close_pool", closed)
+    built = {
+        "rows": 1_000_000,
+        "graph_bytes": 1 << 20,
+        vi.STARTED_AT: stamp(NOW_MS - 590_000),
+        vi.READY_AT: stamp(NOW_MS - 200_000),
+        vi.AUDITED_AT: stamp(NOW_MS - 200_000),
+    }
+    db.put("acme", "docs", vi.METHOD, vi.HNSW, written_ms=NOW_MS)
+    db.put("acme", "docs", vi.RESET, "", {"reason": vi.RESET_ERASURE}, NOW_MS - 600_000)
+    db.put("acme", "docs", vi.BUILD, vi.READY, built, NOW_MS - 30_000)
+    fake = FakeCH()
+    assert p1h.main(["--documents"], ch=fake) == 0
+    assert capsys.readouterr().out == clickhouse
+    assert db.statements() == [pg_state.BUILD_STATES]
+    assert not [sql for sql, _, _ in fake.calls if "chunk_vector_state" in sql]

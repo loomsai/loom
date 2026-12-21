@@ -3,7 +3,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // The dashboard renders only the code results, so its code reads ask for no lessons.
 const post = vi.hoisted(() => vi.fn());
 vi.mock("../api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../api")>()), post }));
-import { codeCallees, codeCallers, codeDiagram, codeSearch, codeSymbol, heldNamespaceNote } from "./code";
+import {
+  codeCallees,
+  codeCallers,
+  codeDiagram,
+  codeSearch,
+  codeSymbol,
+  heldNamespaceNote,
+  setCodePrDecisions,
+} from "./code";
 
 const id = { org: "acme", namespace: "code-repo" };
 
@@ -45,5 +53,16 @@ describe("code client", () => {
     expect(heldNamespaceNote({ namespace_under_legal_hold: true })).toBe(
       " · its namespace stays because a legal hold was placed on it during the removal; release the hold, then delete the namespace",
     );
+  });
+
+  it("setCodePrDecisions returns the answer with ignored_args", async () => {
+    // A server a release behind serves the call without read_back and names it: no rejection.
+    const older = { ...id, offers: true, previous_offers: true, effects: { offers: "" }, set_at: "" };
+    post.mockResolvedValue({ ...older, ignored_args: ["read_back"] });
+    await expect(setCodePrDecisions("acme", "code-repo", { read_back: true })).resolves.toEqual({
+      ...older,
+      ignored_args: ["read_back"],
+    });
+    expect(post).toHaveBeenCalledExactlyOnceWith("/v1/code.repo.set_pr_decisions", { ...id, read_back: true });
   });
 });

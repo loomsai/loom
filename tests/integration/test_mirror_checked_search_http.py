@@ -12,7 +12,14 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from tests.integration._eventually import overrides_adopted
 from tests.integration._resources import unique_org
+
+
+def _without_held(answer: dict) -> dict:
+    """A search answer without its coverage's withheld counts and the summary naming them."""
+    coverage = {k: v for k, v in answer["coverage"].items() if k not in {"withheld", "summary"}}
+    return {**answer, "coverage": coverage}
 
 
 @pytest.mark.parametrize("mode", ["semantic", "lexical", "hybrid"])
@@ -53,8 +60,13 @@ async def test_signed_search_permissions_follow_current_heads(mode, mint_test_to
         is_service_account=False,
         session_id=str(uuid4()),
     )
-    outsider = mint_test_token(org=org, namespaces=[namespace], subject="outsider")
-    owner_bot = mint_test_token(org=org, namespaces=[namespace], subject="source-owner")
+    # Viewers, as the owner is: a writer's list rows also carry the open drafts.
+    outsider = mint_test_token(
+        org=org, namespaces=[namespace], roles=["viewer"], subject="outsider"
+    )
+    owner_bot = mint_test_token(
+        org=org, namespaces=[namespace], roles=["viewer"], subject="source-owner"
+    )
     foreign = mint_test_token(org=unique_org("foreign-search"), namespaces=[namespace])
     ch = get_client()
     set_query_tag("test.checked_search_http")
@@ -241,7 +253,12 @@ async def test_signed_search_permissions_follow_current_heads(mode, mint_test_to
             await sources.insert_source(registration)
             await mirrors.add_mirror(org, namespace, mirror)
             await mirrors.record_listing(org, mirror, source, "checked", now)
+
+            # Each server process keeps a namespace's sources for the runtime refresh
+            # interval, so the baseline is taken once every process's entry has expired.
+            await overrides_adopted()
             baseline = await search(outsider)
+            assert [s["name"] for s in baseline["coverage"]["sources"]] == ["checked"]
             assert [r["source_uri"] for r in baseline["results"]] == ["ordinary:visible"]
             ordinary_list = await listing(outsider)
             assert [r["source_uri"] for r in ordinary_list["rows"]] == ["ordinary:visible"]
@@ -468,13 +485,20 @@ async def test_signed_search_permissions_follow_current_heads(mode, mint_test_to
             assert await inspect(owner) == inactive_inspect_baseline
             assert await download(owner) == inactive_download_baseline
             await sources.insert_source(registration)
+            # The searches while it was inactive kept no source; let those entries expire.
+            await overrides_adopted()
             assert (await get(owner))["found"]
             stale = now - timedelta(seconds=settings.knowledge_source_acl_stale_seconds + 1)
             await mirrors.record_listing(org, mirror, source, "checked", stale)
             assert await listing(owner) == ordinary_list
             assert await inspect(owner) == ordinary_inspect
             assert await source_inspect(owner) == empty_source_inspect
-            assert await search(owner) == baseline
+            # The owner's access list admits the copy the stale listing holds back: the
+            # answer counts it, and is otherwise the baseline.
+            held = await search(owner)
+            assert held["coverage"]["withheld"] == {"acl_stale": 1}
+            assert "Withheld: 1 with a stale access list." in held["coverage"]["summary"]
+            assert _without_held(held) == _without_held(baseline)
             assert await get(owner) == missing_get
             assert await synthesize(owner) == missing_synthesis
             assert await outline(owner) == missing_outline

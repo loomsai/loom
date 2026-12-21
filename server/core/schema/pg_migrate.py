@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from server.core import pg
+from server.core.background import retrieve_task
 from server.core.ch import set_query_tag
 from server.core.paths import PG_MIGRATIONS_DIR
 from server.core.schema import pg_online_index
@@ -150,7 +151,7 @@ async def _failed_migration(
         pass
     if not task.done():
         task.cancel()
-    task.add_done_callback(pg.retrieve_task)
+    task.add_done_callback(retrieve_task)
     try:
         await asyncio.wait({task}, timeout=max(0, end - time.monotonic()))
     except BaseException:  # noqa: BLE001 — preserve the first failure on repeated cancellation.
@@ -174,7 +175,7 @@ async def _failed_migration(
     finally:
         if not release.done():
             release.cancel()
-        release.add_done_callback(pg.retrieve_task)
+        release.add_done_callback(retrieve_task)
 
 
 Online = pg_online_index.OnlineIndex | pg_online_index.DroppedIndex

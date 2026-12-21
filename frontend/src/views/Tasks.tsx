@@ -94,7 +94,7 @@ const InboxSettingsDialog = lazy(() =>
  *
  * Attention first: four tiles count what needs a person (triage, blocked on
  * a person, failed, a lease ending within ten minutes) and filter on a
- * click. Inboxes are folders in a left rail with to-do and running counts (a
+ * click. Inboxes are folders in a left rail with their open tasks by group (a
  * Select on a narrow page); the picked one is the page's scope (`?inbox=`). The
  * toolbar searches the loaded rows and filters them by kind and poster. Rows
  * group by what happens next — Triage, To do, In progress, Waiting, Closed

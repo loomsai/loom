@@ -34,7 +34,7 @@ def update_run(provisioned_run, monkeypatch, tmp_path):
         "document_s3_prefix": "originals",
         "code_repos_json": "[]",
         "code_org": "",
-        "tracker_org": "",
+        "tracker_sources_json": "",
         "oidc_jit_org": "",
         "self_signup": "off",
         "oidc_client_id": "",

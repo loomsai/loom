@@ -126,7 +126,7 @@ class FactsClient:
         self,
         seed_entity: str,
         *,
-        max_hops: int = 2,
+        max_hops: int | None = None,
         top_k_per_hop: int = 20,
         min_co_occur: int = 1,
         as_of: datetime | None = None,
@@ -135,6 +135,7 @@ class FactsClient:
         hub_degree: int | None = None,
         hub_share: float | None = None,
         rank_by: str | None = None,
+        closure: str | None = None,
     ) -> dict[str, Any]:
         """Walk the entity co-occurrence graph N hops out from a seed.
 
@@ -151,6 +152,14 @@ class FactsClient:
         what each hop's top-K trim orders by:
         "co_occur" (most co-mentions), "specificity" (co-mentions as a
         share of the neighbour's degree) or "cosine"; None = server default.
+        `max_hops`: None = the server default: 2 hops, 4 for a closure.
+
+        `closure` ("out" or "in") follows the one relation `relations` names, which
+        the namespace marks transitive, in one direction: "out" lists what the seed
+        reaches, "in" what reaches it, with no top-K or hub trim, each node with
+        `chain`, the stored facts from the seed to it, and `truncated` when the node
+        cap ended the walk. It walks the facts recorded in memories, not code imports:
+        for code dependencies use `code.impact` or `code.callers`.
 
         Returns `{"seed": <echoed>, "nodes": [{entity, hop,
         cumulative_weight, via_co_occur, hub, path}], "hubs": [...]}`
@@ -163,15 +172,18 @@ class FactsClient:
             "org": self._agent.org,
             "namespace": self._agent.namespace,
             "seed_entity": seed_entity,
-            "max_hops": max_hops,
             "top_k_per_hop": top_k_per_hop,
             "min_co_occur": min_co_occur,
             "labeled": labeled,
         }
+        if max_hops is not None:
+            payload["max_hops"] = int(max_hops)
         if as_of is not None:
             payload["as_of"] = as_of.isoformat()
         if relations:
             payload["relations"] = list(relations)
+        if closure is not None:
+            payload["closure"] = str(closure)
         if hub_degree is not None:
             payload["hub_degree"] = int(hub_degree)
         if hub_share is not None:

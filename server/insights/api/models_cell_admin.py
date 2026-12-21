@@ -9,9 +9,10 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, field_validator, model_validator
 
 from server.core.cell_identity import IDENTITY_BYTES, is_cell_name, is_text
+from server.core.input_bounds import ClosedModel
 
 # The largest request body a cell action takes (server/transport/body_limit.py).
 MAX_BODY_BYTES = 65536  # not a setting: a coordinator refuses a cell reporting a smaller one
@@ -76,8 +77,8 @@ Reason = Annotated[str, AfterValidator(lambda value: _text(value, 1024, empty=Tr
 Nonnegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
-class CellAdminModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+class CellAdminModel(ClosedModel):
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
 
 
 class CellTargetContext(CellAdminModel):

@@ -22,7 +22,7 @@ from typing import Any
 
 import loom
 import pytest
-from loom import cli, cli_fields, cli_worklist
+from loom import cli, cli_fields, cli_memory, cli_worklist
 
 from server.memory.domain.worklist import KINDS
 from server.operations.dashboard import NOT_IN_DASHBOARD
@@ -56,6 +56,8 @@ VIEW_COMMANDS = {
     "docs/features/memory/conflicts-and-refusal.md": (
         "loom definitions",
         "loom guardrails never-save",
+        "loom memory consolidate",
+        "loom memory consolidations",
     ),
     "docs/features/memory/procedures-and-learnings.md": ("loom learnings",),
     "docs/features/namespaces-and-sharing.md": (
@@ -72,7 +74,11 @@ VIEW_COMMANDS = {
         "loom knowledge source check",
         "loom reports list",
     ),
-    "docs/features/memory/extraction.md": ("loom memory extractions", "loom guardrails rules"),
+    "docs/features/memory/extraction.md": (
+        "loom memory extractions",
+        "loom guardrails rules",
+        "loom guardrails rules clear",
+    ),
     "docs/features/memory/history-and-provenance.md": (
         "loom stewardship",
         "loom reports file",
@@ -136,9 +142,10 @@ _SDK_NAME = re.compile(r"agent((?:\.\w+)+)(\.\*)?")
 _SDK_MODULE = re.compile(r"(loom\.\w+)\.(\w+)")
 _SDK_METHOD = re.compile(r"\.(\w+)\(")
 # The first line `loom worklist` prints for a kind: its name, its total and, for the
-# kind that counts them, its changed upstream keys.
+# kinds that count them, its changed upstream keys or its open conflicts.
 _KIND_HEAD = re.compile(
-    r"(\w+): (at least )?(\d+) waiting(?: on (?:at least )?(\d+) changed upstreams?)?, settled by .*"
+    r"(\w+): (at least )?(\d+) waiting"
+    r"(?: (?:on (?:at least )?(\d+) changed upstreams?|in (\d+) conflicts?))?, settled by .*"
 )
 
 # The command families with no dashboard view, each with the reason.
@@ -147,6 +154,7 @@ _NO_VIEW = {
     "git-hook": "installs a hook in a checkout; it calls no operation",
     "rename-plan": "its operation has no dashboard control",
     "pr": "its operation has no dashboard control",
+    "parity": "replays recorded reads against a server and checks thresholds; no page shows a replay",
 }
 # The operation of each family whose reason is that it has no dashboard control.
 _NO_VIEW_OPS = {"rename-plan": "code.rename_plan", "pr": "decision.pr_block"}
@@ -229,7 +237,9 @@ def _options(node: Any) -> set[str]:
 def _walk(words: list[str]) -> tuple[list[Any], list[str], str | None]:
     """The parsers `words` end at, the words after them, and the name that is no
     subcommand, if one is. An SDK command is read in the SDK's parser, any other in the
-    command tree. An `a|b` word ends the walk at the parser of each of its parts."""
+    command tree. An `a|b` word ends the walk at the parser of each of its parts.
+    `loom memory get|set|search` is walked as the `loom call` it runs."""
+    words = cli_memory.as_call(words) or words
     nodes: list[Any] = [_sdk_parser() if words[:1] and words[0] in cli.COMMANDS else TREE]
     rest = list(words)
     while rest and len(nodes) == 1 and (children := _subcommands(nodes[0])):
@@ -398,23 +408,26 @@ def _worklist_sample(page: Path) -> str:
 
 def worklist_faults(page: Path) -> list[str]:
     """How the page's worklist sample differs from what `loom worklist` prints for an
-    answer that holds every kind as it is declared, with the sample's own counts."""
+    answer that holds every kind as it is declared, with the sample's own counts: 0 for
+    a kind it prints no header for, which its nothing-waiting line counts."""
     sample = _worklist_sample(page)
-    heads = [found for line in sample.splitlines() if (found := _KIND_HEAD.fullmatch(line))]
-    names = [found.group(1) for found in heads]
-    if names != [kind.kind for kind in KINDS]:
-        return [f"the sample's kinds are {names}"]
+    lines = sample.splitlines()
+    heads = {found.group(1): found for line in lines if (found := _KIND_HEAD.fullmatch(line))}
+    if unknown := sorted(set(heads) - {kind.kind for kind in KINDS}):
+        return [f"the sample names kinds the server does not declare: {unknown}"]
     answered = [
         {
             "kind": kind.kind,
-            "total": int(found.group(3)),
-            "capped": bool(found.group(2)),
-            "groups_total": int(found.group(4)) if found.group(4) else None,
+            "total": int(found.group(3)) if found else 0,
+            "capped": bool(found and found.group(2)),
+            "groups_total": int(found.group(4)) if found and found.group(4) else None,
+            "open_conflicts": int(found.group(5)) if found and found.group(5) else None,
             "reason": kind.reason,
             "settle_op": kind.settle_op,
             "settle_role": kind.settle_role,
         }
-        for kind, found in zip(KINDS, heads, strict=True)
+        for kind in KINDS
+        for found in [heads.get(kind.kind)]
     ]
     printed = cli_worklist.render({"kinds": answered}, None, ["loom"], WORKLIST_NAMESPACE, [])
     return [
@@ -504,7 +517,7 @@ def test_every_console_line_of_an_sdk_command_parses(page: Path) -> None:
     assert not console_faults(page)
 
 
-def test_the_worklist_sample_names_every_kind_as_the_command_prints_it() -> None:
+def test_the_worklist_sample_reads_as_the_command_prints_it() -> None:
     assert not worklist_faults(GUIDE)
 
 
@@ -543,13 +556,16 @@ def _all_families_but_one() -> str:
     return _table([("Memories", f"`loom {name}`", "") for name in families[1:]])
 
 
-def _worklist_sample_of(kinds: tuple[Any, ...], reasons: dict[str, str] | None = None) -> str:
+def _worklist_sample_of(
+    kinds: tuple[Any, ...], reasons: dict[str, str] | None = None, idle: str = ""
+) -> str:
     """A page whose worklist sample is what the command prints for `kinds`, each with
-    one row waiting and its own reason, or the one `reasons` gives its name."""
+    one row waiting, but the kind `idle` names with none, and its own reason, or the one
+    `reasons` gives its name."""
     answered = [
         {
             "kind": kind.kind,
-            "total": 1,
+            "total": 0 if kind.kind == idle else 1,
             "reason": (reasons or {}).get(kind.kind, kind.reason),
             "settle_op": kind.settle_op,
             "settle_role": kind.settle_role,
@@ -558,6 +574,25 @@ def _worklist_sample_of(kinds: tuple[Any, ...], reasons: dict[str, str] | None =
     ]
     printed = cli_worklist.render({"kinds": answered}, None, ["loom"], WORKLIST_NAMESPACE, [])
     return f"\n{WORKLIST}\n\n```console\n{WORKLIST_COMMAND}\n{printed}\n```\n"
+
+
+def _idle_kinds_miscounted() -> str:
+    """A sample whose last kind waits on nothing and whose nothing-waiting line counts
+    two kinds."""
+    sample = _worklist_sample_of(KINDS, idle=KINDS[-1].kind)
+    return sample.replace(
+        "nothing waiting in the other kind (-v prints it)",
+        "nothing waiting in the other 2 kinds (-v prints each)",
+    )
+
+
+def test_a_kind_with_no_header_is_read_as_none_waiting(tmp_path: Path) -> None:
+    page = tmp_path / "page.md"
+    page.write_text(_worklist_sample_of(KINDS, idle=KINDS[-1].kind), encoding="utf-8")
+    assert "\nnothing waiting in the other kind (-v prints it)\n" in page.read_text(
+        encoding="utf-8"
+    )
+    assert not worklist_faults(page)
 
 
 @pytest.mark.parametrize(
@@ -577,10 +612,13 @@ def _worklist_sample_of(kinds: tuple[Any, ...], reasons: dict[str, str] | None =
         (field_faults, _table([("Memories", "`memory.get_by_id include_review:=true`", "")])),
         (sdk_faults, _table([("Tracker sources", "", "`agent.tracker.source_add(...)`")])),
         (console_faults, "```console\n$ loom reports list\n```\n"),
+        (console_faults, '```console\n$ loom memory search "deploy" topk:=5\n```\n'),
+        (flag_faults, _table([("Memories", '`loom memory search "<q>"`, `--namespac <ns>`', "")])),
         (navigation_faults, _all_labels_but_one),
         (family_faults, _all_families_but_one),
         (worklist_faults, lambda: _worklist_sample_of(KINDS[:-1])),
         (worklist_faults, lambda: _worklist_sample_of(KINDS, {KINDS[0].kind: "It waits."})),
+        (worklist_faults, _idle_kinds_miscounted),
         (functools.partial(view_command_faults, commands=("loom suites",)), "`loom suite list`"),
     ],
 )

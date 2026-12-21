@@ -160,7 +160,7 @@ def test_mcp_failures_keep_the_mark_after_protocol_unwrapping(
     from server.transport import mcp_outcome
 
     error = {
-        403: AuthInsufficientError("refused"),
+        403: AuthInsufficientError("notes de l'équipe"),
         503: BackendUnavailableError("unavailable"),
         500: RuntimeError("private detail"),
     }[status]
@@ -185,8 +185,12 @@ def test_mcp_failures_keep_the_mark_after_protocol_unwrapping(
     assert next(iter(result)) == "mirrored" and result["mirrored"] is True
     if status == 403:
         body = result["result"]
+        text = body["content"][0]["text"]
         assert next(iter(body["structuredContent"])) == "mirrored"
-        assert json.loads(body["content"][0]["text"])["mirrored"] is True
+        assert json.loads(text)["mirrored"] is True
+        # The JSON text block writes the refusal's non-ASCII text as structuredContent does.
+        assert "notes de l'équipe" in text and "\\u" not in text
+        assert json.loads(text) == body["structuredContent"]
     else:
         assert next(iter(result["error"]["data"])) == "mirrored"
 
@@ -221,12 +225,14 @@ async def test_mcp_success_unwrapping_keeps_the_mark(monkeypatch, name, marked):
 
     from server.operations.registry import OPERATIONS_BY_NAME
     from server.transport import mcp_outcome, post_rows
+    from server.transport.next_render import mcp_listing
+    from tests.unit._search_plan import searched
 
     op = OPERATIONS_BY_NAME[name]
     result = (
         op.output_model(found=True, source_uri="example", content="private")
         if name == "knowledge.get"
-        else op.output_model()
+        else op.output_model(coverage=searched("memory"))
     )
     rows = []
 
@@ -244,6 +250,9 @@ async def test_mcp_success_unwrapping_keeps_the_mark(monkeypatch, name, marked):
         rl_ns="notes",
         rl_org="example",
         mcp_session_id="session",
+        toolset=None,
+        listing=lambda: mcp_listing(None, None),
+        reads_by_address=lambda: True,
     )
     with request_work.bind(request_work.RequestWork()):
         if marked:

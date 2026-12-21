@@ -321,8 +321,13 @@ test("a checkout with no index to answer from says why", async (t) => {
   const { dir } = repository(t);
   const bare = temp(t, "loom-check-bare-");
   git(bare, "init", "-q");
+  // A remote that is a local path written with backslashes names no repository.
+  const local = temp(t, "loom-check-local-");
+  git(local, "init", "-q");
+  git(local, "remote", "add", "origin", "C:\\repo\\app");
   const outside = temp(t, "loom-check-outside-");
   const refused = { repo: "x/y", namespace: "code-x", reason: "not_member" };
+  const unnamed = /: no git remote that names a repository to match an index by: every call runs$/;
   const cases = [
     [{ roots: { [dir]: { indexed: false } } }, dir, "PASS", /not in this Loom's code index: every call runs$/],
     [
@@ -332,7 +337,8 @@ test("a checkout with no index to answer from says why", async (t) => {
       /code-x, which this token cannot read/,
     ],
     [{ roots: { [dir]: { indexed: false, unresolved: true } }, answers: {} }, dir, "WARN", /lookup got no answer/],
-    [{}, bare, "PASS", /no git remote to match an index by/],
+    [{}, bare, "PASS", unnamed],
+    [{}, local, "PASS", unnamed],
     [{ env: { LOOM_API_KEY: undefined } }, dir, "WARN", /no Loom token, so the hook looks nothing up/],
   ];
   for (const [opts, cwd, grade, words] of cases) {
@@ -431,6 +437,26 @@ test("run from a terminal, the plugin's check takes the server and mode its hook
     assert.equal(out.checks.length, 1);
     assert.equal(out.checks[0].grade, "WARN");
     assert.match(out.checks[0].detail, /^the check did not run: Loom: configure server_url as the full MCP URL/);
+  });
+});
+
+test("a token that is not printable ASCII: nothing is looked up, and the principal line names the source that holds it", async (t) => {
+  const { dir } = repository(t);
+  const write = process.stderr.write;
+  process.stderr.write = () => true;
+  t.after(() => (process.stderr.write = write));
+  const line =
+    "Loom: the token from LOOM_API_KEY must be printable ASCII: " +
+    "it holds a line break or another character outside printable ASCII";
+  // A token of JWT shape, which names a subject, with a tab in its last part.
+  await session(t, { env: { LOOM_API_KEY: `${TOKEN}\tup-key` } }, async ({ seen }) => {
+    const r = await codeCheck({ cwd: dir });
+    assert.equal(r.lookup.reason, "no_token");
+    assert.deepEqual(r.principal, { subject: "", delegatedBy: "", source: "env", refusal: line });
+    assert.deepEqual(seen, [], "no request carries the token, and none goes without a bearer");
+    const l = lines(r);
+    assert.deepEqual(l.principal, ["WARN", line]);
+    assert.equal(l.checkout[0], "WARN");
   });
 });
 

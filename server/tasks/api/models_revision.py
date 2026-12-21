@@ -10,10 +10,11 @@ from pydantic import BaseModel, Field, model_validator
 
 from server.core.input_bounds import ClosedModel
 from server.knowledge.api.models_knowledge import NamedNamespaces
+from server.operations.reply_shape import ReplyChars
 from server.tasks.domain.revision_comparison import NOTE, TASK_SET_VALUES
 
 
-class RunRevisionRunsInput(BaseModel):
+class RunRevisionRunsInput(ReplyChars):
     """The revisions of one memory, document or skill that reads were served in a window,
     with the reads and readers of each and the runs that read it, by grade and by reliance.
 
@@ -34,8 +35,8 @@ class RunRevisionRunsInput(BaseModel):
     # The id of a problem report (`knowledge.reports.submit`), sent instead of `kind` and
     # `key`: the answer is the one for the memory key or document the report is about.
     report_id: str = Field(default="", max_length=64)
-    # Start of the window; unset = 30 days before `until`. A window spans at most 190
-    # days, as long as a read receipt is kept.
+    # Start of the window; unset = 30 days before `until`. A window spans at most
+    # `retention_read_receipts_days` (190 by default), as long as a read receipt is kept.
     since: datetime | None = None
     # End of the window, exclusive; unset or later than now = now.
     until: datetime | None = None
@@ -227,7 +228,7 @@ class RunCompareRevisionsTaskSet(ClosedModel):
     consumer: _TaskSetValues = Field(default_factory=list)
 
 
-class RunCompareRevisionsInput(BaseModel):
+class RunCompareRevisionsInput(ReplyChars):
     """Two revisions of one memory, document or skill compared by the runs each was
     served in a window: for each, the runs by grade, the pass share with its 95% Wilson
     interval and the durations. Each side also lists the agents, environments, models
@@ -257,8 +258,8 @@ class RunCompareRevisionsInput(BaseModel):
     # collection). Each must be one the caller may read as a viewer, else the call is
     # refused (403). Empty: the item's namespace alone.
     run_namespaces: NamedNamespaces = Field(default_factory=list)
-    # Start of the window; unset = 30 days before `until`. A window spans at most 190
-    # days, as long as a read receipt is kept.
+    # Start of the window; unset = 30 days before `until`. A window spans at most
+    # `retention_read_receipts_days` (190 by default), as long as a read receipt is kept.
     since: datetime | None = None
     # End of the window, exclusive; unset or later than now = now.
     until: datetime | None = None

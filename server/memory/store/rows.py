@@ -190,6 +190,9 @@ class MemoryRow(BaseModel):
     # only while `capture_sha256` (the content hash it was stamped for) matches the row's.
     capture_origin: str = ""
     capture_sha256: str = ""
+    # "<scoped idempotency key>.<body hash>" on the version a keyed update wrote; the
+    # builder never carries it to the next version.
+    client_op_id: str = ""
     # Write-time lock. '' = unlocked; a past lock_until means
     # the lock lapsed. Read through
     # server/memory/domain/lock.effective_mode, never the raw column.
@@ -272,6 +275,9 @@ def memory_head_state(row: MemoryRow | None) -> dict[str, Any] | None:
             # A mark of the read, not of the row. A delete stores the hash of this state
             # for its recovery, so a field left in changes every row's hash.
             "value_unread",
+            # The stamp of the request that wrote the version, not its state: a build
+            # without the column hashes the same state.
+            "client_op_id",
         }
     )
     state["value"] = compared_value(row)
@@ -372,6 +378,9 @@ MEMORY_PERSISTED_COLS: tuple[str, ...] = (
     "expire_reason",
     "capture_origin",
     "capture_sha256",
+    # "<scoped idempotency key>.<body hash>" on the version a keyed memory.update or
+    # memory.update_by_id wrote, '' on every other: never carried to a later version.
+    "client_op_id",
 )
 
 
@@ -511,6 +520,10 @@ def build_memory_version_row(
             val = int(bool(val) or getattr(existing, "status", "") in {"proposed"})
         elif col in ("tags", "entities", "conflict_with", "files", "concepts"):
             val = list(val or [])
+        elif col == "client_op_id":
+            # Only the keyed write's own version names its key, so a resend of that key
+            # answers that version and no later one.
+            val = ""
         elif col == "cross_promoted_from_memory_id":
             val = uuid_or_none(val)
         elif col in _NON_NULLABLE_STRING_COLS and val is None:
@@ -631,6 +644,7 @@ FIRST_VERSION_DEFAULTS: dict[str, Any] = {
     "locked_at": None,
     "on_expire": "",
     "expire_reason": "",
+    "client_op_id": "",
 }
 
 
@@ -753,6 +767,11 @@ def build_embedding_row(**overrides: Any) -> dict[str, Any]:
     if not row.get("version"):
         row["version"] = next_version()
     return row
+
+
+# The row's dates and concepts that a copy's search document, and one a Postgres lane
+# publishes, carry beyond `search_document_row`'s.
+ROW_SIGNALS = ("concepts", "temporal_anchor", "temporal_confidence", "mentioned_at")
 
 
 def search_document_row(
@@ -916,6 +935,29 @@ def build_entity_summary_row(**overrides: Any) -> dict[str, Any]:
     return row
 
 
+# Every persisted column of loom.shared, in DDL order. `ch.insert` takes its
+# column list from the row, and FINAL serves the DDL default of a column the
+# newest version omits over the value the promotion wrote.
+SHARED_PERSISTED_COLS: tuple[str, ...] = (
+    "org",
+    "namespace",
+    "memory_key",
+    "value",
+    "memory_type",
+    "confidence",
+    "promoted_from",
+    "promotion_event",
+    "promoted_from_candidate_id",
+    "promoted_by",
+    "rationale",
+    "promoted_at",
+    "reversible_until",
+    "superseded_by",
+    "tombstoned_at",
+    "version",
+)
+
+
 def parse_memory_value(raw: Any) -> Any:
     """Parse a stored memory ``value``.
 
@@ -972,7 +1014,8 @@ def _bound_capture(row: Mapping[str, Any]) -> dict[str, str]:
     """The stored origin while it holds for the row's value, else none: a build that does
     not know the columns carries both over a changed value (rolling-upgrades rule 2)."""
     bound = str(row.get("capture_sha256") or "")
-    # `content_sha256` is FixedString(64), read back as bytes (`hash_text`).
+    # `content_sha256` is bytes from loom.memory / memory_versions (FixedString(64)) and str
+    # from Postgres (`hash_text`).
     if bound and bound == hash_text(row.get("content_sha256")):
         return {"capture_origin": str(row.get("capture_origin") or ""), "capture_sha256": bound}
     return {"capture_origin": "", "capture_sha256": ""}
@@ -1079,6 +1122,7 @@ def _hydrate(row: dict[str, Any]) -> MemoryRow:
         locked_at=row.get("locked_at"),
         on_expire=row.get("on_expire", "") or "",
         expire_reason=row.get("expire_reason", "") or "",
+        client_op_id=row.get("client_op_id", "") or "",
     )
 
 
@@ -1164,3 +1208,4 @@ register(
     key=(*_KEY_PREFIX, "entity", "embedding_model"),
     columns=ENTITY_SUMMARY_PERSISTED_COLS,
 )
+register("loom.shared", key=("org", "namespace", "memory_key"), columns=SHARED_PERSISTED_COLS)

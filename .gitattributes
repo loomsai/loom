@@ -11,3 +11,8 @@ skills/** -text
 bench/issue_fix_long/preregistration.txt -text
 bench/issue_fix_long/preregistration-full.txt -text
 bench/results/issue_fix_long.txt -text
+bench/issue_fix_timeline/preregistration.txt -text
+bench/issue_fix_timeline/preregistration-errata.txt -text
+bench/issue_fix_timeline/tasks.json -text
+bench/issue_fix_timeline/read.py -text
+bench/results/issue_fix_timeline.txt -text

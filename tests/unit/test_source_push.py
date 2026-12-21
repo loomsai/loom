@@ -13,9 +13,14 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
+from server.clients import _http, upstream_draw
+from server.clients._vendor import RateLimited
+from server.core import gcra
 from server.core.errors import ErasureRunningError
+from server.core.upstream_budget import BudgetKey
 from server.knowledge.api.models_source_push import (
     PushConfigureInput,
     PushConfirmInput,
@@ -26,6 +31,7 @@ from server.knowledge.app import source_push as app
 from server.knowledge.domain.source_push import DeliveryRefused, PushRegistration
 from server.knowledge.domain.sources import KnowledgeSource
 from tests.unit.conftest import RequestMarkers
+from tests.unit.upstream_budget_fake import FakeBudgets
 
 _REQUIRE_SERVED = app.sources._require_served
 
@@ -264,6 +270,16 @@ async def test_a_second_delivery_past_the_marker_read_reads_no_state(env: Simple
     await app.request_sync(env.src)
     assert env.reads == [] and env.requests == []
     assert env.markers.writes == []
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_is_no_delivery_stamps_no_delivery_time(
+    env: SimpleNamespace,
+) -> None:
+    await app.request_sync(env.src, delivered=False)
+    [(_, changes)] = env.requests
+    assert set(changes) == {"requested_at", "full"}
+    assert "push_delivered_at" not in json.loads(env.sync["detail"])
 
 
 @pytest.mark.asyncio
@@ -557,11 +573,61 @@ async def test_removal_during_drive_watch_cannot_reactivate(
     stopped.assert_awaited_once()
 
 
-def test_pending_secret_read_cannot_enter_idempotency_replay_storage() -> None:
-    from server.knowledge.api.ops_source_push import OPERATIONS
+@pytest.mark.asyncio
+async def test_a_renewal_refused_past_its_provider_timeout_is_the_drive_s_rate_limit(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, upstream_budgets: FakeBudgets
+) -> None:
+    """Fails when a renewal waits for its source's budget past the provider timeout it
+    runs under, or sends a request the budget refused."""
+    env.src = dataclasses.replace(env.src, kind="gdrive")
+    monkeypatch.setattr(app.gdrive, "parse_service_account", lambda key: object())
+    monkeypatch.setattr(app.gdrive, "access_token", AsyncMock(return_value="token"))
+    monkeypatch.setattr(app.settings, "knowledge_source_push_provider_timeout_s", 3.0)
+    key = BudgetKey("org", "source:source-id", "gdrive")
+    # Shorter than a sync scope's longest wait, longer than the provider timeout.
+    upstream_budgets.rows[key] = dataclasses.replace(
+        gcra.EMPTY, paused_until=upstream_budgets.now + 5
+    )
+    sent: list[httpx.Request] = []
 
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    async with _http._build(transport=httpx.MockTransport(answer)) as http:
+        monkeypatch.setattr(app.gdrive_push, "get_client", lambda: http)
+        with pytest.raises(RateLimited) as refused:
+            await app.handle_configure(
+                PushConfigureInput(org="org", namespace="docs", name="source")
+            )
+    assert upstream_draw.denial(refused.value) is not None and sent == []
+    assert list(upstream_budgets.rows) == [key]
+
+
+@pytest.mark.asyncio
+async def test_pending_secret_read_cannot_enter_idempotency_replay_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a keyed push_status reaches the replay store: its answer can carry the
+    pending verification token, which `replays=False` keeps out of `loom.idempotency`.
+    The read is idempotent, so a resend reads the setup again."""
+    from server.core import idempotency
+    from server.knowledge.api.ops_source_push import OPERATIONS
+    from server.transport import gates
+
+    async def stored(*_: object) -> idempotency.CacheResult:
+        raise AssertionError("push_status reached the replay store")
+
+    monkeypatch.setattr(idempotency, "check", stored)
+    monkeypatch.setattr(idempotency, "check_owned", stored)
     status = next(op for op in OPERATIONS if op.name.endswith(".push_status"))
-    assert not status.idempotent
+    assert status.idempotent and not status.read_only
+    target = gates.Target(
+        org="org", namespace="docs", named_namespace="docs", register_namespace="docs"
+    )
+    body = PushStatusInput(org="org", namespace="docs", name="source", reveal_challenge=True)
+    replay = await gates.idempotency_check(status, None, target, "k", body, transport="http")
+    assert replay == gates.Replay()
 
 
 def test_setup_audit_accepts_response_and_omits_secrets() -> None:

@@ -149,7 +149,7 @@ test("the memory-only fixture lands on Memories on bare /", async ({ page }) => 
 test("an account that reads only collections lands on the Library", async ({ page }) => {
   await installApi(page, { viewer: true, claims: [], mine: [], savedNamespace: null });
   await page.goto("/");
-  await expect(page).toHaveURL(/\/library/);
+  await expect(page).toHaveURL(/\/documents/);
   await expect(page.getByText(/can reach no namespace yet/)).toHaveCount(0);
 });
 

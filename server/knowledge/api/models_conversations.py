@@ -8,16 +8,19 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from server.core.content_tag import CONTENT
 from server.core.naming import named
+from server.core.read_envelope import Coverage
 from server.erasure.api.erasure import ErasureStatus
 from server.knowledge.domain.conversations import ConversationRole
 from server.knowledge.domain.session_refs import NO_SESSION, NoSession, parse_ref
 from server.operations.base import MCP_HIDDEN
 from server.operations.read_projection import ProjectedRow
+from server.operations.reply_shape import ReplyChars
 
 # A date with no time: `until` reads it as the whole day.
 _BARE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -228,10 +231,10 @@ class _ConversationEntry(BaseModel):
     by: str = ""
     role: ConversationRole
     content: str
-    reasoning: str
+    reasoning: Annotated[str, CONTENT]
     user_id: str
     run_id: str
-    metadata: dict[str, Any]
+    metadata: Annotated[dict[str, Any], CONTENT]
     tokens: int
     ts: datetime
 
@@ -374,7 +377,7 @@ class ConversationUndoImportOutput(BaseModel):
     more: bool = False
 
 
-class ConversationGetInput(BaseModel):
+class ConversationGetInput(ReplyChars):
     """Fetch one thread by id, or the turns around a search hit's `ref`.
 
     A thread read returns the thread's metadata and, on request, its messages. A `ref` read
@@ -463,7 +466,7 @@ class ConversationGetOutput(BaseModel):
     title: str = ""
     # Thread metadata JSON; `{}` when none was set, apart from the titler's
     # `title_refused` mark.
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    metadata: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     run_id: str = "-"
     user_id: str = "-"
     # The thread's owner (the agent of its thread row); for a thread built by appends
@@ -496,7 +499,7 @@ class ConversationGetOutput(BaseModel):
     deletable: bool = False
 
 
-class ConversationListInput(BaseModel):
+class ConversationListInput(ReplyChars):
     org: str
     namespace: str
     # "*" or "-" reads every agent's turns in the thread (a turn two agents both logged
@@ -520,7 +523,7 @@ class ConversationListOutput(BaseModel):
     next_cursor: str | None = None
 
 
-class ConversationSearchInput(BaseModel):
+class ConversationSearchInput(ReplyChars):
     """Find past-session user and assistant turns by words, phrase or meaning.
 
     Turns come from the recorded conversations and from the turns kept for memory
@@ -568,7 +571,7 @@ class ConversationSearchInput(BaseModel):
     # At most this many hits (1-200).
     top_k: int = Field(default=20, ge=1, le=200)
     # "all_mine" also reads the caller's own namespaces, up to
-    # `memory_search_fanout_max_namespaces`, as knowledge.search does.
+    # `memory_search_fanout_max_namespaces`.
     namespace_scope: Literal["this", "all_mine"] = "all_mine"
     # Weight of the words ranking in hybrid fusion (0-1); the meaning ranking weighs 1.
     lexical_weight: float = Field(default=1.0, ge=0.0, le=1.0, json_schema_extra=MCP_HIDDEN)
@@ -633,7 +636,7 @@ class _ConversationHit(BaseModel):
     # the writer's name, `<person>(token)` for a token that acts as its maker, or `unknown`.
     by: str = ""
     # Characters of the turn (`conversation_search_excerpt_chars`) centred on the first match.
-    content_excerpt: str
+    content_excerpt: Annotated[str, CONTENT]
     # Set only when the hit is not in the addressed namespace.
     namespace: str = ""
     source: Literal["conversation", "evidence"] = "conversation"
@@ -648,9 +651,10 @@ class ConversationSearchOutput(BaseModel):
     # Matching turns, best first (newest first under order "recent"); a meaning-only hit
     # clears the similarity floor.
     hits: list[_ConversationHit]
-    # Namespaces of the caller an all_mine search did not read because it stops
-    # at `memory_search_fanout_max_namespaces`; address one by name to search it.
-    namespaces_skipped: list[str] = Field(default_factory=list)
+    # What the search read: one `conversations` leg, partly searched with the readable
+    # namespaces an all_mine search left unread past `memory_search_fanout_max_namespaces`
+    # (address one by name to search it), and one sentence.
+    coverage: Coverage | None = None
     # More turns matched the words than `conversation_search_max_candidates`: the newest
     # months were scored and older matches left out.
     lexical_truncated: bool = False
@@ -658,7 +662,7 @@ class ConversationSearchOutput(BaseModel):
     empty_note: str = ""
 
 
-class ConversationSearchSavedMessagesInput(BaseModel):
+class ConversationSearchSavedMessagesInput(ReplyChars):
     """Hybrid search over only the messages one user saved with
     conversation.save_message, not the whole transcript.
 
@@ -688,7 +692,7 @@ class _SavedMessageHit(ProjectedRow):
     role: Literal["user", "assistant"]
     # A window of the message: its opening, or the text around the first matched term
     # in a keyword hit; empty in the saved list when it reads as high.
-    content_excerpt: str
+    content_excerpt: Annotated[str, CONTENT]
     ts: datetime
 
 
@@ -696,7 +700,7 @@ class ConversationSearchSavedMessagesOutput(BaseModel):
     hits: list[_SavedMessageHit]
 
 
-class ConversationListSavedMessagesInput(BaseModel):
+class ConversationListSavedMessagesInput(ReplyChars):
     """Page through the messages a user saved, newest first, with no query: the
     first view of a "Saved" panel before anything is typed."""
 
@@ -716,7 +720,7 @@ class ConversationListSavedMessagesInput(BaseModel):
     fields: list[str] | None = Field(default=None, fail_fast=True)
 
 
-class ConversationSavedStatusInput(BaseModel):
+class ConversationSavedStatusInput(ReplyChars):
     """Which of a conversation's messages a user has saved, in one call: a chat
     client draws every message's saved state when it opens the conversation."""
 
@@ -744,7 +748,7 @@ class ConversationListSavedMessagesOutput(BaseModel):
 
 # conversation.threads — recent thread list (grouped over loom.conversations),
 # for the Conversations page's no-query "what threads exist" entry point.
-class ConversationThreadsInput(BaseModel):
+class ConversationThreadsInput(ReplyChars):
     org: str
     namespace: str
     agent: str = "*"  # "*" or "-" lists every agent's threads
@@ -768,7 +772,7 @@ class ConversationThreadSummary(ProjectedRow):
     last_seen: datetime
     last_role: str
     # The last turn's first 240 characters; empty when it reads as high.
-    last_content_excerpt: str
+    last_content_excerpt: Annotated[str, CONTENT]
     # Empty when untitled or when the title reads as high.
     title: str = ""
 

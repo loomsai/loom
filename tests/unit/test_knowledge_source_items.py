@@ -30,6 +30,9 @@ from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import sources as store
 from tests.unit.ch_fake import RecordingCH
 
+# A kind's calls outside a whole sync turn run in the draw scope its turn opens.
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
 FOLDER = "1AbCdEfGhIjKlMnOp"
 FILE = "1FiLeIdOfADocument_x"
 DRIVE = "0AbCdEfGhIjKlUk9PVA"
@@ -105,7 +108,7 @@ def test_a_later_item_of_the_same_type_and_id_replaces_the_earlier() -> None:
         ("gdrive", {"type": "filter", "owner": "a.person@example.com"}),
         ("gdrive", {"type": "filter", "modified_after": "2026-02-30"}),
         ("gdrive", {"type": "filter", "modified_after": "2026-01-01T00:00:00"}),
-        ("gdrive", {"type": "filter", "kinds": ["xlsx"]}),
+        ("gdrive", {"type": "filter", "kinds": ["xls"]}),
         ("gdrive", {"type": "filter", "kinds": []}),
         ("gdrive", {"type": "filter", "in": "../x"}),
         ("notion", {"type": "page", "id": "short"}),
@@ -118,6 +121,21 @@ def test_a_later_item_of_the_same_type_and_id_replaces_the_earlier() -> None:
 def test_a_malformed_item_is_refused(kind: str, item: Any) -> None:
     with pytest.raises(BadConfigError):
         domain.parse_items(kind, [item])
+
+
+def test_include_takes_every_file_kind_in_the_table_s_order() -> None:
+    every = list(domain.GDRIVE_MIME_TYPES)
+    assert every[:5] == ["docs", "slides", "pdf", "pptx", "docx"]  # stored configs keep theirs
+    assert domain.parse_include(list(reversed(every))) == every
+    for kind in ("sheets", "xlsx", "md", "txt", "csv", "html"):
+        assert domain.parse_include([kind, "docs"]) == ["docs", kind]
+    with pytest.raises(BadConfigError, match="'xls' is not one of"):
+        domain.parse_include(["docs", "xls"])
+
+
+def test_a_filter_takes_the_spreadsheet_and_text_kinds() -> None:
+    found = domain.parse_items("gdrive", [{"type": "filter", "kinds": ["html", "csv", "sheets"]}])
+    assert found == [{"type": "filter", "kinds": ["sheets", "csv", "html"]}]
 
 
 def test_many_items_are_left_to_the_count() -> None:
@@ -729,12 +747,23 @@ def test_the_file_lookup_and_listings_ask_the_store_for_no_person(drive: _Drive)
     drive.files = [{"id": FILE, "mimeType": DOCS, "parents": [FOLDER]}]
     asyncio.run(gdrive.file_state("tok", FILE))
     # A namespace source keeps no person's address: no owner, sharing or user field is
-    # read by the retirement lookup, a listing or a probe's first page. Only a mirrored
-    # listing reads the permissions, and never the owners or a user's name.
-    for fields in (drive.requests[-1].url.params["fields"], gdrive.LISTED, gdrive._PAGE_FIELDS):
+    # read by the retirement lookup or a probe's first page, and a listing reads of the
+    # owners their names alone, the author a copy is stamped with. Only a mirrored listing
+    # reads the permissions, and never an owner's address or a user's name.
+    for fields in (drive.requests[-1].url.params["fields"], gdrive._PAGE_FIELDS):
         assert not any(word in fields.lower() for word in ("owner", "permission", "user"))
-    mirrored = gdrive.LISTED_WITH_PERMISSIONS.lower()
+    listed = gdrive.LISTED.lower().replace("owners(displayname)", "")
+    assert not any(word in listed for word in ("owner", "permission", "user", "email"))
+    mirrored = gdrive.LISTED_WITH_PERMISSIONS.lower().replace("owners(displayname)", "")
     assert not any(word in mirrored for word in ("owners", "displayname", "lastmodifyinguser"))
+
+
+def test_each_listing_mask_names_the_owners_once() -> None:
+    # The store is sent one selector per field: a second `owners(...)` would leave which
+    # of the two it reads to the store.
+    for fields in (gdrive.LISTED, gdrive.LISTED_WITH_PERMISSIONS, gdrive.CRAWL_LISTED):
+        assert fields.count("owners(") == 1
+    assert "owners(displayName,me,emailAddress)" in gdrive.CRAWL_LISTED
 
 
 def test_the_tracker_lookup_refuses_more_than_one_page_of_short_ids() -> None:

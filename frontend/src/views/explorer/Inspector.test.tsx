@@ -1,10 +1,10 @@
-import { act, render, screen, waitFor } from "../../test/rtl";
+import { act, render, screen, waitFor, within } from "../../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { axeViolations } from "../../test/axe";
 import { listFacts, searchMemory } from "../../api";
 import { Inspector } from "./Inspector";
-import { fromTraverse } from "./model";
+import { fromClosure, fromTraverse } from "./model";
 import { expandNotice } from "./notices";
 
 // The inspector carries one polite live region for the last expand's result. It is
@@ -406,5 +406,67 @@ describe("Inspector entity types", () => {
     expect(mergetree.closest("li")).not.toHaveTextContent("(");
     expect(heading("keeper")).toHaveTextContent(/^keeper$/);
     vi.mocked(listFacts).mockImplementation(async () => facts as never);
+  });
+});
+
+// A closure node's Inspector lists the chain of stored facts behind it, in order, each as
+// it is stated (subject -relation-> object), whichever direction the closure followed.
+describe("Inspector of a closure node", () => {
+  const edge = (a: string, b: string, direction: "out" | "in") => ({
+    entity_a: a,
+    entity_b: b,
+    relation: "depend_on",
+    direction,
+    co_occur: 1,
+    valid_from: null,
+    valid_to: null,
+  });
+
+  function closureOf(direction: "out" | "in") {
+    const model = fromClosure(
+      {
+        seed: "checkout",
+        seed_community_id: null,
+        truncated: false,
+        nodes: [
+          {
+            entity: "pricing",
+            hop: 2,
+            cumulative_weight: 0.5,
+            via_co_occur: 1,
+            via_relation: "depend_on",
+            via_direction: direction,
+            community_id: null,
+            path: ["checkout", "cart", "pricing"],
+            chain: [edge("checkout", "cart", direction), edge("cart", "pricing", direction)],
+          },
+        ],
+      },
+      "depends_on",
+      direction,
+    );
+    return mount({ model, selection: { kind: "node", entity: "pricing" } });
+  }
+
+  it("shows the chain as an ordered list of facts", async () => {
+    const { container } = closureOf("out");
+    const list = screen.getByRole("list", { name: "Chain of facts to pricing" });
+    expect(list.tagName).toBe("OL");
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual(["checkout -depends_on-> cart", "cart -depends_on-> pricing"]);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("states each fact of an in closure subject first", () => {
+    closureOf("in");
+    const list = screen.getByRole("list", { name: "Chain of facts to pricing" });
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual(["cart -depends_on-> checkout", "pricing -depends_on-> cart"]);
   });
 });

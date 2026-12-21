@@ -25,8 +25,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.core.listed_names import quoted_name
 from server.core.served_skills import shipped
-from server.transport.arg_check import quoted_name
 from server.transport.mcp_config import (
     INVALID_PARAMS,
     LIST_TTL_MS,

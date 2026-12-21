@@ -369,26 +369,32 @@ def test_every_op_response_carries_the_requests_notes_on_both_transports():
 def test_loom_search_says_degraded_in_its_text_and_its_structured_result():
     from types import SimpleNamespace
 
+    from server.memory.api.models_loom_search import SearchInput
     from server.memory.api.models_search import MemorySearchOutput
     from server.operations.registry import OPERATIONS_BY_NAME
     from server.transport.mcp_outcome import _search_answer
+    from server.transport.next_render import mcp_listing
 
     memory = MemorySearchOutput(results=[], embedding_model="m").model_dump()
     payload = {"memory": memory, "knowledge": {}, "profile": {}, "conversations": {}}
     result = SimpleNamespace(model_dump=lambda: payload)
     call = SimpleNamespace(
         op=OPERATIONS_BY_NAME["search.query"],
+        input_obj=SearchInput(org="o", namespace="team", query="q"),
         arguments={"query": "q"},
         rl_ns="team",
+        auth=None,
         mcp_session_id="",
+        listing=lambda: mcp_listing(None, None),
+        reads_by_address=lambda: True,
     )
     D.begin()
-    clean = _search_answer(call, result)  # type: ignore[arg-type]
+    clean = asyncio.run(_search_answer(call, result))  # type: ignore[arg-type]
     assert "degraded" not in clean["structuredContent"]
     assert "Degraded" not in clean["content"][0]["text"]
 
     D.partial("rerank", "input_order_kept", "ReadTimeout")
-    answer = _search_answer(call, result)  # type: ignore[arg-type]
+    answer = asyncio.run(_search_answer(call, result))  # type: ignore[arg-type]
     assert answer["structuredContent"]["degraded"] == ["rerank: input_order_kept (ReadTimeout)"]
     assert answer["content"][0]["text"].endswith(
         "\nDegraded: rerank: input_order_kept (ReadTimeout)."

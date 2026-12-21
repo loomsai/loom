@@ -16,19 +16,22 @@ from typing import Any
 
 import pytest
 
+from server.auth import machines
 from server.core.errors import LoomServerError
+from server.erasure.domain.person_hash import person_hash
 from server.knowledge.api.models_sources import (
     KnowledgeSourceExcludeInput,
     KnowledgeSourceInspectInput,
     KnowledgeSourceListInput,
 )
+from server.knowledge.app import catalog_tags, mirrors, source_sync
 from server.knowledge.app import source_exclusions as app
-from server.knowledge.app import source_sync
 from server.knowledge.app import sources as source_ops
 from server.knowledge.app.removal_audit import address_sha256
 from server.knowledge.domain import source_exclusions as exclusions
 from server.knowledge.domain import sources as domain
 from server.knowledge.domain.assigned_source import assigned_prefix, assigned_uri
+from server.knowledge.domain.removals import Decided
 from server.knowledge.domain.source_exclusions import Exclusion
 from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import documents as documents_repo
@@ -70,8 +73,12 @@ def copies(world: ops._World, library: ops._Library, monkeypatch: pytest.MonkeyP
             found[uri] = (row["title"], json.loads(row["metadata"]).get("source_document_id", ""))
         return found
 
+    async def no_mirror(org: str, namespace: str) -> str:
+        return ""
+
     world.copies_named = copies_named  # type: ignore[attr-defined]
     monkeypatch.setattr(app, "source_store", world)
+    monkeypatch.setattr(mirrors, "live_mirror", no_mirror)
 
 
 def _host(*roles: str) -> Any:
@@ -171,11 +178,14 @@ def test_excluding_retires_the_copy_at_once(
     # hash, which a document check matches; no address.
     (row,) = library.audits
     assert row["event_type"] == "knowledge.delete"
+    assert row["subject"].pop("pass_id").startswith("p_")
     assert row["subject"] == {
         "source_id": src.source_id,
         "source_name": "notes",
         "documents": 1,
         "reason": "excluded",
+        "mechanism": "privacy_exclusion",
+        "profile_digest": ops.DIGEST,
         "address_sha256s": [address_sha256(gone)],
     }
     # An address already on the list is no error and changes nothing.
@@ -215,7 +225,7 @@ def test_the_row_keeps_the_address_the_upstream_id_and_the_title(
             return SimpleNamespace(marked=False)
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(source_ops, "_source_refusal", accepts)
+            patch.setattr(source_ops, "place_refusal", accepts)
             patch.setattr(source_ops.source_access, "prepare", no_plan)
             with acting_as(principal("viewer", subject="vera", namespaces=(HOME,))):
                 listed = await source_ops.handle_knowledge_source_list(
@@ -257,7 +267,11 @@ def test_excluding_a_copy_under_legal_hold_writes_nothing(
 
 
 def test_an_address_of_another_source_is_refused(
-    world: ops._World, library: ops._Library, copies: None, exclusion_rows: ExclusionRows
+    world: ops._World,
+    library: ops._Library,
+    copies: None,
+    exclusion_rows: ExclusionRows,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an address that is no live copy of this source is listed or retired:
     another source's copy, a document a member wrote at one of the source's addresses,
@@ -283,12 +297,17 @@ def test_an_address_of_another_source_is_refused(
         assert _refused(lambda body=body: _exclude(**body))[:2] == (422, "VALIDATION_FAILED")
         assert _reason(lambda body=body: _exclude(**body)) is None
     assert exclusion_rows.writes == []
-    # A source whose copies are not in the namespace has no list.
+
+    # A mirrored source's list names its copies in the namespace's mirror; with no
+    # mirror it holds none, and an address is refused as any other.
+    async def fleet_at(client: Any, migration: int) -> bool:
+        return True
+
+    monkeypatch.setattr(machines, "fleet_at", fleet_at)
     world.write(dataclasses.replace(_shared(world, "private"), access=domain.MIRRORED_ACCESS))
     as_admin = principal("admin", subject="ada", namespaces=(HOME,))
-    status, code, message = _refused(lambda: _exclude(as_admin, name="private", add=[own]))
-    assert (status, code) == (422, "VALIDATION_FAILED") and "mirror" in message
-    assert _reason(lambda: _exclude(as_admin, name="private", add=[own])) is None
+    assert _reason(lambda: _exclude(as_admin, name="private", add=[own])) == "not_a_copy"
+    assert exclusion_rows.writes == []
 
 
 def test_removing_the_entry_requests_a_full_turn(
@@ -499,6 +518,7 @@ def test_the_op_is_audited() -> None:
         "org": ORG,
         "namespace": HOME,
         "name": "notes",
+        "reason": "other",
         "add": 1,
         "remove": 1,
         "excluded": 4,
@@ -507,6 +527,172 @@ def test_the_op_is_audited() -> None:
         "released_sha256s": [address_sha256("source-doc:gone")],
     }
     assert uri not in json.dumps(subject) and "source-doc" not in json.dumps(subject)
+
+
+def _mirrored(world: ops._World, library: ops._Library, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A mirrored source of HOME with one copy in its mirror, every live process at the
+    build that enforces its list, and each bulk delete's namespace recorded."""
+    src = world.write(dataclasses.replace(_shared(world, "private"), access=domain.MIRRORED_ACCESS))
+    address = "https://docs.example.com/d/offer-1"
+    uri = domain.mirror_uri(address, src.source_id)
+    _shared_copy(library, src, uri, "Offer letter")
+    library.docs[uri]["tags"] = [domain.source_id_tag(src.source_id)]
+    deleted_in: list[str] = []
+    fleet = {"at": True}
+
+    async def mirror(org: str, namespace: str) -> str:
+        return "acl-mirror-of-home"
+
+    async def bulk_delete(input: Any, **_: Any) -> None:
+        deleted_in.append(input.namespace)
+        await library.bulk_delete(input)
+
+    async def fleet_at(client: Any, migration: int) -> bool:
+        return fleet["at"]
+
+    monkeypatch.setattr(mirrors, "live_mirror", mirror)
+    monkeypatch.setattr(ops.kh, "handle_knowledge_bulk_delete", bulk_delete)
+    monkeypatch.setattr(machines, "fleet_at", fleet_at)
+    return SimpleNamespace(src=src, address=address, uri=uri, deleted_in=deleted_in, fleet=fleet)
+
+
+def test_a_mirrored_source_s_copy_is_excluded_and_retired_in_the_mirror(
+    world: ops._World,
+    library: ops._Library,
+    copies: None,
+    exclusion_rows: ExclusionRows,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a mirrored source's copy is looked for in the namespace, listed without
+    the source's suffix, retired anywhere but in the mirror in one bulk delete, or counted
+    in a knowledge.delete audit row of the namespace."""
+    m = _mirrored(world, library, monkeypatch)
+    audits = len(library.audits)
+    as_admin = principal("admin", subject="ada", namespaces=(HOME,))
+    # The address as the source names it: the copy is found at its mirror address.
+    answer = _exclude(as_admin, name="private", add=[m.address])
+    assert answer.retired == [m.uri] and library.deletes == [[m.uri]]
+    assert m.deleted_in == ["acl-mirror-of-home"] and m.uri not in library.docs
+    assert [e.source_uri for e in _stored(exclusion_rows, "private")] == [m.uri]
+    assert library.audits[audits:] == []
+
+
+def test_a_mirrored_copy_s_title_and_upstream_id_reach_no_reader_of_the_namespace(
+    world: ops._World,
+    library: ops._Library,
+    copies: None,
+    exclusion_rows: ExclusionRows,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the list of a mirrored source stores the copy's title or upstream id,
+    or when list or inspect shows a viewer, whom the copy's access need not admit, any
+    entry of it: the mirror shows a copy only to the readers its access list admits."""
+    m = _mirrored(world, library, monkeypatch)
+    library.docs[m.uri]["metadata"] = json.dumps({"source_document_id": "drive-file-77"})
+    as_admin = principal("admin", subject="ada", namespaces=(HOME,))
+    answer = _exclude(as_admin, name="private", add=[m.address])
+    assert _stored(exclusion_rows, "private") == (Exclusion(m.uri, "", ""),)
+    # The list's size is withheld from the answer and its audit row, as list withholds it.
+    assert answer.excluded == 0
+    assert (
+        app.exclude_audit_subject(
+            KnowledgeSourceExcludeInput(org=ORG, namespace=HOME, name="private", add=[m.address]),
+            answer.model_dump(mode="json"),
+        )["excluded"]
+        == 0
+    )
+
+    async def shown() -> tuple[Any, Any]:
+        async def accepts(org: str, namespace: str) -> None:
+            return None
+
+        async def no_plan(org: str, namespaces: list[str]) -> Any:
+            return SimpleNamespace(marked=False)
+
+        async def no_titles(*_: Any, **__: Any) -> list[Any]:
+            return []
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(source_ops, "place_refusal", accepts)
+            patch.setattr(source_ops.source_access, "prepare", no_plan)
+            patch.setattr(source_ops.source_titles, "collect", no_titles)
+            with acting_as(principal("viewer", subject="vera", namespaces=(HOME,))):
+                listed = await source_ops.handle_knowledge_source_list(
+                    KnowledgeSourceListInput(org=ORG, namespace=HOME)
+                )
+                inspected = await source_ops.handle_knowledge_source_inspect(
+                    KnowledgeSourceInspectInput(org=ORG, namespace=HOME, name="private")
+                )
+        return listed, inspected
+
+    listed, inspected = asyncio.run(shown())
+    assert inspected.exclusions == []
+    assert {e.name: e.excluded for e in listed.sources}["private"] == 0
+    answers = json.dumps([listed.model_dump(mode="json"), inspected.model_dump(mode="json")])
+    for secret in ("Offer letter", "drive-file-77", m.address):
+        assert secret not in answers
+
+
+def test_a_mirrored_source_s_list_waits_for_every_process_to_enforce_it(
+    world: ops._World,
+    library: ops._Library,
+    copies: None,
+    exclusion_rows: ExclusionRows,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a mirrored source's list is changed while a process of the build before
+    this one is live: that build enforces no mirrored list, so its next listing writes an
+    excluded copy back, and once every process is new nothing removes it again."""
+    m = _mirrored(world, library, monkeypatch)
+    m.fleet["at"] = False
+    as_admin = principal("admin", subject="ada", namespaces=(HOME,))
+    for body in ({"add": [m.address]}, {"remove": [m.address]}):
+        status, code, _ = _refused(lambda body=body: _exclude(as_admin, name="private", **body))
+        assert (status, code) == (503, "OVERLOADED")
+        assert _reason(lambda body=body: _exclude(as_admin, name="private", **body)) == (
+            "rollout_incomplete"
+        )
+    assert exclusion_rows.writes == [] and library.deletes == [] and m.uri in library.docs
+    # A namespace source's list is enforced by both builds: served while the fleet is mixed.
+    decks = _shared(world)
+    deck = _shared_copy(library, decks, "https://docs.example.com/d/deck-1", "Launch deck")
+    assert _exclude(as_admin, name="decks", add=[deck]).retired == [deck]
+
+
+def test_a_removal_for_good_is_refused_here_before_any_read(
+    world: ops._World, library: ops._Library, copies: None, exclusion_rows: ExclusionRows
+) -> None:
+    """Fails when `mode: privacy` reads or writes anything, or does not send the caller to
+    the document rule; or when a requester that is neither an email address nor a
+    principal is taken."""
+    src = world.assign()
+    uri = library.seed(src.source_id, "page-1")
+    status, code, message = _refused(lambda: _exclude(add=[uri], mode="privacy"))
+    assert (status, code) == (422, "VALIDATION_FAILED")
+    assert "knowledge.source.set_rules" in message and "loom sources rules add" in message
+    assert _reason(lambda: _exclude(add=[uri], mode="privacy")) == "privacy_mode_uses_rules"
+    assert _reason(lambda: _exclude(add=[uri], requester="the legal team")) == "requester_invalid"
+    # The code knowledge.source.remove and set_rules answer for the same requester.
+    assert _refused(lambda: _exclude(add=[uri], requester="the legal team"))[:2] == (
+        422,
+        "BAD_CONFIG",
+    )
+    assert exclusion_rows.reads == exclusion_rows.writes == [] and library.deletes == []
+    assert _exclude(add=[uri], reason="legal", requester="user:Ada").retired == [uri]
+
+
+def test_the_audit_row_names_a_requester_s_email_only_by_its_hash() -> None:
+    op = OPERATIONS_BY_NAME["knowledge.source.exclude"]
+    body = {"org": ORG, "namespace": HOME, "name": "notes", "add": ["source-doc:1"]}
+    answer = {"name": "notes", "excluded": 1, "retired": []}
+    by_mail = op.audit_subject(
+        KnowledgeSourceExcludeInput(**body, reason="legal", requester="Ada@Example.com"), answer
+    )
+    assert by_mail["reason"] == "legal" and "requester" not in by_mail
+    assert by_mail["requester_person_sha256"] == person_hash(ORG, "email", "ada@example.com")
+    assert "example.com" not in json.dumps(by_mail)
+    by_name = op.audit_subject(KnowledgeSourceExcludeInput(**body, requester="user:Ada"), answer)
+    assert (by_name["reason"], by_name["requester"]) == ("other", "user:ada")
 
 
 # -- the turn ops -------------------------------------------------------------------------
@@ -605,7 +791,7 @@ def test_an_undecodable_list_blocks_the_claim(
             return SimpleNamespace(marked=False)
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(source_ops, "_source_refusal", accepts)
+            patch.setattr(source_ops, "place_refusal", accepts)
             patch.setattr(source_ops.source_access, "prepare", no_plan)
             with acting_as(principal("viewer", subject="vera", namespaces=(HOME,))):
                 listed = await source_ops.handle_knowledge_source_list(
@@ -775,7 +961,7 @@ def test_a_native_source_does_not_write_an_excluded_page(
     monkeypatch.setattr(source_sync.writes, "handle_knowledge_upsert", upsert)
     monkeypatch.setattr(source_sync.writes, "handle_knowledge_delete", delete)
     monkeypatch.setattr(source_sync.audit, "emit", no_audit)
-    monkeypatch.setattr(source_sync, "_repo_tag", lambda _src: "")
+    monkeypatch.setattr(catalog_tags, "trunk_repo_tag", lambda _src: "")
 
     async def write(uri: str, source: KnowledgeSource = src) -> bool:
         item = {"id": uri, "name": "A page", "modifiedTime": "2026-01-02T03:04:05Z"}
@@ -792,7 +978,8 @@ def test_a_native_source_does_not_write_an_excluded_page(
     # A copy at a listed address, which a replica that does not read the list wrote, is
     # still the source's to retire.
     _shared_copy(library, src, page, "Rota")
-    assert asyncio.run(source_sync.retire(src, page)) and deleted == [page]
+    lookup = Decided("lookup")
+    assert asyncio.run(source_sync.retire(src, page, decided=lookup)) and deleted == [page]
     # A list that does not decode is never read as empty: the write is refused, as a
     # failure the turn records, for a page the list may or may not name.
     exclusion_rows.rows[(ORG, HOME, "decks")] = (src.source_id, "{not json")
@@ -802,12 +989,12 @@ def test_a_native_source_does_not_write_an_excluded_page(
     # Off the list the page is written again.
     assert _exclude(as_admin, name="decks", remove=[page]).excluded == 0
     assert asyncio.run(write(page)) and wrote == [other, page]
-    # A mirrored source has no list, and its turn reads none.
+    # A mirrored source's turn reads its list too.
     mirrored = dataclasses.replace(
         src, name="private", access=domain.MIRRORED_ACCESS, mirror="mirror-of-private"
     )
     reads = len(exclusion_rows.reads)
-    assert asyncio.run(write(page, mirrored)) and len(exclusion_rows.reads) == reads
+    assert asyncio.run(write(page, mirrored)) and len(exclusion_rows.reads) == reads + 1
 
 
 def _run_inside(call: Any) -> None:

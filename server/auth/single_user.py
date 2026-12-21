@@ -40,7 +40,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from server.auth import context
-from server.auth.public_url import is_loopback_host
+from server.core.hosts import is_loopback_host
 
 # Whether the request in flight came over the HTTP op transport from a loopback peer.
 _from_loopback_peer: ContextVar[bool] = ContextVar("loom_http_loopback_peer", default=False)

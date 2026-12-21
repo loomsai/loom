@@ -133,10 +133,19 @@ async def _read_rows(conn: Any, *, count_tenancy: bool = True) -> _CellRows:
 
 
 async def _read_beats(ch: Any, conn: Any) -> list[_Beat]:
-    """Every live process sharing this ClickHouse, with its heartbeat row if it wrote one
-    (in this cell's Postgres, read on `conn`)."""
+    """Every live process beating into this cell's Postgres, with its heartbeat row if it
+    wrote one (read on `conn`); Refused while a process writes this ClickHouse with no cell
+    row in this Postgres (`cell_participants`)."""
+    from server.cli import cell_participants
     from server.core import instances
 
+    window_s = instances.live_window_s()
+    if found := await cell_participants.unaccounted(ch, conn, window_s=window_s):
+        raise Refused(
+            f"{cell_participants.names(found)} write(s) this ClickHouse with no cell row in "
+            f"this cell's Postgres ({cell_participants.CAUSES}): rerun once it is gone or "
+            "reports here"
+        )
     live = await instances.read_live(ch, all_deployments=True)
     reported = await instances.read_cell_rows([str(r["instance_id"]) for r in live], conn)
     beats = []
@@ -221,17 +230,18 @@ def _state_rows(rows: _CellRows) -> int:
 
 
 async def _prefix_objects() -> int:
-    """Objects under the cell's bucket prefix other than the probe's (0 with no bucket),
-    counted up to two."""
+    """Objects under every root the cell writes under (`object_store.roots`), other than the
+    probe's (0 with no bucket), counted up to two each."""
     from server.core import cell_probe, object_store
 
     if not settings.document_s3_bucket:
         return 0
-    page = await object_store.list_page(
-        settings.document_s3_bucket, object_store.root_prefix(), max_keys=2
-    )
     probe = object_store.root_prefix() + cell_probe.OBJECT_NAME
-    return sum(1 for o in page.objects if o.key != probe)
+    found = 0
+    for prefix in object_store.roots():
+        page = await object_store.list_page(settings.document_s3_bucket, prefix, max_keys=2)
+        found += sum(1 for o in page.objects if o.key != probe)
+    return found
 
 
 def new_nonces() -> dict[str, str | None]:

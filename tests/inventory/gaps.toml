@@ -10,7 +10,6 @@
 "cli:export-actions" = { owner = "platform", reason = "No test invokes this command." }
 "cli:import-recall" = { owner = "platform", reason = "No test invokes this command." }
 "cli:recalibrate" = { owner = "platform", reason = "No test invokes this command." }
-"cli:tracker-dupcheck-fit" = { owner = "platform", reason = "No test invokes this command." }
 "cli:tracker-probe" = { owner = "platform", reason = "No test invokes this command." }
 "sdk-py:RateLimit" = { owner = "platform", reason = "No test uses this export." }
 "sdk-py:TokenClaims" = { owner = "platform", reason = "No test uses this export." }
@@ -120,8 +119,6 @@
 "setting:code_search_pr_leg_pool" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:code_search_pr_leg_units_per_file" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:code_search_rerank_excerpt_chars" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
-"setting:code_shell_chunk_target_chars" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
-"setting:code_sql_chunk_target_chars" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:code_status_building_counts_ttl_s" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:code_status_ledger_passes_ttl_s" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:code_status_recent_commits_ttl_s" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
@@ -150,7 +147,6 @@
 "setting:knowledge_repo_docs_list_ttl_s" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:knowledge_repo_docs_timeout_s" = { owner = "code", reason = "No test names this setting or its LOOM_ env var." }
 "setting:llm_rerank_skip_above" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
-"setting:mcp_loom_search_knowledge_min_similarity" = { owner = "platform", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_ask_aggregational_window" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_ask_bridge_completion_max" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_ask_bridge_completion_per_prefix" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
@@ -194,6 +190,7 @@
 "setting:memory_extract_value_updates_min_cosine" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_extract_verify_timeout_s" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_facts_traverse_ttl_s" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
+"setting:memory_link_suggestions_interval_seconds" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_namespace_retrieval_defaults_ttl_s" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_pending_disclosure_ttl_s" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }
 "setting:memory_proposals_policy_ttl_s" = { owner = "memory", reason = "No test names this setting or its LOOM_ env var." }

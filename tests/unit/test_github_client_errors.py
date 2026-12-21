@@ -108,3 +108,22 @@ async def test_list_items_that_are_not_objects_are_dropped(
 
     monkeypatch.setattr(github, "get_client", lambda: _client(handler))
     assert await github.pr_files("o/r", "tok", 1) == ["a.py", "b.py"]
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_is_a_github_error_and_its_body_is_no_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a list read answered a redirect takes the redirect's body, a JSON
+    array here, as the list."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"Location": "https://elsewhere.example/files"},
+            json=[{"filename": "a.py"}],
+        )
+
+    monkeypatch.setattr(github, "get_client", lambda: _client(handler))
+    with pytest.raises(github.GitHubError, match="-> 302: "):
+        await github.pr_files("o/r", "tok", 1)

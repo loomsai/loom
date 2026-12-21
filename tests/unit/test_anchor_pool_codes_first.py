@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from server.core.vectors import codes_state, patch_parts, quantized_setting
+from server.core.vectors import codes_state, patch_parts
 from server.memory.app.search.sql import anchor_pool_sql
 from server.settings import settings
 
@@ -43,14 +43,6 @@ def _exact_form(text: str) -> None:
         " e.agent, e.user_id, e.session_id, e.memory_key LIMIT {limit:UInt32}"
     )
     assert text.count("SELECT") == 1 and "WITH TIES" not in text and "SETTINGS" not in text
-
-
-def test_a_server_without_the_codes_setting_reads_the_pool_exact() -> None:
-    quantized_setting.set_quantized_codes_supported(False)
-    try:
-        _exact_form(_text(anchor_pool_sql("e.org = {org:String}", 30)))
-    finally:
-        quantized_setting.set_quantized_codes_supported(None)
 
 
 def test_the_deployment_switch_off_reads_the_pool_exact(

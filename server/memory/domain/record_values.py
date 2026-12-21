@@ -4,14 +4,15 @@ the field's type, and the constraints a value must meet."""
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Final
 
 from fastapi import HTTPException
 
 from server.memory.domain import record_constraints
 
 FIELD_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
-_TRUE_TOKENS = {"true", "yes", "1", "t", "y"}
+# The texts a boolean field takes as true, lowercased; the record-time read matches the same.
+TRUE_TOKENS: Final = frozenset({"true", "yes", "1", "t", "y"})
 _FALSE_TOKENS = {"false", "no", "0", "f", "n"}
 
 
@@ -34,7 +35,7 @@ def _coerce_bool(value: Any, field_name: str) -> bool:
             return bool(value)
         _bad_value(field_name, f"expected boolean, got number {value!r}")
     s = str(value).strip().lower()
-    if s in _TRUE_TOKENS:
+    if s in TRUE_TOKENS:
         return True
     if s in _FALSE_TOKENS:
         return False

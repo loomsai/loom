@@ -7,8 +7,9 @@ Ops:
   - `erasure.list`     — recent sagas the caller may see
 
 Scopes (`ScopeType`): `user_id` (one user across the org's namespaces),
-`namespace` (one namespace), `namespace_list` (several, one saga) and `session` (one
-session's raw turns in one namespace).
+`namespace` (one namespace), `namespace_list` (several, one saga), `session` (one
+session's raw turns in one namespace) and `speaker` (one person's words in the meetings
+and chats of some namespaces, from a speaker preview).
 """
 
 from __future__ import annotations
@@ -26,11 +27,16 @@ from pydantic import (
 
 from server.core.hashing import valid_unicode
 from server.core.naming import RESERVED_REFUSED, is_reserved_name
-from server.erasure.domain.scopes import parse_namespace_list, parse_session_scope
+from server.erasure.domain.scopes import (
+    parse_namespace_list,
+    parse_session_scope,
+    parse_speaker_scope,
+)
 from server.knowledge.api.models_legal_holds import omit_none
 from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
-ScopeType = Literal["user_id", "namespace", "namespace_list", "session"]
+ScopeType = Literal["user_id", "namespace", "namespace_list", "session", "speaker"]
 # An export reads a user or namespaces, never one session.
 ExportScopeType = Literal["user_id", "namespace", "namespace_list"]
 ErasureStatus = Literal["in_progress", "completed", "failed"]
@@ -48,15 +54,28 @@ NAMESPACE_LIST_MAX = 500
 
 class ErasureRequestInput(BaseModel):
     org: str
-    # What `scope_value` names: `user_id` (one user across the org's namespaces, org admin only),
+    # What `scope_value` names: `user_id` (the rows filed under one user id, the end user an
+    # agent or an end-user token named, across the org's namespaces, org admin only; what a
+    # person writes under their own account is filed under another user id, usually `-`,
+    # and stays),
     # `namespace` (one namespace, admin on it), `namespace_list` (several, org admin only) or
-    # `session` (one session's raw turns and its queued extraction, admin on its namespace).
+    # `session` (one session's raw turns and its queued extraction, admin on its namespace)
+    # or `speaker` (one person's turns in meetings and chats, from a speaker preview: admin
+    # on its one namespace, org admin for several). Over MCP, a later minor release refuses
+    # `speaker`; the other routes keep it (docs/operations/upgrades.md#the-speaker-erasure-request).
     scope_type: ScopeType
     # The user id, namespace, (for `namespace_list`) a JSON array of 1–500 names or
     # {"namespaces": [...], "external": bool}, or (for `session`) {"namespace": ...,
     # "session_id": ...}, whose session id is never "-"; only a platform admin with auth on
     # may name a mirror or a code store (`acl-` or `crs-` and 24 hex digits), and no session
-    # scope does. A list is one saga, one mutation per table.
+    # scope does. A list is one saga, one mutation per table. For `speaker`, the JSON the
+    # preview's answer builds (`loom.erasure.speaker_request_from_preview`): preview_id,
+    # namespaces, identifiers, selection (only the documents left out or narrowed; every
+    # other document the preview listed keeps the names it selected), titles,
+    # include_naming_decisions and retitle_later; the ledger stores it hashed. A
+    # preview_turns key is accepted, never read, and named in `ignored_args`. A later
+    # minor release changes the `speaker` JSON further
+    # (docs/operations/upgrades.md#the-speaker-erasure-request).
     scope_value: str
     requester: str = Field(..., description="email or service account that requested the erasure")
     # `normal` or `urgent`; recorded on the saga's ledger row, the saga runs the same either way.
@@ -71,22 +90,44 @@ class ErasureRequestInput(BaseModel):
     # forgotten spans the backends). Kept in the ledger's scope_value, so a
     # resumed saga honours it.
     external: bool = True
+    preview_sha256: str = Field(
+        default="",
+        pattern=r"^([0-9a-f]{64})?$",
+        description="For scope_type speaker: the preview_sha256 erasure.speaker_preview "
+        "answered for this selection; required there, refused for every other scope.",
+    )
+    reference: str = Field(
+        default="",
+        max_length=100,
+        description="The request's ticket id, shown in erasure.list; never a name or an email.",
+    )
+    report_id: str = Field(
+        default="",
+        max_length=64,
+        description="For scope_type speaker: the removal request this erasure answers; it "
+        "reads taken until the erasure finishes. Refused for every other scope.",
+    )
+
+    @model_validator(mode="after")
+    def _speaker_scope_is_valid(self) -> ErasureRequestInput:
+        if self.scope_type == "speaker":
+            scope = parse_speaker_scope(self.scope_value)  # its ValueError names the field
+            if not scope.hashed and not self.preview_sha256:
+                raise ValueError("scope_type speaker needs the preview_sha256 its preview answered")
+        elif self.preview_sha256:
+            raise ValueError("preview_sha256 is only sent with scope_type speaker")
+        elif self.report_id:
+            raise ValueError("report_id is only sent with scope_type speaker")
+        if any(c in self.reference for c in "@\n\r") or not self.reference.isprintable():
+            raise ValueError("reference is a ticket id: printable, one line, no email")
+        return self
 
     @model_validator(mode="after")
     def _list_scope_is_a_json_array(self) -> ErasureRequestInput:
         _check_encodable_scope(self.scope_value)
         _check_user_scope(self.scope_type, self.scope_value)
         if self.scope_type == "namespace_list":
-            try:
-                names = parse_namespace_list(self.scope_value)
-            except ValueError as e:
-                raise ValueError(f"namespace_list scope_value: {e}") from None
-            if not names:
-                raise ValueError("namespace_list scope_value names no namespace")
-            if len(names) > NAMESPACE_LIST_MAX:
-                raise ValueError(
-                    f"namespace_list scope_value names more than {NAMESPACE_LIST_MAX} namespaces"
-                )
+            _check_namespace_list(self.scope_value)
         elif not self.external:
             raise ValueError("external=false is only allowed for scope_type namespace_list")
         return self
@@ -112,6 +153,22 @@ def _check_user_scope(scope_type: str, scope_value: str) -> None:
         raise ValueError(f"user_id scope_value {scope_value!r} names no user")
 
 
+def _check_namespace_list(scope_value: str) -> list[str]:
+    """The names a `namespace_list` scope value holds; ValueError when it names none,
+    too many, or is no list."""
+    try:
+        names = parse_namespace_list(scope_value)
+    except ValueError as e:
+        raise ValueError(f"namespace_list scope_value: {e}") from None
+    if not names:
+        raise ValueError("namespace_list scope_value names no namespace")
+    if len(names) > NAMESPACE_LIST_MAX:
+        raise ValueError(
+            f"namespace_list scope_value names more than {NAMESPACE_LIST_MAX} namespaces"
+        )
+    return names
+
+
 def _check_encodable_scope(scope_value: str) -> None:
     # No stored row holds a lone surrogate and no statement can bind one, so a saga of
     # such a scope could not finish. A name spelled as an escape inside a scope's own
@@ -126,6 +183,30 @@ class _ErasureStepResult(BaseModel):
     step: str
     rows_affected: int
     notes: str = ""
+
+
+# The legal-hold fields of an erasure, answered only to the admins of the namespaces
+# holding its skipped documents and dropped when None.
+ERASURE_HOLD_FIELDS = ("held_skipped", "waiting_on_holds", "holds_partial")
+
+
+class WaitingOnHold(BaseModel):
+    # The hold that keeps the documents, as "H-7"; null when no active hold keeps them any
+    # more: their hold was released, and the release leg erases them on its next pass.
+    hold_id: str | None
+    # The namespace of the hold and its documents.
+    namespace: str
+    # Documents of the erasure the hold keeps, not erased yet.
+    documents: int
+    # Turns of a speaker erasure the hold keeps.
+    turns: int = 0
+
+
+class MemoriesWrittenLeft(BaseModel):
+    # A namespace holding memories the erased user wrote under their own account.
+    namespace: str
+    # How many there, deleted ones included.
+    memories: int
 
 
 class ErasureRequestOutput(BaseModel):
@@ -146,14 +227,24 @@ class ErasureRequestOutput(BaseModel):
     # Rows left in scope; zero for a withheld mirror receipt, so zero alone does not prove absence.
     residue_count: int = 0
     # Nonzero counts by substrate; `{}` for a withheld mirror receipt does not prove absence.
-    # Postgres tables use `pg:<table>`, bucket objects `objects.document_originals`, and a
-    # `loom authority migrate` pre-copy's tables `copy:<table>` while it exists.
+    # Postgres tables use `pg:<table>`, bucket objects `objects.document_originals` and
+    # `objects.code_scip_parts`, and a `loom authority migrate` pre-copy's tables
+    # `copy:<table>` while it exists.
     residue: dict[str, int] = Field(default_factory=dict)
     # Census completion time (UTC), or `None` when incomplete, never run or withheld;
     # only status/list to a flat platform admin expose marked evidence.
     verified_at: datetime | None = None
     # Complete census counts including zeros, or `None` when unavailable or withheld.
     census: dict[str, int] | None = None
+    # Documents the erasure skipped because a legal hold covered them, as `erasure.status`
+    # answers them; namespace admins of their namespaces and org admins, less the
+    # restricted namespaces and collections an org admin may not read.
+    held_skipped: int | None = None
+    # Those not erased yet, by the hold that keeps them; the same readers.
+    waiting_on_holds: list[WaitingOnHold] | None = None
+    # True when the erasure's scope reaches namespaces whose legal holds you may not read,
+    # so the two fields above may leave some out; the same readers.
+    holds_partial: bool | None = None
     # Always true: every erasure deletes its scope's rows and never tombstones them.
     purge: bool = True
     # Failure reason, or `""` on success; withheld mirror receipts use `ERASURE_FAILED`
@@ -163,6 +254,21 @@ class ErasureRequestOutput(BaseModel):
     steps_completed: list[str] = Field(default_factory=list)
     # Request fields the server did not apply: the removed `purge`.
     ignored_args: list[str] = Field(default_factory=list)
+    # For a `user_id` erasure, the memories the user wrote under their own account (as a
+    # person, a service account whose subject is one of the user's spellings, or a token
+    # the person made, directly or below a token of theirs, revoked or expired ones
+    # included), deleted ones included, and filed under
+    # another user id, usually '-', by namespace, at most 100: outside the scope, so the
+    # erasure left them; a namespace erasure removes them. `[]` for none or another scope,
+    # `None` when it could not be read. Read at the call, less the namespaces the caller
+    # may not read; no part of the receipt.
+    memories_written_left: list[MemoriesWrittenLeft] | None = Field(default_factory=list)
+    # True when more namespaces hold such memories than the list names.
+    memories_written_left_truncated: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_hold_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return omit_none(handler(self), ERASURE_HOLD_FIELDS)
 
 
 # ============================================================
@@ -170,7 +276,7 @@ class ErasureRequestOutput(BaseModel):
 # ============================================================
 
 
-class ErasureStatusInput(BaseModel):
+class ErasureStatusInput(ReplyChars):
     # Id returned by `erasure.request`.
     erasure_id: str
 
@@ -184,34 +290,18 @@ class SourceWithoutReader(BaseModel):
     kind: str
 
 
-# The legal-hold fields of an erasure, answered only to the admins of the namespaces
-# holding its skipped documents and dropped when None.
-ERASURE_HOLD_FIELDS = ("held_skipped", "waiting_on_holds", "holds_partial")
-
-
-class WaitingOnHold(BaseModel):
-    # The hold that keeps the documents, as "H-7"; null when no active hold keeps them any
-    # more: their hold was released, and the release leg erases them on its next pass.
-    hold_id: str | None
-    # The namespace of the hold and its documents.
-    namespace: str
-    # Documents of the erasure the hold keeps, not erased yet.
-    documents: int
-    # Turns of a speaker erasure the hold keeps.
-    turns: int = 0
-
-
 class ErasureStatusOutput(BaseModel):
     # False for an unknown id and for a saga the caller may not read (the two look alike).
     found: bool
     # The saga id asked about.
     erasure_id: str
     org: str | None = None
-    # The saga's scope kind (`user_id`, `namespace`, `namespace_list` or `session`); `None`
-    # when not found.
+    # The saga's scope kind (`user_id`, `namespace`, `namespace_list`, `session` or
+    # `speaker`); `None` when not found.
     scope_type: str | None = None
-    # The saga's scope (user id, namespace, the JSON list, or the session's JSON object); a
-    # list leaves out any mirror's or code store's name but for a platform admin.
+    # The saga's scope (user id, namespace, the JSON list, the session's JSON object, or a
+    # speaker scope's namespaces and identifier counts, never its hashes); a list leaves out
+    # any mirror's or code store's name but for a platform admin.
     scope_value: str | None = None
     # Who asked for the erasure, as given in the request.
     requester: str | None = None
@@ -229,8 +319,9 @@ class ErasureStatusOutput(BaseModel):
     # Rows left in scope; zero for a withheld mirror receipt, so zero alone does not prove absence.
     residue_count: int = 0
     # Nonzero counts by substrate; `{}` for a withheld mirror receipt does not prove absence.
-    # Postgres tables use `pg:<table>`, bucket objects `objects.document_originals`, and a
-    # `loom authority migrate` pre-copy's tables `copy:<table>` while it exists.
+    # Postgres tables use `pg:<table>`, bucket objects `objects.document_originals` and
+    # `objects.code_scip_parts`, and a `loom authority migrate` pre-copy's tables
+    # `copy:<table>` while it exists.
     residue: dict[str, int] = Field(default_factory=dict)
     # Census completion time (UTC), or `None` when incomplete, never run or withheld;
     # a flat platform admin retains marked evidence.
@@ -253,6 +344,17 @@ class ErasureStatusOutput(BaseModel):
     # True when the list is not whole: the org's collections hold more than the 1000 sources
     # examined, or more than 100 of those have no reader.
     sources_without_reader_truncated: bool = False
+    # For a `user_id` erasure, the memories the user wrote under their own account (as a
+    # person, a service account whose subject is one of the user's spellings, or a token
+    # the person made, directly or below a token of theirs, revoked or expired ones
+    # included), deleted ones included, and filed under
+    # another user id, usually '-', by namespace, at most 100: outside the scope, so the
+    # erasure left them; a namespace erasure removes them. `[]` for none or another scope,
+    # `None` when it could not be read. Read at the call, less the namespaces the caller
+    # may not read; no part of the receipt.
+    memories_written_left: list[MemoriesWrittenLeft] | None = Field(default_factory=list)
+    # True when more namespaces hold such memories than the list names.
+    memories_written_left_truncated: bool = False
     # Documents the erasure skipped because a legal hold covered them; namespace admins of
     # their namespaces and org admins, less the restricted namespaces and collections an
     # org admin may not read.
@@ -262,6 +364,23 @@ class ErasureStatusOutput(BaseModel):
     # True when the erasure's scope reaches namespaces whose legal holds you may not read,
     # so the two fields above may leave some out; the same readers.
     holds_partial: bool | None = None
+    # The request's ticket id; '' when none was given.
+    reference: str = ""
+    # The counts of a `speaker` erasure, None for other scopes: documents rewritten, turns
+    # removed, titles rewritten and kept, decisions deleted, decisions that quote the person
+    # in namespaces the erasure could not reach (left in place), documents found after the
+    # preview (erased: they match by email or Slack id), documents that match by name only
+    # and were not erased (preview again to include them), and deleted documents purged for
+    # good.
+    documents_rewritten: int | None = None
+    turns_removed: int | None = None
+    titles_rewritten: int | None = None
+    titles_kept: int | None = None
+    decisions_purged: int | None = None
+    decisions_outside_scope: int | None = None
+    found_after_preview: int | None = None
+    name_only_not_erased: int | None = None
+    deleted_documents_purged: int | None = None
 
     @model_serializer(mode="wrap")
     def _omit_hold_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -269,18 +388,19 @@ class ErasureStatusOutput(BaseModel):
 
 
 # ============================================================
-# erasure.export — the rows about a user or namespace, as one dump
+# erasure.export — the rows about a user, a namespace or a namespace list, as one dump
 # ============================================================
 
 
 class ErasureExportInput(BaseModel):
     org: str
     # `user_id` exports one user's rows across the org (org admin only); `namespace` exports
-    # one namespace (admin on it). `namespace_list` is read as a namespace name; there is no
-    # session export.
+    # one namespace (admin on it); `namespace_list` exports several (org admin only). There
+    # is no session export.
     scope_type: ExportScopeType
-    # The user id or namespace to export; never a mirror's or code store's name (`acl-` or
-    # `crs-` and 24 hex digits).
+    # The user id, the namespace, or (for `namespace_list`) a JSON array of 1–500 names or
+    # {"namespaces": [...]}; never a mirror's or code store's name (`acl-` or `crs-` and 24
+    # hex digits).
     scope_value: str
     requester: str = Field(..., description="email or service account requesting the export")
     include_tombstoned: bool = Field(
@@ -293,9 +413,18 @@ class ErasureExportInput(BaseModel):
     section_limit: int = Field(default=10_000, ge=1, le=100_000)
 
     @model_validator(mode="after")
-    def _names_a_user(self) -> ErasureExportInput:
+    def _scope_is_valid(self) -> ErasureExportInput:
         _check_encodable_scope(self.scope_value)
         _check_user_scope(self.scope_type, self.scope_value)
+        if self.scope_type == "namespace_list":
+            # A name the list's JSON spells as an escape UTF-8 cannot encode is no stored
+            # namespace, and no statement can bind it. A stored saga's scope may hold one,
+            # so the shared check lets it through and the export refuses it here.
+            if not all(valid_unicode(n) for n in _check_namespace_list(self.scope_value)):
+                raise ValueError(
+                    "namespace_list scope_value names a namespace holding a lone surrogate "
+                    "(half of a UTF-16 pair), which UTF-8 cannot encode"
+                )
         return self
 
 
@@ -311,7 +440,7 @@ class ErasureExportOutput(BaseModel):
     org: str
     # Echo of the requested scope kind.
     scope_type: ExportScopeType
-    # Echo of the requested user id or namespace.
+    # Echo of the requested user id, namespace or namespace list.
     scope_value: str
     # Echo of who asked for the export.
     requester: str
@@ -322,7 +451,7 @@ class ErasureExportOutput(BaseModel):
     # `loom.memory` rows in scope (under the Postgres authority, its heads); tombstoned rows
     # too when `include_tombstoned`.
     memory: ErasureExportSection
-    # Knowledge chunk rows of the namespace, or every one the user wrote for a `user_id` scope.
+    # Knowledge chunk rows of the namespaces, or every one the user wrote for a `user_id` scope.
     knowledge: ErasureExportSection
     # Turns and saved messages in scope with their `sensitivity`, up to
     # `erasure_export_conversation_max_bytes` of text plus the turn that crosses it.
@@ -338,13 +467,19 @@ class ErasureExportOutput(BaseModel):
     audit_log: ErasureExportSection
 
 
-class ErasureListInput(BaseModel):
+class ErasureListInput(ReplyChars):
     org: str
     # Sagas per page, newest first; 1 to 500.
     limit: int = Field(default=50, ge=1, le=500)
     status: ErasureStatus | None = None  # filter to one status if needed
     # Resume after the previous page with the same status; unset for the first page.
     cursor: str | None = None
+    person_email: str = Field(
+        default="",
+        max_length=320,
+        description="Find speaker erasures of the person with this email (admins; Loom "
+        "matches the email's hash and stores no email). Anyone else gets no rows.",
+    )
 
 
 class ErasureListRow(BaseModel):
@@ -377,6 +512,12 @@ class ErasureListRow(BaseModel):
     # True when the erasure's scope reaches namespaces whose legal holds you may not read,
     # so the two fields above may leave some out; the same readers.
     holds_partial: bool | None = None
+    # The request's ticket id; '' when none was given.
+    reference: str = ""
+    # A `speaker` erasure's counts (None for other scopes), as `erasure.status` answers them.
+    documents_rewritten: int | None = None
+    turns_removed: int | None = None
+    decisions_purged: int | None = None
 
     @model_serializer(mode="wrap")
     def _omit_hold_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -385,8 +526,9 @@ class ErasureListRow(BaseModel):
 
 class ErasureListOutput(BaseModel):
     # Recent sagas, newest first: org-wide for an org admin, otherwise only `namespace`
-    # sagas on namespaces the caller belongs to and the caller's own `session` sagas there.
-    # A `session` saga shows for 6 days.
+    # sagas on namespaces the caller belongs to and the caller's own `session` sagas there,
+    # and the `speaker` sagas of namespaces it administers. A `session` saga shows for 6
+    # days.
     rows: list[ErasureListRow]
     # Pass as `cursor` for the next page; None when this page is the last.
     next_cursor: str | None = None

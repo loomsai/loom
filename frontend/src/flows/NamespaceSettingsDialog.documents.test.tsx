@@ -8,6 +8,7 @@ import { NamespaceSettingsDialog } from "./NamespaceSettingsDialog";
 import { useStore } from "../lib/state";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
 import type { DocumentRulesOut, MyNamespaceEntry, NamespaceInfo } from "../api";
+import { ROLLOUT_LINE } from "../lib/errorWords";
 
 vi.mock("../components/Toast", () => ({ toast: vi.fn(), toastError: vi.fn(), ToastViewport: () => null }));
 
@@ -36,6 +37,8 @@ const base: NamespaceInfo = {
 let stored: NamespaceInfo;
 // The fields the next register call names as ignored, as a server a release behind does.
 let ignored: string[];
+// The body the next register call is refused with, under 503.
+let refusal: Record<string, unknown> | null;
 const fetchMock = vi.fn(async (path: string, init: { body: string }) => {
   const answer = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
   const body = JSON.parse(init.body) as { protected_prefixes?: string[] };
@@ -44,6 +47,7 @@ const fetchMock = vi.fn(async (path: string, init: { body: string }) => {
     return answer({ detail: { code: "NOT_FOUND", message: "unknown operation" } }, 404);
   if (path === "/v1/curator.status") return answer({ detail: "no answer" }, 503);
   if (path !== "/v1/namespace.register") throw new Error(`unexpected call: ${path}`);
+  if (refusal) return answer({ detail: refusal }, 503);
   if (body.protected_prefixes && stored.document_rules && !ignored.length) {
     const prefixes = body.protected_prefixes.map((prefix) => ({ prefix, set_by: "human:me", set_at: null }));
     stored = { ...stored, document_rules: { ...stored.document_rules, protected_prefixes: prefixes } };
@@ -80,6 +84,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   resetNamespaceRoleCache();
   ignored = [];
+  refusal = null;
   vi.stubGlobal("fetch", fetchMock);
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -126,8 +131,28 @@ it("says so when the server ignores the rules", async () => {
   await act(async () => fireEvent.click(within(section).getByRole("button", { name: "Protect every document here" })));
   await settle();
   expect(within(screen.getByTestId("ns-documents")).getByRole("alert")).toHaveTextContent(
-    "This server does not set document rules yet.",
+    "Not applied by this server: Protected prefixes. Try again after the upgrade.",
   );
+});
+
+// Fails if a refusal that waits for every server to run the release shows the server's words
+// beside the control, where every other page shows the upgrade's line.
+it("words a refused rule that waits for every server to run the release as the upgrade's line", async () => {
+  refusal = {
+    code: "OVERLOADED",
+    message: "Not every replica runs this version yet. Finish the rollout, then retry.",
+    reason: "rollout_incomplete",
+    retry_after_s: 30,
+    retryable: true,
+    category: "capacity",
+  };
+  await open();
+  const section = screen.getByTestId("ns-documents");
+  await act(async () => fireEvent.click(within(section).getByRole("button", { name: "Protect every document here" })));
+  await settle();
+  const alert = within(screen.getByTestId("ns-documents")).getByRole("alert");
+  expect(alert).toHaveTextContent(ROLLOUT_LINE);
+  expect(alert).not.toHaveTextContent("Finish the rollout");
 });
 
 it("has no Documents section when namespace.get serves no rules", async () => {

@@ -45,7 +45,7 @@ class _Directory:
     def code_entry(self, org: str, namespace: str) -> None:
         return None
 
-    async def is_repository(self, org: str, namespace: str) -> bool:
+    async def is_repository(self, org: str, namespace: str, **_: bool) -> bool:
         return False
 
 
@@ -60,6 +60,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
         granted_as=OWNER,
         spellings=[OWNER, EMAIL],
         cutoffs={},
+        revoked_in=[],
         deactivated=False,
         restricted=set(),
         directory_down=False,
@@ -86,7 +87,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
         assert (org, subject) == (ORG, OWNER)
         return list(state.spellings)
 
-    async def cutoffs(subjects: list[str]) -> dict[str, int | None]:
+    async def cutoffs(subjects: list[str], *, org: str = "") -> dict[str, int | None]:
+        state.revoked_in.append(org)
         return {s: c for s, c in state.cutoffs.items() if s in subjects}
 
     async def refuses_auth(auth: AuthorizationClaims, *, org: str | None = None) -> bool:
@@ -159,7 +161,9 @@ async def test_a_revocation_of_an_unverified_spelling_reaches_the_owner(
     and an email's lower case included (`aliases.spellings`), so the read by the owner's
     verified spellings finds the row of her handle."""
 
-    async def rows(org: str, subject: str, ch: Any, *, verified: bool = True) -> list[Any]:
+    async def rows(
+        org: str, subject: str, ch: Any, *, verified: bool = True, conn: Any = None
+    ) -> list[Any]:
         return [] if verified else [{"owner_email": OWNER, "contact_email": "al@example.com"}]
 
     monkeypatch.setattr(aliases, "_rows", rows)
@@ -202,6 +206,12 @@ async def test_a_revocation_after_the_consent_is_owner_revoked(world: Any) -> No
     for cutoffs in ({OWNER: ISSUED}, {EMAIL: ISSUED - 3600}, {"bob": None}):
         world.cutoffs = cutoffs
         assert await answer() == "ok", cutoffs
+
+
+async def test_the_owners_revocations_are_read_in_the_rules_org(world: Any) -> None:
+    """The org's own SCIM revocation of the owner counts as her own row there."""
+    assert await answer() == "ok"
+    assert world.revoked_in == [ORG]
 
 
 async def test_a_deactivated_owner_is_owner_revoked(world: Any) -> None:

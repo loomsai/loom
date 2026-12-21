@@ -223,10 +223,13 @@ def test_quickstart_names_only_live_settings() -> None:
     assert not dead, f"quickstart names settings that do not exist: {sorted(dead)}"
 
 
-def test_sdk_side_vars_are_read_by_the_sdk() -> None:
-    agent_py = (ROOT / "sdk" / "python" / "loom" / "agent.py").read_text()
-    for var in {"LOOM_API_KEY"}:
-        assert var in agent_py, var
+def test_sdk_side_vars_are_read_by_the_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The resolver `Agent` calls for its server and credential.
+    from loom.transport import resolve_credential
+
+    monkeypatch.setenv("LOOM_API_KEY", "key-from-env")
+    _, key, auth, source = resolve_credential(None, None, None)
+    assert (key, auth, source) == ("key-from-env", None, "LOOM_API_KEY")
 
 
 def test_docs_dev_compose_commands_carry_env_file() -> None:

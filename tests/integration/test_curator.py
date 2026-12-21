@@ -31,7 +31,7 @@ from typing import Any
 
 import pytest
 
-from server.core import ch_params, request_work
+from server.core import ch_params, pg, request_work
 from server.core.ch import get_client, query_tag
 from server.core.hashing import served_content_sha256
 from server.knowledge.app import document_state, gap_drafts
@@ -65,7 +65,8 @@ from server.settings import settings
 from server.settings.catalog import OP_BUDGETS_P99_MS
 from server.tasks.domain.session_runs import PASS_AGENT, pass_run_id
 from tests.fixtures import curator_mirrored_cases as mirrored_cases
-from tests.integration import _mirrored_copy
+from tests.integration import _corrections as correction_rows
+from tests.integration import _knowledge_reports, _mirrored_copy
 from tests.integration._resources import past_rate_limit
 from tests.integration.test_curator_draft_candidate import _seed, _token
 from tests.integration.test_curator_pass import (
@@ -1081,11 +1082,12 @@ async def test_an_accepted_proposal_with_citations_goes_stale_the_same_way(
 async def test_writing_the_same_text_again_or_reindexing_does_not_list_the_fact(
     org: _Org,  # noqa: F811 — the fixture
     ch_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the same title and content written again, a rechunk, a reindex or a
-    metadata update that leaves the title lists the fact, or changes the hash the
-    document's row stores."""
-    from server.cli.ops import rechunk_namespace
+    """Fails when the same title and content written again, a rechunk into smaller
+    windows, a reindex or a metadata update that leaves the title lists the fact, or
+    changes the hash the document's row stores."""
+    from server.cli.ops import rechunk_documents
 
     team = await org.namespace("off")
     await _write_document(org, team, ANSWERS, title="Refunds")
@@ -1096,7 +1098,10 @@ async def test_writing_the_same_text_again_or_reindexing_does_not_list_the_fact(
         await _write_document(org, team, ANSWERS, title="Refunds")
 
     async def rechunk() -> None:
-        await rechunk_namespace(org.org, team, source_uri=DOC)
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "knowledge_window_tokens_prose", 32)
+            done = await rechunk_documents(org.org, team, source_uri=DOC, dry_run=False)
+        assert (done.rewritten, done.failed) == (1, []), done
 
     async def reindex() -> None:
         await org.call(
@@ -1936,10 +1941,6 @@ LIMIT_PROBLEM = "The handbook says the upload limit is 20 files a request, not 1
 CORRECTION = json.dumps(
     {"answer": "revise", "value": LIMIT_VALUE, "quotes": [{"passage": 1, "text": LIMIT_QUOTE}]}
 )
-_REPORTS = (
-    "SELECT report_id, version, state FROM loom.knowledge_reports "
-    "WHERE org = {org:String} AND namespace = {ns:String} ORDER BY report_id, version"
-)
 
 
 async def _reported(
@@ -2053,6 +2054,7 @@ async def test_a_reported_fact_gets_a_prepared_correction_that_names_the_documen
     assert LIMIT_PROBLEM in prompt and LIMIT_QUOTE in prompt
 
 
+@pytest.mark.skipif(pg.enabled(), reason="the ClickHouse authority's memory and learnings rows")
 async def test_nothing_but_a_person_accepts_the_curators_plan(
     org: _Org,  # noqa: F811 — the fixture
     ch_client: Any,
@@ -2067,7 +2069,8 @@ async def test_nothing_but_a_person_accepts_the_curators_plan(
     )
     scope = {"org": org.org, "ns": team}
     before = ch_client.query(_MEMORY, parameters=scope).result_rows
-    reports = ch_client.query(_REPORTS, parameters=scope).result_rows
+    columns = "report_id, version, state"
+    reports = await _knowledge_reports.held(ch_client, org.org, columns, team)
     assert (len(before), len(reports)) == (2, 1)
 
     assert (await worker.run_pass())["failed"] == 0
@@ -2075,7 +2078,7 @@ async def test_nothing_but_a_person_accepts_the_curators_plan(
     (made,) = await _corrections(org, team)
     assert made["plan_state"] == "awaiting_review"
     assert ch_client.query(_MEMORY, parameters=scope).result_rows == before
-    assert ch_client.query(_REPORTS, parameters=scope).result_rows == reports
+    assert await _knowledge_reports.held(ch_client, org.org, columns, team) == reports
     assert _candidates(ch_client, org, team) == []
     assert await org.call("memory.get", namespace=team, agent="desk", memory_key=LIMIT_KEY) == fact
 
@@ -2278,7 +2281,6 @@ async def test_two_runs_at_once_prepare_exactly_one_plan_for_one_report(
 
 async def test_a_worker_stopped_after_the_open_is_retried_by_a_later_pass(
     org: _Org,  # noqa: F811 — the fixture
-    ch_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when a correction whose worker stopped after the open stays open past its
@@ -2306,13 +2308,7 @@ async def test_a_worker_stopped_after_the_open_is_retried_by_a_later_pass(
     assert _correction_calls(model) == []
 
     # Past the limit: the row as it reads once the limit's seconds have gone by.
-    ch_client.command(
-        "INSERT INTO loom.corrections SELECT * REPLACE (version + 1 AS version, "
-        "updated_at - INTERVAL 1 HOUR AS updated_at) FROM loom.corrections FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String}",
-        parameters={"org": org.org, "ns": team},
-        settings={"async_insert": 0, "wait_for_async_insert": 1},
-    )
+    await correction_rows.changed(org.org, team, [left["correction_id"]], idle_s=3600)
     assert (await _corrections(org, team))[0]["interrupted"] is True
     await _next_pass(org, team)
     first, second = await _corrections(org, team)
@@ -2566,6 +2562,7 @@ _REPORTED_FACTS = 2000
 _STATUS_CALLS = 5
 
 
+@pytest.mark.skipif(pg.enabled(), reason="the ClickHouse authority's correction statements")
 async def test_status_with_two_thousand_flagged_rows_reads_corrections_once(
     org: _Org,  # noqa: F811 — the fixture
     ch_client: Any,

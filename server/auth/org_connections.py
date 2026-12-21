@@ -6,11 +6,13 @@ alone no org has one, nothing here reads a store, and sign-in is the deployment'
 
 A connection serves (it starts sign-ins on the org's host and closes the org's other ways
 in, `sso_only`) only where `serve_refusal` is empty: under the Postgres authority, with org
-hosts on, since its IdP calls back on the org's own host, and not on a cell that requires
-SCIM provisioning for every person, whose SCIM provisions only the cell IdP's people.
+hosts on, since its IdP calls back on the org's own host, and on a cell that requires SCIM
+provisioning for every person only once its org holds a SCIM token of its own
+(`org_scim_tokens`), whose SCIM provisions the people the connection signs in.
 
-Each process keeps the rows and the set of orgs with an enabled connection as `org_rows`
-says, so which sign-in a page offers and `sso_only` read no row per request.
+Each process keeps the rows, the set of orgs with an enabled connection and the set of orgs
+that hold a SCIM token as `org_rows` says, so which sign-in a page offers and `sso_only`
+read no row per request.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any, TypeGuard
 
-from server.auth import oidc, org_host, org_rows, scim_people
+from server.auth import oidc, org_host, org_rows, org_scim_tokens, scim_people
 from server.core import pg
 from server.core.secrets_at_rest import seal, unseal
 from server.core.ttl_cache import TtlCache
@@ -32,7 +34,7 @@ SECRET_PURPOSE = "org_oidc_connections.client_secret"
 JIT_ROLES = ("viewer", "writer")
 SCIM_REFUSAL = (
     "this cell requires SCIM provisioning for every person; an org's own sign-in "
-    "connection waits for per-org SCIM"
+    "connection needs the org's own SCIM token (org.scim.issue)"
 )
 
 _COLUMNS = (
@@ -150,13 +152,24 @@ def _connection(row: Any) -> Connection:
 NEEDS_POSTGRES = "an org's own sign-in connection needs the Postgres memory authority"
 
 
-def serve_refusal() -> str:
-    """Why no connection serves on this deployment; '' when they do."""
+def deployment_refusal() -> str:
+    """Why no org's connection serves on this deployment; '' when an org's may."""
     if not pg.enabled():
         return NEEDS_POSTGRES
     if not org_host.suffix():
         return "an org's own sign-in connection needs org hosts (LOOM_ORG_HOST_SUFFIX)"
-    if scim_people.requires_provisioning():
+    return ""
+
+
+async def serve_refusal(org: str) -> str:
+    """Why `org`'s connection does not serve; '' when it does."""
+    return deployment_refusal() or await _scim_refusal(org)
+
+
+async def _scim_refusal(org: str) -> str:
+    """`SCIM_REFUSAL` for an org that holds no live SCIM token of its own on a cell that
+    requires SCIM provisioning, where only such an org's connection serves; else ''."""
+    if scim_people.requires_provisioning() and org not in await org_scim_tokens.holding_orgs():
         return SCIM_REFUSAL
     return ""
 
@@ -196,7 +209,9 @@ async def connection(org: str, connection_id: str) -> Connection | None:
 async def serving(org: str) -> Connection | None:
     """`org`'s enabled connection where connections serve, else None. Reads no row for an
     org the index does not list."""
-    if not org or serve_refusal() or org not in await _enabled_orgs():
+    if not org or deployment_refusal() or org not in await _enabled_orgs():
+        return None
+    if await _scim_refusal(org):
         return None
     return next((c for c in await rows(org) if c.enabled), None)
 
@@ -207,15 +222,20 @@ async def sso_only(org: str) -> bool:
     connection. Read from the index, with no row."""
     if settings.oauth_login_provider == "oidc":
         return True
-    return bool(org) and not serve_refusal() and org in await _enabled_orgs()
+    if not org or deployment_refusal() or org not in await _enabled_orgs():
+        return False
+    return not await _scim_refusal(org)
 
 
 async def closed_orgs() -> frozenset[str]:
     """The orgs the deployment's own IdP signs no one in to: those with a serving
     connection. Empty where connections do not serve."""
-    if serve_refusal():
+    if deployment_refusal():
         return frozenset()
-    return await _enabled_orgs()
+    enabled = await _enabled_orgs()
+    if scim_people.requires_provisioning():
+        return enabled & await org_scim_tokens.holding_orgs()
+    return enabled
 
 
 _INSERT = (

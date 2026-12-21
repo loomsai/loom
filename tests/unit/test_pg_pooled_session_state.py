@@ -26,16 +26,24 @@ _DEDICATED = {
     "server/cli/authority_mover.py": 1,  # the pre-copy pass lock (`pg.dedicated`)
     "server/cli/cell_attach_pg.py": 4,  # the attach session (`connect_dedicated`)
     "server/cli/cell_restore.py": 2,  # the restore session (`connect_dedicated`)
-    "server/core/mode_steps.py": 1,  # a one-time step's lock (`pg.migration_session`)
+    "server/core/mode_steps.py": 2,  # a one-time step's locks (`pg.migration_session`)
     "server/core/pg_listen.py": 1,  # the cache generations' LISTEN (`pg.listen_session`)
     "server/core/schema/pg_migrate.py": 4,  # the migration session (`pg.dedicated`)
     "server/core/schema/pg_online_index.py": 4,  # the migration session (`pg.dedicated`)
     "server/core/usage_counts.py": 1,  # the recount lock (`pg.dedicated`)
+    # the partition rewrite lock and pg_repack's own (`pg.dedicated`)
+    "server/core/key_rewrite.py": 2,
     # The boot's carry of the transfer ledger (`pg.migration_session`)
     "server/identity/store/pg_transfers.py": 1,
+    # The SQL surface's provisioning lock (`pg.migration_session`), and doctor's try of it
+    # (`pg.dedicated`)
+    "server/insights/store/sql_surface_pg.py": 2,
     "server/knowledge/app/source_states_boot.py": 1,  # the copy's lock (`pg.migration_session`)
     "server/knowledge/store/pg_source_lock.py": 3,  # the source lease (`pg.lock_session`)
-    "server/memory/store/pg_journal.py": 2,  # the journal partitions' drops (`pg.dedicated`)
+    "server/memory/app/content_seal.py": 1,  # the boot seal lock (`pg.migration_session`)
+    # the journal partitions' drops (`pg.dedicated`) and the deliveries' commit time
+    # (`pg.migration_session`)
+    "server/memory/store/pg_journal.py": 3,
 }
 
 

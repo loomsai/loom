@@ -32,8 +32,10 @@ from server.knowledge.domain.hidden_text import HiddenMarks, Part, join_parts, s
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store.documents import DocumentRow
 from server.observability import metrics
-from server.settings import settings
+from tests.unit.embedder_tokens import set_windows
+from tests.unit.rechunk_stubs import offline
 from tests.unit.source_claims_fake import claims as claims  # the fixture
+from tests.unit.test_document_row_builder import _FakeEmbedder
 from tests.unit.test_instance_consolidation import SOURCE, _finish
 from tests.unit.test_knowledge_writes import _Store
 
@@ -67,8 +69,7 @@ def _head(content: str = RENDERED.content, hidden_json: str = SPANS, **over: Any
 
 @pytest.fixture(autouse=True)
 def _sizes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 1200)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 1000)
+    set_windows(monkeypatch, 300, 0.83)
 
 
 def test_the_same_text_keeps_the_heads_marks() -> None:
@@ -183,9 +184,10 @@ def test_a_rechunk_keeps_the_marks(monkeypatch: pytest.MonkeyPatch) -> None:
     async def listed(*a: Any, **kw: Any) -> list[dict[str, Any]]:
         return [{"source_uri": "docs/guide.html", "ingested_at": _head().ingested_at}]
 
-    monkeypatch.setattr(documents_repo, "list_with_chunk_counts", listed)
-    out = asyncio.run(cli_ops.rechunk_namespace("acme", "team"))
-    assert (out["rechunked"], out["failed"]) == (1, [])
+    monkeypatch.setattr(documents_repo, "live_addresses", listed)
+    offline(monkeypatch, _FakeEmbedder())
+    out = asyncio.run(cli_ops.rechunk_documents("acme", "team", dry_run=False))
+    assert (out.rewritten, out.failed) == (1, [])
     assert _stored(store) == KEPT
 
 

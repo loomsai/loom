@@ -36,12 +36,16 @@ def _sync_audit_subject(
 # there: the op names no single namespace for the transport to check (`row_scoped`). The
 # transport asks only for VIEWER, so a token that reads but writes nowhere (a CI key given
 # viewer) is answered `not_writable` naming the namespace, not refused before the handler.
+# No stored answer (`replays`): the handler admits the caller on each namespace the call
+# lists and notes no single one a repeat could be checked on, so a repeat runs and is
+# admitted again. A reference equal to the stored one is not written twice.
 memory_instructions_sync = Operation(
     name="memory.instructions_sync",
     input_model=InstructionsSyncInput,
     output_model=InstructionsSyncOutput,
     handler=handle_instructions_sync,
     idempotent=True,
+    replays=False,
     required_role=Role.VIEWER,
     maturity="experimental",
     audit=True,

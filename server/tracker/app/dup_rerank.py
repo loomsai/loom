@@ -11,8 +11,9 @@ shows it. The rerank reads each leg's head directly.
   confidence. The picks lead the `nearest` list. The verdict stays the fit's,
   and nothing is promoted.
 
-Everything fails open: a timeout or error leaves the answer as it was. Pure
-except `rerank`, which takes the client it is given.
+Everything fails open: a timeout, an error or a call held for a plain-HTTP or keyless
+endpoint (`ModelEndpointInsecure`) leaves the answer as it was. Pure except `rerank`,
+which takes the client it is given.
 """
 
 from __future__ import annotations
@@ -22,8 +23,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from server.core.errors import caller_text
-from server.llm import customer
+from server.core.errors import ModelEndpointInsecure, caller_text
+from server.llm import customer, endpoint_posture
+from server.observability import degradations
 from server.settings.budgets import llm_max_tokens
 from server.tracker.domain.llm_reply import clip, json_object
 
@@ -166,13 +168,23 @@ async def rerank(
 
     t0 = time.monotonic()
     try:
-        with llm_stage(stage):
+        # Judged by every namespace the candidates come from, not the request's alone.
+        with (
+            llm_stage(stage),
+            endpoint_posture.carrying(str(c.get("namespace") or "") for c in candidates),
+        ):
             out = await llm.complete(
                 RERANK_SYSTEM,
                 build_user_prompt(title, body, candidates, body_chars=body_chars),
                 max_tokens=llm_max_tokens("tracker_dup_rerank"),
                 response_format={"type": "json_object"},
             )
+    except ModelEndpointInsecure as e:
+        # Held unsent (logged where held): the answer stands without the picks.
+        degradations.partial("llm", "dupcheck_rerank_skipped", e)
+        res.error = caller_text(e)
+        res.ms = int((time.monotonic() - t0) * 1000)
+        return res
     except customer.HOLDS:
         raise  # the org's model calls are held: the request answers that
     except Exception as e:  # noqa: BLE001 — a rerank never breaks the answer

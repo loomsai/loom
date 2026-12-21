@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 
 from server.code.domain.anchor import Definition
-from server.llm import customer
+from server.llm import customer, endpoint_posture
 from server.memory.domain.trust import subject_of
 from server.memory.store.code_links import LinkRow
 
@@ -74,12 +74,16 @@ async def judge(
     the code now (`new`, `d` at `head`): a claim that holds re-anchors it; a
     contradicted one keeps it `changed` with the corrected claim as `suggestion`. None
     on an unsure verdict; `Malformed` when the reply is no verdict. The call is made for
-    the memory's `writer` (its actor), else its namespace's agent."""
-    with customer.for_org(
-        link["org"],
-        namespace=link.get("namespace", ""),
-        subject=subject_of(writer),
-        user_id=link.get("user_id", ""),
+    the memory's `writer` (its actor), else its namespace's agent, and judged by the code
+    namespace too, whose code it sends."""
+    with (
+        customer.for_org(
+            link["org"],
+            namespace=link.get("namespace", ""),
+            subject=subject_of(writer),
+            user_id=link.get("user_id", ""),
+        ),
+        endpoint_posture.carrying([(link["org"], link["code_namespace"])]),
     ):
         verdict, revised = await judge_claim(claim, old, new)
     if verdict == "malformed":

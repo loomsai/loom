@@ -619,6 +619,7 @@ async def test_startup_recall_gives_a_stated_memory_s_place_to_the_next_row(
             user_id="-",
             session_id="-",
             memory_key=key,
+            memory_type="semantic",
             value=f"Note {key}.",
             content_sha256=sha,
             confidence=1.0,

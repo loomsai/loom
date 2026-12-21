@@ -7,16 +7,17 @@ import contextlib
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 from server.assistant.app import agent, evidence, runtime, service, tools
 from server.assistant.app.tools import Receipt
 from server.assistant.domain import context, history
 from server.code.api.models_symbol import CodeSymbolInput
-from server.core.errors import AssistantUpstreamError, AuthInsufficientError
+from server.core.errors import AssistantUpstreamError, classified
 from server.llm import agent as model
 from server.llm.agent_bedrock import BedrockStream, converse_body
-from server.llm.agent_http import AnthropicStream, OpenAIStream
+from server.llm.agent_http import AnthropicStream, ChatCompletionsStream
 from server.observability import cost_accumulator
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
@@ -97,6 +98,7 @@ def _planned_symbol_request() -> tuple[str, dict[str, Any]]:
             "include_examples": False,
             "lead": False,
             "token_budget": settings.assistant_max_tool_result_chars // 8,
+            "reply_chars": settings.assistant_max_tool_result_chars,
             "org": "org",
         },
     )
@@ -139,33 +141,156 @@ _ROUTES = [
     ("How many conflicts are waiting?", _WORKLIST_THEN_CATALOG),
     ("How many memories are still waiting for an embedding?", _WORKLIST_THEN_CATALOG),
     ("What is the trend of pending proposals this month?", _WORKLIST_THEN_CATALOG),
+    # Conflicts are rows that wait, however the question names them; how to settle one is
+    # help.
+    ("Why so many conflicts?", ["namespace.worklist"]),
+    ("Is this conflict still there?", ["namespace.worklist"]),
     # A decision made, and how to settle a conflict, are not about waiting rows.
     ("What did we decide about the deploy window?", _SEARCHES),
     ("How do I resolve a conflict?", ["help.search"]),
+    ("How do I resolve conflicts?", ["help.search"]),
 ]
 
 
 @pytest.mark.parametrize(("question", "operations"), _ROUTES)
 def test_initial_context_routes_without_a_model(question: str, operations: list[str]) -> None:
-    assert [op for op, _ in context.initial(question)] == operations
+    assert [op for op, _ in context.initial([question])] == operations
 
 
 @pytest.mark.parametrize(("question", "operations"), _ROUTES)
 def test_every_planned_read_is_inside_the_tool_bound(
     offline: list, question: str, operations: list[str]
 ) -> None:
-    plan = context.initial(question)
+    plan = context.initial([question])
 
     async def scenario() -> None:
         tool = tools.Tools("org", "ns", "t", "r")
         for op, args in plan:
-            await tool.call("loom_" + op.replace(".", "_"), args, origin="host_context")
+            await tool.call(OPERATIONS_BY_NAME[op].mcp_tool_name, args, origin="host_context")
 
     # The transport is replaced here, so the bound is the one check a planned read meets.
     asyncio.run(scenario())
-    assert [name for name, _ in offline] == ["loom_" + op.replace(".", "_") for op in operations]
+    assert [name for name, _ in offline] == [
+        OPERATIONS_BY_NAME[op].mcp_tool_name for op in operations
+    ]
     for (_, sent), (_, planned) in zip(offline, plan, strict=True):
         assert {k: sent[k] for k in planned if k in sent} == planned
+
+
+def _first_request(monkeypatch: pytest.MonkeyPatch, history: list[dict[str, str]]) -> list:
+    """The messages the first model request of an answer to `history` carries; the host's
+    reads before it are in the `offline` fixture's calls."""
+    sent: list[list] = []
+
+    class Replay:
+        async def stream(self, messages: list, descriptors: list, maximum: int, turn: model.Turn):
+            sent.append(list(messages))
+            turn.sent = turn.usage_complete = True
+            turn.usage, turn.stop = model.Usage(100, 10), "stop"
+            turn.text = "Nothing stored in Loom answers this."
+            yield turn.text
+
+    monkeypatch.setattr(model, "model_for", lambda *_: Replay())
+
+    async def answer() -> None:
+        async for _ in agent.run("org", "ns", "answer-token", "viewer", history, agent.State()):
+            pass
+
+    asyncio.run(answer())
+    return sent[0]
+
+
+def test_a_follow_up_searches_with_the_subject_asked_about_before(
+    offline: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history = [
+        {"role": "user", "content": "How do leases renew?"},
+        {"role": "assistant", "content": "Each holder renews its lease every 30 seconds."},
+        {"role": "user", "content": "And what happens if renewal fails?"},
+    ]
+    _first_request(monkeypatch, history)
+    # The newest question first, then the earlier one; the answer between them is no
+    # question and is not searched for.
+    query = "And what happens if renewal fails?\nHow do leases renew?"
+    assert [(name, args["query"]) for name, args in offline] == [
+        ("loom_memory_search", query),
+        ("loom_knowledge_search", query),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("questions", "operations"),
+    [
+        (["What waits for my review?", "Who wrote the deploy runbook?"], _SEARCHES),
+        (["How many memories were written this week?", "What does Ada prefer?"], _SEARCHES),
+        (["Who wrote the deploy runbook?", "What waits for my review?"], ["namespace.worklist"]),
+    ],
+)
+def test_a_change_of_topic_is_planned_as_the_newest_question_asks(
+    questions: list[str], operations: list[str]
+) -> None:
+    assert [op for op, _ in context.initial(questions)] == operations
+
+
+def test_a_change_of_topic_searches_with_one_earlier_question_not_the_conversation() -> None:
+    leases = ["How do leases renew?", "What if a holder restarts?", "Who renews after failover?"]
+    plan = context.initial([*leases, "What does Ada prefer?"])
+    assert {args["query"] for _, args in plan} == {
+        "What does Ada prefer?\nWho renews after failover?"
+    }
+
+
+@pytest.mark.parametrize(
+    ("sent", "query"),
+    [
+        (
+            "Context: Review queue page\n\nWhat did we decide about the deploy window?",
+            "What did we decide about the deploy window?",
+        ),
+        # The item "Ask about this" names is what the question is about: it is searched for,
+        # first, so a long question never cuts it.
+        (
+            'Context: Memories page, memory "user/pref/lang"\n\nWhat does this mean?',
+            'memory "user/pref/lang"\nWhat does this mean?',
+        ),
+        (
+            'Context: Memories page, memory "user/pref/lang"\n\n' + "Why " * 200,
+            ('memory "user/pref/lang"\n' + "Why " * 200)[:500],
+        ),
+        # Its words choose no read: a key that holds "loom" is no question about Loom.
+        (
+            'Context: Memories page, memory "deploy/loom-window"\n\nWhy did this change?',
+            'memory "deploy/loom-window"\nWhy did this change?',
+        ),
+        (
+            'Context: Documents page, document "Home page, draft"\n\nWho wrote it?',
+            'document "Home page, draft"\nWho wrote it?',
+        ),
+    ],
+)
+def test_the_page_a_question_is_asked_from_stays_out_of_its_plan(
+    offline: list, monkeypatch: pytest.MonkeyPatch, sent: str, query: str
+) -> None:
+    messages = _first_request(monkeypatch, [{"role": "user", "content": sent}])
+    assert [(name, args["query"]) for name, args in offline] == [
+        ("loom_memory_search", query),
+        ("loom_knowledge_search", query),
+    ]
+    # The model still reads the question as it was sent, its page included.
+    assert {"role": "user", "content": sent} in messages
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Context: Documents page, first page, draft",
+        "Context: Documents page, first page, draft\nWho wrote it?\n\nWhen?",
+        "Context: Documents page,missing space\n\nWho wrote it?",
+        "Context: page\n\nWho wrote it?",
+    ],
+)
+def test_incomplete_page_context_stays_in_the_question(message: str) -> None:
+    assert context.asked(message) == (message, "")
 
 
 def test_the_model_is_offered_no_input_the_mcp_listing_hides() -> None:
@@ -192,6 +317,25 @@ def test_the_model_is_offered_no_input_the_mcp_listing_hides() -> None:
     assert marked == []
 
 
+def test_every_tool_the_model_may_be_offered_says_what_it_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With a ClickHouse user per statement the SQL tool is offered too.
+    monkeypatch.setattr(type(settings), "ch_users_per_statement", lambda _: True)
+    every = context.relevant({"insights.catalog", "help.search"})
+    offered = tools.Tools("org", "ns", "t", "r").descriptors(every)
+    assert {t["function"]["name"] for t in offered} == {
+        OPERATIONS_BY_NAME[op].mcp_tool_name for op in every
+    }
+    for tool in offered:
+        name, text = tool["function"]["name"], tool["function"]["description"]
+        # One sentence on what the tool does: not its own name, not its handler's notes,
+        # and no other tool, which the model may not be offered (`agent._arguments`).
+        assert "\n" not in text and text.endswith(".") and ". " not in text, (name, text)
+        assert "loom_" not in text, (name, text)
+        assert [op for op in OPERATIONS_BY_NAME if op in text] == [], (name, text)
+
+
 def test_the_assistant_connection_accepts_the_planned_symbol_read() -> None:
     _, planned = _planned_symbol_request()
     op = OPERATIONS_BY_NAME["code.symbol"]
@@ -213,7 +357,7 @@ def test_the_assistant_connection_accepts_the_planned_symbol_read() -> None:
     [("How many memories are still waiting for an embedding?", True), ("What waits here?", False)],
 )
 def test_a_count_of_what_waits_keeps_the_sql_tools(question: str, offered: bool) -> None:
-    plan = {op for op, _ in context.initial(question)}
+    plan = {op for op, _ in context.initial([question])}
     names = {
         t["function"]["name"]
         for t in tools.Tools("org", "ns", "t", "r").descriptors(context.relevant(plan))
@@ -235,22 +379,30 @@ def test_the_worklist_is_offered_whatever_the_plan(plan: set[str]) -> None:
         "kinds": {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": 1}
     }
     assert by_name["loom_namespace_worklist"]["description"] == (
-        "List what waits for a person's decision in one namespace, by kind."
+        "List what waits for a person's decision in this namespace: each kind's total "
+        "when `kinds` is empty, and up to five rows of the one kind `kinds` names."
     )
 
 
 def _widest_worklist_answer(named: str, limit: int) -> dict[str, Any]:
     """The largest answer an assistant call that names the kind `named` can get: the
-    kind's rows at the limit (items or entries by the kind's `row`), every kind's row, a
-    line of `not_listed` for every kind and one unknown name."""
+    kind's rows at the limit (items or entries by the kind's `row`) and every kind's row.
+    A kind is counted or named in `not_listed`, never both (`worklist.waiting`), and its
+    counted row is the wider; the one name the call sends is a kind, so none is unknown."""
     from server.identity.api.models_worklist import (
         NamespaceWorklistOutput,
         WorklistEntry,
         WorklistItem,
         WorklistKind,
-        WorklistNotListed,
     )
-    from server.memory.domain.worklist import GRADED_COVERS, KINDS, RUNS_EXAMINED, SERVED_COVERS
+    from server.memory.domain.worklist import (
+        GRADED_COVERS,
+        KINDS,
+        LINK_SUGGESTION,
+        RUNS_EXAMINED,
+        SERVED_COVERS,
+        UPSTREAM_CHANGED,
+    )
 
     served = "2026-01-01T00:00:00"
     listed = next(k for k in KINDS if k.kind == named)
@@ -312,18 +464,17 @@ def _widest_worklist_answer(named: str, limit: int) -> dict[str, Any]:
                 settle_role=k.settle_role,
                 listing_role=k.listing_role,
                 capped=True,
+                groups_total=10**6 if k.kind == UPSTREAM_CHANGED else None,
+                open_conflicts=10**6 if k.kind == "conflict" else None,
+                # The longer of the two reasons a pass answers.
+                paused_reason="cost_cap" if k.kind == LINK_SUGGESTION else None,
             )
             for k in KINDS
         ],
         items=[item] * limit if listed.row else [],
-        entries=[] if listed.row else [entry] * limit,
-        not_listed=[
-            WorklistNotListed(
-                kind=k.kind, cause="unavailable", listing_role="writer", code="C" * 64
-            )
-            for k in KINDS
-        ],
-        unknown_kinds=["x" * 64],
+        entries=[] if listed.row else [_widest_entry(entry, named)] * limit,
+        not_listed=[],
+        unknown_kinds=[],
         served_recorded=True,
         served_covers=SERVED_COVERS,
         served_total=10**9,
@@ -335,22 +486,117 @@ def _widest_worklist_answer(named: str, limit: int) -> dict[str, Any]:
     return output.model_dump(mode="json")
 
 
-def test_the_widest_worklist_answer_for_one_named_kind_fits_the_tool_result_bound() -> None:
+def _widest_entry(entry: Any, named: str) -> Any:
+    """`entry` with the fields its kind adds at their widest: an upstream change whose
+    successor and keep call name keys as long as the entry's, or the most open drafts a
+    namespace holds, each with the longest note."""
+    from server.identity.api.models_worklist import STALE_SECTION
+    from server.knowledge.api.models_anchors import OpenDraftOut
+    from server.knowledge.domain.drafts import NAMESPACE_DRAFTS_MAX, NOTE_CHARS_MAX
+    from server.memory.api.models_upstream import (
+        KeepCall,
+        KeepCallArguments,
+        SuccessorRef,
+        UpstreamCause,
+        UpstreamChange,
+    )
+    from server.memory.domain.worklist import UPSTREAM_CHANGED
+
+    at, key, who = "2026-01-01T00:00:00", "k" * 200, "process:" + "w" * 64
+    if named == UPSTREAM_CHANGED:
+        row = {"key": key, "memory_id": "0" * 36, "agent": "a" * 64}
+        upstream = UpstreamChange(
+            **row,
+            user_id="u" * 64,
+            session_id="s" * 64,
+            relation="derived_from",
+            change="set_aside",
+            changed_at=at,
+            changed_by=who,
+            cause=UpstreamCause(kind="experiment", experiment_key=key),
+            successor=SuccessorRef(**row, user_id="u" * 64, session_id="s" * 64),
+            since=at,
+            version_then=str(2**63),
+            version_then_at=at,
+            version_then_by=who,
+            version_now=str(2**63),
+            also_settles_other_writers=10**6,
+            keep_call=KeepCall(
+                arguments=KeepCallArguments(
+                    namespace="n" * 64,
+                    from_key=key,
+                    to_key=key,
+                    relation="derived_from",
+                    successor_key=key,
+                )
+            ),
+        )
+        return entry.model_copy(
+            update={
+                "user_id": "u" * 64,
+                "session_id": "s" * 64,
+                "upstream": upstream,
+                "upstream_changed_rows": 10**6,
+                "upstream_dependents_flagged": 10**6,
+                "dependent_kind": "hypothesis",
+                "dependent_state": "set_aside",
+            }
+        )
+    if named == STALE_SECTION:
+        draft = OpenDraftOut(
+            draft_id="0" * 36,
+            author=who,
+            author_kind="agent",
+            age_s=10**6,
+            clears_marks=["m" * 64],
+            change_note="x" * NOTE_CHARS_MAX,
+            base_revision=10**6,
+            bytes_delta=10**6,
+        )
+        return entry.model_copy(update={"open_drafts": [draft] * NAMESPACE_DRAFTS_MAX})
+    return entry
+
+
+def test_an_assistant_connection_fits_the_widest_worklist_answer_to_the_tool_result_bound() -> None:
+    """Fails when the worklist answer an assistant connection returns is over the measure
+    `Tools._request` refuses a result over, or when it drops a row of an answer under it,
+    keeps a row after one it dropped, or does not mark its kind truncated."""
     from server.memory.domain.worklist import KINDS
     from server.operations.toolsets import ASSISTANT_FORCED_ARGS, ASSISTANT_LIST_CAPS
+    from server.transport.lean_results import fit_worklist
 
     limit = ASSISTANT_FORCED_ARGS["namespace.worklist"]["limit"]
     assert isinstance(limit, int)
     # The connection lists one kind a call: the bound below is one kind's rows.
     assert ASSISTANT_LIST_CAPS["namespace.worklist"] == {"kinds": 1}
     bound = type(settings).model_fields["assistant_max_tool_result_chars"].default
+
+    cut = []
     for k in KINDS:
         answer = _widest_worklist_answer(k.kind, limit)
-        assert len(answer["items"]) + len(answer["entries"]) == limit
-        # The measure `Tools._request` refuses a result over. A new kind or a new field of
-        # an item, an entry or a kind grows it.
-        size = len(json.dumps(answer, ensure_ascii=False))
-        assert size <= bound, (k.kind, size)
+        # the kind holds exactly the rows listed: only a cut marks it truncated
+        answer["kinds"] = [
+            {**r, "total": limit, "truncated": False} if r["kind"] == k.kind else r
+            for r in answer["kinds"]
+        ]
+        rows = answer["items"] or answer["entries"]
+        assert len(rows) == limit
+        out = fit_worklist(answer, bound)
+        assert len(json.dumps(out, ensure_ascii=False)) <= bound, k.kind
+        kept = out.get("items") or out.get("entries") or []
+        assert kept == rows[: len(kept)], k.kind
+        if len(json.dumps(answer, ensure_ascii=False)) <= bound:
+            assert len(kept) == limit, k.kind
+        else:
+            cut.append(k.kind)
+            (row,) = (r for r in out["kinds"] if r["kind"] == k.kind)
+            assert row["truncated"] is True
+            # no row dropped that fits: one more row puts the answer over
+            key = "items" if answer["items"] else "entries"
+            more = {**out, key: rows[: len(kept) + 1]}
+            assert len(json.dumps(more, ensure_ascii=False)) > bound, k.kind
+    # The kinds whose widest rows go over: an upstream change, a document's open drafts.
+    assert sorted(cut) == ["stale_section", "upstream_changed"]
 
 
 def test_an_assistant_worklist_call_that_names_no_kind_lists_none(offline: list) -> None:
@@ -411,8 +657,117 @@ def test_model_followup_is_adaptive_and_bounded(
     assert state.receipts[-1].origin == "model_tool"
     assert offline[-1] == (
         "loom_memory_get",
-        {"memory_key": "policy", "org": "org", "namespace": "ns"},
+        {
+            "memory_key": "policy",
+            "reply_chars": settings.assistant_max_tool_result_chars,
+            "org": "org",
+            "namespace": "ns",
+        },
     )
+
+
+def test_the_model_reads_a_long_document_on_by_its_cut_next(
+    offline: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the call a document page names in `cut.next`, sent as the result gives
+    it, is refused as an input outside the tool's schema, or when the `reply_chars` it
+    names raises the tool result bound."""
+    bound = settings.assistant_max_tool_result_chars
+    follow = {
+        "source_uri": "doc/handbook",
+        "namespace": "ns",
+        "reply_chars": bound * 10,
+        "reply_offset": 5,
+        "reply_set": "a" * 32,
+    }
+    first = {
+        "found": True,
+        "content": "first",
+        "truncated": True,
+        "cut": {"reason": "reply_budget", "next": {"tool": "loom_fetch", "arguments": follow}},
+    }
+    pages: list[dict[str, Any]] = []
+
+    async def request(self: tools.Tools, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name != "loom_fetch":
+            return {"results": []}
+        pages.append(args)
+        return first if "reply_offset" not in args else {"found": True, "content": " rest"}
+
+    class Replay:
+        async def stream(self, messages: list, descriptors: list, maximum: int, turn: model.Turn):
+            turn.sent = turn.usage_complete = True
+            turn.usage, turn.stop = model.Usage(100, 10), "tool_calls"
+            if not pages:
+                turn.calls = [model.ToolCall("a", "loom_fetch", '{"source_uri":"doc/handbook"}')]
+            elif len(pages) == 1:
+                nxt = json.loads(messages[-1]["content"])["cut"]["next"]
+                turn.calls = [model.ToolCall("b", nxt["tool"], json.dumps(nxt["arguments"]))]
+            else:
+                turn.stop, turn.text = "stop", "The handbook reads first, then the rest."
+                yield turn.text
+
+    monkeypatch.setattr(tools.Tools, "_request", request)
+    monkeypatch.setattr(model, "model_for", lambda *_: Replay())
+    state, _ = run()
+    assert state.turns == 3 and len(pages) == 2
+    assert pages[1] == {**follow, "reply_chars": bound, "org": "org"}
+
+
+def test_the_model_reads_the_rest_of_a_cut_document_search_by_its_cut_next(
+    offline: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the page a cut `knowledge.search` reply names in `cut.next`, sent as the
+    result gives it, is refused as an input outside the tool's schema or as a repeat of
+    the search it continues, or when the `reply_chars` it names raises the result bound."""
+    bound = settings.assistant_max_tool_result_chars
+    follow = {
+        "page": "page/0123456789abcdef@3",
+        "org": "org",
+        "namespace": "ns",
+        "query": "deploy runbook",
+        "reply_chars": bound * 10,
+    }
+    first = {
+        "results": [{"source_uri": "doc/runbook", "content": "first"}],
+        "cut": {
+            "reason": "reply_budget",
+            "dropped": 2,
+            "next": {"tool": "loom_knowledge_search", "arguments": follow},
+        },
+    }
+    rest = {"results": [{"source_uri": "doc/deploy", "content": "rest"}]}
+    searches: list[dict[str, Any]] = []
+
+    async def request(self: tools.Tools, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name != "loom_knowledge_search" or args["query"] != "deploy runbook":
+            return {"results": []}
+        searches.append(args)
+        return rest if args.get("page") else first
+
+    class Replay:
+        async def stream(self, messages: list, descriptors: list, maximum: int, turn: model.Turn):
+            turn.sent = turn.usage_complete = True
+            turn.usage, turn.stop = model.Usage(100, 10), "tool_calls"
+            # The page is read from `cut.next` alone: the model is never offered it.
+            offered = {t["function"]["name"]: t["function"] for t in descriptors}
+            assert "page" not in offered["loom_knowledge_search"]["parameters"]["properties"]
+            if not searches:
+                call = '{"query":"deploy runbook"}'
+                turn.calls = [model.ToolCall("a", "loom_knowledge_search", call)]
+            elif len(searches) == 1:
+                nxt = json.loads(messages[-1]["content"])["cut"]["next"]
+                turn.calls = [model.ToolCall("b", nxt["tool"], json.dumps(nxt["arguments"]))]
+            else:
+                turn.stop, turn.text = "stop", "The runbook, then the deploy guide."
+                yield turn.text
+
+    monkeypatch.setattr(tools.Tools, "_request", request)
+    monkeypatch.setattr(model, "model_for", lambda *_: Replay())
+    state, _ = run()
+    assert state.turns == 3 and len(searches) == 2
+    assert searches[1] == {**follow, "reply_chars": bound}
+    assert [r.result for r in state.receipts if r.op == "knowledge.search"][-2:] == [first, rest]
 
 
 @pytest.mark.parametrize("name", ["loom_assistant_ask", "loom_memory_set", "loom_token_mint"])
@@ -436,10 +791,12 @@ def test_model_cannot_expand_the_tool_roster(
 def test_scope_and_duplicate_queries_refuse_before_dispatch(offline: list) -> None:
     async def scenario() -> None:
         tool = tools.Tools("org", "ns", "t", "r")
-        with pytest.raises(AuthInsufficientError):
+        with pytest.raises(AssistantUpstreamError, match="scope") as refused:
             await tool.call(
                 "loom_memory_search", {"query": "x", "org": "other"}, origin="model_tool"
             )
+        # The model asked for another scope: its own fault, never the caller's grant.
+        assert refused.value.extra["reason"] == "model_failed"
         await tool.call(
             "loom_memory_search", {"query": "  Policy  ", "top_k": 3}, origin="host_context"
         )
@@ -501,9 +858,7 @@ def test_zero_input_usage_retains_the_reservation(offline, monkeypatch):
             yield turn.text
 
     monkeypatch.setattr(model, "model_for", lambda *_: Replay())
-    monkeypatch.setattr(
-        service, "current_definition", lambda: service.Definition("fake", "claude-haiku-4-5")
-    )
+    definition = service.Definition("fake", "claude-haiku-4-5")
 
     async def scenario():
         acc = cost_accumulator.begin_op()
@@ -512,7 +867,7 @@ def test_zero_input_usage_retains_the_reservation(offline, monkeypatch):
             _ = [
                 frame
                 async for frame in agent._model(
-                    state, [{"role": "user", "content": "policy"}], [], model.Turn()
+                    state, [{"role": "user", "content": "policy"}], [], model.Turn(), definition
                 )
             ]
         assert state.spent == acc.cost_usd > 0 and acc.cost_estimated
@@ -584,9 +939,11 @@ def test_budget_refusal_sends_no_model(
         run()
 
 
-def _openai(text: str = "answer", stop: str = "stop", usage: bool = True) -> OpenAIStream:
+def _chat_completions(
+    text: str = "answer", stop: str = "stop", usage: bool = True
+) -> ChatCompletionsStream:
     turn = model.Turn()
-    parser = OpenAIStream(turn)
+    parser = ChatCompletionsStream(turn)
     parser.feed({"choices": [{"delta": {"content": text}, "finish_reason": stop}]})
     turn.text = text
     if usage:
@@ -604,8 +961,8 @@ def _openai(text: str = "answer", stop: str = "stop", usage: bool = True) -> Ope
     return parser
 
 
-def test_openai_requires_terminal_marker_and_preserves_usage() -> None:
-    parser = _openai()
+def test_chat_completions_requires_terminal_marker_and_preserves_usage() -> None:
+    parser = _chat_completions()
     with pytest.raises(AssistantUpstreamError, match="terminal"):
         parser.finish()
     parser.feed(None)
@@ -615,18 +972,18 @@ def test_openai_requires_terminal_marker_and_preserves_usage() -> None:
 
 @pytest.mark.parametrize("stop", ["length", "content_filter", "refusal", "", "unknown"])
 def test_provider_partial_stops_refuse_completion(stop: str) -> None:
-    parser = _openai(stop=stop)
+    parser = _chat_completions(stop=stop)
     parser.feed(None)
     with pytest.raises(AssistantUpstreamError):
         parser.finish()
 
 
 def test_missing_or_repeated_usage_fails_closed() -> None:
-    parser = _openai(usage=False)
+    parser = _chat_completions(usage=False)
     parser.feed(None)
     with pytest.raises(AssistantUpstreamError, match="usage"):
         parser.finish()
-    parser = _openai()
+    parser = _chat_completions()
     with pytest.raises(AssistantUpstreamError, match="repeated usage"):
         parser.feed({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 1}})
 
@@ -1060,28 +1417,126 @@ def test_mirror_marker_precedes_native_producer_work(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_unverified_citation_withholds_terminal_done(offline, monkeypatch):
-    class Forged:
+def _whole_answer(
+    monkeypatch: pytest.MonkeyPatch, text: str, question: str = "policy"
+) -> tuple[runtime.Answer, list[bytes]]:
+    """An answer of `text` to `question`, read as the whole-answer route and
+    `assistant.ask` read it (no live events): the answer and the frames it sent."""
+
+    class Writes:
         async def stream(self, messages, descriptors, maximum, turn):
             turn.sent = turn.usage_complete = True
             turn.usage, turn.stop = model.Usage(100, 10), "stop"
-            turn.text = "[memory:unread@v1]"
+            turn.text = text
             yield turn.text
 
-    monkeypatch.setattr(model, "model_for", lambda *_: Forged())
+    monkeypatch.setattr(model, "model_for", lambda *_: Writes())
 
-    async def scenario():
-        received = []
-        with pytest.raises(AssistantUpstreamError, match="unverified"):
+    async def scenario() -> tuple[runtime.Answer, list[bytes]]:
+        answer = runtime.Answer()
+        received = [
+            frame
             async for frame in runtime.stream(
+                runtime.Ticket("org", "ns", "t", 1, "viewer"),
+                [{"role": "user", "content": question}],
+                answer,
+            )
+        ]
+        return answer, received
+
+    return asyncio.run(scenario())
+
+
+def test_an_unverified_citation_is_marked_and_the_answer_keeps_its_text(offline, monkeypatch):
+    answer, received = _whole_answer(monkeypatch, "The policy is weekly [memory:unread@v1].")
+    assert "".join(answer.text) == "The policy is weekly [memory:unread@v1]."
+    assert [(c.text, c.verified, c.reason) for c in answer.citations] == [
+        ("[memory:unread@v1]", False, "this answer did not read this source")
+    ]
+    assert answer.support == "unsupported"
+    assert received[-1] == b"data: [DONE]\n\n"
+    checked = json.loads(received[-2].removeprefix(b"data: "))
+    assert checked["object"] == "loom.citations"
+    assert [(c["text"], c["verified"]) for c in checked["citations"]] == [
+        ("[memory:unread@v1]", False)
+    ]
+    assert checked["support"] == "unsupported"
+
+
+def test_an_unknown_name_is_listed_and_makes_the_answer_unsupported(offline, monkeypatch):
+    async def unknown(text: str) -> list[str]:
+        return ["memory.frobnicate"] if "memory.frobnicate" in text else []
+
+    monkeypatch.setattr(runtime.citations, "unknown_names", unknown)
+    # A greeting reads nothing, so only the name makes the answer unsupported.
+    answer, received = _whole_answer(monkeypatch, "Call `memory.frobnicate`.", question="hello")
+    assert answer.state is not None and answer.state.receipts == []
+    assert "".join(answer.text) == "Call `memory.frobnicate`."
+    assert answer.unknown_names == ["memory.frobnicate"]
+    assert answer.support == "unsupported"
+    assert received[-1] == b"data: [DONE]\n\n"
+
+
+def _provider_failure(monkeypatch: pytest.MonkeyPatch, error: Exception) -> dict[str, Any]:
+    """The error body an answer whose model call raised `error` ends with."""
+
+    class Fails:
+        async def stream(self, messages, descriptors, maximum, turn):
+            raise error
+            yield ""
+
+    monkeypatch.setattr(model, "model_for", lambda *_: Fails())
+
+    async def scenario() -> AssistantUpstreamError:
+        with pytest.raises(AssistantUpstreamError) as raised:
+            async for _ in runtime.stream(
                 runtime.Ticket("org", "ns", "t", 1, "viewer"),
                 [{"role": "user", "content": "policy"}],
                 runtime.Answer(),
             ):
-                received.append(frame)
-        assert b"data: [DONE]\n\n" not in received
+                pass
+        return raised.value
 
-    asyncio.run(scenario())
+    failed = asyncio.run(scenario())
+    return classified(failed.to_detail(), failed.status_code)
+
+
+@pytest.mark.parametrize(
+    ("status", "retry"),
+    [
+        # The provider refused the request itself (a parameter it does not take, a key or
+        # model it does not know): the same request is refused again.
+        (400, None),
+        (401, None),
+        (404, None),
+        # Busy or failing: the same request may pass later.
+        (429, 5),
+        (500, 5),
+        (503, 5),
+    ],
+)
+def test_a_provider_refusal_names_its_status_not_an_invalid_response(
+    offline, monkeypatch, status, retry
+):
+    # A model provider answering 400 never started the answer: the reason the person
+    # reads names the provider's status.
+    request = httpx.Request("POST", "https://provider.invalid/v1/responses")
+    response = httpx.Response(status, request=request)
+    detail = _provider_failure(
+        monkeypatch, httpx.HTTPStatusError(str(status), request=request, response=response)
+    )
+    assert detail["message"] == f"the model provider answered HTTP {status}"
+    assert detail["retryable"] is (retry is not None)
+    assert detail.get("retry_after_s") == retry
+    assert detail["category"] == ("dependency" if retry else "configuration")
+
+
+@pytest.mark.parametrize("failed", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_a_provider_that_cannot_be_reached_says_so(offline, monkeypatch, failed):
+    request = httpx.Request("POST", "https://provider.invalid/v1/responses")
+    detail = _provider_failure(monkeypatch, failed("refused", request=request))
+    assert detail["message"] == "the model provider could not be reached"
+    assert (detail["retryable"], detail["retry_after_s"]) == (True, 5)
 
 
 def test_text_only_in_history_is_never_a_verified_citation_or_counted_as_support(
@@ -1115,13 +1570,10 @@ def test_text_only_in_history_is_never_a_verified_citation_or_counted_as_support
     async def asked(cited: bool) -> tuple[runtime.Answer, list[bytes]]:
         monkeypatch.setattr(model, "model_for", lambda *_: Repeats(cited=cited))
         answer, received = runtime.Answer(), []
-        with contextlib.ExitStack() as raised:
-            if cited:
-                raised.enter_context(pytest.raises(AssistantUpstreamError, match="unverified"))
-            async for frame in runtime.stream(
-                runtime.Ticket("org", "ns", "t", 1, "viewer"), messages, answer
-            ):
-                received.append(frame)
+        async for frame in runtime.stream(
+            runtime.Ticket("org", "ns", "t", 1, "viewer"), messages, answer
+        ):
+            received.append(frame)
         return answer, received
 
     def read(answer: runtime.Answer) -> tuple[str, list[Receipt]]:
@@ -1137,10 +1589,11 @@ def test_text_only_in_history_is_never_a_verified_citation_or_counted_as_support
     answer, received = asyncio.run(asked(cited=True))
     text, receipts = read(answer)
     assert text == quoted
-    citations = evidence.verify(text, receipts)
-    assert [(c.ref, c.verified) for c in citations] == [(key, False)]
-    assert evidence.support(text, receipts, citations) != "supported"
-    assert b"data: [DONE]\n\n" not in received
+    # The repeated citation is marked: its source was not read in this answer.
+    assert [(c.ref, c.verified) for c in answer.citations] == [(key, False)]
+    assert answer.citations == evidence.verify(text, receipts)
+    assert answer.support == "unsupported"
+    assert received[-1] == b"data: [DONE]\n\n"
 
     answer, received = asyncio.run(asked(cited=False))
     text, receipts = read(answer)
@@ -1154,11 +1607,11 @@ def test_text_only_in_history_is_never_a_verified_citation_or_counted_as_support
     "question", ["Who calls `authorize_request`?", "Where is `app/auth.py:12` implemented?"]
 )
 def test_named_code_routing_recognizes_definition_and_caller_questions(question):
-    assert context.initial(question)[0][0] == "code.symbol"
+    assert context.initial([question])[0][0] == "code.symbol"
 
 
 def test_greeting_does_not_force_context_calls():
-    assert context.initial("Hello!") == []
+    assert context.initial(["Hello!"]) == []
 
 
 def test_model_step_limit_refuses_a_followup_before_dispatch(offline, monkeypatch):
@@ -1308,7 +1761,7 @@ def test_tool_failure_records_no_receipt_and_withholds_done(offline, monkeypatch
     async def request(self, name, args):
         attempted.append(name)
         if origin == "host_context" or name == "loom_memory_get":
-            raise AssistantUpstreamError("injected tool failure")
+            raise AssistantUpstreamError("injected tool failure", reason="tool_failed")
         return {"results": []}
 
     class Followup:
@@ -1533,6 +1986,16 @@ def test_history_citations_bind_the_requested_key_and_returned_value(
     text = f"A historical claim [memory:{key}@v{version}]."
     assert evidence.verify(text, [receipt])[0].verified is expected
     assert not evidence.verify(text, [])[0].verified
+
+
+def test_a_verified_citation_beside_an_unread_one_keeps_the_answer_supported() -> None:
+    # The dashboard labels such an answer "Partly confirmed: 1 of 2 sources found in Loom".
+    head = {"found": True, "version": 7, "version_text": "7", "value": "weekly"}
+    receipts = [Receipt("memory.get", {"memory_key": "kept"}, head, "model_tool", 1)]
+    text = "It is weekly [memory:kept@v7], set by the platform team [memory:unread@v1]."
+    cited = evidence.verify(text, receipts)
+    assert [c.verified for c in cited] == [True, False]
+    assert evidence.support(text, receipts, cited) == "supported"
 
 
 def test_a_version_or_key_no_read_returned_is_never_a_verified_citation():
@@ -1855,23 +2318,23 @@ def test_a_worklist_answer_completes_when_it_names_its_rows_in_plain_words(
     answer = runtime.Answer()
 
     async def scenario():
-        received = []
-        refused = pytest.raises(AssistantUpstreamError, match="unverified")
-        with refused if cited else contextlib.nullcontext():
+        return [
+            frame
             async for frame in runtime.stream(
                 runtime.Ticket("org", "ns", "t", 1, "viewer"),
                 [{"role": "user", "content": "What waits for a decision here?"}],
                 answer,
-            ):
-                received.append(frame)
-        return received
+            )
+        ]
 
     received = asyncio.run(scenario())
     assert requested == [("loom_namespace_worklist", 5)]
-    assert (b"data: [DONE]\n\n" in received) is not cited
+    assert received[-1] == b"data: [DONE]\n\n"
     checked = [json.loads(f[len(b"data: ") :]) for f in received if b'"loom.citations"' in f]
     if cited:
-        assert checked == []
+        # A worklist row is no memory read: each citation of one is marked unverified.
+        assert [c["verified"] for c in checked[0]["citations"]] == [False, False]
+        assert checked[0]["support"] == "unsupported"
         return
     rows = "deploy/rule-0 (version 1, 3 reads); deploy/rule-1 (version 2, 2 reads)"
     assert "".join(answer.text) == f"2 conflicts wait for an admin: {rows}."

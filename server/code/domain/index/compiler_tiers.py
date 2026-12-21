@@ -63,11 +63,12 @@ TIERS: tuple[TierSpec, ...] = (
     TierSpec(
         "jvm",
         "scip-java",
-        "Java / Scala",
+        "Java / Kotlin / Scala",
         "scip_commit_jvm",
         ("code_scip_jvm_delta", "code_scip_apply"),
-        "Per-merge delta in the tier's working tree, one build per Maven root the window "
-        "touches; a first run indexes the tree. Uploads through code.scip_ingest move it too.",
+        "Per-merge delta in the tier's working tree, one build per Maven, Gradle or sbt root "
+        "the window touches; a first run indexes the tree. Uploads through code.scip_ingest "
+        "move it too.",
     ),
 )
 WATERMARK_KEYS: tuple[str, ...] = tuple(t.watermark_key for t in TIERS)
@@ -97,7 +98,7 @@ SUFFIXES: dict[str, tuple[str, ...]] = {
     "typescript": (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"),
     "go": (".go",),
     "python": (".py", ".pyi"),
-    "jvm": (".java", ".scala"),
+    "jvm": (".java", ".kt", ".scala"),
 }
 
 

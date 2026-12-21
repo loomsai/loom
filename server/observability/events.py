@@ -14,13 +14,18 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
 
 from server.core.ch import get_client
-from server.core.ch_writes import batched_insert_settings, encodable_row
+from server.core.ch_writes import batched_insert_settings, dedup_settings, encodable_row
 from server.observability.instance import stamp_row
+
+if TYPE_CHECKING:
+    from server.observability.cost_accumulator import ModelCost
 
 log = logging.getLogger(__name__)
 
@@ -30,9 +35,9 @@ SHUTDOWN_DRAIN_S = 5.0
 
 
 def for_this_cell(event: AgentEvent) -> AgentEvent:
-    """A request event for an org a cell does not hold keeps its op, timing and
-    outcome but names no tenant: its org, identity and arguments belong to another
-    cell, whose erasure never reaches this one (docs/architecture/cells.md)."""
+    """A request event for an org a cell does not hold keeps its op, timing, outcome
+    and spend but names no tenant: its org, identity, turn and arguments belong to
+    another cell, whose erasure never reaches this one (docs/architecture/cells.md)."""
     from server.auth import tenancy
 
     if event.kind != "request" or tenancy.attributable(event.org):
@@ -47,6 +52,10 @@ def for_this_cell(event: AgentEvent) -> AgentEvent:
         memory_key="",
         impersonated_by="",
         run_id="",
+        prompt_id="",
+        tool_call_id="",
+        bot="",
+        audience="",
         subject="",
         consumer="",
         args={},
@@ -96,15 +105,14 @@ class AgentEvent:
     # request's own `consumer`, else the token's subject class. Its own
     # column; `args` carries the raw request value too.
     consumer: str = ""
-    # Size of what the call handed back to the agent, in tokens (len of the
-    # serialized response JSON / 4 — the chars/4 estimate the MCP listing
-    # budget uses). 0 = unknown (a failed call).
+    # Size of what the call handed back to the agent, in estimated tokens (UTF-8
+    # bytes / 4 by content class, `token_estimate`). 0 = unknown (a failed call).
     # The LLM columns above are what the server spent; this
     # is what the agent has to read.
     response_tokens: int = 0
-    # The traffic class the request ran under — production |
-    # interactive | bench — resolved from the token claim, the namespace row
-    # or the request's hint.
+    # The traffic class the request ran under (production, interactive, bench or
+    # background), from the token claim, the namespace row or the request's hint;
+    # '' on a worker row, which is no request.
     traffic_class: str = ""
     # The verified token subject that made the call
     # (`sa:<client>-<hash>` for a service account, the login subject for a
@@ -122,6 +130,17 @@ class AgentEvent:
     budget_ms: int = 0
     # The logical request marks itself before any mirror admission.
     mirror_marked: bool = False
+    # The prompt and the tool call this call served, as its caller declared them
+    # (`ledger.turn_identity`); '' when it declared none or a malformed one.
+    prompt_id: str = ""
+    tool_call_id: str = ""
+    # The bot the call ran as and the principal its answer reached; '' when unrecorded.
+    bot: str = ""
+    audience: str = ""
+    # Model calls with no price for the call's kind (`cost_accumulator.is_priced_for`).
+    unpriced_calls: int = 0
+    # Each model's share of the spend (`_Accumulator.breakdown`); [] for no model call.
+    cost_by_model: list[ModelCost] = field(default_factory=list)
 
     def to_row(self) -> dict[str, Any]:
         row: dict[str, Any] = {
@@ -156,6 +175,12 @@ class AgentEvent:
             "budget_ms": self.budget_ms,
             "mirror_marked": int(self.mirror_marked),
             "response_tokens": self.response_tokens,
+            "prompt_id": self.prompt_id,
+            "tool_call_id": self.tool_call_id,
+            "bot": self.bot,
+            "audience": self.audience,
+            "unpriced_calls": min(self.unpriced_calls, _UINT16_MAX),
+            "cost_by_model": _cost_entries(self.cost_by_model, self.upstream_cost_usd),
             "consumer": self.consumer,
             "traffic_class": self.traffic_class,
             # Which build wrote the row (the /v1/health field);
@@ -164,6 +189,46 @@ class AgentEvent:
         }
         # `?` stands for what UTF-8 cannot encode, so the insert encodes every row it carries.
         return encodable_row(stamp_row(row))
+
+
+# not a setting: the largest value of a UInt16 column
+_UINT16_MAX = 0xFFFF
+# not a setting: the largest value of a UInt32 column
+_UINT32_MAX = 0xFFFFFFFF
+_MICRO = Decimal(1_000_000)
+
+
+def _micros(usd: float) -> int:
+    # What the driver stores in a Decimal(18, 6) column: the value's text, truncated.
+    return int(Decimal(str(usd)) * _MICRO)
+
+
+def _cost_entries(entries: Sequence[ModelCost], total_usd: float) -> list[tuple[Any, ...]]:
+    """`cost_by_model` tuples in the column's element order, each count capped at its
+    column's width. Costs go to the driver as micro-dollar `Decimal`s that sum to the
+    stored `upstream_cost_usd` exactly: each entry after the first is truncated and
+    capped at what the total has left, and the first (costliest) takes the rest."""
+    left = _micros(total_usd)
+    tail: list[int] = []
+    for e in entries[1:]:
+        share = min(max(0, _micros(e.cost_usd)), left)
+        tail.append(share)
+        left -= share
+    micros = [max(0, left), *tail] if entries else []
+    return [
+        (
+            e.model,
+            e.kind,
+            min(e.calls, _UINT16_MAX),
+            min(e.input, _UINT32_MAX),
+            min(e.cache_read, _UINT32_MAX),
+            min(e.cache_write, _UINT32_MAX),
+            min(e.output, _UINT32_MAX),
+            Decimal(micro) / _MICRO,
+            min(e.unpriced, _UINT16_MAX),
+        )
+        for e, micro in zip(entries, micros, strict=True)
+    ]
 
 
 @dataclass
@@ -237,6 +302,22 @@ class EventEmitter:
                     n,
                     event.operation,
                 )
+
+    def emit_threadsafe(self, event: AgentEvent) -> None:
+        """`emit` from any thread (a botocore send, a credential refresh): the queue is the
+        event loop's, so off the loop the event is handed to the drain task's loop, and
+        dropped while no drain runs. Never raises."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            task = self._task
+            if task is not None and not task.done():
+                try:
+                    task.get_loop().call_soon_threadsafe(self.emit, event)
+                except RuntimeError:  # the loop closed meanwhile
+                    pass
+            return
+        self.emit(event)
 
     def stats(self) -> dict[str, int]:
         return {
@@ -335,8 +416,26 @@ def get_emitter() -> EventEmitter:
     return _emitter
 
 
-async def write_private_event(event: AgentEvent) -> None:
-    """Write a mirror's event inside its private scope, without shared queue statistics."""
+async def write_event(event: AgentEvent, *, token: str = "") -> None:
+    """Commit one event outside the queue, awaited and visible on return: for a row that
+    must neither be dropped nor land late (a booking a quota reads). An insert naming the
+    `token` of one that landed is dropped, so a retry of an insert whose answer was lost
+    lands nothing twice. A mirror-marked event or one of a reserved namespace is refused
+    (ValueError), as the queue drops them; raises what the insert raises."""
+    from server.core.naming import is_reserved_name
+
+    if event.mirror_marked or is_reserved_name(event.namespace):
+        raise ValueError("a mirror's or a reserved namespace's event is not written here")
+    await get_client().insert(
+        "loom.agent_events",
+        [for_this_cell(event).to_row()],
+        settings=dedup_settings(token, batched_insert_settings()),
+    )
+
+
+async def write_private_event(event: AgentEvent, *, token: str = "") -> None:
+    """Write a mirror's event inside its private scope, without shared queue statistics;
+    `token` as `write_event` takes it."""
     from server.core.diagnostics import codes_only
     from server.core.naming import is_mirror_name
 
@@ -345,7 +444,7 @@ async def write_private_event(event: AgentEvent) -> None:
     await get_client().insert(
         "loom.agent_events_private",
         [for_this_cell(event).to_row()],
-        settings=batched_insert_settings(),
+        settings=dedup_settings(token, batched_insert_settings()),
         required_columns=frozenset({"mirror_marked"}),
     )
 

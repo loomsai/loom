@@ -1,0 +1,7 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads a document source assigned to a worker whose `access` was switched
+-- (`ACCESS_SWITCH_MIGRATION` in server/knowledge/domain/sources.py): one that withholds the
+-- copies a source switched to `mirrored` left in its namespace, retires the entries such a
+-- switch queues (reason `access_changed`) and starts no turn while the previous home's
+-- entry is pending. knowledge.source.worker_assign switches a source only once every live
+-- process runs this version (`machines.fleet_at`).

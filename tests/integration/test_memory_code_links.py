@@ -19,6 +19,7 @@ import functools
 import json
 import os
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from typing import Any
 import pytest
 
 from tests.integration._indexed_repo import Repo as _Repo
-from tests.integration._indexed_repo import index_commit
+from tests.integration._indexed_repo import index_commit, registry_snapshot
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -62,10 +63,20 @@ _FUTURE = """class Planner:
 _index = functools.partial(index_commit, ORG)
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _registry_kept() -> Iterator[None]:
+    """`registry_snapshot` for the whole file, between its tests too."""
+    from server.code.app.index import repo_registry
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(repo_registry, "refresh_db_repos", registry_snapshot)
+        yield
+
+
 @pytest.fixture
 async def env(ch_client, tmp_path, monkeypatch):
     global TRUNK, BRANCH, MEM, FLAGGED, QUEUE_START
-    import server.code.app.memory_links as code_side
+    from server.code.app.index import repo_registry
     from server.code.domain.index.repos import RepoConfig, set_registry_repos
     from server.core.ch import get_client
     from server.settings import settings
@@ -99,12 +110,9 @@ async def env(ch_client, tmp_path, monkeypatch):
     # a lessons read is not cut by its wall-clock bound: these tests assert which
     # lessons are served, and tests/unit/test_code_result_lessons.py covers the bound
     monkeypatch.setattr(settings, "code_enrich_timeout_s", 30.0)
+    # Per test as well, for a module that imports `env` without `_registry_kept`.
+    monkeypatch.setattr(repo_registry, "refresh_db_repos", registry_snapshot)
     set_registry_repos(entries, frozenset())
-
-    async def _no_refresh() -> None:
-        return None
-
-    monkeypatch.setattr(code_side, "refresh_repos", _no_refresh)
     yield repo
     set_registry_repos([], frozenset())
 
@@ -1155,6 +1163,11 @@ async def test_removed_code_that_returns_elsewhere_is_found_and_served_again(env
 async def test_code_gone_past_the_search_window_returns_only_in_its_own_file(
     env, ch_client
 ) -> None:
+    """A full recheck (a force-push) covers the lost link and keeps the time it was lost
+    at, so it does not restart the days the link is searched for in other files."""
+    from server.code.app import memory_links as code
+    from server.memory.store import code_links as store
+
     repo = env
     cpp = "namespace DB {\nint fetch_rows(int n) { return n; }\n}\n"
     c1 = repo.commit({"src/A.cpp": cpp})
@@ -1169,6 +1182,12 @@ async def test_code_gone_past_the_search_window_returns_only_in_its_own_file(
         "WHERE org = {o:String} AND namespace = {n:String} SETTINGS mutations_sync = 2",
         parameters={"o": ORG, "n": MEM},
     )
+    (lost,) = await store.for_memories(ORG, [mid])
+    await code.set_checked_head(ORG, TRUNK, "", mark=code.MEMORY_CHECKED)
+    await _pass()
+    (covered,) = await store.for_memories(ORG, [mid])
+    assert covered == lost | {"version": covered["version"], "covered": 1}
+    assert covered["version"] > lost["version"]
     c3 = repo.commit({"src/B.cpp": cpp})
     await _index(TRUNK, repo, c3, ["src/B.cpp"])
     await _pass()

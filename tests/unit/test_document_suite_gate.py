@@ -216,7 +216,7 @@ def test_a_read_that_fails_refuses_new_text(monkeypatch: pytest.MonkeyPatch, fai
 
 # The writers of a row that stores no text: a deletion, a move's delete of the source
 # and a restore's undo.
-_NO_TEXT_WRITERS = {"_delete", "_bulk_delete", "_delete_source", "_undo"}
+_NO_TEXT_WRITERS = {"_delete_found", "_bulk_delete_judged", "_delete_source", "_undo"}
 _STORE = "server.knowledge.store.documents"
 
 
@@ -270,7 +270,6 @@ def test_every_document_writer_passes_an_admission() -> None:
         "server/knowledge/app/ingest_run.py",
         "server/knowledge/app/move.py",
         "server/knowledge/app/restore.py",
-        "server/knowledge/app/source_retag.py",
         "server/knowledge/app/source_sync_mirror.py",
         "server/knowledge/app/source_worker_turns.py",
         "server/knowledge/app/writes.py",
@@ -314,8 +313,49 @@ def test_the_refusal_names_the_address_the_suite_and_the_hash() -> None:
         "passed": 2,
         "failed": 1,
         "unavailable": 0,
+        "drifted": 0,
         "content_sha256": NEW,
     }
+
+
+def test_a_held_text_keeps_its_drifted_cases_in_the_refusal_and_the_sync_record() -> None:
+    """Fails when the cases left out because their pinned evidence changed are served
+    by the refusal and lost from the record a source's status reads."""
+    from server.knowledge.domain import document_gate as rules
+    from server.knowledge.domain.sources import checks_held_shown
+
+    held = _held(state="missing", failed=0, drifted=2)
+    error = ChecksRequiredError([held], narrowed=False)
+    assert error.extra["held"][0]["drifted"] == 2
+    # Results cannot clear drift: the message names the re-pin, then results for the
+    # address at the revision it writes.
+    assert error.message.startswith(
+        f"'{URI}' is held by required regression suite 'billing' (revision 3, missing): "
+        "2 cases drifted: the pinned evidence changed or is gone; an administrator of the "
+        "namespace pins the current evidence (Pin current evidence on the Regression suites "
+        "page, or `loom suites show billing --namespace <namespace> --out suite.json`, then "
+    )
+    assert error.message.endswith(
+        "removed from suite.json first), then records passing results at the new revision "
+        f"for content hash {NEW} with knowledge.suites.submit_results (source_uri), then "
+        "send the same write again."
+    )
+    for message in (
+        ChecksRequiredError([_held()], narrowed=False).message,
+        ChecksRequiredError([held], narrowed=True).message,  # served no counts, so no drift
+    ):
+        assert "drifted" not in message and "new revision" not in message
+        assert message.endswith(
+            f"records passing results for content hash {NEW} with "
+            "knowledge.suites.submit_results (source_uri), then send the same write again."
+        )
+    record = rules.held_record(held, revision="")
+    assert record["drifted"] == 2
+    (shown,) = checks_held_shown({"checks_held": {"k": record}})["checks_held"]
+    assert (shown["state"], shown["drifted"]) == ("missing", 2)
+    # a record a build without the field wrote reads no drift
+    del record["drifted"]
+    assert checks_held_shown({"checks_held": {"k": record}})["checks_held"][0]["drifted"] == 0
 
 
 def test_a_narrowed_token_gets_no_state_and_no_counts(monkeypatch: pytest.MonkeyPatch) -> None:

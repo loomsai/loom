@@ -1,0 +1,85 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/search",
+    "query": {},
+    "body": {
+      "filter": {
+        "property": "object",
+        "value": "page"
+      },
+      "page_size": 100
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [
+        {
+          "object": "page",
+          "id": "a8267622-4d09-5cbf-acf3-89ef2fe37142",
+          "created_time": "2026-03-02T09:00:00.000Z",
+          "last_edited_time": "2026-03-02T09:00:00.000Z",
+          "parent": {
+            "type": "workspace",
+            "workspace": true
+          },
+          "in_trash": false,
+          "properties": {
+            "title": {
+              "id": "title",
+              "type": "title",
+              "title": [
+                {
+                  "type": "text",
+                  "text": {
+                    "content": "Shared",
+                    "link": null
+                  },
+                  "plain_text": "Shared",
+                  "href": null
+                }
+              ]
+            }
+          },
+          "url": "https://pages.example.test/a8267622-4d09-5cbf-acf3-89ef2fe37142",
+          "public_url": null
+        },
+        {
+          "object": "page",
+          "id": "b3306165-c920-5945-bf25-e6df8b2948aa",
+          "created_time": "2026-03-02T09:00:00.000Z",
+          "last_edited_time": "2026-03-02T09:00:00.000Z",
+          "parent": {
+            "type": "workspace",
+            "workspace": true
+          },
+          "in_trash": false,
+          "properties": {
+            "title": {
+              "id": "title",
+              "type": "title",
+              "title": [
+                {
+                  "type": "text",
+                  "text": {
+                    "content": "Exposed",
+                    "link": null
+                  },
+                  "plain_text": "Exposed",
+                  "href": null
+                }
+              ]
+            }
+          },
+          "url": "https://pages.example.test/b3306165-c920-5945-bf25-e6df8b2948aa",
+          "public_url": null
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "7ac43c55-991d-5798-8be1-7ff2657f129d"
+    }
+  }
+}

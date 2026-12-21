@@ -9,7 +9,8 @@ sets are added only by a person, once every replica runs the migration that adds
 A defect these fail on: a setter that stores its change before it judges it, or never
 judges it, one that refuses a person, one that judges a change closing nothing, one that
 passes an agent's change under Agent drafts, a refusal over a namespace the caller cannot
-read that names it, or a prefix stored before the fleet enforces it."""
+read that names it, a prefix stored before the fleet enforces it, or a repository card
+written beside a refused switch."""
 
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ from server.identity.api.models import NamespaceRegisterInput
 from server.identity.app import namespace
 from server.identity.app.namespace_autoregister import AUTO_REGISTER_TAG
 from server.knowledge.api.models_sources import KnowledgeSourceUpdateInput
-from server.knowledge.app import anchor_reconcile, document_rules, sources
+from server.knowledge.app import anchor_reconcile, catalog_admin, document_rules, sources
 from server.knowledge.domain import document_review
 from server.knowledge.domain.sources import KnowledgeSource, items_from_config
 from server.knowledge.store.document_rules import RulesRow, rules_row
@@ -245,6 +246,28 @@ async def test_every_scope_setter_judges_before_it_stores(
     await case.reopen()
     assert case.setting(world) == reopened
     assert world.judged == [[NS]], "a change that closes nothing is not judged"
+
+
+async def test_a_card_sent_with_a_refused_switch_is_not_written(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`code.repo.set_documents` writes the repository's card after the switch is judged:
+    a refused switch leaves the card as stored, and a person's writes both."""
+    written: list[dict[str, Any]] = []
+
+    async def card(org: str, namespace: str, repo_id: str, sent: dict[str, Any], **_: Any) -> Any:
+        written.append(sent)
+        return None
+
+    monkeypatch.setattr(catalog_admin, "repository_card", card)
+    close = _set_documents(auto_anchors=False, description="Holds the handbook's guides")
+    with pytest.raises(DocumentLockedError):
+        await close()
+    assert written == [] and world.options().auto_anchors
+    world.actor = PERSON
+    await close()
+    assert written == [{"description": "Holds the handbook's guides"}]
+    assert not world.options().auto_anchors
 
 
 @pytest.mark.parametrize("act", list(_CASES))

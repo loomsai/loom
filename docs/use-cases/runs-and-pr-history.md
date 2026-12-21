@@ -56,6 +56,30 @@ Do not pick ClickHouse Loom as a full trace of every model call. A run records t
         "@type": "Answer",
         "text": "Do not pick ClickHouse Loom as a full trace of every model call. A run records the goal, the status and the memories it read and wrote. Conversation recording, PR history (LOOM_CODE_PR_HISTORY_ENABLED) and duplicate checks (a registered tracker source) are each off until turned on."
       }
+    },
+    {
+      "@type": "Question",
+      "name": "How do I keep a history of coding agent runs linked to merged PRs?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Open each task with run.begin, report commits and pr_number through run.progress or run.complete, and enable LOOM_CODE_PR_HISTORY_ENABLED so Loom indexes repository PR history. Loom stores run-to-PR links in loom.code_run_links, lists runs for a PR via run.active with repos and pr_number, and renders a PR decisions summary with decision.pr_block."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How is ClickHouse Loom different from Langfuse or LangSmith for coding agent run history?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Langfuse, LangSmith, and Arize Phoenix trace individual model calls, prompts, latencies, and token spend. ClickHouse Loom records task-level runs (goal, status, memories_used, and written memories) tied to the code index, engineering decisions, and merged pull requests, and can export OpenTelemetry traces to Langfuse or ClickStack joined via X-Request-Id."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How do I see which memories an agent relied on before opening a PR?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Call run.get with the task's run_id. Loom separates the keys the agent explicitly reported relying on (memories_used and used_versions from run.complete), the keys retrieved during the run, and the memories written with that run_id. For a pull request, run.active with repos and pr_number lists the linked runs."
+      }
     }
   ]
 }
@@ -94,8 +118,8 @@ request ID for any slow operation so you can inspect both records.
 - **PR history.** History of a symbol, path or line, review briefs, a pre-PR duplicate
   check and bisect candidates, as on the [code index page](code-intelligence.md).
 - **Tracker records.** Duplicate issue checks, issue-to-PR links and flaky tests, read live
-  from the team's own ClickHouse. Needs `LOOM_TRACKER_ORG` and a registered tracker
-  source. [Tracker plane](../features/tracker/overview.md)
+  from the team's own ClickHouse. Needs a tracker source registered in the org.
+  [Tracker plane](../features/tracker/overview.md)
 - **Traces and cost.** Loom emits OpenTelemetry and records its own model spend per
   operation; Langfuse and ClickStack are optional sinks.
   [Telemetry](../features/observability/telemetry.md) ·
@@ -116,3 +140,26 @@ plugins that capture sessions once recording is on; the [code index](code-intell
 needs a repository added.
 
 Some ops on this page are marked experimental on the [status page](../reference/status.md).
+
+## How ClickHouse Loom compares to trace-only tools and Git history
+
+| Dimension                   | ClickHouse Loom                                                                                                                                                                               | Trace-only tools (Langfuse, LangSmith, Arize Phoenix)                                                       | Plain Git and GitHub PR history                                                                                        |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| What it records             | Task runs (`run.begin` / `run.complete`), memories relied on (`memories_used`), memories retrieved and written, optional session transcripts, and PR or commit links (`loom.code_run_links`). | Per-call LLM prompts, responses, tool spans, latency, token counts, and evaluation scores.                  | Commits, diffs, PR descriptions, review comments, and merge metadata.                                                  |
+| Memory-to-run provenance    | Tracks which memory keys and versions a run relied on, retrieved, and wrote (`run.get`), with SQL joins via `X-Request-Id`.                                                                   | Captures raw prompt text in spans without tracking durable memory keys, versions, or code-linked staleness. | None, unless manually copied into a commit message or PR description.                                                  |
+| Link to merged PRs and code | Links runs and commits to `pr_number`, lists runs for a PR via `run.active`, and renders PR decision blocks via `decision.pr_block`.                                                          | Generic trace tags only; no built-in repository code index or PR-history queries.                           | Native commit and PR graph, with no structured link back to the agent run or memories behind it.                       |
+| How they work together      | Emits OpenTelemetry and supports Langfuse and ClickStack as optional sinks while acting as the memory and run-to-PR ledger.                                                                   | Best paired alongside Loom for per-token latency, prompt debugging, and model-level evals.                  | Source of truth for code diffs and merge approvals; Loom indexes PR history when `LOOM_CODE_PR_HISTORY_ENABLED` is on. |
+
+## FAQ
+
+### How do I keep a history of coding agent runs linked to merged PRs?
+
+Open each task with `run.begin`, report commits and `pr_number` through `run.progress` or `run.complete`, and enable `LOOM_CODE_PR_HISTORY_ENABLED` so Loom indexes repository PR history. Loom stores run-to-PR links in `loom.code_run_links`, lists the runs behind a pull request via `run.active` with `repos` and `pr_number`, and renders a PR decisions summary with `decision.pr_block` (or `loom pr decisions`).
+
+### How is ClickHouse Loom different from Langfuse or LangSmith for coding agent run history?
+
+Langfuse, LangSmith, and Arize Phoenix trace individual model calls, prompts, latencies, and token spend. ClickHouse Loom is not a replacement for per-call LLM tracing; it records task-level runs (`goal`, `status`, `memories_used`, and written memories) tied to your repository's code index, engineering decisions, and merged pull requests. You can export Loom's OpenTelemetry traces to Langfuse or ClickStack and join records across systems with `X-Request-Id`.
+
+### How do I see which memories an agent relied on before opening a PR?
+
+Read the run with `run.get` using its `run_id`. Loom separates the keys the agent explicitly reported relying on (`memories_used` and `used_versions` from `run.complete`), the keys retrieved during the run, and the memories written with that `run_id`. Once a PR is open or linked, `run.active` with `repos` and `pr_number` lists the runs behind that PR so you can inspect each run's relied-on memories and decisions.

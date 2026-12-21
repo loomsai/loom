@@ -330,6 +330,22 @@ def _mem_lines(hits: list[dict[str, Any]]) -> list[str]:
     return out
 
 
+async def judge_answer(
+    client: Any, model: str, api_key: str, question: str, gold: str, answer: str
+) -> int | None:
+    """The judge's verdict on one answer: 1 correct, 0 wrong, None without a key or
+    when the reply names neither."""
+    if not api_key:
+        return None
+    text = await _chat(
+        client,
+        model,
+        api_key,
+        JUDGE_PROMPT.format(question=question, gold=gold, generated=answer or "(no answer)"),
+    )
+    return parse_verdict(text)
+
+
 async def run_one(
     client: Any,
     row: dict[str, Any],
@@ -376,22 +392,11 @@ async def run_one(
         ),
     }
 
-    async def _judge(answer: str) -> int | None:
-        if not api_key:
-            return None
-        text = await _chat(
-            client,
-            judge_model,
-            api_key,
-            JUDGE_PROMPT.format(question=question, gold=gold, generated=answer or "(no answer)"),
-        )
-        return parse_verdict(text)
-
     async def _record(arm: str, answer: str, ms: int, extra: dict[str, Any] | None = None) -> None:
         out[f"{arm}_answer"] = answer[:400]
         out[f"{arm}_ms"] = ms
         out[f"{arm}_rouge_l_r"] = round(rouge_l_recall(answer, gold), 4)
-        v = await _judge(answer)
+        v = await judge_answer(client, judge_model, api_key, question, gold, answer)
         if v is not None:
             out[f"{arm}_correct"] = v
         if extra:

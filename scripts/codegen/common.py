@@ -53,9 +53,19 @@ class OpFacts:
     # `Operation.client_timeout_s`: the attempt timeout the TypeScript and Python SDKs give
     # the op while its caller set none, 0 for their default.
     client_timeout_s: int
+    # A read whose `agent` defaults to "*": a client sends "*" there, not its own agent.
+    every_agent: bool
+    # `Operation.contract`: the op's contract number, 0 while its schema is not pinned.
+    contract: int
+    # `Operation.replays`: false where the server keeps no answer of a keyed call and a
+    # resend under the same key runs the op again. A read-only op keeps none whatever it
+    # declares.
+    replays: bool
 
     @classmethod
     def of(cls, op: Operation) -> OpFacts:
+        fields = op.input_model.model_fields
+        agent = fields.get("agent")
         return cls(
             name=op.name,
             idempotent=bool(op.idempotent),
@@ -65,6 +75,14 @@ class OpFacts:
             audit=bool(op.audit),
             read_only=op.read_only,
             client_timeout_s=int(op.client_timeout_s),
+            # Reads not addressed by key: under "*" a key reads the newest row of any agent,
+            # where a named agent reads its own first, and a write would change that row.
+            every_agent=op.read_only
+            and "memory_key" not in fields
+            and agent is not None
+            and agent.default == "*",
+            contract=op.contract,
+            replays=bool(op.replays),
         )
 
 
@@ -83,7 +101,7 @@ def _sent_when_set(annotation: Any) -> bool:
 
 
 def _is_coverage(annotation: Any) -> bool:
-    from server.core.past_time import Coverage
+    from server.core.read_envelope import Coverage
 
     return annotation is Coverage or Coverage in get_args(annotation)
 
@@ -95,9 +113,11 @@ def past_time_ops() -> dict[str, tuple[tuple[str, ...], str]]:
     output field that holds the block.
     The block is found by its type, since other outputs use the name `coverage` for
     something else. Every client raises when a request sent one of the fields and the
-    answer has no block: a server that did not read the time fields served today's
-    state. An op whose output has no block is absent and keeps its `as_of` unchecked,
-    and so is one whose only time field is a string that is empty for now."""
+    answer has no block whose `clock` is set: a server that did not read the time fields
+    served today's state. `search.query` answers a present-time block, one without
+    `clock`, on every request, so the block's presence alone proves nothing. An op whose
+    output has no block is absent and keeps its `as_of` unchecked, and so is one whose
+    only time field is a string that is empty for now."""
     from server.operations.registry import ALL_OPERATIONS
 
     out: dict[str, tuple[tuple[str, ...], str]] = {}
@@ -119,6 +139,14 @@ def past_time_ops() -> dict[str, tuple[tuple[str, ...], str]]:
         fields += [name for name in _OTHER_STATE_FIELDS.get(op.name, ()) if name in asked]
         out[op.name] = (tuple(fields), block)
     return out
+
+
+def every_agent_ops() -> list[str]:
+    """The names of the served ops whose `agent` defaults to every agent's rows
+    (`OpFacts.every_agent`), sorted."""
+    from server.operations.registry import ALL_OPERATIONS
+
+    return sorted(op.name for op in ALL_OPERATIONS if OpFacts.of(op).every_agent)
 
 
 def session_content_ops() -> list[str]:

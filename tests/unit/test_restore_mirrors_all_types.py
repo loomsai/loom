@@ -222,6 +222,25 @@ async def test_restore_revives_the_embeddings_row_for_every_type(
 
 
 @pytest.mark.asyncio
+async def test_a_by_id_tombstones_restore_serves_its_search_row_at_the_status_before_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A by-id tombstone stamps `tombstoned`: the memory row and its search row come back at
+    the status of the version below it, which search filters on."""
+    asked = stub_status_before(monkeypatch, "proposed")
+    existing = _row("semantic", tombstoned_at=_NOW - timedelta(days=2), status="tombstoned")
+    ch = _CH([_EMBEDDED_ROW])
+    _wire(monkeypatch, existing, ch)
+    out = await restore_mod.handle_memory_restore(_restore_input())
+    assert out.restored is True
+    assert [row.version for row in asked] == [existing.version]
+    (mem,) = ch.rows_for("loom.memory")
+    (emb,) = ch.rows_for("loom.memory_embeddings")
+    assert mem["status"] == emb["status"] == "proposed"
+    assert mem["tombstoned_at"] is None and emb["tombstoned_at"] is None
+
+
+@pytest.mark.asyncio
 async def test_restore_announces_its_row_when_the_high_fence_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -448,7 +467,7 @@ async def test_a_live_rows_search_repair_runs_on_clickhouse_for_an_unredacted_he
     async def _unmirrored(*_: Any, **__: Any) -> bool:
         return True
 
-    async def _mirror(*_: Any, version: int) -> None:
+    async def _mirror(*_: Any, version: int, status: str) -> None:
         calls.append(version)
 
     monkeypatch.setattr("server.core.pg.enabled", lambda: authority)

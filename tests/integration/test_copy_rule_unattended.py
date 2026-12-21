@@ -24,6 +24,7 @@ import httpx
 import pytest
 
 from tests.integration._eventually import acl_change_adopted, overrides_adopted_sync, wait_until
+from tests.integration._resources import require_independent_review
 from tests.integration.test_copy_rule_run import _AUDIT, _COPIES, _IDS
 from tests.integration.test_copy_rules_stored import (
     _RUN,
@@ -232,8 +233,9 @@ def test_the_owner_cannot_accept_what_the_run_proposed_and_a_reviewer_can(
 ) -> None:
     rule = _Scheduled(control_plane_url, ch_client, mint_test_token, "runbook/deploys")
     assert rule.ran()["applied"] == 1
-    # The owner administers the destination by a grant, so only the independence rule
-    # refuses her accept.
+    # The owner administers the destination by a grant, so only the independence rule,
+    # which the destination requires, refuses her accept.
+    require_independent_review(ch_client, rule.org, rule.team)
     boss = person(rule.org, ["*"], "boss", "org_admin")
     grant = {**rule.scope, "subject": "alice", "role": "admin"}
     ok(control_plane_url, boss, "grants.create", grant)
@@ -294,10 +296,14 @@ def test_a_requested_run_proposes_under_the_postgres_authority(
         "memory_id": written["target_memory_id"],
         # The person who authorized the rule, not the account that asked.
         "actor": "human:alice",
-        "copied_from": rule.source,
+        # `bob` does not read the source: the rule is named, the source is not.
+        "copied_from": "",
         "copy_rule": "runbooks@1",
         "content_sha256": source["content_sha256"],
     }
+    # Its owner reads the source and is told it.
+    [mine] = ok(control_plane_url, rule.alice, "memory.proposals", rule.scope)["proposals"]
+    assert (mine["copied_from"], mine["copy_rule"]) == (rule.source, "runbooks@1")
     read = {"org": rule.org, "memory_id": written["target_memory_id"]}
     held = ok(control_plane_url, rule.bob, "memory.get_by_id", read)
     kept = ("found", "namespace", "memory_key", "actor", "source_class", "verified_by")
@@ -374,7 +380,8 @@ def test_a_person_who_is_not_the_owner_is_still_refused(
     control_plane_url: str, ch_client: Any, mint_test_token: Any
 ) -> None:
     """A schedule opens a run to a service account, never to another person. The
-    owner's own run of a scheduled rule needs its revision and writes no run row."""
+    owner's own run of a scheduled rule needs its revision and stores the rule's run row
+    with the trigger `manual`, one interval before the next requested run is due."""
     rule = _Scheduled(control_plane_url, ch_client, mint_test_token, "runbook/deploys")
     carol = person(rule.org, [rule.team, rule.source], "carol", "admin")
     for sent in ({}, {"revision": 1}):
@@ -384,17 +391,32 @@ def test_a_person_who_is_not_the_owner_is_still_refused(
     assert (rule.runs(), rule.copies()) == ([], {})
     manual = rule.ran(rule.alice, revision=1)
     assert (manual["applied"], manual["outcome"], manual["source_counts"]) == (1, None, "served")
-    assert rule.runs() == []
+    [owners] = rule.runs()
+    started, finished = owners["started_at"], owners["finished_at"]
+    assert started <= finished
+    assert owners == {
+        "org": rule.org,
+        "namespace": rule.team,
+        "rule_id": "runbooks",
+        "from_namespace": rule.source,
+        "revision": 1,
+        "trigger": "manual",
+        "started_at": started,
+        "finished_at": finished,
+        "outcome": "ran",
+        "reason": "",
+        "applied": 1,
+        "failed": 0,
+        "pending": 1,
+        "version": owners["version"],
+    }
     [(actor, subject)] = rule.run_rows()
     assert (actor, subject["trigger"]) == ("alice", "manual")
-    # The state a run stopped after its writes and before its row leaves: proposals
-    # in the destination and no run row. The next run finds them and writes none twice.
-    before = rule.copies()
-    again = rule.ran(rule.reader)
-    assert (again["outcome"], again["applied"], again["reasons"]) == ("ran", 0, {"pending": 1})
-    assert rule.copies() == before
-    [stored] = rule.runs()
-    assert (stored["applied"], stored["pending"]) == (0, 1)
+    # The owner's run is the rule's last: nothing runs before one interval after it.
+    held = rule.copies()
+    detail = _detail(rule.request(rule.reader), 409, "PRECONDITION_FAILED")
+    assert utc(detail["next_due"]) == utc(started) + timedelta(hours=24)
+    assert (rule.runs(), rule.copies()) == ([owners], held)
 
 
 def test_the_switch_off_refuses_a_request_and_the_list_says_so(
@@ -606,7 +628,7 @@ def test_a_requester_who_does_not_read_the_source_gets_applied_rows_only(
     assert served == {
         "rule_id": "runbooks",
         "revision": 1,
-        "from_namespace": rule.source,
+        "from_namespace": "",
         "source_counts": "withheld",
         "dry_run": False,
         "applied": 2,

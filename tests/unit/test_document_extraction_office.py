@@ -32,6 +32,7 @@ from tests.fixtures.office_files import slide as _slide
 from tests.fixtures.office_files import sp as _sp
 from tests.fixtures.office_files import wp as _wp
 from tests.fixtures.office_files import zip_parts as _zip
+from tests.unit.embedder_tokens import window_spec
 
 
 @pytest.fixture(autouse=True)
@@ -557,7 +558,7 @@ def test_the_server_reads_page_spans_and_a_chunk_spans_its_blocks_pages() -> Non
     a = extract(pdf(["One", "Two"], []), "a.pdf")
     parsed = parse_artifact(a.to_json(), fmt="pdf", max_bytes=1 << 20)
     assert [b.locator.page_start for b in parsed.blocks] == [1, 2]
-    chunks = structural.chunk_artifact(parsed, size=1000, stride=1000)
+    chunks = structural.chunk_artifact(parsed, spec=window_spec(300, 1.0))
     assert [(c.text, c.locator.to_dict()) for c in chunks] == [
         ("One\n\nTwo", {"page_start": 1, "page_end": 2})
     ]

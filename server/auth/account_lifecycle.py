@@ -16,6 +16,7 @@ class ConnectionStopper(Protocol):
         self,
         subjects: list[str],
         *,
+        org: str | None = None,
         revoke: bool = True,
         erase_owner: bool = False,
         respect_cutoff: bool = False,
@@ -37,9 +38,13 @@ async def stop_connections(
     revoke: bool = True,
     erase_owner: bool = False,
     respect_cutoff: bool = False,
+    org: str | None = None,
 ) -> None:
+    """Stop the connections `subjects` own, in every org, or in `org` alone when given."""
     if _stopper is None:
         raise BackendUnavailableError(
             "connected-account lifecycle is not initialized", operation="connected_accounts"
         )
-    await _stopper(subjects, revoke=revoke, erase_owner=erase_owner, respect_cutoff=respect_cutoff)
+    await _stopper(
+        subjects, org=org, revoke=revoke, erase_owner=erase_owner, respect_cutoff=respect_cutoff
+    )

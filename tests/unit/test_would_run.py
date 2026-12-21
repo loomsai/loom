@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from server.knowledge.app import legal_holds
+from server.knowledge.app import hold_release, legal_holds
 from server.knowledge.domain.legal_holds import Target, hold_from_row, target_key
 from tests.unit.legal_holds_fake import NS, ORG, HoldsWorld
 from tests.unit.legal_holds_fake import world as world  # the fixture
@@ -36,10 +36,17 @@ def held(world: HoldsWorld) -> HoldsWorld:
     return world
 
 
-def test_a_release_counts_what_it_lets_run_by_cause(held: HoldsWorld) -> None:
+def test_a_release_leaves_a_cause_without_an_evaluator_waiting(
+    held: HoldsWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registered = hold_release.evaluator_for
+
+    def without_retention(src: Any, cause: str) -> Any:
+        return None if cause == "retention" else registered(src, cause)
+
+    monkeypatch.setattr(hold_release, "evaluator_for", without_retention)
     held.effects = {"u0": (2, 1), "u1": (3, 0)}
     wr, digest = _would_run(held)
-    # retention has no evaluator on this build: its record waits, so it is not counted
     assert wr.deferred_deletions == {"source_retired": 1, "store_retired": 1}
     assert [s.model_dump() for s in wr.still_held] == [{"hold_id": "H-9", "documents": 1}]
     assert (wr.decisions_retired, wr.decisions_deleted, wr.decisions_kept) == (2, 0, 1)
@@ -47,17 +54,7 @@ def test_a_release_counts_what_it_lets_run_by_cause(held: HoldsWorld) -> None:
     assert held.effects_reads == [["u0", "u2"]]
 
 
-def test_a_group_with_an_evaluator_counts_its_privacy_decisions(
-    held: HoldsWorld, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from server.knowledge.app import hold_release
-
-    real = hold_release.evaluator_for
-
-    def every_cause(src: Any, cause: str) -> Any:
-        return real(src, cause) or real(src, "store_retired")
-
-    monkeypatch.setattr(hold_release, "evaluator_for", every_cause)
+def test_a_release_counts_retention_and_its_privacy_decisions(held: HoldsWorld) -> None:
     held.effects = {"u1": (3, 0)}
     wr, _ = _would_run(held)
     assert wr.deferred_deletions == {"retention": 1, "source_retired": 1, "store_retired": 1}

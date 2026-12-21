@@ -77,14 +77,16 @@ def test_every_row_has_three_cells() -> None:
     assert _rows()
 
 
-def test_the_sdk_commands_are_the_last_rows() -> None:
-    """The page says the SDK's commands are the rows from `loom login` to the end."""
+def test_the_sdk_commands_are_the_first_rows() -> None:
+    """The page says the SDK's commands are the first rows, from `loom login`, as
+    `loom --help` lists them first."""
     top_level = next(
         list(argument["subcommands"])
         for argument in TREE["arguments"]
         if argument.get("subcommands")
     )
-    assert top_level[top_level.index("login") :] == list(SDK_COMMANDS)
+    assert top_level[: len(SDK_COMMANDS)] == list(SDK_COMMANDS)
+    assert top_level[0] == "login"
 
 
 def test_every_fields_link_names_a_registered_op_and_a_heading() -> None:
@@ -170,12 +172,16 @@ def test_both_command_lists_name_every_command() -> None:
     assert "|" not in runner
 
 
+# The commands that read no stored session, so each states a default of its own: a
+# sign-in, and a replay that goes only to a server it was named.
+_OWN_SERVER_DEFAULT = ("loom login", "loom parity run")
+
+
 def test_every_server_option_states_one_default() -> None:
-    """`loom login` reads no stored session, so its default is its own."""
     helps: dict[str, list[str]] = {}
     for parser in _parsers(sdk_cli.build_parser("loom")):
         for action in parser._actions:
-            if "--server" in action.option_strings and parser.prog != "loom login":
+            if "--server" in action.option_strings and parser.prog not in _OWN_SERVER_DEFAULT:
                 helps.setdefault(action.help or "", []).append(parser.prog)
     assert len(helps) == 1, {text: progs[:3] for text, progs in helps.items()}
     (text,) = helps

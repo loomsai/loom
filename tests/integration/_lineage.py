@@ -101,15 +101,21 @@ async def add_meeting(
     *,
     start: datetime = MEETING_START,
     title: str = MEETING_TITLE,
+    said: Sequence[tuple[str, str]] = (),
 ) -> str:
     """Write the meeting's transcript as a recording source's sync pass writes it, with
     its turn map, recording link, `topic` and the `participants` its store listed, held
-    at `start` under `title`; its address."""
+    at `start` under `title`; its address. `said`: (speaker, words) of each turn from
+    12:34 on, four seconds each; Ben's outcome and Ana's reply when empty. The source is
+    registered with its `recording_links` switch on, which a pass that stores the link
+    needs, and which reads need to serve it (`discussion_hits.links_allowed`)."""
     from server.knowledge.app import discussion_writes
     from server.knowledge.app.source_sync_recording import listing_meta
     from server.knowledge.domain.discussion import DiscussionItem
+    from server.knowledge.domain.source_controls import Controls
     from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource
     from server.knowledge.domain.transcripts import Entry, recording_turn_map
+    from server.knowledge.store import source_controls, sources
     from server.memory.domain.provenance import pipeline_actor
 
     meeting = uuid.uuid4().hex[:10]
@@ -120,9 +126,13 @@ async def add_meeting(
         "uri": f"https://api.zoom.us/v2/meetings/{meeting}/recordings",
         "meeting_id": meeting,
     }
+    turns = said or (
+        ("Ben", MEETING_OUTCOME.removeprefix("Ben: ")),
+        ("Ana Ruiz", "The customer demo is on Monday."),
+    )
     entries = [
-        Entry(754.0, 758.0, "Ben", MEETING_OUTCOME.removeprefix("Ben: ")),
-        Entry(759.0, 763.0, "Ana Ruiz", "The customer demo is on Monday."),
+        Entry(754.0 + 5 * n, 758.0 + 5 * n, speaker, words)
+        for n, (speaker, words) in enumerate(turns)
     ]
     text, tm = recording_turn_map(
         entries,
@@ -132,8 +142,15 @@ async def add_meeting(
         recording_link=RECORDING_LINK,
         topic=topic,
     )
+    # One id per namespace: each meeting of a test writes the same source and controls rows.
+    source_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{org}/{namespace}/calls"))
     src = KnowledgeSource(
-        org=org, namespace=namespace, name="calls", kind="recording", source_id=str(uuid.uuid4())
+        org=org, namespace=namespace, name="calls", kind="recording", source_id=source_id
+    )
+    links_on = Controls(source_id=source_id, recording_links=True)
+    await sources.insert_source(src)
+    await source_controls.insert_controls(
+        [source_controls.controls_row(src, links_on, "", actor=SYNC_WORKER_ACTOR, version=1)]
     )
     item = DiscussionItem(listing_meta(f), f["name"], text, tm, {})
     with pipeline_actor(SYNC_WORKER_ACTOR):
@@ -416,7 +433,7 @@ async def privacy_remove(org: str, namespace: str, uri: str, *, held: bool = Fal
     """A retention pass removes the document for privacy; `held`: a legal hold covers it,
     so its record is `deferred` and the document stays."""
     from server.knowledge.app import document_removals
-    from server.knowledge.domain.removals import NoHolds
+    from server.knowledge.domain.removals import Decided, NoHolds
 
     class _Held:
         def covers(self, source_names: Any, source_uri: str) -> tuple[int, ...]:
@@ -431,6 +448,7 @@ async def privacy_remove(org: str, namespace: str, uri: str, *, held: bool = Fal
         pass_id=f"p_{uuid.uuid4().hex[:8]}",
         actor="worker:knowledge-retention",
         held=_Held() if held else NoHolds(),
+        decided=Decided("retention"),
     )
 
 

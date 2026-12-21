@@ -141,7 +141,7 @@ async def follow_rows_for_commits(
 async def lost_rows(
     org: str, cns: str, *, days: int, ch: _CHClient | None = None
 ) -> list[AnchorRow]:
-    """The followed rows lost (unresolved or missing) and checked in the last `days`."""
+    """The followed rows that became lost (unresolved or missing) at most `days` ago."""
     return await _follow_read(
         org,
         cns,

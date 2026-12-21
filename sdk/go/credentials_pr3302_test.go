@@ -82,11 +82,11 @@ func TestCredentialPreviousBuildPreservesSessionForLaterRefresh(t *testing.T) {
 						t.Fatalf("later session-aware request: %v", err)
 					}
 				}
-				data, err := readCredentialFile(path)
+				data, err := readCredentialFile(path, "")
 				if err != nil {
 					t.Fatal(err)
 				}
-				entry, _, err := data.entry("work")
+				entry, _, err := data.entry("work", "")
 				if err != nil || entry.AccessToken != "new-access" ||
 					entry.RefreshToken != "new-refresh" || !entry.Marked ||
 					exchanges.Load() != 2 || operations.Load() != 3 {
@@ -220,11 +220,11 @@ func TestCredentialRenewalIgnoresAPITimeout(t *testing.T) {
 				if err := callCredentialRoute(context.Background(), client, route); err != nil {
 					t.Fatal(err)
 				}
-				data, err := readCredentialFile(path)
+				data, err := readCredentialFile(path, "")
 				if err != nil {
 					t.Fatal(err)
 				}
-				entry, _, err := data.entry("work")
+				entry, _, err := data.entry("work", "")
 				if err != nil || entry.AccessToken != "rotated-access" ||
 					entry.RefreshToken != "rotated-refresh" || exchanges.Load() != 1 {
 					t.Fatalf("persisted entry=%+v exchanges=%d error=%v", entry, exchanges.Load(), err)
@@ -266,7 +266,7 @@ func TestCredentialWaitTimeoutPreservesRetryabilityDuringRefresh(t *testing.T) {
 			}))
 			defer server.Close()
 			saveTestSession(t, path, server.URL, 30)
-			data, err := readCredentialFile(path)
+			data, err := readCredentialFile(path, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -474,7 +474,7 @@ func TestCredentialLockWaiterRejectsSpentSession(t *testing.T) {
 	if err := lock.reserve(ctx); err != nil {
 		t.Fatal(err)
 	}
-	data, err := readCredentialFile(path)
+	data, err := readCredentialFile(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}

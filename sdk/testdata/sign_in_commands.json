@@ -1,5 +1,5 @@
 {
-  "description": "The `loom login` command a message of the Python or TypeScript SDK names for a profile and a server: `login_command(profile, server)` and `loginCommand(profile, server)` each answer the row's login. The line is the words `loom login`, `--server` with the address as a text shows it when a server is given, then `--profile`, each word quoted as a POSIX shell reads it back, a value that begins with a dash joined to its option by `=`, and every character that is not printable written as its escape.",
+  "description": "The `loom login` command a message of the Python, TypeScript, Go or Rust SDK names for a profile and a server: the Python `login_command(profile, server)` and the TypeScript `loginCommand(profile, server)` each answer the row's `login`, the Go `loginCommand(profile, server)` answers the row's `login_go` where the row holds one, else its `login`, and the Rust `login_command(profile, server)` answers the row's `login_rust` where the row holds one, else its `login`. The line is the words `loom login`, `--server` with the address as a text shows it when a server is given, then `--profile`, each word quoted as a POSIX shell reads it back, a value that begins with a dash joined to its option by `=`, and every character that is not printable written as its escape. A row holds `login_go` where the Go client shows the server another way: it repeats no part of a value that is no `http` or `https` URL with a host, and it shows a path escaped. A row holds `login_rust` where the Rust client shows the server another way: it repeats an address as given when that is an `http` or `https` URL with a host and no user information, query, fragment or `@`, and no part of any other.",
   "rows": [
     {
       "name": "a server and a profile",
@@ -17,7 +17,8 @@
       "name": "a server with a user:password@, a query and a fragment",
       "profile": "staging",
       "server": "https://ci:made-up@loom.example/base?key=word#frag",
-      "login": "loom login --server https://loom.example/base --profile staging"
+      "login": "loom login --server https://loom.example/base --profile staging",
+      "login_rust": "loom login --server '<server-url>' --profile staging"
     },
     {
       "name": "a server that cannot be shown",
@@ -32,6 +33,12 @@
       "login": "loom login --server '<server-url>' --profile p"
     },
     {
+      "name": "a server whose host part holds %40",
+      "profile": "p",
+      "server": "https://ci:made-up%40git.example",
+      "login": "loom login --server '<server-url>' --profile p"
+    },
+    {
       "name": "a profile that begins with a dash",
       "profile": "-p",
       "server": "https://loom.example",
@@ -41,7 +48,9 @@
       "name": "a server that begins with a dash",
       "profile": "default",
       "server": "-x",
-      "login": "loom login --server=-x --profile default"
+      "login": "loom login --server=-x --profile default",
+      "login_go": "loom login --server '<server-url>' --profile default",
+      "login_rust": "loom login --server '<server-url>' --profile default"
     },
     {
       "name": "every character a shell reads bare",
@@ -53,7 +62,8 @@
       "name": "a space and a single quote",
       "profile": "it's mine",
       "server": "https://loom.example/a b",
-      "login": "loom login --server 'https://loom.example/a b' --profile 'it'\"'\"'s mine'"
+      "login": "loom login --server 'https://loom.example/a b' --profile 'it'\"'\"'s mine'",
+      "login_go": "loom login --server https://loom.example/a%20b --profile 'it'\"'\"'s mine'"
     },
     {
       "name": "a backslash and a double quote",

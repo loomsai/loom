@@ -12,8 +12,11 @@ exactly as they run on the deployment's.
 The row is read once per (org, namespace) per TTL and cached; a lookup
 failure (ClickHouse away, say) resolves to "no defaults", so a search never
 changes shape because a directory read failed.
-`namespace.register` refreshes the cache from the row it just wrote, so a
-change applies to the next request in this process without a re-read.
+Under ClickHouse-only `namespace.register` refreshes the cache from the row it
+just wrote, so a change applies to the next request in this process without a
+re-read. Under the Postgres authority the row is read from the registry's head,
+and a registry notice drops the entry it names (the writer's own at its commit),
+so a change another process made is not served once its notice arrived.
 """
 
 from __future__ import annotations
@@ -22,6 +25,8 @@ import json
 import logging
 from typing import Any
 
+from server.core import pg, pg_registry
+from server.core.registry_snapshots import NamedEntries
 from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
@@ -41,10 +46,12 @@ FIELDS: tuple[str, ...] = (
     "chunk_max_share",
 )
 
-_cache: TtlCache[tuple[str, str], dict[str, Any]] = TtlCache(
-    lambda: settings.memory_namespace_retrieval_defaults_ttl_s,
-    name="memory.retrieval_defaults",
-    maxsize=5000,
+_cache: NamedEntries[dict[str, Any]] = NamedEntries(
+    TtlCache(
+        lambda: settings.memory_namespace_retrieval_defaults_ttl_s,
+        name="memory.retrieval_defaults",
+        maxsize=5000,
+    )
 )
 
 
@@ -101,20 +108,21 @@ def serialize(model: Any) -> str:
 
 
 def note_registered(org: str, namespace: str, row: dict[str, Any]) -> None:
-    """Cache the defaults of the row `namespace.register` just wrote."""
-    _put(org, namespace, parse(row.get("retrieval_defaults")))
+    """Cache the defaults of the row `namespace.register` just wrote, after a drop that voids
+    a read under way (it may have begun before the write). Under the Postgres authority the
+    write's commit dropped the entry instead: another write's notice may have arrived since,
+    and this row would hide it."""
+    if not pg.enabled():
+        _cache.pop((org, namespace))
+        _cache.put((org, namespace), parse(row.get("retrieval_defaults")), _cache.before_read(org))
 
 
 def invalidate(org: str, namespace: str) -> None:
-    _cache.pop((org, namespace), None)
+    _cache.pop((org, namespace))
 
 
 def clear_cache() -> None:
     _cache.clear()
-
-
-def _put(org: str, namespace: str, defaults: dict[str, Any]) -> None:
-    _cache.put((org, namespace), defaults)
 
 
 async def resolve(org: str, namespace: str, ch: Any | None = None) -> dict[str, Any]:
@@ -124,26 +132,30 @@ async def resolve(org: str, namespace: str, ch: Any | None = None) -> dict[str, 
     hit = _cache.get((org, namespace))
     if hit is not None:
         return hit
+    before = _cache.before_read(org)
     defaults: dict[str, Any] = {}
     try:
-        if ch is None:
-            from server.core.ch import get_client
+        if pg.enabled():
+            row = await pg_registry.row(org, namespace, ("retrieval_defaults",))
+        else:
+            if ch is None:
+                from server.core.ch import get_client
 
-            ch = get_client()
-        row = await ch.query_one(
-            """
-            SELECT retrieval_defaults
-            FROM loom.namespaces FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-            LIMIT 1
-            """,
-            params={"org": org, "ns": namespace},
-        )
+                ch = get_client()
+            row = await ch.query_one(
+                """
+                SELECT retrieval_defaults
+                FROM loom.namespaces FINAL
+                WHERE org = {org:String} AND namespace = {ns:String}
+                LIMIT 1
+                """,
+                params={"org": org, "ns": namespace},
+            )
         defaults = parse((row or {}).get("retrieval_defaults"))
     except Exception as exc:  # noqa: BLE001 — a directory read must never change a search's shape
         log.warning("namespace retrieval_defaults lookup failed (%s); none applied", exc)
         defaults = {}
-    _put(org, namespace, defaults)
+    _cache.put((org, namespace), defaults, before)
     return defaults
 
 

@@ -79,17 +79,17 @@ async function open(page: Page, path: string, opts: Parameters<typeof listDocs>[
   await expect(page.locator("main h1").first()).toBeVisible();
 }
 
-const tree = (page: Page) => page.getByRole("navigation", { name: "Library places" });
+const tree = (page: Page) => page.getByRole("navigation", { name: "Document places" });
 const row = (page: Page, title: string) => page.locator("main [data-doc-row]").filter({ hasText: title });
 
 test.describe("1440 px", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
   test("All documents tops the tree and lists every place's documents, each linked to its place", async ({ page }) => {
-    await open(page, "/library");
+    await open(page, "/documents");
     await tree(page).getByRole("link", { name: "All documents" }).click();
     await expect(page).toHaveURL(/place=all/);
-    await expect(page).toHaveTitle("All documents · Library · Loom");
+    await expect(page).toHaveTitle("All documents · Documents · Loom");
     await expect(tree(page).getByRole("link", { name: "All documents" })).toHaveAttribute("aria-current", "page");
     await expect(page.locator("main [data-doc-row]")).toHaveCount(5);
     await expect(page.getByText(/5 documents · 20 chunks · .* · 5 places/)).toBeVisible();
@@ -106,23 +106,23 @@ test.describe("1440 px", () => {
   });
 
   test("a place the read is refused is named, and the rest are shown", async ({ page }) => {
-    await open(page, "/library?place=all", { refuse: ["col-legal"] });
+    await open(page, "/documents?place=all", { refuse: ["col-legal"] });
     await expect(page.getByText("Not shown, as you can't read it: Legal.")).toBeVisible();
     await expect(page.locator("main [data-doc-row]")).toHaveCount(4);
     await expect(page.getByText(/4 of 5 places/)).toBeVisible();
   });
 
   test("a server that reads one place per call is said to show only the first", async ({ page }) => {
-    await open(page, "/library?place=all", { oneAtATime: true });
+    await open(page, "/documents?place=all", { oneAtATime: true });
     await expect(page.getByText(/^Only Namespace bench is shown: this server lists one place per read/)).toBeVisible();
     await expect(page.locator("main [data-doc-row]")).toHaveCount(1);
     await expect(page.getByText(/1 of 5 places/)).toBeVisible();
   });
 
   test("a collection's search reads it alone, or every place once Everywhere is picked", async ({ page }) => {
-    await open(page, "/library?collection=col-eng");
+    await open(page, "/documents?collection=col-eng");
     await expect(page.getByRole("group", { name: "Search in" })).toHaveCount(0);
-    await page.getByLabel("Search library").fill("the");
+    await page.getByLabel("Search documents").fill("the");
     const scope = page.getByRole("group", { name: "Search in" });
     await expect(scope.getByRole("button", { name: "This collection" })).toBeVisible();
     await expect(page.locator("main [data-doc-row]")).toHaveCount(0);
@@ -131,13 +131,24 @@ test.describe("1440 px", () => {
     await expect(row(page, "Notes on the vector index").getByRole("link", { name: "Namespace bench" })).toBeVisible();
     expect(await violations(page)).toEqual([]);
   });
+
+  // Every link the server builds, and the worker connect return, names /library: each opens
+  // Documents at /documents with the query it came with.
+  test("a /library link opens Documents at /documents with its query", async ({ page }) => {
+    await open(page, "/library?collection=col-eng");
+    await expect(page).toHaveURL(
+      (url) => url.pathname === "/documents" && url.searchParams.get("collection") === "col-eng",
+    );
+    await expect(page).toHaveTitle("Engineering · Documents · Loom");
+    await expect(row(page, "Storage tiering RFC")).toBeVisible();
+  });
 });
 
 test.describe("375 px with touch", () => {
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
 
   test("the place picker offers All documents, and the list fits the screen", async ({ page }) => {
-    await open(page, "/library");
+    await open(page, "/documents");
     await page.getByRole("button", { name: "Show the documents of" }).tap();
     await page.locator("[cui-select-item]").filter({ hasText: "All documents" }).tap();
     await expect(page).toHaveURL(/place=all/);

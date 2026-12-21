@@ -3,7 +3,8 @@ import { basename, dirname } from "node:path";
 import { CLIENT_IDS, ID_RE } from "./code-contract.mjs";
 import { hookClient } from "./hook-client.mjs";
 
-const valid = (value) => typeof value === "string" && ID_RE.test(value);
+/** `value` when it is an id the server stores (ID_RE), else "". */
+export const validId = (value) => (typeof value === "string" && ID_RE.test(value) ? value : "");
 // Every hook request declares its origin, even when the host supplies no prompt identity.
 const HOOK_CALL = { "x-loom-call-origin": "hook", "x-loom-caller-type": "plugin" };
 
@@ -32,10 +33,10 @@ export function promptHeaders(payload = {}) {
   // Spelled as repoHeader spells it, so the one request's two never add up to a list.
   if (client) headers["X-Loom-Client"] = client;
   const prompt = promptIdOf(payload);
-  if (valid(payload.session_id)) headers["x-loom-conversation-id"] = payload.session_id;
-  if (valid(prompt)) headers["x-loom-prompt-id"] = prompt;
-  if (valid(payload.tool_use_id)) headers["x-loom-tool-call-id"] = payload.tool_use_id;
-  if (valid(payload.hook_event_name)) headers["x-loom-hook-event"] = payload.hook_event_name;
+  if (validId(payload.session_id)) headers["x-loom-conversation-id"] = payload.session_id;
+  if (validId(prompt)) headers["x-loom-prompt-id"] = prompt;
+  if (validId(payload.tool_use_id)) headers["x-loom-tool-call-id"] = payload.tool_use_id;
+  if (validId(payload.hook_event_name)) headers["x-loom-hook-event"] = payload.hook_event_name;
   return headers;
 }
 

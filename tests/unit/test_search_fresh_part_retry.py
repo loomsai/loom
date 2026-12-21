@@ -124,6 +124,9 @@ async def test_the_chunk_leg_still_fails_open_on_any_other_error() -> None:
 
 
 _LEXICAL_ROW = {
+    "agent": "bot",
+    "user_id": "-",
+    "session_id": "-",
     "memory_key": "deploy_window",
     "memory_type": "preference",
     "content_excerpt": "Deploy Tue/Thu, never Friday",
@@ -156,15 +159,16 @@ def _records_leg(ch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "leg,row",
-    [(_lexical_leg, _LEXICAL_ROW), (_records_leg, _RECORD_ROW)],
+    "leg,row,statements",
+    # the lexical leg ranks, then reads the ranked row at its key
+    [(_lexical_leg, _LEXICAL_ROW, 2), (_records_leg, _RECORD_ROW, 1)],
     ids=["lexical", "records"],
 )
 async def test_the_side_legs_retry_a_fresh_part_error_instead_of_dropping_the_leg(
-    monkeypatch: pytest.MonkeyPatch, leg, row
+    monkeypatch: pytest.MonkeyPatch, leg, row, statements
 ) -> None:
     """Like the chunk leg, the lexical and records legs fail open inside
-    themselves, so the retry runs around their statement: a code 10 is
+    themselves, so the retry runs around each statement: a code 10 is
     re-read and the leg still answers."""
     from tests.unit.test_memory_search_service import StubCH
 
@@ -180,11 +184,11 @@ async def test_the_side_legs_retry_a_fresh_part_error_instead_of_dropping_the_le
             return await super().query_all(sql, params)
 
     ch = _FlakyCH()
-    ch.query_all_returns.append([row])
+    ch.query_all_returns.extend([row] for _ in range(statements))
     hits = await leg(ch)
 
     assert [h.memory_key for h in hits] == ["deploy_window"]
-    assert ch.n == 2
+    assert ch.n == 1 + statements
 
 
 @pytest.mark.asyncio

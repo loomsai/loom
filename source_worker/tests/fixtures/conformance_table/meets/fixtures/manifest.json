@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "transport": "http",
+  "scope": "space",
+  "epochs": ["e0"],
+  "expect": {
+    "ids": ["doc-1", "doc-2", "doc-3"]
+  }
+}

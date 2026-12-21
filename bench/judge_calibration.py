@@ -41,13 +41,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from bench.locomo_qa import (
-    _DEFAULT_JUDGE_MODEL,
-    _JUDGE_TEMPLATE,
-    _chat,
-    gold_answer,
-    parse_judge_label,
-)
+from bench.locomo_qa import _DEFAULT_JUDGE_MODEL, gold_answer, judge_label
 
 POSITIVE_SHAPE = "Based on their conversations, {gold}."
 # The answer a reader gives when the conversations do not hold one.
@@ -297,15 +291,18 @@ async def run(args: argparse.Namespace) -> int:
     async with httpx.AsyncClient() as client:
 
         async def _one(p: dict[str, Any]) -> None:
-            prompt = _JUDGE_TEMPLATE.format(
-                question=p["question"], gold=p["gold"], generated=p["generated"]
-            )
             async with sem:
                 try:
-                    reply = await _chat(
-                        client, args.judge_model, prompt, api_key, max_tokens=20, usage=usage
+                    p["label"], _ = await judge_label(
+                        client,
+                        args.judge_model,
+                        api_key,
+                        category=p["category"],
+                        question=p["question"],
+                        gold=p["gold"],
+                        generated=p["generated"],
+                        usage=usage,
                     )
-                    p["label"] = parse_judge_label(reply) or "ERROR"
                 except (httpx.HTTPError, KeyError, IndexError, ValueError) as e:
                     p["label"] = "ERROR"
                     p["error"] = str(e)[:120]

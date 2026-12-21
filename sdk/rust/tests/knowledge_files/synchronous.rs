@@ -645,6 +645,44 @@ fn blocking_download_rejects_redirects_with_response_metadata() {
     assert_download_request(&request(&server), "ns");
 }
 
+#[test]
+fn blocking_file_upload_answers_a_redirect_with_the_fixed_error() {
+    for status in [301, 302, 303, 307, 308] {
+        // An upload that is followed or sent again is answered 201 and returns no error.
+        let server = Server::respond_with(|url| {
+            vec![
+                response(
+                    status,
+                    upload("word-a", "ns"),
+                    &format!("Location: {url}/elsewhere\r\n{ECHO}"),
+                ),
+                response(201, upload("up", "ns"), ""),
+            ]
+        });
+        let failure = match client(&server).knowledge_upload_with_options(
+            BYTES.to_vec(),
+            "notes.pdf",
+            KnowledgeUploadOptions::default(),
+        ) {
+            Err(failure) => failure,
+            Ok(stored) => panic!("status {status}: {:?}", stored.data),
+        };
+        routes::assert_fixed_redirect_error(
+            &failure.error,
+            status,
+            &["word-a", "elsewhere", "127.0.0.1"],
+        );
+        let sent = request(&server);
+        assert_upload_request(&sent, "ns", "notes.pdf", "");
+        let metadata = failure.metadata.unwrap();
+        assert_eq!(metadata.status, Some(status));
+        assert_eq!(metadata.sent_request_id, sent.headers["x-request-id"]);
+        assert_eq!(metadata.request_id, "final-attempt");
+        assert_eq!(metadata.attempts, 1);
+        quiet(&server);
+    }
+}
+
 #[tokio::test]
 async fn blocking_file_methods_reject_calls_inside_a_tokio_runtime() {
     let server = Server::new(vec![routes::unused_response()]);

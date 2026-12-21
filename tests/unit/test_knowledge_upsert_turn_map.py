@@ -1,16 +1,19 @@
 """A document write stores its turn map after its row, at the revision the row landed as,
-and never fails on it; a write of a discussion head's own text carries the head's map."""
+and never fails on it; a write of a discussion head's own text carries the head's map. The
+windows of the write snap to the turns of the map it stores: its own, or the head's
+carried, read once before the claim and again only for a head that moved."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
-from server.cli.ops import rechunk_namespace
+from server.cli.ops import rechunk_documents
 from server.core.ch import sequential_reads_active
 from server.core.errors import ValidationError
 from server.core.pg import PostgresUnavailableError
@@ -20,13 +23,16 @@ from server.knowledge.api.models_knowledge import (
     KnowledgeUpdateMetadataInput,
     KnowledgeUpsertInput,
 )
-from server.knowledge.app import discussion_writes, writes
-from server.knowledge.domain.discussion import TurnMap
+from server.knowledge.app import discussion_writes, ingest_run, writes
+from server.knowledge.domain import hidden_text
+from server.knowledge.domain.discussion import Turn, TurnMap
 from server.knowledge.store import chunks as chunks_repo
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store.documents import DocumentRow
 from server.knowledge.store.pg_documents import HeadMoved
+from tests.unit.rechunk_stubs import offline
 from tests.unit.source_claims_fake import claims as claims  # the fixture
+from tests.unit.test_document_row_builder import _FakeEmbedder
 from tests.unit.test_knowledge_writes import _Store
 
 TRANSCRIPT = '{"ingested_format": "transcript"}'
@@ -37,6 +43,26 @@ def _map(topic: str = "Weekly") -> TurnMap:
     return TurnMap(
         "meeting", "meeting_transcript", None, "turn", None, "", topic, (), (), (), False, 1
     )
+
+
+def _spoken(topic: str = "Weekly", speaker: str = "Ana") -> TurnMap:
+    """`_map` with the one turn of TEXT, spoken by `speaker`."""
+    start = TEXT.index("Ana: hi")
+    turn = Turn(1, speaker, -1, None, None, None, start, len(TEXT), "", None)
+    return replace(_map(topic), turns=(turn,))
+
+
+def _speakers(chunks: list[dict[str, Any]]) -> list[str]:
+    """The speakers line of each chunk row's context ('' for none), checked against the
+    speakers its metadata records."""
+    lines = []
+    for c in chunks:
+        line = c["context"].rsplit("\n", 1)[-1]
+        line = line if line.startswith("Speakers: ") else ""
+        named = json.loads(c["chunk_metadata"]).get("speakers", [])
+        assert line == ("Speakers: " + ", ".join(named) if named else ""), (line, named)
+        lines.append(line)
+    return lines
 
 
 def _head(uri: str = "zoom://m/1", **over: Any) -> DocumentRow:
@@ -224,11 +250,12 @@ def test_a_rechunk_carries_the_heads_map(monkeypatch: pytest.MonkeyPatch) -> Non
     maps.stored[("team", "zoom://m/1", 2)] = _map("carried")
 
     async def listed(*_: Any, **__: Any) -> list[dict[str, Any]]:
-        return [{"source_uri": "zoom://m/1", "ingested_at": _head().ingested_at, "chunk_count": 1}]
+        return [{"source_uri": "zoom://m/1", "ingested_at": _head().ingested_at}]
 
-    monkeypatch.setattr(documents_repo, "list_with_chunk_counts", listed)
-    out = asyncio.run(rechunk_namespace("acme", "team"))
-    assert (out["rechunked"], out["failed"]) == (1, [])
+    monkeypatch.setattr(documents_repo, "live_addresses", listed)
+    offline(monkeypatch, _FakeEmbedder())
+    out = asyncio.run(rechunk_documents("acme", "team", dry_run=False))
+    assert (out.rewritten, out.failed) == (1, [])
     (row,) = store.documents
     assert maps.reads == [[("team", "zoom://m/1", 2)]]
     assert maps.inserts == [[(row["revision"], row["doc_id"], "carried")]]
@@ -276,23 +303,34 @@ def test_a_head_without_a_map_carries_none(monkeypatch: pytest.MonkeyPatch) -> N
 _BULK = ("zoom://a", "zoom://b", "zoom://c", "zoom://d")
 
 
-def _bulk_world(monkeypatch: pytest.MonkeyPatch, *, heads: bool = True) -> tuple[_Store, _Maps]:
+def _bulk_world(
+    monkeypatch: pytest.MonkeyPatch, *, heads: bool = True, moved: tuple[str, ...] = ()
+) -> tuple[_Store, _Maps]:
     """The store and the maps under a bulk add: each address of `_BULK` a head whose map is
-    stored, or, without `heads`, every address new."""
+    stored, or, without `heads`, every address new. An address of `moved` holds the same
+    text at the next revision under the claim, with a map of its own (`<uri> moved`)."""
     store = _Store(monkeypatch)
     held = {u: _head(u) for u in _BULK} if heads else {}
+    again = {u: _head(u, version=4, revision=3) for u in moved}
 
-    async def get_many(org: str, ns: str, uris: list[str], **_: Any) -> list[DocumentRow]:
-        return [held[u] for u in uris if u in held]
+    async def get_one(org: str, ns: str, uri: str, **_: Any) -> DocumentRow | None:
+        return again.get(uri, held.get(uri))
+
+    async def get_many(org: str, ns: str, uris: list[str], **kw: Any) -> list[DocumentRow]:
+        now = {**held, **again} if kw.get("own_write") else held  # under the claim
+        return [now[u] for u in uris if u in now]
 
     async def retired(*_: Any, **__: Any) -> None:
         return None
 
+    monkeypatch.setattr(documents_repo, "get_one", get_one)
     monkeypatch.setattr(documents_repo, "get_many_by_uris", get_many)
     monkeypatch.setattr(chunks_repo, "retire_versions", retired)
     maps = _Maps(monkeypatch, store)
     for u in held:
-        maps.stored[("team", u, 2)] = _map(u)
+        maps.stored[("team", u, 2)] = _spoken(u)
+    for u in again:
+        maps.stored[("team", u, 3)] = _spoken(f"{u} moved", speaker="Ben")
     return store, maps
 
 
@@ -319,10 +357,28 @@ def _carried(maps: _Maps) -> list[list[str]]:
 def test_a_bulk_add_carries_each_heads_map_in_one_read_and_one_insert(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _store, maps = _bulk_world(monkeypatch)
+    store, maps = _bulk_world(monkeypatch)
     _bulk_add()
     assert len(maps.reads) == 1 and len(maps.reads[0]) == 3 and maps.sequential == [True]
     assert _carried(maps) == [["zoom://a", "zoom://b", "zoom://c"]]
+    # The entries that store their head's text snap to its turns; the changed one does not.
+    by_uri = {c["source_uri"]: _speakers([c]) for c in store.chunks}
+    assert by_uri == {
+        "zoom://a": ["Speakers: Ana"],
+        "zoom://b": ["Speakers: Ana"],
+        "zoom://c": ["Speakers: Ana"],
+        "zoom://d": [""],
+    }
+
+
+def test_a_bulk_head_that_moved_under_the_claim_is_read_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _store, maps = _bulk_world(monkeypatch, moved=("zoom://b",))
+    _bulk_add()
+    assert [len(r) for r in maps.reads] == [3, 1]
+    assert maps.reads[1] == [("team", "zoom://b", 3)]
+    assert _carried(maps) == [["zoom://a", "zoom://b moved", "zoom://c"]]
 
 
 @LANDED
@@ -381,3 +437,83 @@ def test_a_bulk_add_of_new_addresses_reads_and_writes_no_map(
     _bulk_add()
     assert len(store.documents) == 4
     assert maps.reads == [] and maps.inserts == [] and maps.documents_before == []
+
+
+def test_the_callers_map_snaps_the_windows_and_is_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _Store(monkeypatch, _head())
+    maps = _Maps(monkeypatch, store)
+    maps.stored[("team", "zoom://m/1", 2)] = _spoken("carried", speaker="Ben")
+    _upsert(turn_map=_spoken("sent"))
+    (row,) = store.documents
+    # The map sent reaches both the windows and the row's map; no head's map is read.
+    assert _speakers(store.chunks) == ["Speakers: Ana"]
+    assert maps.reads == [] and maps.inserts == [[(row["revision"], row["doc_id"], "sent")]]
+
+
+def test_the_same_text_again_snaps_to_the_heads_turns(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _Store(monkeypatch, _head())
+    maps = _Maps(monkeypatch, store)
+    maps.stored[("team", "zoom://m/1", 2)] = _spoken("carried")
+    _upsert()
+    (row,) = store.documents
+    assert _speakers(store.chunks) == ["Speakers: Ana"]
+    # One read before the claim serves the windows and the stored map: the head is the
+    # row read then.
+    assert maps.reads == [[("team", "zoom://m/1", 2)]] and maps.sequential == [True]
+    assert maps.inserts == [[(row["revision"], row["doc_id"], "carried")]]
+
+
+def test_other_text_reads_no_map_and_names_no_speaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _Store(monkeypatch, _head())
+    maps = _Maps(monkeypatch, store)
+    maps.stored[("team", "zoom://m/1", 2)] = _spoken("carried")
+    _upsert(TEXT + "!")
+    assert _speakers(store.chunks) == [""] and maps.reads == []
+
+
+def test_a_head_that_moved_under_the_claim_carries_its_own_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A writer that takes no claim stored the same text again between the write's first
+    read and its claim: the windows keep the map read first, and the row stores the map of
+    the head it lands over."""
+    store = _Store(monkeypatch, _head())
+    maps = _Maps(monkeypatch, store)
+    maps.stored[("team", "zoom://m/1", 2)] = _spoken("first")
+    maps.stored[("team", "zoom://m/1", 3)] = _spoken("moved", speaker="Ben")
+    moved = _head(version=4, revision=3)
+    reads = iter([_head()])
+
+    async def get_one(*_: Any, **__: Any) -> DocumentRow:
+        if store.documents:
+            return DocumentRow(**store.documents[-1])
+        return next(reads, moved)
+
+    async def get_many(*_: Any, **__: Any) -> list[DocumentRow]:
+        return [await get_one()]
+
+    monkeypatch.setattr(documents_repo, "get_one", get_one)
+    monkeypatch.setattr(documents_repo, "get_many_by_uris", get_many)
+    _upsert()
+    (row,) = store.documents
+    assert _speakers(store.chunks) == ["Speakers: Ana"]
+    assert maps.reads == [[("team", "zoom://m/1", 2)], [("team", "zoom://m/1", 3)]]
+    assert maps.inserts == [[(row["revision"], row["doc_id"], "moved")]]
+    assert row["revision"] == 4
+
+
+def test_a_recut_of_a_discussion_snaps_to_its_live_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _Store(monkeypatch, _head())
+    maps = _Maps(monkeypatch, store)
+    maps.stored[("team", "zoom://m/1", 2)] = _spoken("live")
+    monkeypatch.setattr("server.embedding.get_embedder", lambda: _FakeEmbedder())
+
+    async def vectors(job: Any, inputs: list[str], embedder: Any, **_: Any) -> Any:
+        return [[0.0] * embedder.dim for _ in inputs], 0
+
+    monkeypatch.setattr(ingest_run, "_vectors", vectors)
+    live = _head()
+    r = ingest_run._Recheck(live, hidden_text.Rendered(TEXT, (), {}), True, None, "")  # type: ignore[arg-type]
+    rows, content_class = asyncio.run(ingest_run._recut_rows({}, r, version=4))
+    assert content_class == "transcript" and _speakers(rows) == ["Speakers: Ana"]
+    assert maps.reads == [[("team", "zoom://m/1", 2)]] and maps.inserts == []

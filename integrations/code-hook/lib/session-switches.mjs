@@ -25,13 +25,14 @@
 // a compaction summary written over a span. They run on every send, also in
 // a session that never went off, and drop the switch lines themselves.
 //
-// Imports only node: modules, tmp-state, attention and the other
+// Imports only node: modules, tmp-state, attention, end-strip and the other
 // off-the-record modules (lib/loom-client.mjs imports the send gate).
 
 import crypto from "node:crypto";
 
 import { compose } from "./attention.mjs";
 import { durablePath, updateDurable } from "./durable-state.mjs";
+import { withoutTrailing } from "./end-strip.mjs";
 import { failedLine } from "./save-report.mjs";
 import {
   boundWorkName,
@@ -445,7 +446,7 @@ export function parseSwitch(prompt) {
   if (work) {
     if (BARE_TAIL.test(work[1])) return { kind: "work", op: "list", typed: "work", rest: after, skill };
     const m = WORK_TAIL.exec(work[1]);
-    if (m && !m[1] && m[2].replace(/[.,;:!?]+$/, "").toLowerCase() === "close") {
+    if (m && !m[1] && withoutTrailing(m[2], /[.,;:!?]/).toLowerCase() === "close") {
       return { kind: "work", op: "close", typed: "work close", rest: after, skill };
     }
     const name = m ? normalizeWorkName(m[2]) : null;

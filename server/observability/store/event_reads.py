@@ -14,6 +14,8 @@ _PARTICIPATION = (
     "user_id",
     "session_id",
     "run_id",
+    "prompt_id",
+    "tool_call_id",
     "operation",
     "request_id",
     "trace_id",

@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from server.core import org_registry
+from server.core import governance_journal, org_registry
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import ModelCallDeferred, ModelCallRefused
 from server.knowledge.app import gaps as gaps_app
@@ -135,8 +135,9 @@ async def build_namespace(org: str, namespace: str) -> int | None:
     groups: list[Group] = []
     if refused:
         # The builds go with the misses: a user erasure finds a namespace through them.
-        await gaps_store.delete_builds(org, namespace)
-        await gaps_store.delete_misses(org, namespace)
+        with governance_journal.not_journalled("knowledge.gaps_off"):
+            await gaps_store.delete_builds(org, namespace)
+            await gaps_store.delete_misses(org, namespace)
     else:
         rows = await gaps_store.miss_groups(
             org,
@@ -198,7 +199,8 @@ async def build_namespace(org: str, namespace: str) -> int | None:
             "knowledge_gaps: %s/%s keeps its last build: an erasure may reach it", org, namespace
         )
         if gaps:  # an empty build wrote nothing yet: no marker, no rows
-            await gaps_store.delete_build(org, namespace, build)
+            with governance_journal.not_journalled("erasure.fence"):
+                await gaps_store.delete_build(org, namespace, build)
         # A refused namespace's builds are already gone: it keeps none.
         return 0 if refused else None
     marker = {
@@ -218,12 +220,14 @@ async def _embed(org: str, namespace: str, texts: list[str]) -> list[list[float]
     """The heads' vectors, as a call made for the org: its model-call switch and the
     inference attribution apply, and the spend lands in its cost events."""
     from server.embedding import get_embedder
+    from server.embedding.documents import fit_inputs
 
     started = time.monotonic()
     cost_accumulator.begin_op()
     try:
         with customer.for_org(org, namespace=namespace):
-            return await get_embedder().embed_many(texts)
+            embedder = get_embedder()
+            return await embedder.embed_many(await fit_inputs(embedder, texts, path="query"))
     finally:
         emit_worker_cost_event_for(
             org=org, namespace=namespace, operation="worker.knowledge_gaps", started=started

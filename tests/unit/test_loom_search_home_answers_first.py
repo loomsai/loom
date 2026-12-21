@@ -10,10 +10,11 @@ from typing import Any
 import pytest
 
 from server.memory.app.loom_search.answer_first import (
+    HELD_BACK,
     answer_first,
     leading_home_fact,
-    withheld_note,
 )
+from tests.unit._search_plan import held_back_text
 
 
 @pytest.fixture(autouse=True)
@@ -125,14 +126,12 @@ def test_the_home_fact_answers_and_the_widening_is_withheld() -> None:
     assert out["knowledge"]["results"] == [] and out["knowledge"]["embedding_model"] == "m"
     # the two best past-session turns stay beside the fact: they quote why it holds
     assert [h["thread_id"] for h in out["conversations"]["results"]] == ["81f4", "d68f"]
-    assert out["withheld"] == {
-        "memory": 4,
-        "knowledge": 3,
-        "conversations": 1,
-        "reason": "home_fact_leads",
-        "lead": "what_i_test",
+    assert out[HELD_BACK] == {
+        "memory": {"home_fact_leads": 4},
+        "knowledge": {"home_fact_leads": 3},
+        "conversations": {"home_fact_leads": 1},
     }
-    note = withheld_note(out)
+    note = held_back_text(out)
     assert (
         "Withheld 4 memory, 3 knowledge, 1 conversations hit(s)" in note and "[what_i_test]" in note
     )
@@ -142,7 +141,7 @@ def test_the_home_fact_answers_and_the_widening_is_withheld() -> None:
 def test_a_leading_fact_keeps_the_turns_it_is_asked_to(keep: int | None, kept: int) -> None:
     answer_first(out := _laptop_payload(), "jdoe", keep_conversations=keep)
     assert len(out["conversations"]["results"]) == kept
-    assert out["withheld"].get("conversations", 0) == 3 - kept
+    assert out[HELD_BACK].get("conversations", {}).get("home_fact_leads", 0) == 3 - kept
 
 
 def test_a_foreign_row_within_the_margin_and_home_rows_stay() -> None:
@@ -166,7 +165,8 @@ def test_a_foreign_row_within_the_margin_and_home_rows_stay() -> None:
         "user_test_focus",
     ]
     assert [k["source_uri"] for k in p["knowledge"]["results"]] == ["loom://clickhouse/jdoe/doc"]
-    assert p["withheld"]["memory"] == 3 and p["withheld"]["knowledge"] == 3
+    assert p[HELD_BACK]["memory"] == {"home_fact_leads": 3}
+    assert p[HELD_BACK]["knowledge"] == {"home_fact_leads": 3}
 
 
 def test_no_home_fact_leading_means_nothing_is_withheld() -> None:
@@ -174,11 +174,11 @@ def test_no_home_fact_leading_means_nothing_is_withheld() -> None:
     chunk_leads["memory"]["results"].insert(
         0, {"memory_key": "chunk:z:0", "source": "chunk", "namespace": "jdoe", "similarity": 0.5}
     )
-    assert answer_first(chunk_leads, "jdoe").row is None and "withheld" not in chunk_leads
+    assert answer_first(chunk_leads, "jdoe").row is None and HELD_BACK not in chunk_leads
     foreign_fact_leads = _laptop_payload()
     foreign_fact_leads["memory"]["results"][0]["namespace"] = "core-tracker"
     answer_first(foreign_fact_leads, "jdoe")
-    assert "withheld" not in foreign_fact_leads
+    assert HELD_BACK not in foreign_fact_leads
     assert (
         leading_home_fact([], "jdoe") is None
         and leading_home_fact(_laptop_payload()["memory"]["results"], "") is None
@@ -190,7 +190,34 @@ def test_no_home_fact_leading_means_nothing_is_withheld() -> None:
         "conversations": {"results": []},
     }
     assert answer_first(p := copy.deepcopy(empty), "jdoe").row is None and p == empty
-    assert withheld_note(empty) == ""
+    assert held_back_text(empty) == ""
+
+
+def test_a_hint_note_never_leads() -> None:
+    # a session's hint holds several claims: none is the answer the widening repeats
+    out = _laptop_payload()
+    out["memory"]["results"][0]["memory_key"] = "hint:aa"
+    assert answer_first(out, "jdoe").row is None and HELD_BACK not in out
+    below = _laptop_payload()["memory"]["results"]
+    below.insert(0, {**below[0], "memory_key": "hint:aa", "similarity": 0.41})
+    assert leading_home_fact(below, "jdoe") is below[1]
+
+
+def test_a_hint_note_mentioning_a_loom_lookup_stays_under_a_leading_fact() -> None:
+    # an anchor-pool hint holds several claims; one naming a Loom tool is no recall echo
+    out = _laptop_payload()
+    out["memory"]["results"].insert(
+        1,
+        {
+            "memory_key": "hint:aa",
+            "source": "anchor",
+            "namespace": "jdoe",
+            "similarity": 0.39,
+            "content_excerpt": "Checkout notes\n- loom_search finds the earlier decision.",
+        },
+    )
+    answer_first(out, "jdoe")
+    assert [h["memory_key"] for h in out["memory"]["results"]] == ["what_i_test", "hint:aa"]
 
 
 def test_explain_keeps_everything() -> None:
@@ -254,7 +281,7 @@ def test_home_rows_far_below_the_lead_are_withheld_too() -> None:
         "chunk:df59:0",
         "coffee_notes",
     ]
-    assert p["withheld"] == {"memory": 3, "reason": "home_fact_leads", "lead": "coffee_type"}
+    assert p[HELD_BACK] == {"memory": {"home_fact_leads": 3}}
     # The lead itself is never withheld, whatever its similarity field says.
     lead_only = {
         "memory": {"results": [{"memory_key": "k", "source": "fact", "namespace": "jdoe"}]},
@@ -325,7 +352,7 @@ def test_a_home_fact_within_the_lead_margin_takes_the_lead_and_recall_chunks_are
     answer_first(out := _where_do_i_live_pool(), "jdoe")
     keys = [h["memory_key"] for h in out["memory"]["results"]]
     assert keys == ["where_i_live", "user_favorite_place", "user_favorite_place"], keys
-    assert out["withheld"] == {"memory": 2, "reason": "home_fact_leads", "lead": "where_i_live"}
+    assert out[HELD_BACK] == {"memory": {"home_fact_leads": 2}}
     # The coffee pool of the same morning: the fact already led; the two
     # lookup chunks (one from Codex) are withheld outright.
     coffee = {
@@ -363,7 +390,7 @@ def test_a_home_fact_within_the_lead_margin_takes_the_lead_and_recall_chunks_are
     }
     answer_first(coffee, "jdoe")
     assert [h["memory_key"] for h in coffee["memory"]["results"]] == ["coffee_type"]
-    assert coffee["withheld"]["memory"] == 2
+    assert coffee[HELD_BACK] == {"memory": {"home_fact_leads": 2}}
 
 
 @pytest.mark.parametrize("explain", [False, True])
@@ -379,7 +406,7 @@ def test_a_home_fact_that_leads_from_below_the_top_row_goes_first_with_nothing_w
         "conversations": {"results": []},
     }
     assert answer_first(p, "jdoe", explain=explain).row is home
-    assert "withheld" not in p and p["memory"]["results"] == [home, foreign]
+    assert HELD_BACK not in p and p["memory"]["results"] == [home, foreign]
 
 
 def test_explain_puts_the_lead_first_and_keeps_what_would_be_withheld() -> None:
@@ -389,7 +416,7 @@ def test_explain_puts_the_lead_first_and_keeps_what_would_be_withheld() -> None:
     explained = copy.deepcopy(p)
     lead = answer_first(explained, "jdoe", explain=True).row
     keys = [h["memory_key"] for h in explained["memory"]["results"]]
-    assert lead is explained["memory"]["results"][0] and "withheld" not in explained
+    assert lead is explained["memory"]["results"][0] and HELD_BACK not in explained
     # the rows served without explain, in their order, with the withheld rows kept
     assert [k for k in keys if k in {h["memory_key"] for h in served["memory"]["results"]}] == [
         h["memory_key"] for h in served["memory"]["results"]
@@ -404,7 +431,7 @@ def test_the_lead_margin_does_not_promote_a_fact_far_below_a_leading_chunk() -> 
         "[user] tell me about the mountain trip [assistant] you went in June"
     )
     answer_first(p, "jdoe")
-    assert "withheld" not in p, "no home fact within 0.03 of the lead: nothing withheld"
+    assert HELD_BACK not in p, "no home fact within 0.03 of the lead: nothing withheld"
     assert leading_home_fact(p["memory"]["results"], "jdoe") is None
 
 

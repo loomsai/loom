@@ -7,7 +7,7 @@ from bisect import bisect_right
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from server.knowledge.app.mcp_worker_enrollment_flow import EnrollmentRoute
 from server.knowledge.app.mcp_worker_read import WorkerReadChannel, live_grant_seconds
@@ -31,6 +31,14 @@ _MAX_WORKER_RESPONSE_BYTES = 25_000_000
 type ProfileKey = tuple[UUID, str]
 
 
+class ProfileFields(NamedTuple):
+    """What the operator states a profile's field profile keeps, and redacts as
+    `<path>: <form>`."""
+
+    keep: tuple[str, ...]
+    redact: tuple[str, ...]
+
+
 @dataclass(frozen=True, repr=False)
 class WorkerProfile:
     org: str
@@ -39,6 +47,8 @@ class WorkerProfile:
     team_access: bool = False
     # A person connects their own account on the profile from a browser.
     person_authorization: bool = False
+    # The operator's statement of the profile's field profile; None for none stated.
+    fields: ProfileFields | None = None
 
     # The strict routes model fixes each field's shape; a profile never names every org.
     def __post_init__(self) -> None:

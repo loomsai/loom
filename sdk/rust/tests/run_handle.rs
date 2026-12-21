@@ -760,12 +760,16 @@ async fn ask_sources_history_abstention_and_malformed_answers_never_add_reliance
     let mut replies = vec![begin("run")];
     for (input, source, abstain, keys) in &cases {
         let mut reply = answer(source, *abstain, keys.clone());
-        if ["known_as_of", "as_of"]
-            .iter()
-            .any(|field| input.get(field).is_some_and(|value| !value.is_null()))
-        {
+        let sent = |field: &str| input.get(field).is_some_and(|value| !value.is_null());
+        if sent("known_as_of") || sent("as_of") {
+            // An answer for the asked time: its coverage block names the clock it read.
+            let clock = if sent("known_as_of") {
+                "record"
+            } else {
+                "world"
+            };
             if let Reply::Json(_, body) = &mut reply {
-                body["coverage"] = json!({});
+                body["coverage"] = json!({"clock": clock});
             }
         }
         replies.push(reply);

@@ -37,6 +37,15 @@ class LiveProviderHit:
     content: str = ""
 
 
+@dataclass(frozen=True)
+class ProviderPage:
+    """One native search's hits, and how many rows its member check rejected as outside
+    the registration's scope."""
+
+    hits: list[LiveProviderHit]
+    unplaceable: int = 0
+
+
 class SearchUnavailable(ValueError):
     """The native search cannot establish a bounded source-scoped result."""
 
@@ -179,8 +188,9 @@ def _drive_member(source: KnowledgeSource, ident: str, row: dict[str, Any]) -> b
 
 async def _drive(
     source: KnowledgeSource, access: CheckedAccess, query: str, top_k: int
-) -> list[LiveProviderHit]:
+) -> ProviderPage:
     found: dict[str, LiveProviderHit] = {}
+    rejected = 0
     for item in source.items[: settings.knowledge_live_search_max_items]:
         scope = _drive_scope(source, item)
         if scope is None:
@@ -208,24 +218,26 @@ async def _drive(
             ident = row.get("id")
             if not isinstance(ident, str) or not gdrive.valid_file_id(ident):
                 continue
-            if _drive_member(source, ident, row):
-                hit = _hit("gdrive", ident, row.get("name"), row.get("webViewLink"))
-                if hit is not None:
-                    found.setdefault(hit.id, hit)
+            if not _drive_member(source, ident, row):
+                rejected += 1
+                continue
+            hit = _hit("gdrive", ident, row.get("name"), row.get("webViewLink"))
+            if hit is not None:
+                found.setdefault(hit.id, hit)
         if len(found) >= top_k:
             break
-    return list(found.values())[:top_k]
+    return ProviderPage(list(found.values())[:top_k], rejected)
 
 
 async def _notion_json(
     access: CheckedAccess, method: str, path: str, **kwargs: Any
 ) -> dict[str, Any]:
-    await notion._pace(access)
     return await _json(
         access,
         method,
         _NOTION_API + path,
         headers={"Notion-Version": notion.API_VERSION},
+        documented=notion.DOCUMENTED,
         **kwargs,
     )
 
@@ -268,7 +280,7 @@ async def _notion_member(
 
 async def _notion(
     source: KnowledgeSource, access: CheckedAccess, query: str, top_k: int
-) -> list[LiveProviderHit]:
+) -> ProviderPage:
     data = await _notion_json(
         access,
         "POST",
@@ -283,14 +295,17 @@ async def _notion(
     if not isinstance(rows, list) or len(rows) > top_k:
         raise SearchUnavailable("invalid native search result")
     found: dict[str, LiveProviderHit] = {}
+    rejected = 0
     for row in rows:
         if not isinstance(row, dict) or row.get("object") != "page":
             continue
-        if await _notion_member(source, access, row):
-            hit = _hit("notion", row.get("id"), notion.title_of(row), row.get("url"))
-            if hit is not None:
-                found.setdefault(hit.id, hit)
-    return list(found.values())[:top_k]
+        if not await _notion_member(source, access, row):
+            rejected += 1
+            continue
+        hit = _hit("notion", row.get("id"), notion.title_of(row), row.get("url"))
+        if hit is not None:
+            found.setdefault(hit.id, hit)
+    return ProviderPage(list(found.values())[:top_k], rejected)
 
 
 def linear_projects(source: KnowledgeSource) -> list[str]:
@@ -323,10 +338,10 @@ def _linear_member(source: KnowledgeSource, ident: Any, row: dict[str, Any]) -> 
 
 async def _linear(
     source: KnowledgeSource, access: CheckedAccess, query: str, top_k: int
-) -> list[LiveProviderHit]:
+) -> ProviderPage:
     projects = linear_projects(source)
     if not projects:
-        return []
+        return ProviderPage([])
     try:
         rows = await linear.search_documents(
             access,
@@ -340,14 +355,18 @@ async def _linear(
     if len(rows) > top_k or any(not isinstance(row, dict) for row in rows):
         raise SearchUnavailable("live source is unavailable")
     found: dict[str, LiveProviderHit] = {}
+    rejected = 0
     for row in rows:
         ident = row.get("id")
-        if not _linear_member(source, ident, row) or not isinstance(row.get("title"), str):
+        if not _linear_member(source, ident, row):
+            rejected += 1
+            continue
+        if not isinstance(row.get("title"), str):
             continue
         hit = _hit("linear", ident, row["title"], row.get("url"))
         if hit is not None:
             found.setdefault(hit.id, hit)
-    return list(found.values())[:top_k]
+    return ProviderPage(list(found.values())[:top_k], rejected)
 
 
 async def search(
@@ -357,12 +376,14 @@ async def search(
     *,
     top_k: int,
     deadline: float,
-) -> list[LiveProviderHit]:
-    """One bounded search; incomplete coverage is never evidence that a document is absent."""
+) -> ProviderPage:
+    """One bounded search; incomplete coverage is never evidence that a document is absent.
+    A row the registration's scope does not hold is not served and is counted in
+    `unplaceable`."""
     set_query_tag("knowledge.live.search")
     stop = _deadline(source, access, deadline)
     if not query.strip() or len(query) > 1000 or top_k < 1:
-        return []
+        return ProviderPage([])
     async with asyncio.timeout_at(stop):
         await access.check()
         if source.kind == "gdrive":

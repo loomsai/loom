@@ -17,7 +17,7 @@ from server.core.errors import EmbedTimeoutError
 from server.core.llm_free import reads_llm_free
 from server.core.ttl_cache import TtlCache
 from server.identity.app.request_scope import request_narrowed
-from server.memory.api.models_search import MemorySearchInput
+from server.memory.api.models_search import MemorySearchFields
 from server.memory.app.search.filters import read_filters
 from server.memory.domain.query_spelling import apply_spellings, pick_spellings, spelling_candidates
 from server.memory.domain.search_types import SearchQuery
@@ -58,7 +58,7 @@ _failed: TtlCache[tuple[str, str], tuple[int, float]] = TtlCache(
 
 
 def _lookup_for(
-    input: MemorySearchInput, embedding_model: str
+    input: MemorySearchFields, embedding_model: str
 ) -> tuple[_Key, Callable[[], Awaitable[dict[str, str] | None]]] | None:
     """The cache key of a lookup and the lookup itself; None when the query has no
     word to respell, the feature is off, or reads are LLM-free
@@ -159,7 +159,7 @@ def _back_off(where: tuple[str, str], started: float, e: Exception) -> None:
 async def embed_query(
     embed: Callable[[str], Coroutine[Any, Any, list[float]]],
     text: str,
-    input: MemorySearchInput,
+    input: MemorySearchFields,
     embedding_model: str,
 ) -> tuple[list[float], dict[str, str] | None]:
     """The vector for `text` with the corpus spellings of `input.query`'s

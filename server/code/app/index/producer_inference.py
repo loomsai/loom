@@ -12,7 +12,7 @@ counts:
                                               reads JavaScript through a tsconfig)
   CMakeLists.txt at the root                → clang
   pyproject.toml / setup.py / requirements.txt → python
-  pom.xml at the root                       → jvm
+  pom.xml / settings.gradle(.kts) / build.gradle(.kts) / build.sbt at the root → jvm
 
 A tree with several manifests calls for several tiers, and each worker
 answers only for its own; an explicit `scip_producer` on the entry wins
@@ -32,7 +32,14 @@ MARKERS: dict[str, tuple[str, ...]] = {
     "typescript": ("tsconfig.json", "jsconfig.json", "package.json"),
     "clang": ("CMakeLists.txt",),
     "python": ("pyproject.toml", "setup.py", "requirements.txt"),
-    "jvm": ("pom.xml",),
+    "jvm": (
+        "pom.xml",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.gradle",
+        "build.gradle.kts",
+        "build.sbt",
+    ),
 }
 PRODUCERS: tuple[str, ...] = tuple(MARKERS)
 ALL_MARKERS: tuple[str, ...] = tuple(m for ms in MARKERS.values() for m in ms)

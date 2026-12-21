@@ -9,6 +9,7 @@ import { entry } from "../../test/libraryCollections";
 import { useStore } from "../../lib/state";
 import { collectionsBelow } from "../../lib/collections";
 import { ApiError } from "../../lib/errors";
+import { ROLLOUT_LINE } from "../../lib/errorWords";
 import * as rulesApi from "../../api/documentRules";
 import { prefixesAfter } from "../../api/documentRules";
 import type { DocumentRulesOut } from "../../api";
@@ -122,6 +123,24 @@ it("says a refused anchor save in a toast", async () => {
   const dialog = await open();
   await act(async () => fireEvent.click(within(dialog).getByRole("switch", { name: "Automatic anchors" })));
   expect(toast).toHaveBeenCalledWith("Another change of these rules is running.", "error");
+});
+
+// Fails if a refusal that waits for every server to run the release shows the server's words
+// beside the control, where every other page shows the upgrade's line.
+it("words a refused prefix that waits for every server to run the release as the upgrade's line", async () => {
+  vi.mocked(rulesApi.setCollectionDocumentRules).mockRejectedValue(
+    new ApiError({
+      status: 503,
+      code: "OVERLOADED",
+      message: "Not every replica runs this version yet. Finish the rollout, then retry.",
+      detail: { reason: "rollout_incomplete", retry_after_s: 30, retryable: true, category: "capacity" },
+    }),
+  );
+  const dialog = await open();
+  fireEvent.change(within(dialog).getByLabelText("Add a prefix"), { target: { value: "rfc/" } });
+  await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Add" })));
+  expect(within(dialog).getByRole("alert")).toHaveTextContent(ROLLOUT_LINE);
+  expect(within(dialog).getByRole("alert")).not.toHaveTextContent("Finish the rollout");
 });
 
 it("locks the anchor rules for a token that is not a person's", async () => {

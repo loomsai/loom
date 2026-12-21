@@ -62,10 +62,12 @@ def world(monkeypatch):
         seen.append(namespace)
         return {"semantic": [source[namespace].admitted]} if namespace in source else {}
 
-    async def hydrate(_plan, pools, **_kwargs):
+    async def hydrate(_plan, pools, *, discovery, **_kwargs):
+        assert discovery
         return {leg: [source[item.namespace] for item in pool] for leg, pool in pools.items()}
 
-    async def recheck(_plan, pools):
+    async def recheck(_plan, pools, *, discovery):
+        assert discovery
         return pools
 
     monkeypatch.setattr(app, "discover", AsyncMock(side_effect=discover))
@@ -110,7 +112,7 @@ async def test_discarded_private_mirror_has_same_complete_fallback_as_initially_
     await collect(late, "private")
     await collect(late, "public")
 
-    async def changed(_plan, pools):
+    async def changed(_plan, pools, *, discovery):
         if failure == "candidate_failure":
             plan.failed = True
             return {}
@@ -167,7 +169,7 @@ async def test_final_proof_refresh_preserves_the_checked_candidates_own_scores(w
     session = app.SearchPasses(plan)
     await collect(session, "private")
 
-    async def latest(_plan, pools):
+    async def latest(_plan, pools, *, discovery):
         return {
             leg: [
                 replace(

@@ -49,15 +49,20 @@ if [[ -n "${SCIP_TS_PROJECTS:-}" ]]; then
   read -r -a PROJECTS <<<"$SCIP_TS_PROJECTS"
   WORKSPACES=""   # every target below has a tsconfig; inference would write one into the tree
   SCIP_TS_PATHS=0 # the dist-export rewrite is for an unbuilt workspace, not named projects
-elif "$PYTHON" "$HARNESS_DIR/scip_ts_projects.py" discover "$CHECKOUT" >"$WORK/discovered" \
-  && [[ -s "$WORK/discovered" ]]; then
-  # umbrella root tsconfig: index member projects instead of loading the root.
-  # One NUL-terminated path per record (a member directory may contain a space, a tab
-  # or a newline, and none of them is a record break). SCIP_TS_PATHS stays as
-  # configured: the rewrite lands in the config each member is indexed through, and in
-  # an unbuilt workspace it resolves imports between members.
-  mapfile -t -d '' PROJECTS <"$WORK/discovered"
-  WORKSPACES=""
+else
+  # The compiler reads the projects (scip-typescript ships it): a pass that cannot
+  # read it stops here with that message, `set -e` and no member list to fall back on.
+  "$PYTHON" "$HARNESS_DIR/scip_ts_projects.py" discover --tree "$WORK/tree.json" "$CHECKOUT" \
+    >"$WORK/discovered"
+  if [[ -s "$WORK/discovered" ]]; then
+    # umbrella root tsconfig: index member projects instead of loading the root.
+    # One NUL-terminated path per record (a member directory may contain a space, a tab
+    # or a newline, and none of them is a record break). SCIP_TS_PATHS stays as
+    # configured: the rewrite lands in the config each member is indexed through, and in
+    # an unbuilt workspace it resolves imports between members.
+    mapfile -t -d '' PROJECTS <"$WORK/discovered"
+    WORKSPACES=""
+  fi
 fi
 # Ownership uses the full discovered set even when a delta indexes a subset,
 # so a root-level tsconfig cannot keep documents a more specific member owns.
@@ -259,7 +264,7 @@ JSONEOF
   # member's merge reads — is not one member's to lose, so its failure fails the
   # pass. With SCIP_STOP_ON_FAILED_DOCUMENT=1, a member killed by a signal, or a
   # pass whose every member failed, the pass fails too.
-  local kind run own excl arg i runs=() owns=() exclusive=() parts=() merge_args=() known_args=() t rc
+  local kind run own excl arg i runs=() owns=() exclusive=() emitters=() parts=() merge_args=() known_args=() t rc
   local -a pair_run=() pair_member=() failed_runs=() run_ok=()
   for t in "${ALL_PROJECTS[@]}"; do
     known_args+=(--known-project "$t")
@@ -268,8 +273,8 @@ JSONEOF
   # directory is a path, and a tab in it is a byte of the name. A tab-separated plan cut
   # `packages/li<TAB>b` at the tab, the indexer ran `packages/li`, and the delta left
   # without a skip record for the member whose rows the worker then retired.
-  "$PYTHON" "$HARNESS_DIR/scip_ts_projects.py" plan "$CHECKOUT" "${known_args[@]}" \
-    -- "${targets[@]}" >"$WORK/plan" || exit $?
+  "$PYTHON" "$HARNESS_DIR/scip_ts_projects.py" plan "$CHECKOUT" --tree "$WORK/tree.json" \
+    "${known_args[@]}" -- "${targets[@]}" >"$WORK/plan" || exit $?
   while IFS= read -r -d '' kind; do
     case "$kind" in
       config)
@@ -284,6 +289,13 @@ JSONEOF
         runs[run]=$arg
         owns[run]=$own
         exclusive[run]=$excl
+        ;;
+      emitter)
+        # The project that actually emitted a run's documents, when a merge
+        # pair follows another member's reference walk into it.
+        plan_field run "an emitter record"
+        plan_field arg "an emitter record"
+        emitters[run]=$arg
         ;;
       merge)
         # One merge input per (run, member) pair: the merge keeps the documents
@@ -354,6 +366,7 @@ JSONEOF
       *" ${pair_run[i]} "*) continue ;;
     esac
     merge_args+=(--project "${pair_member[i]}")
+    merge_args+=(--emitter "${emitters[${pair_run[i]}]:-${pair_member[i]}}")
     parts+=("$WORK/index.part.${pair_run[i]}.scip")
   done
   if [[ ${#failed_runs[@]} -gt 0 ]]; then
@@ -383,6 +396,7 @@ JSONEOF
   # Always merge so a member's run that followed project references also
   # drops documents it does not own.
   "$PYTHON" "$HARNESS_DIR/scip_merge_indexes.py" --output "$WORK/index.scip" \
+    --checkout "$CHECKOUT" --tree "$WORK/tree.json" \
     "${merge_args[@]}" "${known_args[@]}" "${parts[@]}"
 }
 
@@ -401,6 +415,7 @@ if [[ "$BASE" != "--full" ]]; then
     [[ -s "$WORK/project-window/changed.txt" ]] && filter_args+=(--changed-file-list "$WORK/project-window/changed.txt")
     [[ -s "$WORK/project-window/deleted.txt" ]] && filter_args+=(--deleted-file-list "$WORK/project-window/deleted.txt")
     "$PYTHON" "$HARNESS_DIR/scip_ts_projects.py" filter "${filter_args[@]}" \
+      --base-rev "$BASE" --checkout "$CHECKOUT" --tree "$WORK/tree.json" \
       -- "${PROJECTS[@]}" >"$WORK/filtered"
     if [[ -s "$WORK/filtered" ]]; then
       mapfile -t -d '' PROJECTS <"$WORK/filtered"
@@ -410,11 +425,15 @@ if [[ "$BASE" != "--full" ]]; then
       PROJECTS=()
     fi
     # A package manifest, lockfile, or tsconfig in a selected member (or a
-    # shared root config) can change resolution. Convert the full selected
-    # indexes; keep TypeScript deletions so removed files still drop out
-    # of the compiler rows. An unowned config does not rebuild anyone.
+    # shared root config) can change resolution. So can an explicit member's
+    # own config whatever it is named: the selector rebuilds that member for
+    # it, and a config-only window must convert what it reindexed. Convert
+    # the full selected indexes; keep TypeScript deletions so removed files
+    # still drop out of the compiler rows. An unowned config does not rebuild
+    # anyone.
     if [[ ${#PROJECTS[@]} -gt 0 ]] \
-      && "$PYTHON" "$HARNESS_DIR/scip_ts_projects.py" has-config "${filter_args[@]}"; then
+      && "$PYTHON" "$HARNESS_DIR/scip_ts_projects.py" has-config "${filter_args[@]}" \
+        --checkout "$CHECKOUT" --tree "$WORK/tree.json" -- "${PROJECTS[@]}"; then
       CONFIG_ONLY_REBUILD=1
     fi
   fi
@@ -430,6 +449,13 @@ if [[ "$BASE" != "--full" ]]; then
       echo ">> config-only window — reindexing selected members"
     fi
     CONVERT_ARGS+=(--base "$BASE")
+    if [[ ${#PROJECTS[@]} -eq ${#ALL_PROJECTS[@]} ]]; then
+      # Every discovered member was reindexed and converted, so the pass sees
+      # the whole tier: the converter marks the delta full and the worker
+      # retires documents a removed member no longer emits (a failed member's
+      # files are listed as skipped, so its own rows stay).
+      CONVERT_ARGS+=(--full)
+    fi
     if [[ -s "$WORK/deleted.txt" ]]; then
       CONVERT_ARGS+=(--deleted-files "$WORK/deleted.txt")
     fi

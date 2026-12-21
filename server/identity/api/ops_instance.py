@@ -54,6 +54,9 @@ def _op(name: str, inp: Any, out: Any, handler: Any, **kw: Any) -> Operation:
     )
 
 
+# Their answers name other orgs' rows (a map, a plan, a bundle's bytes): the replay cache,
+# filed under the admin's org, keeps none of them (`replays`), so an erasure of those orgs
+# leaves no copy. A resent export or import starts another transfer.
 OPERATIONS: list[Operation] = [
     _op(
         "instance.export",
@@ -61,6 +64,7 @@ OPERATIONS: list[Operation] = [
         Transfer,
         h.handle_export,
         idempotent=False,
+        replays=False,
         audit=True,
         audit_subject=_export_subject,
     ),
@@ -70,12 +74,11 @@ OPERATIONS: list[Operation] = [
         Transfer,
         h.handle_import,
         idempotent=False,
+        replays=False,
         audit=True,
         audit_subject=_import_subject,
     ),
-    # The rest change nothing a replay must reproduce, and their answers name other orgs'
-    # rows (a map, a plan, a bundle's bytes): the replay cache, filed under the admin's
-    # org, keeps none of them (`replays`), so an erasure of those orgs leaves no copy.
+    # The rest change nothing a replay must reproduce.
     _op(
         "instance.transfer.get",
         TransferGetInput,

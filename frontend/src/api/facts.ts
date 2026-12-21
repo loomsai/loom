@@ -27,6 +27,9 @@ export interface TraversalNode {
   hub?: boolean;
   // The node's co-occurrence degree as the hub policy read it; 0 when off.
   degree?: number;
+  // A closure only: the stored facts from the seed to this node, in order; entity_a is the
+  // end nearer the seed, direction "out" when entity_a is the subject.
+  chain?: PathEdge[];
 }
 
 /** One asked name the namespace's identity widened to more stored names, or hides
@@ -58,6 +61,9 @@ export interface TraverseResponse {
   // What the namespace's identity did to the seed: widened it to other stored names, or
   // hides it; absent when it did neither.
   identity?: IdentityEntry[];
+  // The sent fields a server a release behind did not apply: `closure` here means it
+  // answered a plain walk.
+  ignored_args?: string[];
 }
 
 export async function traverseFacts(
@@ -70,6 +76,9 @@ export async function traverseFacts(
     as_of?: string;
     max_nodes?: number;
     relations?: string[];
+    // Follow `relations[0]`, which the namespace marks transitive, from the seed: "out"
+    // what it reaches, "in" what reaches it.
+    closure?: "out" | "in";
   } & RequestOpts = {},
 ): Promise<TraverseResponse> {
   return post<TraverseResponse>(
@@ -78,16 +87,32 @@ export async function traverseFacts(
       org: id.org,
       namespace: id.namespace,
       seed_entity: seed,
-      max_hops: opts.max_hops ?? 2,
+      // Sent only when given: the server walks 2 hops, and a closure 4.
+      ...(opts.max_hops !== undefined ? { max_hops: opts.max_hops } : {}),
       top_k_per_hop: opts.top_k_per_hop ?? 12,
       min_co_occur: 1,
       labeled: opts.labeled ?? false,
       max_nodes: opts.max_nodes ?? 200,
       ...(opts.relations && opts.relations.length ? { relations: opts.relations } : {}),
       ...(opts.as_of ? { as_of: opts.as_of } : {}),
+      ...(opts.closure ? { closure: opts.closure } : {}),
     },
     opts.signal,
   );
+}
+
+/** The namespace's accepted relations marked transitive, the ones a closure follows
+ *  (namespace.list_ontology). */
+export async function transitiveRelations(
+  id: { org: string; namespace: string },
+  opts: RequestOpts = {},
+): Promise<string[]> {
+  const r = await post<{ entries: { name: string; transitive?: boolean }[] }>(
+    "/v1/namespace.list_ontology",
+    { org: id.org, namespace: id.namespace, kind: "relation_verb", status: "accepted" },
+    opts.signal,
+  );
+  return r.entries.filter((e) => e.transitive).map((e) => e.name);
 }
 
 // One hop of co-occurrence neighbours (facts.related), for expanding a node

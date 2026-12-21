@@ -51,7 +51,7 @@ from server.cli._ingest_http import (
     thread_turns,
 )
 from server.cli._ingest_off_record import (
-    LedgerMark,
+    LedgerRead,
     LedgerScope,
     OffView,
     kept_turns,
@@ -87,7 +87,7 @@ from server.cli._transcripts.model import (
     turn_msg_ids,
 )
 from server.cli.native_memory import checkout_remote
-from server.code.domain.index.remote import repo_tag
+from server.code.domain.index.remote import reference_tag
 
 BATCH_RE: Final = re.compile(r"^imp_[0-9a-f]{16}$")
 # not a setting: a scan or check that ends sooner needs no status line
@@ -428,6 +428,7 @@ class Tally:
     rc: int = 0
     # The post the run stopped on may have stored its turn uncounted: it got no answer or
     # an error (a proxy's 504 can follow the store), or one that ignored ts/source_class.
+    # Not a post no request was built for, which the server never saw.
     maybe_stored: bool = False
 
 
@@ -477,7 +478,7 @@ def import_turns(
             if t.ts is not None:
                 body["ts"] = t.ts.isoformat()
         tally.sent += 1
-        rc, resp = post_turn(
+        rc, resp, built = post_turn(
             target.base,
             target.headers,
             body,
@@ -487,7 +488,7 @@ def import_turns(
             written=tally.written,
         )
         if rc:
-            tally.rc, tally.maybe_stored = rc, True
+            tally.rc, tally.maybe_stored = rc, built
             break
         if use_import and {"ts", "source_class"} & {str(x) for x in resp.get("ignored_args") or []}:
             print(
@@ -588,7 +589,8 @@ def finish_import(target: ImportTarget, tally: Tally, done: str, *, use_import: 
     """The end of a file or export import: its error, the recording-off stop, or `done`,
     then the turns whose embed failed (`unembedded_line`, `use_import` saying the turns
     went through conversation.import) and the undo line when a turn was written, or may
-    have been by the post an error stopped on."""
+    have been by the post an error stopped on. A run that stopped because no request
+    could be built from the server's address prints no undo line."""
     if tally.logging_off:
         print(recording_off_line(target.org, target.namespace, None, None, target.session))
         print(f"stopped after {tally.written} turn(s)")
@@ -727,11 +729,14 @@ class _Run:
     def scope_tags(self, info: SessionInfo) -> list[str]:
         """The tags the plugins' default (`tag`) project scope stamps on a capture from
         the session's folder: `project:<name>`, the name of its checkout (or of the folder
-        outside one), and `repo:<id>` from the checkout's remote as it is now. None for a
-        folder that is gone, and no `repo:` tag without a remote. This shell's
-        LOOM_PROJECT_NAME and LOOM_REPO_REMOTE name the checkout the run started in alone,
-        not a repository nested in it, as the plugin applies them inside the session it
-        runs in."""
+        outside one), and `repo:<id>` from the checkout's remote as it is now. The id is
+        the one the plugins stamp from the same remote: both reduce it by one rule
+        (`reference_tag`, the plugins' `identityParts`), by which a remote with no
+        identity gives no `repo:` tag, and `checkout_remote` names the one bound the
+        plugins add. None for a folder that is gone, and no `repo:` tag
+        without a remote. This shell's LOOM_PROJECT_NAME and LOOM_REPO_REMOTE name the
+        checkout the run started in alone, not a repository nested in it, as the plugin
+        applies them inside the session it runs in."""
         if info.project not in self.scopes:
             folder = Path(info.project)
             tags: list[str] = []
@@ -744,12 +749,12 @@ class _Run:
                 env = self.env if ours else {}
                 name = env.get("LOOM_PROJECT_NAME", "").strip() or root.name
                 tags.append(f"project:{name or 'default'}")
-                if repo := repo_tag(checkout_remote(folder, env)):
+                if repo := reference_tag(checkout_remote(folder, env)):
                     tags.append(repo)
             self.scopes[info.project] = tags
         return self.scopes[info.project]
 
-    def ledger_for(self, info: SessionInfo) -> Callable[[str], LedgerMark | None] | None:
+    def ledger_for(self, info: SessionInfo) -> LedgerRead | None:
         if not self.reads_target:
             return None
         return ledger_reader(

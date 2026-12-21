@@ -302,6 +302,24 @@ describe("ReportProblemDialog", () => {
     expect(calls).toEqual([]);
   });
 
+  // Fails when the reason names a collection by its address beside the title the page shows.
+  it("names a collection by its title in the role it needs", async () => {
+    serve({});
+    useStore.setState({ whoami: whoami("VIEWER"), myNamespaces: [member("col-database", "viewer")] });
+    render(
+      <ReportProblemButton
+        place={{ org: PLACE.org, namespace: "col-database" }}
+        placeName="Database"
+        target={{ kind: "document", uri: "doc://deploy.md" }}
+        name="Deploy runbook"
+        read={{ write: { kind: "document", docId: "", revision: 0 } }}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Report a problem…: Deploy runbook" })).toHaveAccessibleDescription(
+      "Needs writer on Database. An admin of it can grant that.",
+    );
+  });
+
   it("opens from its button for a writer", async () => {
     serve({});
     render(<ReportProblemButton {...MEMORY} />);

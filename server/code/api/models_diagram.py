@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from server.code.api.models_common import _NamedNamespace
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 
-class CodeDiagramInput(_NamedNamespace):
+class CodeDiagramInput(_NamedNamespace, ReplyChars):
     """One Mermaid flowchart drawn from index rows."""
 
     kind: Literal["module", "calls", "service", "change"] = Field(
@@ -72,10 +74,10 @@ class DiagramNode(BaseModel):
     # The node's Mermaid id (`n1`...), as `mermaid` writes it.
     id: str
     # The label the diagram shows, unescaped.
-    label: str
+    label: Annotated[str, CONTENT]
     # A symbol's file, a directory (ending in '/', '' for the repository root), or '' for
     # a symbol outside the index or a repository.
-    path: str = ""
+    path: Annotated[str, CONTENT] = ""
     # A symbol's first line; 0 for a directory or a repository.
     line: int = 0
     symbol_id: str = ""
@@ -102,7 +104,7 @@ class CodeDiagramOutput(BaseModel):
     # (change). A change also carries code.impact's causes for the lines it did not place.
     causes: list[str] = []
     # The flowchart; paste it unchanged into a code block whose language is mermaid.
-    mermaid: str
+    mermaid: Annotated[str, CONTENT]
     # The nodes drawn, the `more` node aside.
     nodes: int
     # The edges drawn.
@@ -122,7 +124,7 @@ class CodeDiagramOutput(BaseModel):
     # file read on its new side, a function whose name the file holds a different number
     # of times on each side (an overload or a property setter added or removed) holds none
     # of the lines added in it, so a run there is listed even when the function is touched.
-    unplaced: list[str] = []
+    unplaced: Annotated[list[str], CONTENT] = []
     # Served from the per-commit cache; for service, and for change from a diff, from this
     # replica's own cache.
     cached: bool = False

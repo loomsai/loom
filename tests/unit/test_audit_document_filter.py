@@ -13,6 +13,9 @@ from typing import Any
 import pydantic
 import pytest
 
+from server.auth import authz
+from server.auth.jwt import AuthInfo
+from server.core import request_work
 from server.core.errors import AuthInsufficientError, ValidationError
 from server.insights.api.models_audit import AuditListInput
 from server.insights.app import audit as handler
@@ -21,12 +24,19 @@ from server.knowledge.app import sources
 from server.knowledge.app.removal_audit import address_sha256
 from server.knowledge.domain.source_links import document_addresses
 from server.knowledge.store import sources as sources_store
+from server.operations.registry import OPERATIONS_BY_NAME
+from server.transport import gates
 from tests.unit.ch_fake import RecordingCH
 
 ORG, NS = "acme", "legal"
 TEAM, CHANNEL = "T0123ABCD", "C0123ABCD"
 PERMALINK = f"https://acme.slack.com/archives/{CHANNEL}/p1701234567123456"
 DOC = "https://docs.google.com/document/d/1AbC/edit"
+# The scope gate itself, before the `admin` fixture stubs it.
+_ROW_IN_SCOPE = authz.row_in_scope
+_ADMIN = AuthInfo(
+    subject="ann", org=ORG, namespaces=(NS,), roles=(handler.Role.ADMIN,), is_service_account=False
+)
 
 
 @pytest.fixture()
@@ -116,6 +126,25 @@ async def test_a_writer_cannot_check_a_document(
     assert not ch.calls
 
 
+@pytest.mark.parametrize("verdict", [None, False])
+async def test_an_unread_admin_check_is_the_servers_refusal(
+    verdict: bool | None, monkeypatch: pytest.MonkeyPatch, ch: RecordingCH
+) -> None:
+    """Fails when a check refused because the admin grant could not be read counts as
+    the caller's error, or when a refusal the grant decided counts as the server's."""
+    from server.auth import fail_closed
+
+    async def reach(*_: Any, **__: Any) -> bool | None:
+        return verdict
+
+    monkeypatch.setattr(authz, "row_reach", reach)
+    request_work.begin()
+    with pytest.raises(AuthInsufficientError):
+        await handler.handle_audit_list(_check(namespace=NS, document=DOC))
+    assert fail_closed.answered_unverified() is (verdict is None)
+    assert not ch.calls
+
+
 async def test_a_day_reads_its_hashes_then_matches_them(
     admin: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -152,9 +181,19 @@ async def test_a_day_with_no_document_reads_no_page(
         noted.append(at)
 
     monkeypatch.setattr(restricted, "note_restricted_access", note)
+    # The scope gate over the fixture's role check: it notes the namespace it admits the
+    # caller on, and the transport writes the row once the handler has answered.
+    monkeypatch.setattr(authz, "row_in_scope", _ROW_IN_SCOPE)
     fake = RecordingCH().on("AS h", []).install(monkeypatch, "server.insights.app.audit")
     day = {"document_source": "board-calls", "document_day": date(2026, 11, 4)}
-    out = await handler.handle_audit_list(_check(namespace=NS, **day))
+    request_work.begin()
+    out = await gates.handled(
+        OPERATIONS_BY_NAME["audit.list"],
+        _ADMIN,
+        None,
+        _check(namespace=NS, **day),
+        transport="http",
+    )
     assert out.rows == [] and out.next_cursor is None and out.document_sha256s == []
     assert len(fake.calls) == 1
     assert [(n["op"], n["namespace"]) for n in noted] == [("audit.list", NS)]
@@ -266,26 +305,33 @@ async def test_team_ids_come_from_the_row_and_the_sync_state_copy(
     assert read.params["lim"] == 20
 
 
-async def test_in_postgres_mode_the_sync_state_copies_are_read_from_postgres(
+async def test_in_postgres_mode_the_source_rows_and_sync_state_copies_are_read_from_postgres(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The source rows are the Postgres registry's, every one active or removed:
+    ClickHouse's registry table is not written in that mode."""
     from server.core import pg, pg_cursors
+    from server.knowledge.store import pg_sources
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
 
     async def done(record: str) -> None:
         return None
 
+    async def configs(org: str, namespace: str) -> list[str]:
+        assert (org, namespace) == (ORG, NS)
+        return [f'{{"team_id": "{TEAM}"}}', "{}", "not json"]
+
     async def details(consumer: str, org: str, namespace: str) -> list[str]:
         assert (consumer, org, namespace) == ("knowledge_source", ORG, NS)
         return ['{"slack_config": {"team_id": "T0999WXYZ"}}', "{}", "not json"]
 
     monkeypatch.setattr(pg_cursors, "require_done", done)
+    monkeypatch.setattr(pg_sources, "configs", configs)
     monkeypatch.setattr(pg_cursors, "details", details)
-    fake = RecordingCH().on("team_id", [{"team_id": TEAM}])
+    fake = RecordingCH()
     assert await sources_store.slack_team_ids(ORG, NS, ch=fake) == (TEAM, "T0999WXYZ")
-    [read] = fake.calls
-    assert "code_index_state" not in read.sql
+    assert fake.calls == []
 
 
 def test_the_store_matches_the_ten_event_types() -> None:

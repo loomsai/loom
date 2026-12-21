@@ -199,12 +199,19 @@ def test_tool_projects_never_run_vendor_lifecycle_scripts() -> None:
         "examples/course-starter/.devcontainer/start-loom.sh",
         ".github/workflows/plugin-platforms.yml",
         ".github/workflows/n8n-publish.yml",
+        "bench/issue_fix_long/Dockerfile",
     ]
     for filename in paths:
-        commands = [
-            shlex.split(line.strip())
-            for line in (ROOT / filename).read_text().splitlines()
-            if line.strip().startswith("npm ci ")
-        ]
+        lines = (
+            line.strip().removeprefix("RUN ") for line in (ROOT / filename).read_text().splitlines()
+        )
+        commands = [shlex.split(line) for line in lines if line.startswith("npm ci ")]
         assert commands, filename
         assert all("--ignore-scripts" in command for command in commands), filename
+
+
+def test_bench_sandbox_binds_the_agent_cli_with_the_installer_helper() -> None:
+    bench = ROOT / "bench/issue_fix_long"
+    assert (bench / "agent-cli/bind-native.cjs").read_bytes() == HELPER.read_bytes()
+    dockerfile = (bench / "Dockerfile").read_text().splitlines()
+    assert "RUN node /opt/agent-cli/bind-native.cjs /opt/agent-cli claude" in dockerfile

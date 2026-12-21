@@ -20,8 +20,11 @@ No checks at all: the PR is stacked on a branch other than `main` or a `release/
 ## 2. Is it yours?
 
 ```bash
-gh run list --workflow ci.yml --branch main -L 5 --json conclusion,headSha,createdAt
+gh run list --workflow ci.yml --branch main --event push -L 50 --json status,conclusion,headSha,createdAt \
+  --jq '[.[] | select(.status == "completed" and .conclusion != "cancelled")][:3]'
 ```
+
+A push to `main` that waits behind a running one is cancelled by the next push, so read the last finished runs; a failure there covers the merges since the run before it.
 
 - `main` red on the same job: the cause is on `main`. Run the failing test on a clean `origin/main` worktree before touching your branch. A test with a literal date in its fixture and a wall-clock staleness check fails the first day the date ages out; the fix is the clock seam, not a new date.
 - `main` green, your branch red: your change, or your change combined with something that merged since your base — rebase on `origin/main` and re-run locally.

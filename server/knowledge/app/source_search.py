@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from server.core import pg, request_work
 from server.core.ch import sequential_reads, set_query_tag
 from server.core.datetimes import parse_iso_dt
 from server.core.diagnostics import private_work
-from server.knowledge.app.search import HybridSearchQuery, _common_where
+from server.knowledge.app import coverage_tally
+from server.knowledge.app.search import HybridSearchQuery, _common_where, literal_dropped
 from server.knowledge.app.source_access import Admitted, ReadPlan
 from server.knowledge.domain.access_list import candidate_keys
 from server.knowledge.domain.search_order import copy_position
@@ -42,14 +44,18 @@ async def collect_leg(
     may follow it. On a later page of a search ordered by date (`query.after`) a copy
     counts only when the date and the address it is served under sort after the
     position (`search_order.copy_position`): a copy at the position's own address and
-    second is left out whatever its version, as one answered or shadowed there."""
-    # served: hidden_text.served
-    sources = {
-        key: original
-        for key, original in plan.discovery_sources.items()
-        if original in query.namespaces
-    }
-    if not sources or limit <= 0:
+    second is left out whatever its version, as one answered or shadowed there.
+
+    With a tally open, the leg also counts the copies of the sources whose listing is
+    past the bound (`ReadPlan.stale_sources`) from a statement of its own, closed at
+    `limit` rows (`_count_stale`): the stream never reads them.
+
+    A failed statement leaves every mirror unread, except the literal leg's: that leg
+    is additive, so its failure drops its own pool and the other legs still serve, as
+    on the ordinary scan (`search.literal_scan`)."""
+    sources = _asked(plan.discovery_sources, query)
+    stale = _asked(plan.stale_sources, query) if coverage_tally.counting() else {}
+    if not (sources or stale) or limit <= 0:
         return []
     set_query_tag("knowledge.mirror.search")
     out: list[Admitted] = []
@@ -59,6 +65,8 @@ async def collect_leg(
 
     async def take(batch: list[dict[str, Any]]) -> None:
         for item in await plan.check(batch, chunks=True):
+            if not plan.discoverable(item):
+                continue  # a fetch by address still serves it
             family = _family(item)
             key = (*family, int(item.candidate["chunk_idx"]))
             if after is not None:
@@ -73,41 +81,30 @@ async def collect_leg(
 
     try:
         with sequential_reads(), private_work():
-            mirrors = tuple(sorted({ns for ns, _sid in sources}))
-            # Mirror namespaces hold no source assigned to a worker subject, so this
-            # read takes the scope without the check of `search._where`.
-            where, params = _common_where(replace(query, namespaces=mirrors))
-            where.append("hasAny(tags, {source_tags:Array(String)})")
-            params.update(
-                source_tags=sorted({"source-id:" + sid for _ns, sid in sources}),
-                toks=query.tokens,
-                keys=query.keys,
-            )
-            reader = plan.discovery_reader
-            coarse = (
-                None
-                if pg.enabled()
-                else candidate_keys(
-                    subject=reader.subject if reader else "",
-                    emails=reader.emails if reader else frozenset(),
-                    domains=reader.domains if reader else frozenset(),
-                )
-            )
-            sql, params = store.statement(where, params, leg=leg, access_keys=coarse, after=after)
             # Open and consume in this coroutine: acquiring all streams first can
             # deadlock when selected legs exceed the available stream slots.
-            async with store.candidates(sql, params) as stream:
-                batch = []
-                async for row in stream:
-                    batch.append(row)
-                    if len(batch) == 64:
+            if sources:
+                async with store.candidates(
+                    *_statement(plan, query, leg, sources, after=after)
+                ) as stream:
+                    batch = []
+                    async for row in stream:
+                        batch.append(row)
+                        if len(batch) == 64:
+                            await take(batch)
+                            batch = []
+                            if len(out) >= limit:
+                                break
+                    if batch and len(out) < limit:
                         await take(batch)
-                        batch = []
-                        if len(out) >= limit:
-                            break
-                if batch and len(out) < limit:
-                    await take(batch)
-    except Exception:  # noqa: BLE001 — an unconditional discovery failure invalidates every mirror leg
+            if stale:
+                await _count_stale(plan, query, leg, stale, limit=limit, after=after)
+    except Exception:  # noqa: BLE001 — a discovery failure invalidates every mirror leg
+        if leg == "literal":
+            # An additive leg: it drops alone, named without its error as `mirror_unread`
+            # is, since the read spans copies the caller may not see.
+            literal_dropped()
+            return []
         degradations.partial("knowledge", "mirror_unread")
         plan.failed = plan.unread = True
         request_work.mark_mirrored()
@@ -116,6 +113,71 @@ async def collect_leg(
     if filled is not None and len(out) >= limit:
         filled[leg] = out[-1]
     return out
+
+
+def _asked(
+    sources: dict[tuple[str, str], str], query: HybridSearchQuery
+) -> dict[tuple[str, str], str]:
+    """The `(mirror, source id)` entries of `sources` registered on a namespace `query` reads."""
+    return {key: original for key, original in sources.items() if original in query.namespaces}
+
+
+def _statement(
+    plan: ReadPlan,
+    query: HybridSearchQuery,
+    leg: store.Leg,
+    sources: dict[tuple[str, str], str],
+    *,
+    after: tuple[datetime, str, str, int] | None,
+    limit: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """The discovery statement of `leg` over the copies of `sources` in their mirrors,
+    ended at `limit` rows when one is given. The literal leg's keeps the copies holding
+    one of the query's literal terms."""
+    # served: hidden_text.served
+    mirrors = tuple(sorted({ns for ns, _sid in sources}))
+    # A mirror copy of a source assigned to a worker subject is judged by its own list's
+    # age (`ReadPlan.current`), so this read takes the scope without the copy stamp check
+    # of `search._where`.
+    leg_query = replace(query, namespaces=mirrors, literal_leg=leg == "literal")
+    where, params = _common_where(leg_query)
+    where.append("hasAny(tags, {source_tags:Array(String)})")
+    params.update(
+        source_tags=sorted({"source-id:" + sid for _ns, sid in sources}),
+        toks=query.tokens,
+        keys=query.keys,
+    )
+    reader = plan.discovery_reader
+    coarse = (
+        None
+        if pg.enabled()
+        else candidate_keys(
+            subject=reader.subject if reader else "",
+            emails=reader.emails if reader else frozenset(),
+            domains=reader.domains if reader else frozenset(),
+        )
+    )
+    return store.statement(where, params, leg=leg, access_keys=coarse, after=after, limit=limit)
+
+
+async def _count_stale(
+    plan: ReadPlan,
+    query: HybridSearchQuery,
+    leg: store.Leg,
+    stale: dict[tuple[str, str], str],
+    *,
+    limit: int,
+    after: tuple[datetime, str, str, int] | None,
+) -> None:
+    """Count the copies of `stale` that `leg` ranks first, at most `limit` rows, whose
+    access list admits the reader (`ReadPlan.count_stale`). The statement ends at
+    `limit` rows, so a source that stopped syncing costs one bounded read however many
+    copies it holds, and its copies never crowd the stream of the sources served."""
+    sql, params = _statement(plan, query, leg, stale, after=after, limit=limit)
+    async with store.candidates(sql, params) as stream:
+        rows = [row async for row in stream]
+    for start in range(0, len(rows), 64):
+        await plan.count_stale(rows[start : start + 64], chunks=True)
 
 
 async def discover(
@@ -136,7 +198,7 @@ async def discover(
     )
     if plan.failed or plan.unread:
         return {}
-    return await recheck(plan, dict(zip(legs, pools, strict=True)))
+    return await recheck(plan, dict(zip(legs, pools, strict=True)), discovery=True)
 
 
 async def hydrate(
@@ -144,15 +206,17 @@ async def hydrate(
     pools: dict[store.Leg, list[Admitted]],
     *,
     model: str,
+    discovery: bool,
     embedded_only: bool = True,
 ) -> dict[store.Leg, list[Hydrated]]:
-    """Keep text private until its exact key passes the post-fetch permission check."""
+    """Keep text private until its exact key passes the post-fetch permission check;
+    `discovery` as `recheck` takes it."""
     if plan.failed or plan.unread:
         return {}
     set_query_tag("knowledge.mirror.hydrate")
     try:
         with private_work(), sequential_reads():
-            checked = await recheck(plan, pools)
+            checked = await recheck(plan, pools, discovery=discovery)
             keys = list(
                 dict.fromkeys(
                     store.chunk_key(item.candidate) for pool in checked.values() for item in pool
@@ -169,7 +233,7 @@ async def hydrate(
                     if key not in wanted or key in rows:
                         raise ValueError("ambiguous hydrated chunk")
                     rows[key] = row
-            checked = await recheck(plan, checked)
+            checked = await recheck(plan, checked, discovery=discovery)
             return {
                 leg: [
                     Hydrated(item, rows[store.chunk_key(item.candidate)])
@@ -184,9 +248,11 @@ async def hydrate(
 
 
 async def recheck(
-    plan: ReadPlan, pools: dict[store.Leg, list[Admitted]]
+    plan: ReadPlan, pools: dict[store.Leg, list[Admitted]], *, discovery: bool
 ) -> dict[store.Leg, list[Admitted]]:
-    """Re-read retained permissions before content use, keeping each leg's own scores."""
+    """Re-read retained permissions before content use, keeping each leg's own scores.
+    `discovery` for a search, which also drops a copy search leaves out (`discoverable`),
+    as `collect_leg` does; a read by address keeps it."""
     set_query_tag("knowledge.mirror.recheck")
     unique = {
         store.chunk_key(item.candidate): item.candidate for pool in pools.values() for item in pool
@@ -198,8 +264,13 @@ async def recheck(
         admitted.update({store.chunk_key(item.candidate): item for item in checked})
     if plan.failed or plan.unread:
         return {}
-    # A listing or group snapshot may expire while another batch is rechecked.
-    admitted = {key: item for key, item in admitted.items() if plan.current(item)}
+    # A listing or group snapshot may expire, or a source turn `discover_org_wide` off,
+    # while another batch is rechecked.
+    admitted = {
+        key: item
+        for key, item in admitted.items()
+        if plan.current(item) and (not discovery or plan.discoverable(item))
+    }
     return {
         leg: [
             replace(

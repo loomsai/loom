@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "scored": ["supported", "answers_question"],
+  "reported": ["conclusion_first"],
+  "reply": { "key": "verdict", "otherwise": "unknown" },
+  "rules": [
+    { "when": { "supported": "unknown" }, "label": "unknown" },
+    { "when": { "answers_question": "unknown" }, "label": "unknown" },
+    { "when": { "supported": "no" }, "label": "wrong" },
+    { "when": { "answers_question": "no" }, "label": "partly_correct" },
+    { "when": {}, "label": "correct" }
+  ]
+}

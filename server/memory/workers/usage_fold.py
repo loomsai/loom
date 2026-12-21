@@ -87,12 +87,11 @@ from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
-
-from clickhouse_connect.driver.external import ExternalData
+from typing import Any
 
 from server.core import ch_params, org_registry, pg
 from server.core.datetimes import UNIX_EPOCH
+from server.core.repo_base import _CHClient
 from server.memory.store.usage import (
     LABEL_KEPT,
     USAGE_WINDOW,
@@ -116,38 +115,6 @@ _START: _Cursor = (UNIX_EPOCH, "", "", "")
 
 _watermark: datetime = UNIX_EPOCH
 _watermark_resumed: bool = False
-
-
-class _CHClient(Protocol):
-    async def query_one(
-        self, sql: str, params: dict[str, Any] | None = None
-    ) -> dict[str, Any] | None: ...
-
-    async def query_all(
-        self,
-        sql: str,
-        params: dict[str, Any] | None = None,
-        *,
-        settings: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]: ...
-
-    async def execute(
-        self,
-        sql: str,
-        params: dict[str, Any] | None = None,
-        *,
-        settings: dict[str, Any] | None = None,
-        external_data: ExternalData | None = None,
-    ) -> None: ...
-
-    async def insert(
-        self,
-        table: str,
-        rows: list[dict[str, Any]],
-        settings: dict[str, Any] | None = None,
-        *,
-        required_columns: AbstractSet[str] = ...,
-    ) -> None: ...
 
 
 @dataclass(frozen=True)

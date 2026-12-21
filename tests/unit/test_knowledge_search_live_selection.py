@@ -22,8 +22,10 @@ from server.knowledge.app import knowledge_search, live_search
 from server.knowledge.app.live_provider_search import LiveProviderHit
 from server.knowledge.app.live_search import Contribution, LiveResult, Outcome
 from server.knowledge.app.read_receipts import receipted_knowledge_search
+from server.live.domain.model import LegResult
 from server.memory.app import read_receipts
 from server.memory.app.read_receipts import knowledge_items
+from server.memory.domain.read_receipts import LIVE_OP
 from server.memory.store import read_receipts as receipt_store
 from server.transport.lean_results import lean_result
 from tests.unit.principals import acting_as, principal
@@ -32,6 +34,7 @@ _SOURCES = [{"namespace": "team", "name": "drive"}, {"namespace": "home", "name"
 # One value away from the default for every filter on stored chunks.
 _FILTER_VALUES = {
     "tags": ["runbook"],
+    "exclude_tags": ["draft"],
     "since_seconds": 60,
     "since": datetime(2020, 1, 1, tzinfo=UTC),
     "until": datetime(2020, 1, 1, tzinfo=UTC),
@@ -76,14 +79,14 @@ def search(monkeypatch):
         state.read.append((org, namespace, list(names)))
         return [namespace, *(f"resolved:{n}" if n == "@me" else n for n in names)]
 
-    async def prepare(org, namespaces):
+    async def prepare(org, namespaces, *, keeps_stale=False):
         state.prepared.append(list(namespaces))
-        return SimpleNamespace(org=org, marked=False)
+        return SimpleNamespace(org=org, marked=False, searched_sources={})
 
     async def run_checked_search(request, plan):
         if state.indexed is not None:
             return await state.indexed()
-        return SimpleNamespace(output=_indexed(), proofs=None)
+        return SimpleNamespace(output=_indexed(), proofs=None, sources=None)
 
     async def leg(org, namespaces, query, *, top_k, selection=None):
         state.leg.append((org, namespaces, query, top_k, selection))
@@ -111,7 +114,8 @@ def search(monkeypatch):
 
 def _result(*outcomes, hits=()):
     contributions = tuple(
-        Contribution(SimpleNamespace(), (hit,), named=named) for named, hit in hits
+        Contribution(SimpleNamespace(), (hit,), named=named, principal="p-asker")
+        for named, hit in hits
     )
     return LiveResult(contributions, 0.0, tuple(outcomes))
 
@@ -233,34 +237,40 @@ def test_a_selection_whose_every_source_is_cut_off_records_no_miss(monkeypatch):
     assert not knowledge_search._missed(named, [], skipped=False, dropped=False)
 
 
-async def test_a_live_hit_writes_no_read_receipt(search):
+async def test_a_live_hit_is_receipted_from_its_leg_and_never_as_a_stored_chunk(search):
     hit = LiveProviderHit("id-1", "Title", "https://drive.google.com/file/d/id-1", "gdrive")
     search.result = _result(
         Outcome("team", "drive", "searched", 1), hits=[(("team", "drive"), hit)]
     )
+    search.result.legs = (SimpleNamespace(id="live:team/drive"),)
     request = _input(namespaces=["team"], live_sources=_SOURCES[:1])
     output = await knowledge_search.handle_knowledge_search(request)
     assert len(output.live.results) == 1
+    # The served legs ride the answer, off the wire, for the live rows of its receipt.
+    assert output._live_legs == search.result.legs
+    assert "_live_legs" not in output.model_dump()
     assert knowledge_items(request, output) == []
-    # Only `results` holds the items an answer is receipted for: `live` adds none.
+    # Only `results` holds the stored chunks an answer is receipted for: `live` adds none.
     stored = SimpleNamespace(source_uri="doc://a", chunk_idx=0, namespace="home", revision=3)
     receipted = SimpleNamespace(results=[stored], live=output.live)
     assert len(knowledge_items(request, receipted)) == 1
 
 
 @pytest.mark.parametrize("served", [True, False])
-async def test_a_served_selection_writes_no_read_receipt_for_its_stored_hits(
+async def test_a_served_selection_writes_its_stored_hits_receipts_to_the_private_store(
     search, monkeypatch, served
 ):
-    """A selection that passes the gates marks the request, and a marked request records
-    no receipt, for a stored hit either. A refused gate marks nothing: the stored hit is
-    receipted as it is without a selection."""
-    queued = []
+    """A selection that passes the gates marks the request, and a marked request writes
+    its receipts, a stored hit's included, to the private store only. A refused gate marks
+    nothing: the stored hit is receipted in the ordinary store as it is without a
+    selection."""
+    ordinary, private = [], []
     monkeypatch.setattr(read_receipts.settings, "read_receipts_enabled", True)
     monkeypatch.setattr(
-        instances, "live_rows", lambda: [{"schema_version": receipt_store.MIGRATION}]
+        instances, "live_rows", lambda: [{"schema_version": receipt_store.MIGRATION_V2}]
     )
-    monkeypatch.setattr(read_receipts.RECEIPTS, "enqueue", queued.extend)
+    monkeypatch.setattr(read_receipts.RECEIPTS, "enqueue", ordinary.extend)
+    monkeypatch.setattr(read_receipts.PRIVATE, "enqueue", private.extend)
     stored = _SearchHit(
         source_uri="doc://a",
         chunk_idx=0,
@@ -273,7 +283,7 @@ async def test_a_served_selection_writes_no_read_receipt_for_its_stored_hits(
 
     async def indexed():
         output = KnowledgeSearchOutput(results=[stored], embedding_model="model")
-        return SimpleNamespace(output=output, proofs=None)
+        return SimpleNamespace(output=output, proofs=None, sources=None)
 
     search.indexed = indexed
     search.marks = served
@@ -284,9 +294,66 @@ async def test_a_served_selection_writes_no_read_receipt_for_its_stored_hits(
         )
         assert request_work.mirror_marked() is served
     assert len(output.results) == 1 and output.live is not None
-    assert [(row["item_key"], row["version"]) for row in queued] == (
-        [] if served else [("doc://a", 3)]
+    receipted = [("doc://a", 3)]
+    assert [(row["item_key"], row["version"]) for row in private] == (receipted if served else [])
+    assert [(row["item_key"], row["version"]) for row in ordinary] == ([] if served else receipted)
+
+
+async def test_a_live_leg_is_receipted_with_the_hits_the_answer_served(search, monkeypatch):
+    """Two named sources under a budget of 3: the first serves its 2 hits and the second
+    1 of its 3. Each leg's row counts the hits the answer holds and their bytes, not what
+    its source returned."""
+    ordinary, private = [], []
+    monkeypatch.setattr(read_receipts.settings, "read_receipts_enabled", True)
+    monkeypatch.setattr(
+        instances, "live_rows", lambda: [{"schema_version": receipt_store.MIGRATION_V2}]
     )
+    monkeypatch.setattr(read_receipts.RECEIPTS, "enqueue", ordinary.extend)
+    monkeypatch.setattr(read_receipts.PRIVATE, "enqueue", private.extend)
+    legs, parts = [], {}
+    for (namespace, name), returned in zip(
+        [(s["namespace"], s["name"]) for s in _SOURCES], (2, 3), strict=True
+    ):
+        # 4 + 11 bytes a hit: its title and its text.
+        hits = tuple(
+            LiveProviderHit(f"{name}-{i}", "Plan", "https://example.com", "gdrive", "x" * 11)
+            for i in range(returned)
+        )
+        leg = LegResult(
+            id=f"live:{namespace}/{name}",
+            namespace=namespace,
+            registration_id=f"reg-{name}",
+            source_name=name,
+            engine="native",
+            operation_id="",
+            credential_mode="connected",
+            state="searched",
+            reason=None,
+            rows=returned,
+            bytes=15 * returned,
+            locators=tuple(f"{namespace}/{name}/{hit.id}" for hit in hits),
+        )
+        legs.append(leg)
+        parts[leg.id] = Contribution(
+            SimpleNamespace(), hits, (namespace, name), leg.id, principal="p-asker"
+        )
+    contributions, served = live_search._fill(legs, parts, 3, named=True)
+    search.result = LiveResult(
+        tuple(contributions),
+        0.0,
+        (Outcome("team", "drive", "searched", 2), Outcome("home", "notes", "searched", 1)),
+        legs=tuple(served),
+    )
+    search.marks = True
+    with request_work.bind(request_work.RequestWork()):
+        output = await receipted_knowledge_search(
+            _input(namespaces=["team"], live_sources=_SOURCES)
+        )
+    assert len(output.live.results) == 3
+    assert ordinary == []
+    assert [
+        (row["source_id"], row["rows"], row["bytes"]) for row in private if row["kind"] == LIVE_OP
+    ] == [("reg-drive", 2, 30), ("reg-notes", 1, 15)]
 
 
 async def test_no_live_section_without_a_selection(search, monkeypatch):
@@ -294,7 +361,7 @@ async def test_no_live_section_without_a_selection(search, monkeypatch):
     starts the leg."""
 
     async def checked(input, **_):
-        return SimpleNamespace(output=_indexed(), proofs=None)
+        return SimpleNamespace(output=_indexed(), proofs=None, sources=None)
 
     monkeypatch.setattr(knowledge_search, "checked_knowledge_search", checked)
     output = await knowledge_search.handle_knowledge_search(_input())
@@ -308,6 +375,14 @@ async def test_no_live_section_without_a_selection(search, monkeypatch):
         "vector_index_skipped": [],
         "lexical_methods": [],
         "tie_shortlisted_legs": [],
+        "coverage": {
+            "complete": True,
+            "legs": [{"leg": "knowledge", "state": "searched", "hits": 0}],
+            "sources": [],
+            "withheld": {},
+            "trimmed": {},
+            "summary": "Searched documents. An empty result is not evidence of absence.",
+        },
         "code_note": "",
     }
     assert output.model_dump() == output.model_dump(mode="json") == expected
@@ -316,7 +391,11 @@ async def test_no_live_section_without_a_selection(search, monkeypatch):
         '{"results":[],"reranked_by":"","embedding_model":"model",'
         '"namespaces_skipped":[],"stale_dropped":0,'
         '"vector_methods":[],"vector_index_skipped":[],'
-        '"lexical_methods":[],"tie_shortlisted_legs":[],"code_note":""}'
+        '"lexical_methods":[],"tie_shortlisted_legs":[],'
+        '"coverage":{"complete":true,"legs":[{"leg":"knowledge","state":"searched","hits":0}],'
+        '"sources":[],"withheld":{},"trimmed":{},'
+        '"summary":"Searched documents. An empty result is not evidence of absence."},'
+        '"code_note":""}'
     )
     assert search.leg == [] and search.published == []
 

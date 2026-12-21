@@ -2,12 +2,25 @@
 // OpenAI's chat request and its streamed chunks. Loom stores no conversation, so each turn
 // sends every earlier message. A refusal before the stream starts is the request's ApiError;
 // one after it starts is an error event, thrown here as an ApiError too.
-import { postStreaming } from "../api";
+import { request } from "../api";
 import { ApiError } from "../lib/errors";
 import { isRecord } from "../lib/guards";
 import { observe } from "../lib/sessionProtection";
 
 export const CHAT_PATH = "/v1/assistant/chat/completions";
+
+/** POST JSON and answer the ok Response unread, for a body that streams. `signal` is
+ *  required: a stream is bounded by its caller, not the 60 s default. The request counts as
+ *  done for the progress bar and the view's call span once its headers arrive: the caller
+ *  shows that the body is still coming in. */
+export async function postStreaming(
+  path: string,
+  body: unknown,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Response> {
+  return request("POST", path, body, signal, headers);
+}
 
 export interface ChatMessage {
   role: "user" | "assistant";

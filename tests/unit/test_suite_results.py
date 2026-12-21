@@ -29,6 +29,7 @@ from server.knowledge.api.models_suites import (
 from server.knowledge.app import suite_checks
 from server.knowledge.app import suite_results as app
 from server.knowledge.app.suites import DOCUMENTS_MIGRATION
+from server.knowledge.domain.suite_pins import Current
 from server.knowledge.store import suite_results as store
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.operations.toolsets import _MCP_HIDDEN_OPS
@@ -60,6 +61,8 @@ HEAD = {
     "case_kinds": ["decline", "must_not_state", "expect"],
     "written_by": "human:lead@example.com",
     "written_at": datetime(2026, 10, 21, 12, 0, 0),
+    # The revision's pinned cases as `pinned_cases` reads them: none.
+    "pinned": [],
 }
 # The gate itself: the `ch` fixture replaces it on the module the handler reads.
 _FLEET_AT = machines.fleet_at
@@ -255,6 +258,7 @@ def test_a_document_result_names_its_kind(ch: RecordingCH) -> None:
         "passed": 3,
         "failed": 0,
         "unavailable": 0,
+        "drifted": 0,
         "config_keys": ["grader", "model", "trials"],
     }
 
@@ -356,11 +360,13 @@ def test_the_runner_comes_from_the_token(ch: RecordingCH) -> None:
 
 
 def test_submit_reads_no_memory_row(ch: RecordingCH) -> None:
-    """A set is stored for a hash no proposal holds: the submit reads the suite's
-    current revision and nothing else."""
+    """A set is stored for a hash no proposal holds: the submit reads the pins of the
+    revision it names, then the suite's current revision, and no item when no case
+    holds a pin."""
     _submit(content_sha256="c" * 64)
     assert len(_stored(ch)) == 1
-    [read] = ch.statements()
+    pins, read = ch.statements()
+    assert pins.params["revisions"] == [("billing", 5)] and "AS pinned" in pins.sql
     sql = " ".join(read.sql.split())
     assert "FROM loom.knowledge_suites WHERE org = {org:String} AND namespace = {ns:String}" in sql
     assert "suite = {suite:String}" in sql and "case_ids" in sql
@@ -429,6 +435,7 @@ def test_the_audit_subject_holds_counts_and_no_case_id(ch: RecordingCH) -> None:
         "passed": 1,
         "failed": 1,
         "unavailable": 1,
+        "drifted": 0,
         "config_keys": ["candidate_read", "grader", "model"],
     }
     recorded = json.dumps(subject)
@@ -455,6 +462,7 @@ def test_a_key_no_suite_covers_reads_not_covered(ch: RecordingCH) -> None:
         "passed": 0,
         "failed": 0,
         "unavailable": 0,
+        "drifted": 0,
         "runner": "",
         "config": {},
         "recorded_at": None,
@@ -473,8 +481,10 @@ def test_a_covered_key_with_no_set_reads_missing(ch: RecordingCH) -> None:
     assert (out.passed, out.failed, out.unavailable, out.cases) == (0, 0, 0, [])
     assert (out.runner, out.config, out.recorded_at) == ("", {}, None)
     assert out.kinds == {"decline": 1, "expect": 1, "must_not_state": 1}
-    heads, sets = ch.statements()
+    heads, sets, pins = ch.statements()
     assert "suite = {suite:String}" not in heads.sql and "case_ids" in heads.sql
+    # the pins of the covering revision, by its name and number
+    assert pins.params["revisions"] == [("billing", 5)] and "AS pinned" in pins.sql
     assert sets.params == {
         "org": "o",
         "ns": "ns",
@@ -527,6 +537,7 @@ def test_the_deciding_set_is_served_with_each_case_and_its_change(
             "baseline": "pass",
             "candidate": "fail",
             "change": "regressed",
+            "drifted": False,
         },
         {
             "case_id": "old-window",
@@ -534,6 +545,7 @@ def test_the_deciding_set_is_served_with_each_case_and_its_change(
             "baseline": "pass",
             "candidate": "unavailable",
             "change": "unavailable",
+            "drifted": False,
         },
         {
             "case_id": "refund-window",
@@ -541,10 +553,207 @@ def test_the_deciding_set_is_served_with_each_case_and_its_change(
             "baseline": "fail",
             "candidate": "pass",
             "change": "fixed",
+            "drifted": False,
         },
     ]
     # a kind the revision has no case of is named with 0
     assert out.kinds == {"decline": 3, "expect": 0, "must_not_state": 0}
+
+
+def test_a_drifted_case_leaves_the_counts_and_the_set_reads_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a case whose pinned evidence changed counts as a failure or a pass:
+    its outcome is no evidence until a publish pins the current item."""
+    pin = {
+        "kind": "memory_version",
+        "namespace": "",
+        "key": KEY,
+        "path": "",
+        "revision": "7",
+        "digest": "1" * 64,
+    }
+    pinned = json.dumps({"case_id": "card-number", "pins": [pin]})
+    deciding = {
+        "content_sha256": SHA,
+        "suite_revision": 5,
+        "sets": 1,
+        "failed_sets": 1,
+        "case_ids": ["card-number", "old-window", "refund-window"],
+        "candidate": ["fail", "pass", "pass"],
+        "baseline": ["pass", "pass", "pass"],
+        "config": {"model": "m-1"},
+        "runner": "process:suite-runner",
+        "recorded_at": datetime(2026, 10, 22, 9, 30, 0),
+        "passed": 2,
+        "failed": 1,
+        "unavailable": 0,
+    }
+    fake = RecordingCH().on("FROM loom.knowledge_suites", [{**HEAD, "pinned": [pinned]}])
+    fake.on("FROM loom.knowledge_suite_results", [deciding])
+    fake.install(monkeypatch, "server.knowledge.app.suite_results")
+
+    async def _changed(org: str, namespace: str, keys: list[str]) -> dict[str, Current]:
+        return {KEY: Current("8", "2" * 64)}
+
+    monkeypatch.setattr(app.suite_pins, "_READS", {"memory_version": _changed})
+    out = _results()
+    assert (out.state, out.passed, out.failed, out.unavailable, out.drifted) == (
+        "missing",
+        2,
+        0,
+        0,
+        1,
+    )
+    assert [(c.case_id, c.candidate, c.drifted) for c in out.cases] == [
+        ("card-number", "fail", True),
+        ("old-window", "pass", False),
+        ("refund-window", "pass", False),
+    ]
+
+
+# The case `card-number` of `HEAD` pins a memory value, stored at revision 7.
+_PINNED_CASE = json.dumps(
+    {
+        "case_id": "card-number",
+        "pins": [
+            {
+                "kind": "memory_version",
+                "namespace": "",
+                "key": "policy/cards",
+                "path": "",
+                "revision": "7",
+                "digest": "1" * 64,
+            }
+        ],
+    }
+)
+# The newest set of each content and revision recorded for `KEY` and for `ADDRESS`, its
+# outcomes in the order of `HEAD["case_ids"]`.
+_GROUPS = [
+    (SHA, 5, ["fail", "pass", "pass"]),
+    (OTHER_SHA, 5, ["pass", "unavailable", "pass"]),
+    (SHA, 4, ["fail", "fail", "fail"]),
+]
+
+
+def _group_rows(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    """`_GROUPS` as the result table's statements answer them: one row a group for each
+    asked key, with the case ids only when the statement selects them, or the asked
+    group first and one other."""
+    rows = [
+        {
+            "content_sha256": sha,
+            "suite_revision": revision,
+            "sets": 1,
+            "case_ids": HEAD["case_ids"],
+            "candidate": candidate,
+            "passed": candidate.count("pass"),
+            "failed": candidate.count("fail"),
+            "unavailable": candidate.count("unavailable"),
+        }
+        for sha, revision, candidate in _GROUPS
+    ]
+    if "{keys:Array(String)}" in sql:
+        cut = () if "AS case_ids" in sql else ("case_ids", "candidate")
+        return [
+            {"memory_key": key, "suite": "billing"}
+            | {name: value for name, value in row.items() if name not in cut}
+            for key in params["keys"]
+            for row in rows
+        ]
+    asked = (params["sha"], params["rev"])
+    rows.sort(key=lambda r: (r["content_sha256"], r["suite_revision"]) != asked)
+    deciding = {
+        "failed_sets": 0,
+        "baseline": ["", "", ""],
+        "config": {"model": "m-1"},
+        "runner": "process:suite-runner",
+        "recorded_at": datetime(2026, 10, 22, 9, 30, 0),
+    }
+    return [{**deciding, **row} for row in rows[:2]]
+
+
+@pytest.mark.suite_gate
+@pytest.mark.parametrize("pinned", [[_PINNED_CASE], []], ids=["drifted", "no pins"])
+def test_the_checks_count_a_drifted_case_as_the_results_read_does(
+    monkeypatch: pytest.MonkeyPatch, pinned: list[str]
+) -> None:
+    """Fails when the listing, a held write or an acceptance (`for_keys`,
+    `for_documents`) answers another state or other counts than `knowledge.suites.results`
+    for the same rows, or when a set at an earlier revision is counted again without the
+    case that drifted at the current one."""
+    fake = RecordingCH().on("FROM loom.knowledge_suites", [{**HEAD, "pinned": pinned}])
+    fake.on("FROM loom.knowledge_suite_results", _group_rows)
+    fake.install(monkeypatch, "server.knowledge.app.suite_results")
+
+    async def _changed(org: str, namespace: str, keys: list[str]) -> dict[str, Current]:
+        return {"policy/cards": Current("8", "2" * 64)}
+
+    monkeypatch.setattr(app.suite_pins, "_READS", {"memory_version": _changed})
+    recounted: list[list[str]] = []
+    excluding = suite_checks.suite_state.counts_excluding
+
+    def _recount(case_ids: Any, candidate: Any, drifted: Any) -> Any:
+        recounted.append(list(candidate))
+        return excluding(case_ids, candidate, drifted)
+
+    monkeypatch.setattr(suite_checks.suite_state, "counts_excluding", _recount)
+    # (state, passed, failed, unavailable, drifted) of each content at the revision; a
+    # content with no set counts the revision's drifted cases too, so a refusal names the
+    # re-pin before a run is spent
+    no_set = "c" * 64
+    expected = {
+        SHA: ("missing", 2, 0, 0, 1) if pinned else ("failed", 2, 1, 0, 0),
+        OTHER_SHA: ("missing", 1, 0, 1, 1) if pinned else ("missing", 2, 0, 1, 0),
+        no_set: ("outdated", 0, 0, 0, 1) if pinned else ("outdated", 0, 0, 0, 0),
+    }
+    for target, read in ((KEY, suite_checks.for_keys), (ADDRESS, suite_checks.for_documents)):
+        checks = asyncio.run(read("o", "ns", [(target, sha) for sha in expected]))
+        for sha, answer in expected.items():
+            out = _results(None, sha, source_uri=target) if target == ADDRESS else _results(sha=sha)
+            got = checks[(target, sha)]
+            assert (got.state, got.passed, got.failed, got.unavailable, got.drifted) == answer
+            assert (out.state, out.passed, out.failed, out.unavailable, out.drifted) == answer
+            rows = 0 if sha == no_set else answer[4]
+            assert [c.case_id for c in out.cases if c.drifted] == ["card-number"] * rows
+    # Only the sets at the current revision are counted again, and none without a pin:
+    # the counts statement then selects no case id.
+    assert ["fail", "fail", "fail"] not in recounted
+    assert bool(recounted) == bool(pinned)
+    counted = [c.sql for c in fake.statements("{keys:Array(String)}")]
+    assert counted and all(("AS case_ids" in sql) == bool(pinned) for sql in counted)
+
+
+def test_a_submit_counts_a_drifted_case_as_the_results_read_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a submit answers `satisfied` for a set whose case drifted while
+    `knowledge.suites.results`, the accept and a held write read `missing`: a job that
+    gates on the submit's state would pass a suite whose required check refuses."""
+    fake = RecordingCH().on("FROM loom.knowledge_suites", [{**HEAD, "pinned": [_PINNED_CASE]}])
+    fake.on("FROM loom.knowledge_suite_results", [])
+    fake.install(monkeypatch, "server.knowledge.app.suite_results")
+
+    async def _fleet(client: Any, migration: int) -> bool:
+        return True
+
+    async def _changed(org: str, namespace: str, keys: list[str]) -> dict[str, Current]:
+        return {"policy/cards": Current("8", "2" * 64)}
+
+    monkeypatch.setattr(app.machines, "fleet_at", _fleet)
+    monkeypatch.setattr(app.suite_pins, "_READS", {"memory_version": _changed})
+    out = _submit()
+    assert (out.state, out.passed, out.failed, out.unavailable, out.drifted) == (
+        "missing",
+        2,
+        0,
+        0,
+        1,
+    )
+    # the set is stored as sent: drift is read again on every read of it
+    assert _stored(fake)[0]["candidate"] == ["pass", "pass", "pass"]
+    assert app.submit_audit_subject(_body(), out.model_dump())["drifted"] == 1
 
 
 def test_a_set_for_other_content_alone_reads_outdated(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -694,8 +903,9 @@ async def test_for_documents_reads_the_address_selection(monkeypatch: pytest.Mon
         }
 
     async def _counts(
-        _org: str, _ns: str, keys: Any, *, target_kind: str, ch: Any = None
+        _org: str, _ns: str, keys: Any, *, target_kind: str, cases: bool, ch: Any = None
     ) -> list[dict[str, Any]]:
+        assert cases is False  # no case of either suite pins its evidence
         counted.append((sorted(keys), target_kind))
         stored = [
             group(ADDRESS, "handbook", SHA, 3, 0),
@@ -705,7 +915,11 @@ async def test_for_documents_reads_the_address_selection(monkeypatch: pytest.Mon
         ]
         return [row for row in stored if row["memory_key"] in keys]
 
+    async def _no_pins(*_a: Any, **_k: Any) -> dict[str, list[str]]:
+        return {}
+
     monkeypatch.setattr(suite_checks.suite_stores.suites_repo, "selections", _selections)
+    monkeypatch.setattr(suite_checks.suite_stores.suites_repo, "pinned_cases", _no_pins)
     monkeypatch.setattr(suite_checks.suite_stores.suite_results, "newest_counts", _counts)
     leave = policies + "leave"
     asked = [

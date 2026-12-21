@@ -693,9 +693,10 @@ describe("TaskPanel", () => {
 
     mount("blocked", reminder({ ...withSources(), namespace: "support", url: "https://loom.example/elsewhere" }));
     const other = await postedSection();
+    // A page load: every build serves /library, and the page moves it to /documents.
     expect(within(other).getByRole("link", { name: "Open Sources of support" })).toHaveAttribute(
       "href",
-      `${viewHref("knowledge")}?namespace=support&sources=open`,
+      "/library?namespace=support&sources=open",
     );
     expect(within(other).queryByRole("button", { name: /Open Sources/ })).toBeNull();
     cleanup();

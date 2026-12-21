@@ -172,7 +172,7 @@ def test_every_write_feeding_head_read_is_strong() -> None:
         update_mod.handle_memory_update,
         update_mod.handle_memory_update_by_id,
         restore_mod._read_restorable,
-        restore_mod._status_before_retirement,
+        restore_mod._standing,
         _memory_lock._head,
         _memory_curation.redact_version,
         memory_apply.resolve,

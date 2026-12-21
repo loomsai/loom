@@ -1,0 +1,79 @@
+{
+  "cohorts": {
+    "coding_agent": {
+      "unit": "turn",
+      "listing": "coding+context",
+      "client": {
+        "endpoint_query": "toolset=coding%2Bcontext",
+        "headers": {
+          "X-Loom-Tool-Loading": "on-demand"
+        },
+        "tool_prefix": "mcp__loom__"
+      },
+      "cutover_config": "coding-agent-mcp",
+      "guarded": true,
+      "can_split_traffic": false,
+      "recorded_listing": "listing_context.json",
+      "cutover_listing": "cutover_context.json",
+      "per_system": "per_system.json",
+      "residual": [
+        "tickets_comment",
+        "tickets_find_user"
+      ],
+      "corpus_namespace": "bench-read-surface",
+      "surface_text": "Your tools reach the ticket tracker, the wiki and the metrics store.",
+      "recordings": "recordings.jsonl",
+      "a5": {
+        "tool_search": {
+          "main_tools": [
+            "tickets_search",
+            "wiki_search",
+            "metrics_query"
+          ]
+        },
+        "instruction": {
+          "omitted": "the client sends its own guidance on parallel calls"
+        },
+        "reduce": {
+          "tool_type": "code_execution_20260101"
+        }
+      }
+    },
+    "framework_agent": {
+      "unit": "run",
+      "listing": "context",
+      "client": {
+        "endpoint_query": "toolset=context",
+        "headers": {},
+        "tool_prefix": ""
+      },
+      "cutover_config": "framework-agent-mcp",
+      "guarded": true,
+      "can_split_traffic": false,
+      "recorded_listing": "listing_context.json",
+      "cutover_listing": "cutover_context.json",
+      "per_system": "per_system.json",
+      "residual": [
+        "tickets_comment",
+        "tickets_find_user"
+      ],
+      "corpus_namespace": "bench-read-surface",
+      "surface_text": "Your tools reach the ticket tracker, the wiki and the metrics store.",
+      "recordings": "recordings.jsonl",
+      "a5": {
+        "tool_search": {
+          "main_tools": [
+            "tickets_search",
+            "wiki_search"
+          ]
+        },
+        "instruction": {
+          "path": "instruction.txt"
+        },
+        "reduce": {
+          "omitted": "the framework's client runs no code tool"
+        }
+      }
+    }
+  }
+}

@@ -37,16 +37,31 @@ function sendable(url: string): boolean {
 }
 
 /**
+ * Whether `url` holds `%40` and `URL` does not read it as an http(s) address. `URL`
+ * drops every tab and line break of a text before it parses, so the `%40` is looked
+ * for in the text without them. `URL` reads no address with `%40` in its host or port,
+ * where it would read as an `@`, and it finds them as a request does: behind any run of
+ * `/` and `\` after an http(s) scheme and any `user:password@`, up to the next `/`,
+ * `\`, `?` or `#`. A `%40` in an address `URL` reads stands in its `user:password@`,
+ * path, query or fragment.
+ */
+export function escapedAtUnread(url: string): boolean {
+  return url.replace(/[\t\n\r]/g, "").includes("%40") && !sendable(url);
+}
+
+/**
  * A server address as a text names it: without `user:password@`, query or fragment,
  * its host, port and path as given. An address that holds none of `@`, `?` and `#` is
- * repeated as given.
+ * repeated as given, unless it holds `%40` and `URL` does not read it.
  *
  * `SERVER_PLACEHOLDER` for an address that still holds `@` once its `user:password@` is
- * cut, where what stands before the `@` cannot be told from a path, and for a value
- * that is no http(s) address with a host and holds `@`, `?` or `#`.
+ * cut, where what stands before the `@` cannot be told from a path, for a value that
+ * holds `%40` and that `URL` does not read as an http(s) address, as one with `%40` in
+ * its host or port, and for a value that is no http(s) address with a host and holds
+ * `@`, `?` or `#`.
  */
 export function serverShown(server: string): string {
-  if (!/[@?#]/.test(server)) return server;
+  if (!/[@?#]/.test(server)) return escapedAtUnread(server) ? SERVER_PLACEHOLDER : server;
   if (!sendable(server)) return SERVER_PLACEHOLDER;
   const shown = server.replace(USER_INFO, "$1");
   if (shown.includes("@")) return SERVER_PLACEHOLDER;

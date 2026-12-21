@@ -4,7 +4,7 @@ import { Select } from "@clickhouse/click-ui/Select";
 import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import { setMemory, type Identity } from "../api";
-import { sharedTagVocabulary } from "../lib/sharedReads";
+import { sharedTagVocabulary } from "../lib/tagVocabulary";
 import { DASHBOARD_AGENT } from "../lib/format";
 import { humanizeError, toastCommitted } from "../lib/errorWords";
 import { isPublicationPending } from "../lib/errors";

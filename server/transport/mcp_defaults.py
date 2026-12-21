@@ -134,7 +134,7 @@ def coerce_search_arguments(arguments: dict[str, Any]) -> None:
     accepts, where HTTP would refuse them: a model's `top_k: 500` reads 100,
     an unknown `recipe` the server's default, an unknown `bodies` an excerpt,
     any scope but `this` the fan-out, a `tags` that is not a list none, a
-    `page` handle trimmed to its bound, and a blank `phrase` none. Bodies
+    `page` handle trimmed to its bound, and a blank `contains` none. Bodies
     default to a 200-character excerpt over MCP, a decision or constraint as
     stored (`memory.get` returns a full body on demand)."""
     from typing import get_args
@@ -162,5 +162,5 @@ def coerce_search_arguments(arguments: dict[str, Any]) -> None:
     arguments["bodies"] = bodies if bodies in get_args(fields["bodies"].annotation) else "excerpt"
     arguments["explain"] = bool(arguments.get("explain") or False)
     arguments["page"] = str(arguments.get("page") or "").strip()[:120]
-    if not str(arguments.get("phrase") or "").strip():
-        arguments.pop("phrase", None)
+    if not str(arguments.get("contains") or "").strip():
+        arguments.pop("contains", None)

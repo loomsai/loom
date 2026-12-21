@@ -6,7 +6,6 @@ from __future__ import annotations
 import pytest
 
 from server.core.vectors import patch_parts as P
-from server.core.vectors.quantized_setting import set_quantized_codes_supported
 from server.core.vectors.search_settings import vector_search_settings
 from server.memory.app.retrieval import vector_search
 from tests.unit.test_memory_search_service import StubCH, _q
@@ -15,10 +14,8 @@ from tests.unit.test_memory_search_service import StubCH, _q
 @pytest.fixture(autouse=True)
 def _fresh():
     P.reset()
-    set_quantized_codes_supported(True)
     yield
     P.reset()
-    set_quantized_codes_supported(None)
 
 
 class _CH(StubCH):
@@ -93,9 +90,6 @@ async def test_fact_codes_first_follows_the_mode_and_the_probe() -> None:
     P.reset()
     assert await P.fact_codes_first(_CH(0), settings_obj=s) is False  # pinned off
     s.memory_search_fact_codes_first = "on"
-    set_quantized_codes_supported(False)
-    assert await P.fact_codes_first(_CH(0), settings_obj=s) is False  # server lacks the name
-    set_quantized_codes_supported(True)
     s.vector_search_quantized_codes = False
     assert await P.fact_codes_first(_CH(0), settings_obj=s) is False  # deployment flag off
 
@@ -107,8 +101,6 @@ def test_vector_search_settings_quantized_override() -> None:
     assert on == (
         "SETTINGS vector_search_index_fetch_multiplier = 1.0, vector_search_use_quantized_codes = 1"
     )
-    set_quantized_codes_supported(False)
-    assert vector_search_settings(limit=60, quantized=True) == ""
 
 
 def test_quantized_true_still_needs_the_deployment_switch(settings_override) -> None:

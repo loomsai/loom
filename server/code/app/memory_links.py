@@ -30,7 +30,7 @@ from server.code.domain.anchor import Definition
 from server.code.domain.declaration import edit_pattern
 from server.code.domain.definitions import definitions
 from server.code.domain.extract.treesitter import ParsedFile
-from server.code.domain.index.remote import repo_tag
+from server.code.domain.index.remote import entry_tag
 from server.code.domain.index.repos import (
     RepoConfig,
     configured_repos,
@@ -66,15 +66,15 @@ def namespace_for_tags(org: str, tags: list[str]) -> str:
     if not wanted:
         return ""
     for cfg in configured_repos():
-        if cfg.org == org and repo_tag(cfg.git_remote or cfg.repo) in wanted:
+        if cfg.org == org and entry_tag(cfg.git_remote, cfg.repo) in wanted:
             return trunk_namespace(org, cfg.namespace)
     return ""
 
 
 def trunk_entries(org: str) -> dict[str, RepoConfig]:
     """`repo:` tag -> the trunk entry of the org's repository it names, for the tag of
-    every entry's own remote (a fork's too), in one pass over one registry snapshot.
-    Where two repositories share a remote, the first configured entry's decides."""
+    every entry (a fork's too), in one pass over one registry snapshot. Where two
+    repositories share an id, the first configured entry's decides."""
     entries = [cfg for cfg in configured_repos() if cfg.org == org]
     members: dict[str, list[RepoConfig]] = {}
     for cfg in entries:
@@ -82,7 +82,7 @@ def trunk_entries(org: str) -> dict[str, RepoConfig]:
     trunks = {repo: repo_members(org, repo, group)[0] for repo, group in members.items()}
     by_tag: dict[str, RepoConfig] = {}
     for cfg in entries:
-        by_tag.setdefault(repo_tag(cfg.git_remote or cfg.repo), trunks[cfg.repo])
+        by_tag.setdefault(entry_tag(cfg.git_remote, cfg.repo), trunks[cfg.repo])
     return by_tag
 
 
@@ -350,10 +350,38 @@ async def file_candidates(
 ) -> list[Definition]:
     """`candidates` defined in `path`, read from that file's rows alone: a bare name the
     whole repository defines costs what its definitions in `path` cost."""
+    found = await indexed_file_definitions(
+        org, namespace, path, names=names, qualified_names=qualified_names
+    )
+    return [d for d, _ in found]
+
+
+# not a setting: the stored signature of a definition, its overloads' together
+SIGNATURE_CHARS = 500
+
+
+async def indexed_file_definitions(
+    org: str, namespace: str, path: str, *, names: list[str], qualified_names: list[str]
+) -> list[tuple[Definition, str]]:
+    """`file_candidates` with each definition's signature: the signatures of the name's
+    overloads in `path` in line order, joined by a newline and cut at `SIGNATURE_CHARS`,
+    so the same rows give the same text on every read."""
     rows = await CodeRepo().file_parser_definitions(
         org, namespace, path, names=names, qualified_names=qualified_names
     )
-    return _definitions(rows)
+    signatures: dict[str, list[str]] = {}
+    for r in rows:
+        signatures.setdefault(str(r["qualified_name"]), []).append(str(r.get("signature") or ""))
+    return [
+        (d, "\n".join(signatures[d.qualified_name])[:SIGNATURE_CHARS]) for d in _definitions(rows)
+    ]
+
+
+async def names_in_file(org: str, namespace: str, path: str, *, limit: int) -> list[str]:
+    """The names of the live symbols `path` defines, each once, in name order, from at
+    most `limit` rows."""
+    rows = await CodeRepo().symbol_names_for_paths(org, namespace, [path], limit=limit)
+    return list(dict.fromkeys(str(r["name"]) for r in rows))
 
 
 def _definitions(rows: Iterable[Mapping[str, Any]]) -> list[Definition]:
@@ -726,6 +754,18 @@ async def worker_cursors(prefix: str, *, namespace: str) -> dict[str, str]:
     """name -> value of a worker's non-empty cursors under `namespace` whose name starts
     with `prefix`."""
     return await CodeRepo().state_with_prefix("", namespace, prefix)
+
+
+async def named_worker_cursors(names: Sequence[str], *, namespace: str) -> dict[str, str]:
+    """name -> value of those of a worker's cursors under `namespace` that are set."""
+    return await CodeRepo().state_of_keys("", namespace, list(names))
+
+
+async def write_worker_cursors(values: Mapping[str, str], *, namespace: str) -> None:
+    """Several of a worker's cursors: one version read and one insert for each group of
+    names one parameter carries (`CodeRepo.set_states`)."""
+    if values:
+        await CodeRepo().set_states("", namespace, dict(values))
 
 
 async def delete_worker_cursors(names: Sequence[str], *, namespace: str) -> None:

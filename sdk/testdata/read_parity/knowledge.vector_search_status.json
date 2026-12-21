@@ -1,0 +1,71 @@
+{
+  "op": "knowledge.vector_search_status",
+  "request": {
+    "org": "acme",
+    "namespace": "team"
+  },
+  "answer": {
+    "method": "brute_force",
+    "state": "off",
+    "serving": false,
+    "reason": "",
+    "detail": "",
+    "embedding_model": "fake-ngram-3072",
+    "embedding_dim": 3072,
+    "chunks_live": 2,
+    "chunks_indexed": 0,
+    "dead_share": 0.0,
+    "parts": 0,
+    "checked_recall": null,
+    "built_at": null,
+    "verified_at": null,
+    "index_bytes": 0,
+    "memory_bytes": 0,
+    "estimate": {
+      "storage_bytes": 13456,
+      "memory_bytes": 1318,
+      "build_seconds": 0
+    },
+    "reference": null,
+    "eligible": false,
+    "refusal": "This namespace has 2 chunks. The index is offered from 200,000.",
+    "class_defaults": [
+      {
+        "vector_class": "documents",
+        "method": "hnsw",
+        "exact_tables": []
+      },
+      {
+        "vector_class": "memory",
+        "method": "codes_first",
+        "exact_tables": []
+      },
+      {
+        "vector_class": "code",
+        "method": "codes_first",
+        "exact_tables": ["code_chunks_prefix"]
+      },
+      {
+        "vector_class": "conversations",
+        "method": "codes_first",
+        "exact_tables": []
+      },
+      {
+        "vector_class": "entities",
+        "method": "codes_first",
+        "exact_tables": []
+      },
+      {
+        "vector_class": "tracker",
+        "method": "codes_first",
+        "exact_tables": []
+      },
+      {
+        "vector_class": "other",
+        "method": "codes_first",
+        "exact_tables": ["events", "query_nodes"]
+      }
+    ]
+  },
+  "volatile": []
+}

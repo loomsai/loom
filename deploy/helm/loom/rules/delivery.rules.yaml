@@ -1,7 +1,8 @@
 # The Postgres authority's delivery pipeline (docs/operations/monitoring.md, Pipeline
 # SLOs). Every process that runs the delivery workers exports the whole deployment's
 # backlog, and every process that runs publication lanes its own reading of the cell's
-# lane slots and unconfirmed markers, so these gauges are read with max.
+# lane slots and unconfirmed markers, and the process holding a mirror's sender its
+# backlog, so these gauges are read with max.
 groups:
   - name: loom-delivery
     rules:
@@ -25,6 +26,26 @@ groups:
           summary: "The oldest pending memory delivery is older than its target"
           description: "Writes are not reaching ClickHouse: it refuses or does not answer the inserts, or no publication lane runs."
           runbook_url: __RUNBOOK_URL__#loomdeliverybehind
+      # Only the task_event_send worker reads the task outbox, so the absence branch
+      # covers a worker that does not run, while the other sources' readings go on. It
+      # waits like LoomBacklogNotRead's.
+      - alert: LoomTaskEventsBehind
+        expr: |
+          max(loom_pg_oldest_pending_age_s_seconds{job="__JOB__",source="task_outbox"}) > __TASK_EVENTS_OLDEST_PENDING_SECONDS__
+          or
+          (
+            absent_over_time(loom_pg_backlog_ratio{job="__JOB__",source="task_outbox"}[__BACKLOG_NOT_READ_SECONDS__s])
+            and on () count(present_over_time(loom_process_open_fds_ratio{job="__JOB__"}[__BACKLOG_NOT_READ_SECONDS__s]))
+            and on () count(loom_process_open_fds_ratio{job="__JOB__"} offset __STARTUP_SECONDS__s)
+          )
+        for: 5m
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "The oldest task event not yet in ClickHouse is older than its target, or no process reads the task outbox"
+          description: "Task event cursors (webhooks, task.updates, task.watch) wait for the oldest event of their inbox or poster: ClickHouse does not answer the task_event_send worker, or the worker does not run or cannot read the outbox."
+          runbook_url: __RUNBOOK_URL__#loomtaskeventsbehind
       - alert: LoomDeliveryParked
         expr: max(loom_pg_backlog_ratio{job="__JOB__",state="parked"}) > 0
         for: 5m
@@ -33,7 +54,7 @@ groups:
           job: __JOB__
         annotations:
           summary: "A delivery to ClickHouse is parked"
-          description: "ClickHouse kept refusing a delivery, or a restore reconcile holds one; its last_error says which."
+          description: "ClickHouse kept refusing a delivery or a task event, a restore reconcile holds a knowledge delivery, or a delivery has nothing to send; its last_error says which."
           runbook_url: __RUNBOOK_URL__#loomdeliveryparked
       - alert: LoomDeliveriesIsolated
         expr: max(loom_pg_isolated_deliveries_ratio{job="__JOB__"}) > 100
@@ -54,6 +75,15 @@ groups:
           summary: "A publication lane slot has had no holder for more than 20 seconds"
           description: "Fewer lanes than LOOM_PG_PUBLISH_LANES publish what the writers left: no process takes the slot."
           runbook_url: __RUNBOOK_URL__#loompublishlaneunheld
+      - alert: LoomMirrorBehind
+        expr: max(loom_pg_mirror_oldest_owed_age_s_seconds{job="__JOB__"}) > 30 or max(loom_pg_mirror_parked_ratio{job="__JOB__"}) > 0
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "A security mirror in ClickHouse is behind its Postgres head"
+          description: "A mirror row has been owed for more than 30 seconds, or one is parked; reads of its org answer 503 MIRROR_BEHIND."
+          runbook_url: __RUNBOOK_URL__#loommirrorbehind
       - alert: LoomUnconfirmedMarkersOld
         expr: max(loom_pg_unconfirmed_oldest_age_s_seconds{job="__JOB__"}) > 60
         labels:

@@ -33,7 +33,7 @@ const WAIT = { timeout: 10_000 };
 async function preview(title: string) {
   fireEvent.click(await screen.findByRole("button", { name: `Preview ${title}` }, WAIT));
   const dialog = await screen.findByRole("dialog", { name: title }, WAIT);
-  await within(dialog).findByText("No original file preserved", {}, WAIT);
+  await within(dialog).findByRole("button", { name: "Text (what your agents search)", expanded: true }, WAIT);
   return dialog;
 }
 
@@ -65,7 +65,7 @@ describe("Check a quote in the document preview", () => {
       identity: { org: "acme", namespace: "team", agent: "loom-ui" },
       view: "knowledge",
     });
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
   });
   afterEach(() => {
     cleanup();
@@ -115,7 +115,7 @@ describe("Check a quote in the document preview", () => {
     render(<Documents />);
     const status = await check(await preview("Billing notes"));
     expect(status).toHaveTextContent("Not checked");
-    expect(status).toHaveTextContent("This library stores no live document at this address.");
+    expect(status).toHaveTextContent("No live document is stored at this address.");
     expect(status).toHaveTextContent(
       "a connected source serves it, and a connected source's documents are not checked",
     );

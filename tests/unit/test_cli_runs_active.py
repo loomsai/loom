@@ -34,7 +34,7 @@ from typing import Any
 
 import httpx
 import pytest
-from loom import cli, cli_runs_active
+from loom import _checkout, cli, cli_runs_active
 from loom.cli_person import AGENT_MARKERS, UNREAD_QUESTION
 
 from server.identity.api.models import NamespaceListMineInput
@@ -45,6 +45,9 @@ from server.tasks.api.models_run import (
     RunGetInput,
     RunGetOutput,
 )
+from tests.unit.docs_cli import DEFAULT_ROUTE, default_namespace_reply
+from tests.unit.git_repo import git
+from tests.unit.test_checkout import NOT_SENT, SENT, reads_alike
 from tests.unit.test_cli_curator import _wired
 
 ME = "human:sam"
@@ -145,6 +148,8 @@ class _Server:
         return [body for name, body in self.calls if name == op]
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == DEFAULT_ROUTE:
+            return default_namespace_reply(request)
         op = request.url.path.removeprefix("/v1/")
         if self.down[op]:
             self.down[op] -= 1
@@ -428,13 +433,17 @@ def test_state_takes_the_words_a_person_types_and_sends_the_servers(
     assert code == 0
     body = server.sent("run.active")[-1]
     assert (body["states"], body["closed_within_seconds"]) == (list(CLOSED), 3600)
-    assert "r-closed  ~/wt/api  Completed: ended 20 min ago" in out
+    assert "r-closed  ~/wt/api  Ended 20 min ago" in out
     # A run of yours closed in the last hour opens with `show` by the id printed.
     with pytest.raises(SystemExit) as refused:
         cli.main(["runs", "--state", "paused"])
     assert refused.value.code == 2
     assert "invalid choice: 'paused'" in capsys.readouterr().err
     assert len(server.sent("run.active")) == 2
+    # "ended", the word a completed run reads, asks for the completed ones of the last hour.
+    code, out, _ = _loom(capsys, "--state", "ended")
+    body = server.sent("run.active")[-1]
+    assert (code, body["states"], body["closed_within_seconds"]) == (0, ["completed"], 3600)
 
 
 def test_a_terminal_cuts_the_rows_to_its_width_and_a_pipe_never_does(
@@ -630,7 +639,7 @@ def test_pr_lists_every_run_linked_to_the_pull_request(
         "acme/api",
         "RUN          PERSON  WORKTREE  STATE                            CLIENT       BRANCH  CHECKS",
         "cc-1a2b3c4d  you     ~/wt/api  Working: last activity just now  claude-code  main    -",
-        "cc-77665544  maya    -         Completed: ended 1 d ago         claude-code  main    -",
+        "cc-77665544  maya    -         Ended 1 d ago                    claude-code  main    -",
         "",
     ]
     # No run: the sentence the dashboard and `loom why` print.
@@ -654,9 +663,8 @@ def test_pr_takes_the_repository_of_the_checkout_or_refuses_with_2(
     assert (code, out) == (2, "")
     assert err == "loom runs: pass --repo; this checkout has no origin that names a repository\n"
     assert server.calls == []
-    monkeypatch.setattr(
-        "loom._checkout.find", lambda: SimpleNamespace(remote="github.com/acme/api")
-    )
+    origin = SimpleNamespace(remote="github.com/acme/api", origin="https://github.com/acme/api")
+    monkeypatch.setattr("loom._checkout.find", lambda: origin)
     code, out, _ = _loom(capsys, "--pr", "812")
     assert code == 0 and out.startswith("acme/api\n")
     assert server.sent("run.active")[-1]["repos"] == ["github.com/acme/api"]
@@ -666,15 +674,83 @@ def test_pr_takes_the_repository_of_the_checkout_or_refuses_with_2(
     assert (code, err) == (0, "")
     assert server.sent("run.active")[-1]["repos"] == ["github.com/acme/other"]
     # A URL that names no repository is refused before it is sent: it may hold a token.
-    code, out, err = _loom(capsys, "--pr", "812", "--repo", "https://sam:tok@github.com/acme")
+    unnamed = "https://ci:made-up@git.example/acme"
+    code, out, err = _loom(capsys, "--pr", "812", "--repo", unnamed)
     assert (code, out) == (2, "")
-    assert err == ("loom runs: --repo names no repository: owner/name, host/owner/name or a URL\n")
-    assert "tok" not in json.dumps(server.calls)
+    assert err == (
+        "loom runs: --repo names no repository: pass repo:<id>, a code namespace, an "
+        "owner/name or host/owner/name with no @, ? or #, or a URL of a host, an owner and "
+        "a name with no @, ? or # after the host\n"
+    )
+    assert "made-up" not in json.dumps(server.calls)
+    # Each name that line offers is sent as given, and the URL as its host/owner/name.
+    named = ("repo:884bf4d01f", "code-team", "acme/api", "git.example/acme/api")
+    offered = [*zip(named, named, strict=True)]
+    offered.append(("https://git.example/acme/api.git", "git.example/acme/api"))
+    for given, sent_as in offered:
+        code, _, err = _loom(capsys, "--pr", "812", "--repo", given)
+        assert (code, err) == (0, "")
+        assert server.sent("run.active")[-1]["repos"] == [sent_as]
     for bad in ("0", "x", "-3"):
         with pytest.raises(SystemExit) as refused:
             cli.main(["runs", "--pr", bad, "--repo", "acme/api"])
         assert refused.value.code == 2
     capsys.readouterr()
+
+
+def test_pr_in_a_checkout_of_a_nested_repository_sends_every_part_of_its_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when `--pr`, run in a checkout whose origin's path has more than two parts,
+    sends a repository that leaves a part out or holds a part of the user info: the
+    command names the checkout as it names a `--repo` of the origin's URL."""
+    url = "https://ci:made-up@git.example/acme/1234/api.git"
+    work = tmp_path / "work"
+    git(tmp_path, "init", "-b", "main", str(work))
+    (work / "a.py").write_text("one\n")
+    git(work, "add", ".")
+    git(work, "commit", "-m", "first")
+    git(work, "remote", "add", "origin", url)
+    monkeypatch.chdir(work)
+    server = _serve(monkeypatch, tmp_path, _Server([]))
+    for argv in (["--pr", "812"], ["--pr", "812", "--repo", url]):
+        code, _, err = _loom(capsys, *argv)
+        assert (code, err) == (0, "")
+        assert server.sent("run.active")[-1]["repos"] == ["git.example/acme/1234/api"]
+    assert "made-up" not in json.dumps(server.calls)
+
+
+@pytest.mark.parametrize(("typed", "sent"), SENT)
+@pytest.mark.parametrize("named", ["origin", "--repo"])
+def test_pr_names_a_repository_by_a_text_both_builds_read_as_the_one_given(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    typed: str,
+    sent: str | None,
+    named: str,
+) -> None:
+    """Fails when `--pr`, for a `--repo` or a checkout's origin written `host:path` whose
+    path holds a `:`, sends its host and path, a text the two builds that serve during
+    an upgrade read as two repositories: such a value goes as read, and one that holds
+    an `@` ends the command with a line that holds none of it."""
+    work = tmp_path / "work"
+    git(tmp_path, "init", "-b", "main", str(work))
+    (work / "a.py").write_text("one\n")
+    git(work, "add", ".")
+    git(work, "commit", "-m", "first")
+    if named == "origin":
+        git(work, "remote", "add", "origin", typed)
+    monkeypatch.chdir(work)
+    server = _serve(monkeypatch, tmp_path, _Server([]))
+    given = ("--repo", typed) if named == "--repo" else ()
+    code, out, err = _loom(capsys, "--pr", "812", *given)
+    if sent is None:
+        line = NOT_SENT if given else _checkout.ORIGIN_NOT_SENT
+        assert (code, out, err) == (2, "", f"loom runs: {line}\n") and server.calls == []
+        return
+    assert (code, err) == (0, "")
+    assert server.sent("run.active")[-1]["repos"] == [sent] and reads_alike(typed, sent)
 
 
 def test_pr_refuses_a_server_that_does_not_filter_by_it(

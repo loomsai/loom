@@ -106,7 +106,9 @@ class _Result:
 
 
 class _Connection:
-    """Binds each statement as clickhouse-connect does and answers no rows."""
+    """Binds each statement as clickhouse-connect does. It answers the lexical pool's
+    ranking, which sends no vector, with one row, so the pool reads that row with the
+    vector (`lexical_pool.rows_at`), and every other statement with no rows."""
 
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
@@ -114,7 +116,11 @@ class _Connection:
     def query(self, sql: str, parameters: Any = None, **_: Any) -> _Result:
         self.sent.append(dict(parameters or {}))
         bind_query(sql, parameters or {}, UTC)
-        return _Result()
+        result = _Result()
+        if "ORDER BY lex_score DESC" in sql:
+            result.column_names = ("agent", "user_id", "session_id", "memory_key", "lex_score")
+            result.result_rows = [("a", "-", "-", "k", 1.0)]
+        return result
 
 
 class _Driver:

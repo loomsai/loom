@@ -57,6 +57,7 @@ def _run(
             abstain=not matched,
             abstain_reason="" if matched else "no strong match in the code index",
             units=units,
+            history={},
         )
 
     monkeypatch.setattr(cs, "search", _search)

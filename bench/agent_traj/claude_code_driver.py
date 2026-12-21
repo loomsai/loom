@@ -500,9 +500,9 @@ def shunt_resolved(tmp: Path) -> bool | None:
 
 
 def repo_slug_of_mirror(repo: str | Path) -> str:
-    """`owner/name` from the mirror's `origin` URL (the same
-    slug the shunt derives inside a worktree), '' when there is none or the
-    remote is a filesystem path (a local clone names no repository)."""
+    """`owner/name` from the mirror's `origin` URL, by this driver's own reduction
+    (`slug_of_remote`), '' when there is none or the remote is a filesystem path (a
+    local clone names no repository)."""
     try:
         url = subprocess.run(
             ["git", "-C", str(repo), "remote", "get-url", "origin"],
@@ -521,8 +521,12 @@ _REMOTE_SLUG_RE = re.compile(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$")
 
 def slug_of_remote(url: str) -> str:
     """`https://github.com/ClickHouse/loom.git`, `git@github.com:ClickHouse/loom.git`
-    and `ssh://git@host/ClickHouse/loom` → `clickhouse/loom`; a path → ''. A URL is read
-    without its user info, as the shunt reads the remote."""
+    and `ssh://git@host/ClickHouse/loom` → `clickhouse/loom`; a path → ''. The driver's
+    own reduction: the last two parts of a value that holds `://` or an `@`, read
+    without the user info of its URL. For those three forms it is the `owner/name`
+    the shunt names the checkout by. It keeps a part that holds an `@`, a `?` or a
+    `#`, reads the last two folders of a `file` URL, and gives '' for a
+    `host/owner/name` written with no scheme, where the shunt reads otherwise."""
     if "://" not in url and "@" not in url:
         return ""
     m = _REMOTE_SLUG_RE.search(without_user_info(url))

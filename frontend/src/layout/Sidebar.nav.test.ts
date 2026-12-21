@@ -10,6 +10,7 @@ import {
   groupAdminItems,
   isDrawerView,
   operatorItems,
+  policiesChecked,
   railGroups,
   reviewEntry,
   scopeHint,
@@ -31,28 +32,35 @@ const row = (role: MyNamespaceEntry["role"]): MyNamespaceEntry => ({
   is_new: false,
 });
 
-describe("Flow in the admin drawer", () => {
-  it("is an admin drawer item, not a rail item, under the same label and id", () => {
-    expect(MAIN.map((m) => m.id)).not.toContain("sharing");
-    const flow = ADMIN_BASE.find((m) => m.id === "sharing");
-    expect(flow?.label).toBe("Flow");
-  });
-
-  it("opens the drawer on a deep link, like an admin: view", () => {
-    expect(isDrawerView("sharing")).toBe(true);
-    expect(isDrawerView("admin:activity")).toBe(true);
-    expect(isDrawerView("runs")).toBe(false);
-  });
-
-  it("sits in the phone sheet's Observe group for admins and is absent for a writer", () => {
-    const forAdmin = mobileMoreItems(admin, [row("admin")], NS, null, "counted");
-    const adminGroup = forAdmin.find((g) => g.group === "Observe");
-    expect(adminGroup?.items.map((i) => i.id)).toContain("sharing");
-    expect(forAdmin.find((g) => g.group === "Main")?.items.map((i) => i.id) ?? []).not.toContain("sharing");
-    const forWriter = mobileMoreItems(writer, [row("writer")], NS, null, "counted").flatMap((g) =>
-      g.items.map((i) => i.id),
+// Fails if Flow is an admin's page again: it shows the caller's own namespaces and
+// agents, from a read every signed-in caller may make.
+describe("Flow in the rail", () => {
+  const viewer = { authenticated: true, subject: "v@example.com", org: "dev", roles: ["VIEWER"] };
+  it("is an Agent activity entry, under the same label and id, and not in the drawer", () => {
+    const activity = must(
+      RAIL_GROUPS.find((g) => g.label === "Agent activity"),
+      "the Agent activity group",
     );
-    expect(forWriter).not.toContain("sharing");
+    expect(activity.items.find((m) => m.id === "sharing")).toMatchObject({ label: "Flow", scope: "namespace" });
+    expect(ADMIN_BASE.map((m) => m.id)).not.toContain("sharing");
+    expect(isDrawerView("sharing")).toBe(false);
+  });
+
+  it("is in the phone sheet's Agent activity group for every role", () => {
+    for (const [who, role] of [
+      [viewer, "viewer"],
+      [writer, "writer"],
+      [admin, "admin"],
+    ] as const) {
+      const groups = mobileMoreItems(who, [row(role)], NS, null, "counted");
+      const activity = groups.find((g) => g.group === "Agent activity");
+      expect(
+        activity?.items.map((i) => i.id),
+        role,
+      ).toContain("sharing");
+      const elsewhere = groups.filter((g) => g.group !== "Agent activity").flatMap((g) => g.items.map((i) => i.id));
+      expect(elsewhere, role).not.toContain("sharing");
+    }
   });
 });
 
@@ -66,14 +74,20 @@ describe("the rail reads as groups", () => {
       "skills",
       "profile",
     ]);
-    expect(RAIL_GROUPS[1].items.map((i) => i.id)).toEqual(["sessions", "runs", "tasks"]);
-    expect(RAIL_GROUPS[2].items.map((i) => i.id)).toEqual(["code"]);
+    expect(RAIL_GROUPS[1].items.map((i) => i.id)).toEqual(["sessions", "runs", "tasks", "sharing"]);
+    expect(RAIL_GROUPS[2].items.map((i) => i.label)).toEqual(["Repositories", "Document sources"]);
     expect(SETTINGS_ITEM).toMatchObject({ id: "setup", label: "Settings" });
   });
 
-  it("Recall, Copy rules, Namespaces in your org, Graph and Flow are not rail destinations but stay resolvable views", () => {
+  // Fails when two entries share a React key: Documents and Document sources open one view.
+  it("keys every entry apart", () => {
+    const keys = MAIN.map((m) => m.key ?? m.id);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("Recall, Copy rules, Namespaces in your org and Graph are not rail destinations but stay resolvable views", () => {
     const rail = MAIN.map((m) => m.id);
-    for (const v of ["recall", "copy-rules", "browse", "graph", "sharing"] as const) {
+    for (const v of ["recall", "copy-rules", "browse", "graph"] as const) {
       expect(rail, v).not.toContain(v);
       expect(ALL_VIEWS, v).toContain(v);
     }
@@ -103,7 +117,7 @@ describe("the rail reads as groups", () => {
       "Context",
       "Agent activity",
       "Sources",
-      "Review",
+      "Rules",
       "Observe",
       "Access",
       "Deployment",
@@ -113,50 +127,95 @@ describe("the rail reads as groups", () => {
 });
 
 describe("the admin drawer reads as workflows", () => {
-  it("is Review / Observe, with Guardrails now in the drawer", () => {
-    expect(ADMIN_GROUPS.map((g) => g.label)).toEqual(["Review", "Observe"]);
+  it("is Rules / Observe", () => {
+    expect(ADMIN_GROUPS.map((g) => g.label)).toEqual(["Rules", "Observe"]);
     expect(ADMIN_GROUPS[0].items.map((i) => i.id)).toEqual([
       "admin:guardrails",
       "admin:policies",
       "admin:legal_holds",
       "admin:suites",
     ]);
-    expect(ADMIN_GROUPS[1].items.map((i) => i.id)).toEqual([
-      "admin:health",
-      "admin:activity",
-      "sharing",
-      "admin:usage",
-      "admin:agents",
-    ]);
-    expect(ADMIN_BASE.map((i) => i.id)).toContain("admin:guardrails");
+    expect(ADMIN_GROUPS[1].items.map((i) => i.id)).toEqual(["admin:health", "admin:activity", "admin:usage"]);
   });
 
   it("groups what the caller may see; Access holds Users only when visible", () => {
     const groups = groupAdminItems(ADMIN_BASE);
-    expect(groups.map((g) => g.label)).toEqual(["Review", "Observe"]);
-    expect(groups[0].items.map((i) => i.id)).toEqual([
-      "admin:guardrails",
-      "admin:policies",
-      "admin:legal_holds",
-      "admin:suites",
-    ]);
+    expect(groups.map((g) => g.label)).toEqual(["Rules", "Observe"]);
     const withUsers = groupAdminItems([...ADMIN_BASE, { id: "admin:users", label: "Users", icon: ADMIN_BASE[0].icon }]);
-    expect(withUsers.map((g) => g.label)).toEqual(["Review", "Observe", "Access"]);
+    expect(withUsers.map((g) => g.label)).toEqual(["Rules", "Observe", "Access"]);
     expect(withUsers[2].items.map((i) => i.id)).toEqual(["admin:users"]);
     expect(groupAdminItems([])).toEqual([]);
   });
+
+  // Fails if holds and erasures are two places again, or the page keeps a label that names
+  // half of it.
+  it("lists legal holds and erasures as one page", () => {
+    expect(ADMIN_BASE.find((i) => i.id === "admin:legal_holds")?.label).toBe("Holds and erasures");
+  });
 });
 
-// Fails if Regression suites leaves the Review group, is listed on a namespace that holds
+const rules = (who: typeof admin, mine: MyNamespaceEntry[], policiesOn = false) =>
+  groupAdminItems(adminItems(who, mine, NS, null, policiesOn))
+    .find((g) => g.label === "Rules")
+    ?.items.map((i) => i.id);
+
+// Fails if Policies is listed while the deployment checks no rule, or hidden while it does.
+describe("Policies in the admin drawer", () => {
+  it("is listed only while the deployment checks rules", () => {
+    expect(rules(admin, [row("admin")], false)).not.toContain("admin:policies");
+    expect(rules(admin, [row("admin")], true)).toContain("admin:policies");
+    expect(isDrawerView("admin:policies")).toBe(true);
+  });
+
+  it("reads the deployment's mode from the health answer; a missing key or no answer is off", () => {
+    expect(policiesChecked({ policy_mode: "shadow" })).toBe(true);
+    expect(policiesChecked({ policy_mode: "enforce" })).toBe(true);
+    expect(policiesChecked({ policy_mode: "off" })).toBe(false);
+    expect(policiesChecked({})).toBe(false);
+    expect(policiesChecked(null)).toBe(false);
+  });
+
+  it("follows the phone sheet too", () => {
+    const ids = (on: boolean) =>
+      mobileMoreItems(admin, [row("admin")], NS, null, "counted", on).flatMap((g) => g.items.map((i) => i.id));
+    expect(ids(false)).not.toContain("admin:policies");
+    expect(ids(true)).toContain("admin:policies");
+  });
+});
+
+// Fails if a namespace admin keeps a Guardrails entry that holds nothing they can use: the
+// namespace's never-save patterns are on Settings › Memory, and the page keeps the org's rules.
+describe("Guardrails in the admin drawer", () => {
+  it("is listed for an org admin alone", () => {
+    expect(rules(admin, [row("admin")])).toContain("admin:guardrails");
+    expect(rules(writer, [row("admin")])).not.toContain("admin:guardrails");
+  });
+});
+
+// Fails if Agents keeps an entry of its own: its clients are a tab of Usage, which carries
+// the count of the clients new in the last 24 hours when no cap is reached.
+describe("Agents folded into Usage", () => {
+  const usage = (b: Partial<AdminBadges>) =>
+    adminItems(admin, [row("admin")], NS, { overCap: false, newAgents: 0, ...b }).find((i) => i.id === "admin:usage");
+
+  it("has no view or entry of its own", () => {
+    expect(ALL_VIEWS as string[]).not.toContain("admin:agents");
+    expect(ADMIN_BASE.map((i) => i.label)).not.toContain("Agents");
+  });
+
+  it("badges Usage with the new clients, and the over-cap warning above them", () => {
+    expect(usage({ newAgents: 2 })).toMatchObject({ badge: 2, badgeLabel: "2 clients new in the last 24 hours" });
+    expect(usage({ newAgents: 1 })?.badgeLabel).toBe("1 client new in the last 24 hours");
+    expect(usage({ newAgents: 2, overCap: true })).toMatchObject({ badge: 999, badgeTone: "warn" });
+    expect(usage({})?.badge).toBeUndefined();
+  });
+});
+
+// Fails if Regression suites leaves the Rules group, is listed on a namespace that holds
 // no memory (its suites cover memory keys), or is shown to a role below admin.
 describe("Regression suites in the admin drawer", () => {
-  const review = (mine: MyNamespaceEntry[]) =>
-    groupAdminItems(adminItems(writer, mine, NS, null))
-      .find((g) => g.label === "Review")
-      ?.items.map((i) => i.id);
-
-  it("closes the Review group for an admin of a memory namespace", () => {
-    expect(review([row("admin")])).toEqual(["admin:guardrails", "admin:policies", "admin:legal_holds", "admin:suites"]);
+  it("closes the Rules group for an admin of a memory namespace", () => {
+    expect(rules(writer, [row("admin")])).toEqual(["admin:legal_holds", "admin:suites"]);
     expect(ADMIN_BASE.find((i) => i.id === "admin:suites")).toMatchObject({
       label: "Regression suites",
       scope: "namespace",
@@ -166,14 +225,11 @@ describe("Regression suites in the admin drawer", () => {
 
   it("is not listed on a code index or a tracker namespace, nor below admin", () => {
     for (const kind of ["code", "qa"] as const)
-      expect(review([{ ...row("admin"), kind }])).toEqual(["admin:guardrails", "admin:policies", "admin:legal_holds"]);
+      expect(rules(writer, [{ ...row("admin"), kind }])).toEqual(["admin:legal_holds"]);
     expect(adminItems(writer, [row("writer")], NS, null)).toEqual([]);
   });
 });
 
-// Fails if a role that reads review work has no rail entry, if the entry shows before the
-// role is read or on a namespace that holds no memory, if a count is layered on for a role
-// that is not known, or if the Admin drawer still lists the page.
 describe("Review queue in the rail", () => {
   const viewer = { authenticated: true, subject: "v@example.com", org: "dev", roles: ["VIEWER"] };
   const read = (role: NamespaceRole | null, rows: MyNamespaceEntry[] | null, loading = false): NamespaceRoleRead => ({
@@ -182,8 +238,6 @@ describe("Review queue in the rail", () => {
     rows,
   });
   const badges = (over: Partial<AdminBadges>): AdminBadges => ({
-    conflicts: null,
-    autoResolved: false,
     overCap: false,
     newAgents: 0,
     ...over,
@@ -205,7 +259,7 @@ describe("Review queue in the rail", () => {
   it("a role still loading shows no entry", () => {
     expect(reviewEntry(null, read(null, null), NS, null)).toBe("hidden");
     expect(reviewEntry(viewer, read(null, null, true), NS, null)).toBe("hidden");
-    const groups = railGroups("hidden", badges({ conflicts: 2 }));
+    const groups = railGroups("hidden", badges({ review: 2 }));
     expect(entryOf(groups)).toBeUndefined();
     expect(groups[0].items.map((i) => i.id)).toEqual(["memories", "knowledge", "skills", "profile"]);
   });
@@ -214,7 +268,7 @@ describe("Review queue in the rail", () => {
     // A failed membership read, and a read that holds no grant on the namespace.
     expect(reviewEntry(viewer, read(null, null), NS, null)).toBe("listed");
     expect(reviewEntry(viewer, read(null, []), NS, [])).toBe("listed");
-    const entry = entryOf(railGroups("listed", badges({ conflicts: 2, proposals: 1, skillDrafts: 4 })));
+    const entry = entryOf(railGroups("listed", badges({ review: 7, conflicts: true })));
     expect(entry).toMatchObject({ label: "Review queue", icon: "flash" });
     expect(entry?.badge).toBeUndefined();
   });
@@ -228,7 +282,7 @@ describe("Review queue in the rail", () => {
   });
 
   it("the Admin drawer lists no Review queue", () => {
-    const items = adminItems(admin, [row("admin")], NS, badges({ conflicts: 2, proposals: 1 }));
+    const items = adminItems(admin, [row("admin")], NS, badges({ review: 3 }));
     expect(items.map((i) => i.id)).not.toContain("admin:review_queue");
     expect(groupAdminItems(items).flatMap((g) => g.items.map((i) => i.id))).not.toContain("admin:review_queue");
     expect(ADMIN_BASE.map((i) => i.id)).not.toContain("admin:review_queue");
@@ -242,23 +296,17 @@ describe("Review queue in the rail", () => {
   });
 
   it("the entry opens the page with no tab", () => {
-    const entry = must(entryOf(railGroups("counted", badges({ conflicts: 2 }))), "the Review queue entry");
+    const entry = must(entryOf(railGroups("counted", badges({ review: 2 }))), "the Review queue entry");
     expect(viewHref(entry.id)).toBe("/admin/review_queue");
     expect(entry).not.toHaveProperty("query");
   });
 
-  it("the badge is the sum of what the role can read", () => {
+  it("the badge is the count the role decides, and warns while conflicts it decides wait", () => {
     const counted = (b: AdminBadges | null) => must(entryOf(railGroups("counted", b)), "the Review queue entry");
-    // A viewer and a writer read conflicts and proposals; an administrator the skill drafts too.
-    expect(counted(badges({ conflicts: 2, proposals: 3 }))).toMatchObject({ badge: 5, icon: "warning" });
-    expect(counted(badges({ conflicts: 2, proposals: 3, skillDrafts: 4 }))).toMatchObject({ badge: 9 });
-    // A writer's document drafts join it.
-    expect(counted(badges({ conflicts: 0, proposals: 0, documentDrafts: 2 }))).toMatchObject({ badge: 2 });
-    // A count that is not known adds nothing, and with no open conflict the icon does not warn.
-    expect(counted(badges({ conflicts: null, proposals: 1, skillDrafts: null }))).toMatchObject({
-      badge: 1,
-      icon: "flash",
-    });
+    expect(counted(badges({ review: 5, conflicts: true }))).toMatchObject({ badge: 5, icon: "warning" });
+    expect(counted(badges({ review: 2, conflicts: false }))).toMatchObject({ badge: 2, icon: "flash" });
+    // A count that is not known shows none.
+    expect(counted(badges({ review: null }))).toMatchObject({ badge: 0, icon: "flash" });
     expect(counted(null)).toMatchObject({ badge: 0, icon: "flash" });
   });
 });

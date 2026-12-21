@@ -17,6 +17,7 @@ authority; the in-process cases run under the authority this process is configur
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import os
@@ -34,9 +35,10 @@ import httpx
 import pytest
 import yaml
 
-from server.core import pg
-from server.core.ch import get_client, set_query_tag
+from server.core import pg, pg_registry
+from server.core.ch import current_query_tag, get_client, set_query_tag
 from server.core.errors import AuthInsufficientError, OverloadedError
+from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_bulk import MemoryBulkSetInput, MemorySetFromMessagesInput
 from server.memory.api.models_crud import MemoryDeleteInput, MemoryRestoreInput, MemorySetInput
 from server.memory.app import extraction_queue, webhooks
@@ -45,9 +47,12 @@ from server.memory.app.extract.handler import handle_memory_set_from_messages
 from server.memory.app.restore import handle_memory_restore
 from server.memory.app.write import handle_memory_set
 from server.memory.domain import review_policy
+from server.memory.domain.memory_types import NOT_SEARCHABLE_ADVISORIES
 from server.memory.store import pg_memory, pg_publish, reads, review_gate
+from tests.integration import _in_process
 from tests.integration import test_memory_code_links as links
 from tests.integration._eventually import wait_until
+from tests.integration._extraction_claims import claim_org
 from tests.integration._memory import retire_reversibly
 from tests.integration._resources import past_rate_limit, past_rate_limit_sync, unique_org
 from tests.integration._spawn import loom_server
@@ -458,6 +463,11 @@ def test_a_namespace_row_written_without_the_column_reads_as_off(
 ) -> None:
     """A build that predates the column rewrites the row without it. Fails when such a
     row reads as anything but off."""
+    if space.http.get(f"{space.main}/v1/health").json().get("storage_authority") == "postgres":
+        pytest.skip(
+            "the rule is read from the registry's Postgres head, which no build that "
+            "predates the column writes"
+        )
     space.turn("independent")
     columns = [
         str(r[0])
@@ -602,6 +612,39 @@ def writing_as() -> Iterator[Callable[[str], None]]:
         pg_publish.use_writer(wired[1])
 
 
+@pytest.fixture
+def pg_sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """(query tag, statement) of each statement this process sends on a pooled Postgres
+    connection from now on. Under the Postgres authority a write reads the rule from the
+    registry's head and commits there, so ClickHouse's query_log holds neither; under
+    ClickHouse-only nothing is recorded."""
+    sent: list[tuple[str, str]] = []
+    if not pg.enabled():
+        return sent
+    opened = pg.connection
+
+    def _note(record: Any) -> None:
+        # asyncpg calls a logger in a copy of the context that sent the statement.
+        sent.append((current_query_tag(), str(record.query)))
+
+    @contextlib.asynccontextmanager
+    async def _logged() -> AsyncIterator[Any]:
+        async with opened() as conn:
+            conn.add_query_logger(_note)
+            try:
+                yield conn
+            finally:
+                conn.remove_query_logger(_note)
+
+    monkeypatch.setattr(pg, "connection", _logged)
+    return sent
+
+
+def _tagged(sent: list[tuple[str, str]], tag: str) -> list[str]:
+    """The statements of `sent` tagged `tag`, or a tag that extends it (`"<tag> ..."`)."""
+    return [query for t, query in sent if t == tag or t.startswith(f"{tag} ")]
+
+
 def _write(org: str, key: str, namespace: str = NS) -> MemorySetInput:
     return MemorySetInput(
         org=org,
@@ -692,11 +735,15 @@ async def test_a_namespace_table_outage_stores_nothing(
     assert "outage/bot/after" in await _keys(connected, space.org)
 
 
-async def _statements(ch: Any, tag: str) -> tuple[dict[int, str], int]:
+async def _statements(
+    ch: Any, sent: list[tuple[str, str]], tag: str
+) -> tuple[dict[int | str, str], int]:
     """(shape -> one statement of it, for the statements over the namespace registry and
     the memory tables; how many of them read the review rule) this process sent tagged
-    `tag`. A timed poll of another table (a cache's watermark) falls under whichever
-    write is running."""
+    `tag`: those in ClickHouse's query_log and, under the Postgres authority, those it
+    sent to Postgres (`pg_sent`), each text a shape, as the writes read and commit there.
+    A timed poll of another table (a cache's watermark) falls under whichever write is
+    running."""
     rows = await ch.query_all(
         "SELECT normalized_query_hash AS shape, any(query) AS statement, "
         "countIf(position(query, 'toString(review_policy) AS review_policy') > 0) AS rule "
@@ -706,12 +753,20 @@ async def _statements(ch: Any, tag: str) -> tuple[dict[int, str], int]:
         "GROUP BY shape",
         params={"tag": tag, "tag_sp": f"{tag} "},
     )
-    shapes = {int(r["shape"]): str(r["statement"])[:300] for r in rows}
-    return shapes, sum(int(r["rule"]) for r in rows)
+    shapes: dict[int | str, str] = {int(r["shape"]): str(r["statement"])[:300] for r in rows}
+    rule = sum(int(r["rule"]) for r in rows)
+    if pg.enabled():
+        over = [q for q in _tagged(sent, tag) if "loom.namespaces" in q or "loom.memory" in q]
+        shapes |= {q: q[:300] for q in over}
+        rule += sum(RULE_READ_PG in q for q in over)
+    return shapes, rule
 
 
 async def test_a_person_issues_the_statements_of_main_and_a_service_account_exactly_one_more(
-    space: _Space, connected: Any, writing_as: Callable[[str], None]
+    space: _Space,
+    connected: Any,
+    writing_as: Callable[[str], None],
+    pg_sent: list[tuple[str, str]],
 ) -> None:
     """With the rule off. Fails when a person's write reads the rule, when a service
     account's write does not read it exactly once, or when every write of a service
@@ -734,8 +789,11 @@ async def test_a_person_issues_the_statements_of_main_and_a_service_account_exac
         await handle_memory_set(_write(space.org, f"measured/bot/{n}"))
     set_query_tag("")
     await connected.execute("SYSTEM FLUSH LOGS query_log")
-    people = [await _statements(connected, f"{tag}-person-{n}") for n in range(rounds)]
-    bots = [await _statements(connected, f"{tag}-bot-{n}") for n in range(rounds)]
+    # One moment for every write: a follow-up that lands while the reads below run would
+    # count for the writes read after it and not for those read before.
+    sent = list(pg_sent)
+    people = [await _statements(connected, sent, f"{tag}-person-{n}") for n in range(rounds)]
+    bots = [await _statements(connected, sent, f"{tag}-bot-{n}") for n in range(rounds)]
     assert [rule for _, rule in people] == [0] * rounds
     assert [rule for _, rule in bots] == [1] * rounds
     assert all(shapes for shapes, _ in people), "a person's write logged no statement"
@@ -743,7 +801,8 @@ async def test_a_person_issues_the_statements_of_main_and_a_service_account_exac
     every_bot_write = set.intersection(*(set(shapes) for shapes, _ in bots))
     more = {shape: bots[0][0][shape] for shape in every_bot_write - of_a_person}
     assert len(more) == 1, more
-    assert "toString(review_policy) AS review_policy" in next(iter(more.values())), more
+    rule_read = RULE_READ_PG if pg.enabled() else RULE_READ
+    assert rule_read in next(iter(more.values())), more
 
 
 # ----------------------------------------------------------------------- the race
@@ -973,12 +1032,20 @@ def test_with_an_unparseable_policy_a_service_accounts_write_to_a_new_key_is_a_p
     """A rule word this build does not know. Fails when it reads as off: the write
     would be served."""
     space.turn("independent")
-    ch_client.command(
-        "INSERT INTO loom.namespaces SELECT * REPLACE ('a-later-rule' AS review_policy, "
-        "updated_at + INTERVAL 1 SECOND AS updated_at) FROM loom.namespaces FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String}",
-        parameters={"org": space.org, "ns": NS},
-    )
+    if pg.enabled():
+        # The registry's head holds the rule; its ClickHouse table is the sender's mirror.
+        _in_process.run(
+            lambda: pg_registry.change(
+                space.org, NS, lambda held: held and {**held, "review_policy": "a-later-rule"}
+            )
+        )
+    else:
+        ch_client.command(
+            "INSERT INTO loom.namespaces SELECT * REPLACE ('a-later-rule' AS review_policy, "
+            "updated_at + INTERVAL 1 SECOND AS updated_at) FROM loom.namespaces FINAL "
+            "WHERE org = {org:String} AND namespace = {ns:String}",
+            parameters={"org": space.org, "ns": NS},
+        )
     assert space.rule() == "a-later-rule"
     _proposed(space.set("facts/new", "from a bot", "bot"))
     space.landed()
@@ -1160,10 +1227,25 @@ _SENT_BY: dict[str, Callable[..., Any]] = {
     RULE_READ: review_gate.read,
     HELD_KEYS_READ: reads.fact_ids_by_keys,
 }
+# The rule read under the Postgres authority, which `pg_registry.select` builds for
+# `review_gate.read`. The cases that count one for a covered write fail when it changes.
+RULE_READ_PG = "SELECT namespace, review_policy FROM loom.namespaces WHERE "
+
+
+async def _rule_reads(ch: Any, sent: list[tuple[str, str]], tag: str) -> int:
+    """How many reads of the review rule this process sent tagged `tag`: under the
+    Postgres authority reads of the registry's head (`pg_sent`), else statements in
+    ClickHouse's query_log."""
+    if pg.enabled():
+        return sum(RULE_READ_PG in query for query in _tagged(sent, tag))
+    return await _count(ch, tag, RULE_READ)
 
 
 async def test_a_covered_set_issues_exactly_one_rule_read(
-    space: _Space, connected: Any, writing_as: Callable[[str], None]
+    space: _Space,
+    connected: Any,
+    writing_as: Callable[[str], None],
+    pg_sent: list[tuple[str, str]],
 ) -> None:
     """With the rule on. Fails when a covered write stored as a proposal reads the rule
     twice (once for its outcome, once at its commit), or not at all."""
@@ -1173,13 +1255,15 @@ async def test_a_covered_set_issues_exactly_one_rule_read(
     set_query_tag(tag)
     out = await handle_memory_set(_write(space.org, "measured/new"))
     set_query_tag("")
-    assert out.status == "proposed" and out.advisories == [review_policy.SET_ADVISORY]
+    assert out.status == "proposed"
+    # `_write` stores an episodic row, which memory.search leaves out.
+    assert out.advisories == [review_policy.SET_ADVISORY, NOT_SEARCHABLE_ADVISORIES["episodic"]]
     await connected.execute("SYSTEM FLUSH LOGS query_log")
     # Under the Postgres authority the write reads and commits its key there, and no
     # ClickHouse statement of the request names the memory table.
     if not pg.enabled():
         assert await _count(connected, tag, "loom.memory") > 0, "the write logged no statement"
-    assert await _count(connected, tag, RULE_READ) == 1
+    assert await _rule_reads(connected, pg_sent, tag) == 1
 
 
 # ------------------------------------------------- what a covered batch stores
@@ -1380,7 +1464,10 @@ async def test_a_bulk_dry_run_reports_the_same_lists_and_stores_nothing(
 
 
 async def test_a_covered_batch_issues_one_rule_read_and_one_held_keys_read(
-    space: _Space, connected: Any, writing_as: Callable[[str], None]
+    space: _Space,
+    connected: Any,
+    writing_as: Callable[[str], None],
+    pg_sent: list[tuple[str, str]],
 ) -> None:
     """Fails when a covered batch reads the rule twice (for its outcome and at its
     commit) or not at all, or reads the held keys once an entry. Under the Postgres
@@ -1395,12 +1482,15 @@ async def test_a_covered_batch_issues_one_rule_read_and_one_held_keys_read(
     set_query_tag("")
     assert out.proposed == [f"measured/{n}" for n in range(5)]
     await connected.execute("SYSTEM FLUSH LOGS query_log")
-    assert await _count(connected, tag, RULE_READ) == 1
+    assert await _rule_reads(connected, pg_sent, tag) == 1
     assert await _count(connected, tag, HELD_KEYS_READ) == (0 if pg.enabled() else 1)
 
 
 async def test_a_persons_bulk_write_issues_the_statements_of_main(
-    space: _Space, connected: Any, writing_as: Callable[[str], None]
+    space: _Space,
+    connected: Any,
+    writing_as: Callable[[str], None],
+    pg_sent: list[tuple[str, str]],
 ) -> None:
     """Fails when a person's batch, in a namespace with the rule on, reads the rule or
     the held keys, or is stored as proposals."""
@@ -1416,7 +1506,9 @@ async def test_a_persons_bulk_write_issues_the_statements_of_main(
     assert all(r.version for r in out.written)
     await connected.execute("SYSTEM FLUSH LOGS query_log")
     assert await _count(connected, tag, "loom.memory") > 0, "the batch logged no statement"
-    assert await _count(connected, tag, RULE_READ) == 0
+    if pg.enabled():
+        assert _tagged(pg_sent, tag), "the batch sent Postgres no statement"
+    assert await _rule_reads(connected, pg_sent, tag) == 0
     assert await _count(connected, tag, HELD_KEYS_READ) == 0
     for n in range(3):
         served = await asyncio.to_thread(space.serves, f"person/{n}", entries[n]["value"])
@@ -1474,9 +1566,7 @@ async def test_a_covered_append_batch_keeps_the_whole_batch_refusal(
 async def _replay(space: _Space, *, times: int = 1) -> list[int]:
     """Claim the org's queued extractions and run each `times`, as a job delivered that
     many times; the rows written by each run, then every job marked done."""
-    rows = await extraction_queue.claim_batch(
-        limit=50, lease_seconds=300, org_filter=space.org, namespace_filter=NS, exclude_orgs=()
-    )
+    rows = await claim_org(space.org, NS, limit=50, lease_seconds=300)
     assert rows, "nothing was queued"
     written = []
     for row in rows:
@@ -1486,12 +1576,10 @@ async def _replay(space: _Space, *, times: int = 1) -> list[int]:
     return written
 
 
-async def _queue_states(ch: Any, org: str) -> list[str]:
-    rows = await ch.query_all(
-        f"SELECT toString(status) AS status FROM {extraction_queue.TABLE} FINAL "
-        "WHERE org = {org:String}",
-        params={"org": org},
-    )
+async def _queue_states(org: str) -> list[str]:
+    """The statuses of the org's queued extractions, as `memory.extraction_status` reads
+    them under either authority."""
+    rows = await extraction_queue.list_status(org=org, namespace=NS, scope=WHOLE_NAMESPACE)
     return sorted(str(r["status"]) for r in rows)
 
 
@@ -1566,7 +1654,7 @@ async def test_extraction_queued_by_a_service_account_leaves_proposals_and_no_er
     await asyncio.to_thread(_say, space, "bot", f"{SAID} {later}")
     # The second fact restates the proposal the inline call stored: one new row.
     assert await _replay(space) == [2]
-    assert await _queue_states(connected, space.org) == ["done"]
+    assert await _queue_states(space.org) == ["done"]
     await asyncio.to_thread(space.landed)
     for key in (NEW_KEY, "rollback_rule"):
         assert [r[0] for r in _rows(ch_client, space.org, key)] == ["proposed"], key
@@ -1597,7 +1685,7 @@ async def test_an_extraction_job_delivered_twice_leaves_one_proposal(
     space.turn("independent")
     await asyncio.to_thread(_say, space, "bot")
     assert await _replay(space, times=2) == [2, 2]
-    assert await _queue_states(connected, space.org) == ["done"]
+    assert await _queue_states(space.org) == ["done"]
     for key in (HELD_KEY, NEW_KEY):
         assert [r[0] for r in _rows(ch_client, space.org, key)] == ["proposed"], key
     listed = space.call("memory.proposals", {}, "alice")
@@ -1668,7 +1756,7 @@ async def test_an_extraction_over_a_thousand_candidates_under_the_policy_finishe
 
     written = await _replay(space, times=2)
     assert len(written) == 2 * jobs
-    assert await _queue_states(connected, space.org) == ["done"] * jobs
+    assert await _queue_states(space.org) == ["done"] * jobs
 
     await asyncio.to_thread(space.landed)
     after = await _versions(connected, space.org)
@@ -2030,6 +2118,20 @@ async def _run(space: _Space, ch: Any, owned: dict[str, Any]) -> None:
     _bot(space, "run.complete", {**done, "reflection": {"what_worked": [MARK]}})
 
 
+async def _question_answer(space: _Space, ch: Any, owned: dict[str, Any]) -> None:
+    """The service account answers its own run's question in its words, which records
+    them as a decision."""
+    begun = _bot(space, "run.begin", {"agent": AGENT, "goal": "ship the release"})
+    assert begun.status_code == 200, begun.text[:400]
+    options = [{"id": "a", "label": "Friday"}, {"id": "b", "label": "Monday"}]
+    body = {"agent": AGENT, "run_id": begun.json()["run_id"], "question": "When do we ship?"}
+    asked = _bot(space, "question.ask", {**body, "options": options, "recommended": "a"})
+    assert asked.status_code == 200, asked.text[:400]
+    answer = {"question_id": asked.json()["question_id"], "choice": "other", "text": MARK}
+    answered = _bot(space, "question.answer", {"agent": AGENT, **answer})
+    assert answered.status_code == 200, answered.text[:400]
+
+
 # What the service account corrected in two sessions, by the `apply_to` it accepts the
 # offer with.
 CORRECTED = {"me": "build caches", "team": "deploy windows"}
@@ -2179,6 +2281,9 @@ CALLS: dict[str, list[dict[str, Any]] | Recipe] = {
         }
     ],
     "decision.outcome": _decision_outcome,
+    "experiment.record": [{"agent": AGENT, "name": "deploy run", "tried": MARK}],
+    "hypothesis.record": [{"agent": AGENT, "name": "deploy claim", "claim": MARK}],
+    "requirement.record": [{"agent": AGENT, "name": "deploy rule", "statement": MARK}],
     "procedure.add": [{"name": "deploy", "situation": MARK, "steps": [MARK, "ship it"]}],
     "procedure.evolve": _evolve,
     "procedure.revise": _revise,
@@ -2187,6 +2292,7 @@ CALLS: dict[str, list[dict[str, Any]] | Recipe] = {
     "profile.append": [{"agent": AGENT, "label": "persona", "addition": MARK}],
     "profile.replace": _replace_in_profile,
     "run.complete": _run,
+    "question.answer": _question_answer,
     "memory.user_corrections.accept": _accept_offers,
     # ---- through the bulk write
     "memory.bulk_set": [

@@ -721,7 +721,7 @@ const plural = (n: number, one: string, many: string) => `${fmtInt(n)} ${n === 1
  * A name that needs review and holds exactly two definitions offers Allow both, an admin's
  * decision that both apply, and Confirm disagreement, an admin's record that they disagree
  * (`allowReason` is why the caller cannot record either); the list is read again after
- * each, and `onAllowed` hears of a recorded Allow both. A name whose disagreement is
+ * each, and `onDecided` hears of each recorded decision. A name whose disagreement is
  * confirmed still offers Allow both. With more definitions the name says what settles it
  * instead. `withdrawReason` is why the caller cannot withdraw a confirmation.
  *
@@ -744,7 +744,7 @@ function DisputesSection({
   governed,
   onOpen,
   onAnswered,
-  onAllowed,
+  onDecided,
   term,
   onClearTerm,
   todays = false,
@@ -756,7 +756,7 @@ function DisputesSection({
   governed: (key: string) => boolean | null;
   onOpen: (key: string) => void;
   onAnswered: (version: number) => void;
-  onAllowed?: () => void;
+  onDecided?: () => void;
   term: string | null;
   onClearTerm?: () => void;
   todays?: boolean;
@@ -977,7 +977,7 @@ function DisputesSection({
           claims={deciding.claims}
           onRecorded={() => {
             readAgain();
-            if (deciding.decision === "allow") onAllowed?.();
+            onDecided?.();
           }}
           onRefused={readAgain}
           onClose={() => setDeciding(null)}
@@ -999,7 +999,7 @@ function DisputesSection({
  * `listReason` is why the caller cannot read the list (the role it needs, or that the role is
  * not known yet); with one the list shows it and reads nothing. The differing names are a
  * viewer's read with their own reason; when the two reasons are one, one line says it.
- * `onAllowed` hears of each decision an admin records that two definitions both apply.
+ * `onDecided` hears of each decision an admin records, which the Review queue counts again.
  * `term` is the name the differing names are filtered to, and `onClearTerm` drops it; the
  * list of shared definitions is not filtered.
  *
@@ -1011,12 +1011,12 @@ function DisputesSection({
  */
 export function DefinitionsPanel({
   listReason,
-  onAllowed,
+  onDecided,
   term = null,
   onClearTerm,
 }: {
   listReason: string | null;
-  onAllowed?: () => void;
+  onDecided?: () => void;
   term?: string | null;
   onClearTerm?: () => void;
 }) {
@@ -1169,7 +1169,7 @@ export function DefinitionsPanel({
             governed={governed}
             onOpen={(key) => open(key, key)}
             onAnswered={setCompared}
-            onAllowed={onAllowed}
+            onDecided={onDecided}
             term={term}
             onClearTerm={onClearTerm}
             todays={at !== null}

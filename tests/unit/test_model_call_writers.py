@@ -18,9 +18,10 @@ from server.llm import customer
 from server.memory.app import model_attribution
 from server.memory.domain import provenance, trust
 from server.settings import settings
+from tests.unit.identity_world import AGENT_NS, IdentityDirectory, embedding_stub
+from tests.unit.identity_world import directory as directory  # the fixture
 from tests.unit.switch_state import switch_off
 from tests.unit.test_conflict_resolver import _q, pass_env, row_env  # noqa: F401
-from tests.unit.test_model_call_identity import AGENT_NS, _Directory, _stub, directory  # noqa: F401
 
 AGENT_8 = "sa:cell-t1:agent-8"
 NS_8 = "cell-t1-agent-8"
@@ -34,7 +35,7 @@ AS_ALICE = {"X-Actor": "alice@example.com"}
 
 
 @pytest.fixture
-def writers(directory: _Directory, monkeypatch: pytest.MonkeyPatch) -> _Directory:  # noqa: F811
+def writers(directory: IdentityDirectory, monkeypatch: pytest.MonkeyPatch) -> IdentityDirectory:
     monkeypatch.setattr(settings, "inference_identity_headers_json", _TEMPLATES)
     directory.owners[("acme", NS_8)] = AGENT_8
     directory.owners[("acme", SHARED)] = ""  # registered by an admin: no agent's own
@@ -85,7 +86,7 @@ def test_every_process_actor_the_server_writes_is_a_registered_pipeline() -> Non
     assert all(provenance.is_pipeline_actor(spec.actor) for spec in INDEX_SPECS)
 
 
-def test_the_embedding_worker_calls_for_each_stubs_writer(writers: _Directory) -> None:
+def test_the_embedding_worker_calls_for_each_stubs_writer(writers: IdentityDirectory) -> None:
     from server.memory.workers import embedding
 
     sent: dict[str, dict[str, str]] = {}
@@ -99,11 +100,11 @@ def test_the_embedding_worker_calls_for_each_stubs_writer(writers: _Directory) -
             return [[1.0, 0.0] for _ in texts]
 
     rows = [
-        _stub(AGENT_NS, "by-alice", "a member in agent-7's namespace"),
-        _stub(AGENT_NS, "by-8", "agent-8 in agent-7's namespace"),
-        _stub(SHARED, "shared-by-8", "agent-8 in the shared namespace"),
-        _stub(AGENT_NS, "by-nobody", "no writer recorded"),
-        _stub(AGENT_NS, "by-pipeline", "a pipeline's row"),
+        embedding_stub(AGENT_NS, "by-alice", "a member in agent-7's namespace"),
+        embedding_stub(AGENT_NS, "by-8", "agent-8 in agent-7's namespace"),
+        embedding_stub(SHARED, "shared-by-8", "agent-8 in the shared namespace"),
+        embedding_stub(AGENT_NS, "by-nobody", "no writer recorded"),
+        embedding_stub(AGENT_NS, "by-pipeline", "a pipeline's row"),
     ]
     for key, actor in (
         ("by-alice", "human:sso-alice"),
@@ -125,7 +126,7 @@ def test_the_embedding_worker_calls_for_each_stubs_writer(writers: _Directory) -
 
 
 def test_observe_extract_calls_for_the_agent_that_recorded_the_session(
-    writers: _Directory, monkeypatch: pytest.MonkeyPatch
+    writers: IdentityDirectory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from server.memory.workers import observe_extract
 
@@ -186,7 +187,7 @@ def test_observe_extract_calls_for_the_agent_that_recorded_the_session(
     ],
 )
 def test_the_conflict_resolver_calls_for_the_fresh_prompt_rows_writer(
-    writers: _Directory,
+    writers: IdentityDirectory,
     row_env,  # noqa: F811
     monkeypatch,
     namespace,
@@ -261,7 +262,7 @@ def test_a_held_conflict_leaves_its_attempts_and_room_for_other_writers(
 
 
 def test_the_profile_fold_calls_for_its_facts_newest_writer(
-    writers: _Directory, monkeypatch
+    writers: IdentityDirectory, monkeypatch
 ) -> None:
     from server.llm.fake import FakeLLMClient
     from server.memory.app import profile
@@ -313,7 +314,7 @@ def test_the_profile_fold_calls_for_its_facts_newest_writer(
 
 
 def test_a_reflection_judges_a_session_for_its_writer(
-    writers: _Directory, monkeypatch, no_blacklisted_values
+    writers: IdentityDirectory, monkeypatch, no_blacklisted_values
 ) -> None:
     from server.memory.app import session_outcomes as so
 
@@ -357,7 +358,7 @@ def test_a_reflection_judges_a_session_for_its_writer(
 
 
 def test_a_period_digest_calls_for_its_sessions_newest_writer(
-    writers: _Directory, monkeypatch
+    writers: IdentityDirectory, monkeypatch
 ) -> None:
     from server.memory.app import period_digest as pd
 
@@ -375,7 +376,9 @@ def test_a_period_digest_calls_for_its_sessions_newest_writer(
     assert asyncio.run(pd._period_writer(object(), period)) == AGENT_8
 
 
-def test_the_code_link_judge_calls_for_the_memorys_writer(writers: _Directory, monkeypatch) -> None:
+def test_the_code_link_judge_calls_for_the_memorys_writer(
+    writers: IdentityDirectory, monkeypatch
+) -> None:
     from server.code.domain.anchor import Definition
     from server.memory.app import code_link_judge
 
@@ -386,7 +389,7 @@ def test_the_code_link_judge_calls_for_the_memorys_writer(writers: _Directory, m
         return "unsure", ""
 
     monkeypatch.setattr(code_link_judge, "judge_claim", judge_claim)
-    link: Any = {"org": "acme", "namespace": AGENT_NS, "user_id": "u1"}
+    link: Any = {"org": "acme", "namespace": AGENT_NS, "user_id": "u1", "code_namespace": "code-a"}
     asyncio.run(
         code_link_judge.judge(
             "f adds",
@@ -402,7 +405,7 @@ def test_the_code_link_judge_calls_for_the_memorys_writer(writers: _Directory, m
 
 
 def test_projection_repair_replays_for_the_memories_writer(
-    writers: _Directory, monkeypatch
+    writers: IdentityDirectory, monkeypatch
 ) -> None:
     from server.memory.app import projection_failures as pf
     from server.memory.workers import projection_repair
@@ -433,7 +436,9 @@ def test_projection_repair_replays_for_the_memories_writer(
     assert seen == [AS_AGENT_8]
 
 
-def test_a_deferred_extraction_by_a_member_is_the_members(writers: _Directory, monkeypatch) -> None:
+def test_a_deferred_extraction_by_a_member_is_the_members(
+    writers: IdentityDirectory, monkeypatch
+) -> None:
     import server.memory.app.extract.handler as mx
     from server.identity.domain.read_scope import ReadFilters
     from server.memory.api.models_bulk import MemorySetFromMessagesOutput
@@ -607,7 +612,7 @@ def _structured_build(monkeypatch: pytest.MonkeyPatch, facts: list[dict[str, Any
 
 
 def test_a_structured_profile_build_calls_for_its_facts_newest_writer(
-    writers: _Directory, monkeypatch
+    writers: IdentityDirectory, monkeypatch
 ) -> None:
     """As the profile fold's: the newest principal that wrote the facts it reads (a
     pipeline's newer write names none), else the agent whose namespace it is."""

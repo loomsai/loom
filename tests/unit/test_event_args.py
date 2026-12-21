@@ -14,7 +14,9 @@ from server.observability.event_args import (
     IDENTIFIER_KEYS,
     IDENTITY_KEYS,
     TEXT_KEYS,
+    coverage_columns,
     project_args,
+    project_result,
     request_work_columns,
 )
 
@@ -243,20 +245,24 @@ def test_every_memory_ask_identifier_key_reaches_the_row() -> None:
 def test_a_sectioned_search_records_its_hits_across_sections() -> None:
     from server.memory.api.models_loom_search import SearchOutput
     from server.observability.event_args import project_result
+    from tests.unit._search_plan import SEARCHED
 
     answered = SearchOutput(
         memory={"results": [{"memory_key": "a"}, {"memory_key": "b"}]},
         knowledge={"results": [{"source_uri": "doc.md"}]},
         conversations={"error": "timeout", "results": []},
+        coverage=SEARCHED,
     )
     assert project_result(answered)["out_section_hits"] == "3"
-    assert project_result(SearchOutput(memory={"results": []}))["out_section_hits"] == "0"
+    empty = SearchOutput(memory={"results": []}, coverage=SEARCHED)
+    assert project_result(empty)["out_section_hits"] == "0"
     # An abstaining memory section keeps its hits as evidence, not as an answer; the
     # profile section answers nearly any query by meaning, so it is not counted.
     abstained = SearchOutput(
         memory={"abstain": True, "results": [{"memory_key": "a"}]},
         profile={"results": [{"label": "role"}]},
         tracker={"verdict": "duplicate", "results": [{"number": 7}]},
+        coverage=SEARCHED,
     )
     # The duplicate-check verdict answers whether a defect is filed, not a recall.
     assert project_result(abstained)["out_section_hits"] == "0"
@@ -448,12 +454,12 @@ def test_a_pack_result_projects_its_tokens_and_sections() -> None:
 
 def test_sections_are_packed_largest_first_and_bounded() -> None:
     """Fails when the sections are not ordered by size and then by name, or the packed
-    text of fifteen sections of five digits each passes 400 characters."""
+    text of sixteen sections of five digits each passes 400 characters."""
     from server.memory.domain.context_layout import _DEFAULT_SECTION_ORDER
     from server.observability.event_args import project_result
 
     sizes = {name: 10_000 + (n % 3) for n, name in enumerate(_DEFAULT_SECTION_ORDER)}
-    assert len(sizes) == 15
+    assert len(sizes) == 16
     packed = project_result(_pack(99_999, sizes), op_name="context.pack")["out_pack_sections"]
     assert len(packed) <= 400
     ordered = sorted(sizes.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -566,3 +572,48 @@ def test_only_the_hits_a_reply_serves_reach_the_ledger() -> None:
     bag = rw.begin()
     _lowered("doc://unserved.md", "k")
     assert "out_marked_sections" not in request_work_columns(bag)
+
+
+def test_the_ledger_names_how_an_idempotency_key_answered_the_call() -> None:
+    from server.core import idempotency
+
+    bag = rw.begin()
+    assert "out_idempotent_replay" not in request_work_columns(bag)
+    idempotency.note("memory.update", "conflict")  # counted, not an answer the row names
+    assert "out_idempotent_replay" not in request_work_columns(bag)
+    idempotency.note("memory.update", "committed")
+    assert request_work_columns(bag)["out_idempotent_replay"] == "committed"
+
+
+def test_a_search_answer_puts_its_coverage_on_the_ledger() -> None:
+    answer = {
+        "coverage": {
+            "complete": False,
+            "legs": [
+                {"leg": "memory", "state": "searched"},
+                {"leg": "knowledge", "state": "partial", "reason": "fanout_limit"},
+                {"leg": "live:private-wiki", "state": "cut_off", "reason": "deadline"},
+            ],
+        }
+    }
+    out = project_result(answer, op_name="search.query")
+    assert out["out_coverage_complete"] == "false"
+    assert out["out_coverage_legs"] == (
+        "memory=searched,knowledge=partial:fanout_limit,live=cut_off:deadline"
+    )
+    assert "private-wiki" not in json.dumps(out)
+    assert "out_coverage_legs" not in project_result(answer, op_name="memory.get")
+
+
+def test_the_coverage_legs_stay_within_the_bound_and_count_what_was_cut() -> None:
+    legs = [{"leg": f"leg{i:03d}", "state": "searched"} for i in range(100)]
+    out = coverage_columns({"coverage": {"complete": True, "legs": legs}})
+    text = out["out_coverage_legs"]
+    assert len(text) <= 400 and out["out_coverage_complete"] == "true"
+    kept = text.split(",")[:-1]
+    assert text.endswith(f",+{100 - len(kept)}") and kept[0] == "leg000=searched"
+
+
+def test_an_answer_without_coverage_adds_no_column() -> None:
+    assert coverage_columns({"results": []}) == {}
+    assert coverage_columns({"coverage": None}) == {}

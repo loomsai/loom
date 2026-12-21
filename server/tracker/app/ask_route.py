@@ -28,7 +28,10 @@ import logging
 import re
 from typing import Any
 
+from server.llm import endpoint_posture
+from server.memory.domain import ask_record_keys
 from server.observability import degradations
+from server.tracker.domain.current import counted_text
 
 logger = logging.getLogger("loom.tracker.ask_route")
 
@@ -97,10 +100,11 @@ async def qa_route_answer(
         if not tracker_ns:
             return None
         source = tracker_source(code_org, tracker_ns)
-        if shape == "flaky":
-            lines, key = await _flaky(source, code_org, tracker_ns, subject)
-        elif shape == "release":
-            lines, key = await _release(source, code_org, tracker_ns, subject)
+        if shape in ("flaky", "release"):
+            read = _flaky if shape == "flaky" else _release
+            lines, key = await read(source, code_org, tracker_ns, subject)
+            if lines:  # the answer quotes the tracker's records (`endpoint_posture.note_quoted`)
+                endpoint_posture.note_quoted(code_org, tracker_ns, records="tracker")
         else:
             lines, key = await _searched_everywhere(
                 shape, question, code_org, code_ns, tracker_ns, subject
@@ -156,6 +160,7 @@ async def _searched_everywhere(
             continue
         if not got:
             continue
+        endpoint_posture.note_quoted(org, t, records="tracker")
         lines.extend(got if t == primary else [f"{t}:"] + got)
         key = key or k
     if lines and unread:
@@ -181,15 +186,16 @@ async def _flaky(source: Any, org: str, ns: str, test: str) -> tuple[list[str], 
             f"- #{int(r.get('number') or 0)} ({state}, opened {when}{tail}): "
             f"{_s(r.get('title'))[:120]}"
         )
-    return lines, f"tracker_flaky:{ns}:{test}"
+    return lines, ask_record_keys.record_key(ask_record_keys.TRACKER_FLAKY, ns, test)
 
 
 async def _release(source: Any, org: str, ns: str, version: str) -> tuple[list[str], str]:
     rows = await source.release_items(org, ns, version)
-    if not rows:
-        return [], ""
-    health = next((r for r in rows if _s(r.get("item_kind")) == "health"), None)
+    # without a current snapshot, the health row is what the read counted alone
+    health: dict[str, Any] = next((r for r in rows if _s(r.get("item_kind")) == "health"), {})
     blockers = [r for r in rows if _s(r.get("item_kind")) == "blocker"]
+    if not blockers and not health.get("snapshot_date"):
+        return [], ""
     active = [
         r
         for r in blockers
@@ -202,23 +208,28 @@ async def _release(source: Any, org: str, ns: str, version: str) -> tuple[list[s
     for r in active[:8]:
         fix = f" (fix version {_s(r.get('fix_version'))})" if r.get("fix_version") else ""
         lines.append(f"- {_s(r.get('item_ref'))}: blocker, open{fix}")
-    if health:
+    if health.get("snapshot_date"):
         lines.append(
             f"Health snapshot {_date(health.get('snapshot_date'))}: "
             f"{int(health.get('open_blockers') or 0)} open blockers, "
             f"{int(health.get('critical_untested') or 0)} critical items shipped without a test, "
             f"{int(health.get('total_items') or 0)} items in the project."
         )
-    return lines, f"tracker_release:{ns}:{version}"
+    elif health.get("counted"):
+        lines.append(f"No health snapshot (counted: {counted_text(health['counted'])}).")
+    return lines, ask_record_keys.record_key(ask_record_keys.TRACKER_RELEASE, ns, version)
 
 
 async def _component(source: Any, org: str, ns: str, component: str) -> tuple[list[str], str]:
-    risk = (await source.component_risk_latest(org, ns, [component])).get(component)
+    # without a current snapshot, what the risk read counted alone
+    risk = (await source.component_risk_latest(org, ns, [component], unknown_lacks=True)).get(
+        component, {}
+    )
     issues = await source.open_issues_by_component(org, ns, component, limit=5)
-    if not risk and not issues:
+    if not risk.get("snapshot_date") and not issues:
         return [], ""
     lines: list[str] = []
-    if risk:
+    if risk.get("snapshot_date"):
         lines.append(
             f"{component} (risk snapshot {_date(risk.get('snapshot_date'))}): "
             f"{int(risk.get('total_bugs') or 0)} bugs in two years, "
@@ -227,13 +238,15 @@ async def _component(source: Any, org: str, ns: str, component: str) -> tuple[li
             f"(bugs fixed without a test), risk score {float(risk.get('risk_score') or 0.0):.1f}, "
             f"trend {float(risk.get('trend_delta') or 0.0):+.2f}."
         )
+    elif risk.get("counted"):
+        lines.append(f"{component}: no risk snapshot (counted: {counted_text(risk['counted'])}).")
     if issues:
         lines.append(f"Open issues, most severe first ({len(issues)} shown):")
         for r in issues:
             sev = _s(r.get("severity_level")) or "unrated"
             bis = f", bisect {_s(r.get('bisect_outcome'))}" if r.get("bisect_outcome") else ""
             lines.append(f"- #{int(r.get('number') or 0)} [{sev}{bis}] {_s(r.get('title'))[:120]}")
-    return lines, f"tracker_component:{ns}:{component}"
+    return lines, ask_record_keys.record_key(ask_record_keys.TRACKER_COMPONENT, ns, component)
 
 
 __all__ = ["classify", "qa_route_answer"]
@@ -250,4 +263,4 @@ async def _catalogue(question: str, org: str, ns: str, intent: str) -> tuple[lis
     lines = render_lines(ans, max_rows=5)
     if lines:
         lines.append("Searched: " + "; ".join(ans.as_dict()["searched"]))
-    return lines, f"qa_{intent}:{ns}"
+    return lines, ask_record_keys.record_key(f"{ask_record_keys.TRACKER_INTENT}{intent}", ns)

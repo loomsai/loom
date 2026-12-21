@@ -1,0 +1,37 @@
+{
+  "description": "Closing references: the shipped rule, and a ticket-key rule with a known-set validator, a negation window and a mention output.",
+  "profile": {
+    "extractors": [
+      { "default": "closing_references" },
+      {
+        "id": "ticket_closes",
+        "version": 1,
+        "pattern": "\\b(?:[Cc]loses|[Ff]ixes|[Rr]esolves)[ \\t]+(?P<project>[A-Z][A-Z0-9]{1,9})-(?P<number>[0-9]{1,7})\\b",
+        "address": { "template": "tracker://{project}/{number}", "context": "none" },
+        "validators": [{ "type": "known_set", "capture": "project", "values": ["ACME", "OPS"], "case_sensitive": true }],
+        "exclusions": {
+          "negation_window": { "terms": ["not", "never", "won't"], "window_chars": 24 }
+        },
+        "output": [
+          { "type": "link", "relation": "fixes" },
+          { "type": "mention", "entity_kind": "project", "capture": "project" }
+        ]
+      }
+    ]
+  },
+  "container": { "owner": "acme", "repo": "widgets" },
+  "highest_known": 200,
+  "cases": [
+    { "text": "Closes #12", "expect": [["closing_references", "github://acme/widgets/issues/12"]] },
+    { "text": "- fixes Acme/Gadgets#7", "expect": [["closing_references", "github://acme/gadgets/issues/7"]] },
+    { "text": "Resolves #990", "expect": [] },
+    { "text": "```\nCloses #12\n```", "expect": [] },
+    { "text": "> Closes #12", "expect": [] },
+    { "text": "This does not close #12", "expect": [] },
+    { "text": "fixture #12", "expect": [] },
+    { "text": "Fixes ACME-41 at last", "expect": [["ticket_closes", "tracker://ACME/41"]] },
+    { "text": "Fixes WIDGET-3", "expect": [] },
+    { "text": "This won't fix, it never fixes OPS-9", "expect": [] },
+    { "text": "Use `fixes ACME-2` in the commit", "expect": [] }
+  ]
+}

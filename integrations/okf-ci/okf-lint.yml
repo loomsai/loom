@@ -1,16 +1,18 @@
 # Copy into the repository that holds Loom OKF bundles as
-# .github/workflows/okf-lint.yml. It runs `loom okf-lint`, the offline compile
+# .github/workflows/okf-lint.yml. It runs `loom lint`, the offline compile
 # gate for an OKF bundle, on every push and pull request:
 #   exit 2  a critical finding fails the job
 #   exit 1  warnings only: the job passes and keeps the JSON report
 #   exit 0  clean
-#   other   the lint did not run: the job fails
-# Before the first run set LOOM_REF to a 40-character Loom commit SHA; the job
-# refuses anything else, because the rules are versioned with Loom and a
-# moving ref changes what a green check means. Loom's dependencies install
-# from its own uv.lock (--frozen), so one LOOM_REF is one set of rules and
-# one set of packages. Set OKF_ROOT when the bundle is not at the repository
-# root. README.md next to this file has the checks and the local command.
+#   other   the lint did not run: the job fails, as on any exit with no report
+# Before the first run set LOOM_REF to a 40-character Loom commit SHA of a
+# release that has `loom lint`: the one this file comes from or a later one.
+# The job refuses anything else, because the rules are versioned with Loom and
+# a moving ref changes what a green check means.
+# Loom's dependencies install from its own uv.lock (--frozen), so one LOOM_REF
+# is one set of rules and one set of packages. Set OKF_ROOT when the bundle is
+# not at the repository root. README.md next to this file has the checks and
+# the local command.
 name: okf-lint
 
 on:
@@ -61,13 +63,15 @@ jobs:
           test -f "$OKF_ROOT/index.md" || { echo "::error::no index.md under OKF_ROOT=$OKF_ROOT"; exit 2; }
           set +e
           uv run --project .okf-lint-loom --frozen --python 3.12 --quiet \
-            loom okf-lint "$OKF_ROOT" --json > okf-lint.json
+            loom lint "$OKF_ROOT" --json > okf-lint.json
           code=$?
           set -e
           case "$code" in
             0 | 1 | 2) ;;
             *) echo "::error::okf-lint did not run (exit $code)"; exit 1 ;;
           esac
+          # argparse refusing an unknown command or flag also exits 2, with no report.
+          test -s okf-lint.json || { echo "::error::okf-lint did not run (exit $code)"; exit 1; }
           python3 - <<'PY'
           import json
           d = json.load(open("okf-lint.json"))

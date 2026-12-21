@@ -47,6 +47,7 @@ jobs:
         run: |
           test -x "$RUNNER_TEMP/shellcheck"
           "$RUNNER_TEMP/jactionlint" --profile correctness --color --shellcheck="$RUNNER_TEMP/shellcheck" --pyflakes=
-          # A template users copy into their own .github/workflows/; the call above reads only ours.
+          # Templates users copy into their own .github/workflows/; the call above reads only ours.
           "$RUNNER_TEMP/jactionlint" --profile correctness --color --shellcheck="$RUNNER_TEMP/shellcheck" --pyflakes= \
-            integrations/instructions-ci/loom-instructions.yml
+            integrations/instructions-ci/loom-instructions.yml \
+            integrations/okf-ci/okf-lint.yml

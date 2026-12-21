@@ -96,7 +96,7 @@ const REL_LABEL: Record<TrackerEdge["rel"], string> = {
   caused_by: "caused",
   fixed_by: "fixes",
   duplicate_of: "duplicate of",
-  related_to: "related to",
+  references: "references",
   fixes: "fixes",
   caused: "caused",
 };
@@ -115,9 +115,9 @@ const Edge = memo(function Edge({ e, sel }: { e: PlacedEdge; sel: boolean }) {
   const x1 = e.x1 + (dx / len) * 20;
   const y1 = e.y1 + (dy / len) * 20;
   // Edges to the row below leave the seed almost in parallel, so their
-  // labels sit nearer the target where the fan has opened ( two "related to" labels must
+  // labels sit nearer the target where the fan has opened ( two "references" labels must
   // not print over each other).
-  const f = e.rel === "duplicate_of" || e.rel === "related_to" ? 0.7 : 0.5;
+  const f = e.rel === "duplicate_of" || e.rel === "references" ? 0.7 : 0.5;
   const mx = x1 + (x2 - x1) * f;
   const my = y1 + (y2 - y1) * f;
   return (

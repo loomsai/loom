@@ -52,11 +52,11 @@ console.log(`resumed: ${resumed.pack.section_count} pack sections, ${resumed.mes
 console.log(`transcript tail: ${resumed.messages.map((m) => `${m.role}: ${m.content}`).join(" | ")}`);
 console.log(`system prompt (${resumed.system.length} chars) starts: ${resumed.system.slice(0, 160).replace(/\n/g, " ⏎ ")}`);
 
-const tools = bot.tools(session.scope(), { only: ["loom_recall", "loom_ask", "loom_fetch"] });
+const tools = bot.tools(session.scope(), { only: ["loom_recall", "loom_ask", "loom_read_parked"] });
 const messages = [
   {
     role: "system",
-    content: `${resumed.system}\n\nUse loom_ask to check what the traveller told you before answering. A line starting "[offloaded" is a parked document: read it with loom_fetch (blob_key from the pointer, a pattern for what you look for) before saying something is not recorded.`,
+    content: `${resumed.system}\n\nUse loom_ask to check what the traveller told you before answering. A line starting "[offloaded" is a parked document: read it with loom_read_parked (blob_key from the pointer, a pattern for what you look for) before saying something is not recorded.`,
   },
   ...resumed.messages.map((m) => ({ role: m.role, content: m.content })),
   { role: "user", content: text },
@@ -88,5 +88,5 @@ if (process.env.OPENAI_API_KEY) {
 } else {
   console.log(`(no OPENAI_API_KEY) loom_ask → ${await tools.execute("loom_ask", { query: text })}`);
 }
-console.log(`loom_fetch(pattern=FAILED) → ${(await tools.execute("loom_fetch", { blob_key: `rental/${SESSION_ID}`, pattern: "FAILED", limit: 200 })).slice(0, 200)}`);
+console.log(`loom_read_parked(pattern=FAILED) → ${(await tools.execute("loom_read_parked", { blob_key: `rental/${SESSION_ID}`, pattern: "FAILED", limit: 200 })).slice(0, 200)}`);
 process.exit(0);

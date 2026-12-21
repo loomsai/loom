@@ -1,0 +1,8 @@
+{
+  "name": "issue-fix-long-agent-cli",
+  "private": true,
+  "description": "The agent CLI of the bench/issue_fix_long sandbox, installed with npm ci.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.332"
+  }
+}

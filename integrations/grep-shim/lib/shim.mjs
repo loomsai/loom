@@ -301,6 +301,9 @@ async function decorate(raw, { single, env, cfg, token, url, opts }) {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
         body: JSON.stringify({ locations, namespace: ns, agent, consumer: "grep-shim", ...graph }),
+        // The token and the hit locations go only to the configured address: a
+        // redirect is an answer that is not ok, as any failed call is.
+        redirect: "manual",
         signal,
       });
       if (!res.ok) throw new Error(`code.enclosing ${res.status}`);

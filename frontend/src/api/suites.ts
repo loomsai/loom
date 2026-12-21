@@ -22,6 +22,24 @@ export interface SuiteOrigin {
   report_id?: string;
 }
 
+/** What a pin names: a document by its address (`key`), a memory key (`key`) or an
+ *  indexed file (`path`). */
+export type SuitePinKind = "document_revision" | "memory_version" | "commit";
+
+/** One item of the suite's namespace a case rests on, at the revision and digest a publish
+ *  stored. A pin sent with an empty `revision` is stored at the item's current one. */
+export interface SuitePin {
+  kind: SuitePinKind;
+  /** Empty: the suite's own namespace. */
+  namespace: string;
+  key: string;
+  path: string;
+  revision: string;
+  /** The SHA-256 of a document's title and text or of a memory value, or a file's git
+   *  blob id. */
+  digest: string;
+}
+
 export interface SuiteCase {
   case_id: string;
   kind: SuiteCaseKind;
@@ -34,6 +52,8 @@ export interface SuiteCase {
   /** The origin runs and reports the server served this caller, which leaves the others
    *  out; on a case no revision holds yet, the entries the page's form names. */
   origin: SuiteOrigin[];
+  /** The evidence the case rests on; absent from a server a release behind and on a draft. */
+  pins?: SuitePin[];
 }
 
 /** A suite's current revision as the list reads it: what it covers and its cases counted by
@@ -97,6 +117,10 @@ export interface SuiteDetail {
   /** Whether an accept of a covered key needs satisfied checks; absent from a server a
    *  release behind. */
   required?: boolean;
+  /** The ids of the cases whose pinned evidence changed since the revision was published:
+   *  their results stop counting until a publish pins the current evidence. Absent from a
+   *  server a release behind, which reads none. */
+  drifted?: string[];
 }
 
 /** POST /v1/knowledge.suites.get: a suite's current revision, with its cases. */

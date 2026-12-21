@@ -11,8 +11,8 @@ the copy, so every round begins on the same parts. Free: fake providers, no mode
 
 For the Postgres storage authority the builder is given a Postgres container of the
 run (`Postgres`): the server boots on it as that authority, `scale_load.py` copies the
-rows into its heads and revisions, and the database is kept as a template that each
-round's database is created from.
+heads into it with each namespace's journal floor, and the database is kept as a template
+that each round's database is created from.
 
     PYTHONPATH=$PWD .venv/bin/python bench/write_parity_store.py --out /tmp/write-parity-store \\
         [--keys 250000] [--versions-per-key 10]
@@ -185,7 +185,7 @@ class BuildServer(gate.Server):
             # The run's Postgres has no standby: both builds commit to its disk alone.
             # A write that outlasts its publication lease answers 503 and fails its
             # round: the rig measures the latency, so the lease is long for both builds.
-            env.update(LOOM_PG_DURABILITY="local", LOOM_PG_REQUEST_LEASE_SECONDS="30")
+            env.update(LOOM_PG_DURABILITY="local", LOOM_PG_PUBLISH_LEASE_SECONDS="30")
         env.update(self.server_env)
         return env
 
@@ -216,8 +216,8 @@ def build(
 ) -> None:
     """Fill the empty folder `snapshot` with a ClickHouse data folder on `tree`'s
     schema that holds `keys` keys of `versions` versions each. With `postgres`, the
-    store is one of the Postgres authority: its heads and revisions are copied into
-    that Postgres, whose database is then kept as `template`."""
+    store is one of the Postgres authority: its heads are copied into that Postgres,
+    whose database is then kept as `template`."""
     snapshot.mkdir(parents=True)
     ch = Clickhouse(name, snapshot)
     try:

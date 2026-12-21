@@ -30,8 +30,11 @@ EXCEPTIONS = frozenset(
     {
         # Shipped before the rule: it takes the exclusion rule's id, an address among others.
         ("loom knowledge source exclude", "--id"),
-        # It picks a document of a saved preview by the NS/ADDRESS token the preview printed.
+        # They pick a document of a saved preview by the NS/ADDRESS token the preview printed.
         ("loom erasure speaker preview", "--skip-document"),
+        ("loom erasure speaker erase", "--keep-title"),
+        # Not the person: a member id the preview found from an email that is someone else's.
+        ("loom erasure speaker preview", "--leave-out-slack-user-id"),
     }
 )
 
@@ -92,6 +95,12 @@ def test_the_rules_reach_the_speaker_preview() -> None:
     [preview] = [c for c in _commands(tree) if c["prog"] == "loom erasure speaker preview"]
     flags = {f for a in preview["arguments"] for f in a["option_strings"]}
     assert {"--email", "--slack-user-id", "--speaker-name", "--skip-document"} <= flags
+
+
+def test_the_rules_reach_the_erasure_list() -> None:
+    tree = json.loads(TREE.read_text(encoding="utf-8"))
+    [listing] = [c for c in _commands(tree) if c["prog"] == "loom erasure list"]
+    assert "--email" in {f for a in listing["arguments"] for f in a["option_strings"]}
 
 
 def test_the_source_rule_reaches_the_commands_of_one_source() -> None:
@@ -156,7 +165,14 @@ def test_a_command_of_one_source_names_it_with_name(prog: str, flag: str, dest: 
 def test_skip_document_belongs_to_the_speaker_preview_only() -> None:
     option = ("--skip-document", "skip_document", "NS/ADDRESS")
     assert violations(_tree("loom things add", option)) != []
+    assert violations(_tree("loom erasure speaker erase", option)) != []
     assert violations(_tree("loom erasure speaker preview", option)) == []
+
+
+def test_keep_title_belongs_to_the_speaker_erase_only() -> None:
+    option = ("--keep-title", "keep_title", "NS/ADDRESS")
+    assert violations(_tree("loom erasure speaker preview", option)) != []
+    assert violations(_tree("loom erasure speaker erase", option)) == []
 
 
 @pytest.mark.parametrize(

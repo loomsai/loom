@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
+from server.core import governance_journal
 from server.core.ch import statement_ceilings
 from server.core.ch_errors import TOO_MANY_ROWS_CODE, error_code
 from server.core.ch_params import chunks
@@ -308,7 +309,8 @@ async def insert_refs(
             for r in rows
         ],
     )
-    await _drop_refs_of_erased(ch, org, repo_id, rows)
+    with governance_journal.not_journalled("erasure.fence"):
+        await _drop_refs_of_erased(ch, org, repo_id, rows)
 
 
 async def _drop_refs_of_erased(

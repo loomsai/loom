@@ -187,9 +187,14 @@ export interface TuneProposal {
     /** For a document draft, the source_uri of documents or sources that show the problem,
      *  at most the sample limit; `supporting_count` counts them all. */
     documents?: string[];
+    /** For an entity type drafted from code, the definitions that name it, which its code
+     *  refs point at; `supporting_count` counts them. Absent from a server a release behind. */
+    code_symbols?: TuneCodeSymbol[];
+    /** The drafted name is a common word: a prompt names it to agents only as code. */
+    code_only?: boolean;
   };
   affected_agents: string[];
-  /** null when the namespace's writers could not be read. */
+  /** null when the namespace's writers were not read: their read failed, or `sources` is code alone. */
   affected_agents_total: number | null;
   effect: "future";
   historical: string;
@@ -205,6 +210,28 @@ export interface TuneProposal {
   /** Each exact name the text says in words (an op, setting, command, code or field). */
   refs?: string[];
 }
+
+/** One definition an entity type drafted from code names (server: TuneCodeSymbol). */
+export interface TuneCodeSymbol {
+  /** The repository, as owner/name. */
+  repo: string;
+  path: string;
+  qualified_name: string;
+  kind: string;
+  /** The definitions outside tests that use it. */
+  uses: number;
+}
+
+/** Why drafting from code drafted nothing, or less (server: TuneCodeSkip). */
+export interface TuneCodeSkip {
+  reason: "rollout_incomplete" | "no_repository" | "repository_unknown" | "not_indexed" | "all_taken" | "none_qualify";
+  /** The repository the cause names; "" when none. */
+  repo: string;
+}
+
+/** Where namespace.tune drafts from: the namespace's memories, and the domain types in the
+ *  code index of its repositories. */
+export type TuneSource = "memories" | "code";
 
 /** The ordinary write that would apply a proposal (server: TuneApply). */
 export interface TuneApply {
@@ -222,10 +249,13 @@ export interface TuneApply {
   guard: string;
 }
 
-/** A document sample cut at one chunk size and stride (server: ChunkStats). */
+/** A document sample's content class cut at one window and stride share, in the
+ *  embedder's tokens (server: ChunkStats). */
 export interface ChunkStats {
-  size: number;
-  stride: number;
+  /** The class, window and stride share are absent from a server a release behind. */
+  content_class?: string;
+  window_tokens?: number;
+  stride_share?: number;
   chunks: number;
   min_chars: number;
   median_chars: number;
@@ -234,12 +264,12 @@ export interface ChunkStats {
   sections: number;
   sections_cut: number;
   max_input_tokens: number;
-  /** null when the embedder's input limit is not known. */
-  over_input_limit?: number | null;
 }
 
-/** The namespace's documents re-chunked in process at the current values (server:
- *  ChunkingSample): no model, nothing written, no text returned. */
+/** The namespace's documents read and classed in process, those of the class with the
+ *  most re-chunked at its current window (server: ChunkingSample): no model, nothing
+ *  written, no text returned. `current` measures that class; `classes` counts the sampled
+ *  documents of each. */
 export interface ChunkingSample {
   cap: number;
   population: number | null;
@@ -248,6 +278,8 @@ export interface ChunkingSample {
   load_cap: number;
   embedder_model: string;
   input_token_limit?: number | null;
+  /** Absent from a server a release behind. */
+  classes?: Record<string, number>;
   current: ChunkStats;
 }
 
@@ -264,7 +296,11 @@ export interface NamespaceTune {
    *  absent from a server a release behind. */
   chunking?: ChunkingSample | null;
   skipped: string[];
+  /** Each cause of drafting nothing, or less, from code; absent from a server a release behind. */
+  code_skipped?: TuneCodeSkip[];
   model_used: boolean;
+  /** The inputs the server did not read: `sources` from a server that drafts from memories only. */
+  ignored_args?: string[];
 }
 
 /** The inputs the tune card reads its drafts with. `applyTune` sends the same object, so the
@@ -274,10 +310,11 @@ export interface NamespaceTune {
 export const TUNE_INPUTS = { min_rows: 5, max_category_proposals: 5 } as const;
 
 /** `draftEntityTypes` also drafts entity types: one model call, for an admin of the
- *  namespace, under its spend cap. */
+ *  namespace, under its spend cap. `sources`, sent only when given, says where the drafts
+ *  come from; the server's default is the memories alone. */
 export async function tuneNamespace(
   scope: Scope,
-  opts: RequestOpts & { draftEntityTypes?: boolean } = {},
+  opts: RequestOpts & { draftEntityTypes?: boolean; sources?: TuneSource[] } = {},
 ): Promise<NamespaceTune> {
   return post<NamespaceTune>(
     "/v1/namespace.tune",
@@ -286,15 +323,20 @@ export async function tuneNamespace(
       namespace: scope.namespace,
       ...TUNE_INPUTS,
       ...(opts.draftEntityTypes ? { draft_entity_types: true } : {}),
+      ...(opts.sources ? { sources: opts.sources } : {}),
     },
     opts.signal,
   );
 }
 
 /** An ontology draft's own write, its `apply` (accepted) or its `reject` (tombstoned), sent
- *  as namespace.tune drafted it to POST /v1/namespace.register_ontology, an admin's op. */
-export async function decideOntologyDraft(write: TuneApply): Promise<{ registered: boolean }> {
-  return post("/v1/namespace.register_ontology", write.args);
+ *  as namespace.tune drafted it to POST /v1/namespace.register_ontology, an admin's op.
+ *  `keepalive`: sent as the page goes, and allowed to finish after it. */
+export async function decideOntologyDraft(
+  write: TuneApply,
+  opts: { keepalive?: boolean } = {},
+): Promise<{ registered: boolean }> {
+  return post("/v1/namespace.register_ontology", write.args, undefined, opts);
 }
 
 // ===== namespace.tune_apply (server/identity/api/models_namespace_tune.py) =====

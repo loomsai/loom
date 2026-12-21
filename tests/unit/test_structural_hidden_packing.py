@@ -8,6 +8,7 @@ from loom_extractor import extract
 from server.knowledge.domain.extract import Artifact, parse_artifact
 from server.knowledge.domain.extract.structural import chunk_artifact
 from tests.fixtures.office_files import pptx, slide, sp
+from tests.unit.embedder_tokens import window_spec
 
 
 def _artifact(data: bytes, name: str) -> Artifact:
@@ -22,7 +23,7 @@ def test_a_hidden_block_never_packs_with_a_visible_neighbour() -> None:
         "page.html",
     )
     hidden = {b.id for b in a.blocks if "hidden_text" in b.attrs}
-    chunks = chunk_artifact(a, size=1200, stride=1000)
+    chunks = chunk_artifact(a, spec=window_spec(300, 0.83))
     for c in chunks:
         assert set(c.block_ids) <= hidden or not set(c.block_ids) & hidden, c.block_ids
     assert [c.text for c in chunks if set(c.block_ids) & hidden] == ["Hidden words."]
@@ -39,7 +40,7 @@ def test_a_hidden_slides_blocks_pack_together() -> None:
     )
     a = _artifact(deck, "deck.pptx")
     hidden = [b.id for b in a.blocks if b.attrs.get("hidden") is True and b.type != "heading"]
-    chunks = chunk_artifact(a, size=1200, stride=1000)
+    chunks = chunk_artifact(a, spec=window_spec(300, 0.83))
     assert any(set(hidden) <= set(c.block_ids) for c in chunks)
 
 
@@ -50,7 +51,7 @@ def test_windows_of_a_long_hidden_block_keep_its_mark() -> None:
         "page.html",
     )
     (hidden,) = [b.id for b in a.blocks if "hidden_text" in b.attrs]
-    chunks = chunk_artifact(a, size=400, stride=300)
+    chunks = chunk_artifact(a, spec=window_spec(100, 0.75))
     windows = [c for c in chunks if hidden in c.block_ids]
     assert len(windows) > 1
     assert all(c.block_ids == (hidden,) for c in windows)

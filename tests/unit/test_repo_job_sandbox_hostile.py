@@ -288,10 +288,10 @@ async def test_the_proxy_refuses_private_targets_and_redirects_to_them(
     port = server.sockets[0].getsockname()[1]
     real_vet, real_open = egress.vet_host, asyncio.open_connection
 
-    async def vet(host: str) -> tuple[str, str]:
+    async def vet(host: str, **kw: bool) -> tuple[str, str]:
         if host == "public.example":
             return "", "127.0.0.1"  # stands in for a public address
-        return await real_vet(host)
+        return await real_vet(host, **kw)
 
     async def open_connection(host: str, p: int, **kw):
         return await real_open(host, port if host == "127.0.0.1" else p, **kw)
@@ -346,7 +346,7 @@ async def test_a_burst_of_connections_leaves_the_relay_running(monkeypatch) -> N
     port = server.sockets[0].getsockname()[1]
     real_open = asyncio.open_connection
 
-    async def vet(host: str) -> tuple[str, str]:
+    async def vet(host: str, **_: bool) -> tuple[str, str]:
         return "", "127.0.0.1"  # stands in for a public address
 
     async def open_connection(host: str, _port: int, **kw):
@@ -912,6 +912,64 @@ async def test_tier_jobs_run_in_a_checkout_sharing_the_mirrors_packs(
     with pytest.raises(tier_health.ToolOutputError, match="git -c failed"):
         await compiler_tier.git(checkout, "-c", write, "w")
     assert (mirror_pack.stat().st_mode, mirror_pack.read_bytes()) == before
+
+
+@pytest.mark.parametrize("written", ["path", "file-url"])
+async def test_the_read_before_a_branch_is_added_answers_the_heads_of_a_repository_at_a_path(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, written: str
+) -> None:
+    """An operator entry's remote can be a path on the server, written as the path or as
+    its `file:///` URL, and a branch of it is added after `git ls-remote` read that path:
+    inside the sandbox, the path mounted read-only and no network. The read answers each
+    branch's head, with HEAD on a branch and on none, and refuses a branch the
+    repository lacks."""
+    from server.code.app.index import repo_registry
+    from tests.unit.git_repo import git
+
+    def remote_of(path: Path) -> str:
+        return f"file://{path}" if written == "file-url" else str(path)
+
+    source = tmp_path / "source"
+    source.mkdir()
+    git(source, "init", "-q", "-b", "main")
+    (source / "main.py").write_text("print('ok')\n")
+    git(source, "add", "main.py")
+    git(source, "commit", "-qm", "initial")
+    git(source, "branch", "release/1.2")
+    (source / "main.py").write_text("print('later')\n")
+    git(source, "commit", "-qam", "later")
+    heads = {b: git(source, "rev-parse", b).strip() for b in ("main", "release/1.2")}
+    assert heads["main"] != heads["release/1.2"]
+    remote = remote_of(source)
+
+    async def answered() -> dict[str, str]:
+        return {
+            branch: await repo_registry.remote_has_branch(
+                "acme/widgets", branch, "", git_remote=remote
+            )
+            for branch in heads
+        }
+
+    assert await answered() == heads
+    with pytest.raises(ValueError, match="acme/widgets has no branch named 'gone'"):
+        await repo_registry.remote_has_branch("acme/widgets", "gone", "", git_remote=remote)
+    # a checkout whose HEAD names no branch answers its branches all the same
+    git(source, "checkout", "-q", "--detach")
+    assert await answered() == heads
+
+    # a path that holds no repository is the entry's fault to name, not a token's: the
+    # sentence sends its reader to the operator, whose log has git's words and the path
+    missing = remote_of(tmp_path / "none")
+    caplog.set_level("WARNING", logger="loom.code_index.repo_registry")
+    with pytest.raises(ValueError) as unread:
+        await repo_registry.remote_has_branch("acme/widgets", "main", "", git_remote=missing)
+    assert str(unread.value) == (
+        "could not read the repository 'acme/widgets' at its path (the server log has "
+        "git's reason); ask the operator who configured it"
+    )
+    (logged,) = [r.getMessage() for r in caplog.records if r.name.endswith("repo_registry")]
+    assert logged.startswith(f"git ls-remote of acme/widgets at {missing} exited ")
+    assert "does not appear to be a git repository" in logged
 
 
 _SCIP_HARNESS = Path(__file__).resolve().parents[2] / "scripts" / "scip_harness"

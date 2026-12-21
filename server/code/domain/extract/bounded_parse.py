@@ -163,6 +163,8 @@ def _grammar(language: Any) -> str:
 def _check_in_child(grammar: str, source: bytes, budget: float, memory: int) -> None:
     """Return when the child parsed `source` in full within the limits; raise otherwise."""
     global _idle
+    if sys.platform == "win32":
+        raise _not_ran(OSError("bounded code parsing requires POSIX resource limits"))
     child, _idle = _idle, None
     # A fresh child once for each: one that had ended before the request was written, one
     # the kernel killed (out of memory; a limit hit ends by another signal).
@@ -241,7 +243,9 @@ def _wall_bound(budget: float) -> float:
 
 # Signals sent to a child from outside (a shutdown, a closed session, an interrupt): its
 # end is the machine's, not the source's. A limit hit ends it by another.
-_SENT = frozenset({signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+_SENT = frozenset({signal.SIGTERM, signal.SIGINT})
+if sys.platform != "win32":
+    _SENT |= {signal.SIGHUP}
 
 
 class _Outcome(enum.Enum):

@@ -338,6 +338,7 @@ class RoundReads:
         before parsing) and run the round-wide reads: edges, symbols, call
         misses and guards, facets, and with `embedding_model` the chunk rows
         (`_prefetch_chunk_rows`). Never raises."""
+        from server.code.app.index.cpu_gate import off_loop
         from server.code.app.index.ingest_parse import parse_for_round
         from server.code.domain.extract.edges_treesitter import collect_call_names
 
@@ -352,7 +353,7 @@ class RoundReads:
             pf = parsed[0]
             if pf is not None:
                 try:
-                    names |= collect_call_names(pf, None)
+                    names |= await off_loop(collect_call_names, pf, None)
                 except Exception:  # noqa: BLE001 — the file's own ingest reports it
                     continue
         paths = list(sources)

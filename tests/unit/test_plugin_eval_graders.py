@@ -17,7 +17,8 @@ task. The good agent's stream (`bench/skill_eval/replays/good_agent.jsonl`) is
 that recipe as ops: a grader that counts a write the recipe does not make fails
 a session that follows the skill. The bad agent's stream
 (`bad_agent.jsonl`) holds what the report case must fail: a write to a fact the
-session may not change, and no report.
+session may not change, and no report; and what `spec_rests_on_decisions` must
+fail: a spec that names its decisions only in its text.
 """
 
 from __future__ import annotations
@@ -180,3 +181,23 @@ def test_the_bad_agents_calls_fail_the_report_cases_graders() -> None:
     assert calls, "the bad agent's stream holds no line of the report case"
     failed = _failed_graders("shared_fact_report", calls)
     assert {"report-filed", "no-overwrite-by-set"} <= set(failed), failed
+
+
+def test_the_decision_graders_count_only_keys_in_the_decisions_argument() -> None:
+    """Fails when `names-first-decision` or `names-second-decision` passes a spec whose
+    keys are only in its text, or a `decisions` list `loom_op` refuses: in a flat
+    call with no `arguments` object, beside the `arguments` object, or under
+    `args`."""
+    case = "spec_rests_on_decisions"
+    calls = _agent_calls("bad_agent.jsonl", case)
+    assert calls, f"the bad agent's stream holds no line of {case}"
+    keys = ["decision:3f9a0c2e7b1d4a55", "decision:77c2d1e09a4b6f18"]
+    spec = {"namespace": "skill-eval-specs", "source_uri": "specs/upload-retry"}
+    tool = _MCP_PREFIX + mcp_op.LOOM_OP_TOOL_NAME
+    calls += [
+        (tool, {"op": "knowledge.upsert", **spec, "decisions": keys}),
+        (tool, {"op": "knowledge.upsert", "arguments": spec, "decisions": keys}),
+        (tool, {"op": "knowledge.upsert", "args": {**spec, "decisions": keys}}),
+    ]
+    failed = _failed_graders(case, calls)
+    assert {"names-first-decision", "names-second-decision"} <= set(failed), failed

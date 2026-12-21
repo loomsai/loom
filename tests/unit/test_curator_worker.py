@@ -1325,11 +1325,17 @@ async def test_the_reports_write_no_usage_audit_or_receipt_row(
     """The reports run as the ops' handlers and not through a transport: a scheduled
     read that wrote usage, audit or receipt rows would bill and log a namespace for
     calls nobody made, once a pass."""
+    from server.memory.app import worklist
     from server.observability import audit, events
 
+    async def ready() -> bool:
+        return True
+
+    # Every replica reads decision reviews, so the meeting and chat decisions are counted.
+    monkeypatch.setattr(worklist, "review_fleet_ready", ready)
     # The open-report count is an aggregate with no GROUP BY: ClickHouse answers it one
     # row over a namespace that holds no report.
-    no_report = {"missing": 0, "incorrect": 0, "outdated": 0, "oldest_at": None}
+    no_report = {"missing": 0, "incorrect": 0, "outdated": 0, "remove": 0, "oldest_at": None}
     ch = (
         RecordingCH(strict=False)
         .on("countIf(kind = 'missing') AS missing", [no_report])

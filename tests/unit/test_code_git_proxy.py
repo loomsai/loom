@@ -575,11 +575,9 @@ async def test_branches_of_one_mirror_share_a_fetch_only_under_one_identity(
     assert fetched == [(("main", "26.1"), "indexer-1")]
 
 
-async def test_a_host_round_fetches_a_shared_mirror_as_its_first_entry(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    (tmp_path / "widgets.git").mkdir()
-    presented: list[str] = []
+def _host_round(monkeypatch: pytest.MonkeyPatch, fetch: Any) -> None:
+    """A host round's stand-ins: every entry has a published tip and one open change, the
+    mirror holds neither, and `fetch` is what the round sends."""
 
     class _Published:
         async def get_state(self, org: str, ns: str, key: str) -> str:
@@ -594,15 +592,24 @@ async def test_a_host_round_fetches_a_shared_mirror_as_its_first_entry(
     async def _nothing_local(git_dir: str) -> dict[Any, str]:
         return {}
 
+    monkeypatch.setattr(mirrors.code_store, "CodeRepo", _Published)
+    monkeypatch.setattr(gitrepo, "local_branch_shas", _nothing_local)
+    monkeypatch.setattr(gitrepo, "local_pull_heads", _nothing_local)
+    monkeypatch.setattr(gitrepo, "fetch_many", fetch)
+    monkeypatch.setattr(gitrepo, "fetch_pull_heads", fetch)
+
+
+async def test_a_host_round_fetches_a_shared_mirror_as_its_first_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "widgets.git").mkdir()
+    presented: list[str] = []
+
     async def _fetch(git_dir: str, remote: str, refs: list[Any], **access: str) -> int:
         presented.append(access["proxy_identity"])
         return len(refs)
 
-    monkeypatch.setattr(mirrors.code_store, "CodeRepo", _Published)
-    monkeypatch.setattr(gitrepo, "local_branch_shas", _nothing_local)
-    monkeypatch.setattr(gitrepo, "local_pull_heads", _nothing_local)
-    monkeypatch.setattr(gitrepo, "fetch_many", _fetch)
-    monkeypatch.setattr(gitrepo, "fetch_pull_heads", _fetch)
+    _host_round(monkeypatch, _fetch)
     entries = [
         _entry(tmp_path, "widgets.git", namespace="code-widgets", git_proxy_identity="indexer-1"),
         _entry(
@@ -611,3 +618,89 @@ async def test_a_host_round_fetches_a_shared_mirror_as_its_first_entry(
     ]
     await mirrors._fetch_round(entries[0].git_dir, entries)
     assert presented == ["indexer-1", "indexer-1"]  # the branches, then the open PR heads
+
+
+def _added(org: str, raw: str, branch: str = "main", *, token: str) -> Any:
+    """The entry of the row `code.repo.add` stores for `raw` in `org`, with its mirror
+    directory made under `code_repos_root`."""
+    repo, url, _ = reg.normalize_remote(raw)
+    cfg = reg.row_to_config(
+        {
+            "org": org,
+            "namespace": reg.namespace_for(repo, branch),
+            "repo": repo,
+            "git_remote": url,
+            "git_branch": branch,
+            "github_token_enc": reg.encrypt_token(token),
+        }
+    )
+    Path(cfg.git_dir).mkdir(exist_ok=True)
+    return cfg
+
+
+@pytest.fixture
+def registry_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """`code_repos_root` in the test's directory, and a secret a row's token is sealed
+    under."""
+    monkeypatch.setattr(settings, "code_repos_root", str(tmp_path))
+    monkeypatch.setattr(settings, "jwt_secret", "unit-test-secret")
+    return tmp_path
+
+
+async def test_a_host_round_fetches_the_mirror_of_each_org_as_that_org_s_entry(
+    monkeypatch: pytest.MonkeyPatch, registry_root: Path
+) -> None:
+    sent: list[tuple[str, str, str]] = []
+
+    async def _fetch(git_dir: str, remote: str, refs: list[Any], **access: str) -> int:
+        sent.append((git_dir, remote, access["token"]))
+        return len(refs)
+
+    _host_round(monkeypatch, _fetch)
+    # A registry entry is fetched by a host with the sandbox.
+    monkeypatch.setattr(mirrors, "network_refusal", lambda cfg: "")
+    a = _added("org-a", "https://git.example/acme/api", token="token-a")
+    b = _added("org-b", "https://git.example/acme/api", token="token-b")
+    groups = mirrors._groups([a, b])
+    assert groups == {a.git_dir: [a], b.git_dir: [b]}
+    for git_dir, cfgs in groups.items():
+        await mirrors._fetch_round(git_dir, cfgs)
+    # each mirror's branch, then its open PR head
+    assert sent == [
+        (a.git_dir, a.git_remote, "token-a"),
+        (a.git_dir, a.git_remote, "token-a"),
+        (b.git_dir, b.git_remote, "token-b"),
+        (b.git_dir, b.git_remote, "token-b"),
+    ]
+
+
+async def test_an_entry_beside_another_org_s_batch_fetches_its_own_branch(
+    monkeypatch: pytest.MonkeyPatch, registry_root: Path
+) -> None:
+    """The pass fetches the branches of one org's repository in one batch; an entry of
+    another org's repository that follows a branch of the same name fetches its own."""
+    batched: list[tuple[str, tuple[str, ...], str]] = []
+    fetched: list[tuple[str, str, str]] = []
+
+    async def fetch_many(git_dir: str, remote: str, branches: list[str], **access: str) -> None:
+        batched.append((remote, tuple(branches), access["token"]))
+
+    async def fetch(git_dir: str, remote: str, branch: str, **access: str) -> None:
+        fetched.append((remote, branch, access["token"]))
+
+    async def _nothing(*_a: Any, **_k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(gitrepo, "fetch_many", fetch_many)
+    monkeypatch.setattr(gitrepo, "fetch", fetch)
+    for name in ("fetch_extra_branches", "fetch_missing_merges", "fetch_pr_heads"):
+        monkeypatch.setattr(pass_fetch, name, _nothing)
+    monkeypatch.setattr(pass_fetch, "_FETCHED_THIS_PASS", set())
+    trunk = _added("org-a", "https://git.example/acme/api", token="token-a")
+    release = _added("org-a", "https://git.example/acme/api", "rel-1", token="token-a")
+    other = _added("org-b", "https://git-example/acme/api", token="token-b")
+    result = CodeIngestResult()
+    assert await pass_fetch.prefetch_mirrors([trunk, release, other], result) == 1
+    assert batched == [(trunk.git_remote, ("main", "rel-1"), "token-a")]
+    assert await pass_fetch.fetch_entry(other, other.git_dir, None, result)
+    assert fetched == [(other.git_remote, "main", "token-b")]

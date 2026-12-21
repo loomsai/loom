@@ -1,0 +1,23 @@
+{
+  "case": "An accept retires only the older decision its card shows, and nothing at a key that holds another live decision: a stored decision whose key holds another, even one the prompt leaves out, is left out, since no accept could retire it.",
+  "new_rows": [
+    {"label": "N1", "key": "decision:7c1e0f9a2b4d6e83", "value": "Export from the event stream. This replaces the nightly ledger dump and the weekly CSV export, which we no longer run.", "tags": ["source_role:user"], "kind": "decision", "status": "decided", "stage": "decided"}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "decision:3f9a1c7e5b2d8046", "value": "Export from a nightly dump of the ledger.", "kind": "decision", "status": "decided"},
+    {"label": "S2", "key": "decision:5d2b8e4f1a9c0736", "value": "Send a weekly CSV export to finance.", "kind": "decision", "status": "decided", "key_shared": true}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "replaces the nightly ledger dump", "reason": "The new decision says the nightly dump is no longer run.", "relation": "supersedes"},
+      {"from": "N1", "to": "S2", "quote": "the weekly CSV export, which we no longer run", "reason": "The new decision says the weekly export is no longer run.", "relation": "supersedes"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "supersedes", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {"shared_key": 1}
+  }
+}

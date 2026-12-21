@@ -15,6 +15,7 @@ import pytest
 from server.core.errors import LegalHoldError
 from server.knowledge.app import legal_holds, source_retirements, source_sync
 from server.knowledge.domain.legal_holds import HeldSet, HoldsUnreadable
+from server.knowledge.domain.removals import Decided
 from tests.unit.hold_deferral_fakes import Deletes as _Deletes
 from tests.unit.hold_deferral_fakes import Records
 from tests.unit.hold_deferral_fakes import held_on as _held_on
@@ -24,13 +25,16 @@ from tests.unit.hold_deferral_fakes import run as _pass
 from tests.unit.hold_deferral_fakes import source as _source
 from tests.unit.hold_deferral_fakes import sync as sync  # the fixture
 
+REMOVED_BY = Decided("source_removed")
+
 
 def test_retiring_a_held_document_keeps_it(
     sync: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     deletes = _Deletes({"kb://eng/a.md"})
     monkeypatch.setattr(source_sync.writes, "handle_knowledge_delete", deletes)
-    assert asyncio.run(source_sync.retire(_source(), "kb://eng/a.md")) is False
+    retired = source_sync.retire(_source(), "kb://eng/a.md", decided=Decided("lookup"))
+    assert asyncio.run(retired) is False
     assert deletes.deleted == []
 
 
@@ -93,6 +97,7 @@ def test_a_removed_sources_held_documents_stay_deferred(
     assert deletes.deleted == [uris[0], uris[2], uris[4]]
     (call,) = records.deferrals
     assert call["cause"] == "source_retired" and call["docs"] == {uris[1]: (7,), uris[3]: (7,)}
+    assert call["decided"] == REMOVED_BY
     # only held documents are left: the request is done, the records run on release
     assert [c.pending_delete for c in cleared] == [False]
 
@@ -156,16 +161,18 @@ def _absent_world(
 ) -> tuple[_Deletes, list[str]]:
     deletes = _Deletes(set())
     asked: list[str] = []
+    monkeypatch.setattr(source_sync.writes, "handle_knowledge_delete", deletes)
+    return deletes, asked
 
-    async def revisions(*a: Any, **k: Any) -> list[dict[str, str]]:
-        return [
+
+def _read_every_copy() -> source_sync.TurnResult:
+    """A turn that read every copy, which absence is found in."""
+    return source_sync.TurnResult(
+        copies=[
             {"source_uri": "kb://eng/held.md", "file_id": "f-held"},
             {"source_uri": "kb://eng/free.md", "file_id": "f-free"},
         ]
-
-    monkeypatch.setattr(source_sync.writes, "handle_knowledge_delete", deletes)
-    monkeypatch.setattr(source_sync.store, "source_revisions", revisions)
-    return deletes, asked
+    )
 
 
 def test_a_deferred_held_document_missing_from_the_listing_is_never_looked_up(
@@ -179,7 +186,7 @@ def test_a_deferred_held_document_missing_from_the_listing_is_never_looked_up(
         asked.append(file_id)
         return True
 
-    turn = source_sync.TurnResult()
+    turn = _read_every_copy()
     asyncio.run(source_sync.retire_absent(_source(), {}, gone, _pass(), turn))
     assert asked == ["f-free"]
     assert deletes.deleted == ["kb://eng/free.md"]
@@ -206,7 +213,7 @@ def test_a_deferred_document_held_by_another_source_tag_is_never_looked_up(
         return True
 
     monkeypatch.setattr(legal_holds.store, "source_tags_of", source_tags_of)
-    asyncio.run(source_sync.retire_absent(_source(), {}, gone, _pass(), source_sync.TurnResult()))
+    asyncio.run(source_sync.retire_absent(_source(), {}, gone, _pass(), _read_every_copy()))
     assert heads == [["kb://eng/held.md", "kb://eng/free.md"]]
     assert (asked, deletes.deleted) == (["f-free"], ["kb://eng/free.md"])
 
@@ -221,7 +228,7 @@ def test_unread_holds_retire_nothing_absent_from_the_listing(
         asked.append(file_id)
         return True
 
-    asyncio.run(source_sync.retire_absent(_source(), {}, gone, _pass(), source_sync.TurnResult()))
+    asyncio.run(source_sync.retire_absent(_source(), {}, gone, _pass(), _read_every_copy()))
     assert (asked, deletes.deleted) == ([], [])
 
 
@@ -246,7 +253,7 @@ def test_retire_listed_deletes_only_what_no_hold_covers(
     monkeypatch.setattr(source_retirements.writes, "handle_knowledge_bulk_delete", bulk_delete)
     monkeypatch.setattr(source_retirements.audit, "emit", nothing)
     uris = ["kb://eng/a.md", "kb://eng/b.md", "kb://eng/c.md"]
-    asyncio.run(source_retirements.retire_listed(_retirement(), uris))
+    asyncio.run(source_retirements.retire_listed(_retirement(), uris, decided=REMOVED_BY))
     assert sent == ([] if unreadable else [["kb://eng/a.md", "kb://eng/c.md"]])
 
 
@@ -267,5 +274,7 @@ def test_retire_listed_keeps_every_copy_when_a_hold_lands_after_the_read(
     monkeypatch.setattr(legal_holds, "held_documents", held_documents)
     monkeypatch.setattr(source_retirements.writes, "handle_knowledge_bulk_delete", bulk_delete)
     monkeypatch.setattr(source_retirements.audit, "emit", emit)
-    asyncio.run(source_retirements.retire_listed(_retirement(), ["kb://eng/a.md"]))
+    asyncio.run(
+        source_retirements.retire_listed(_retirement(), ["kb://eng/a.md"], decided=REMOVED_BY)
+    )
     assert audited == []

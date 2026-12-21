@@ -1,7 +1,7 @@
 """bench/bootstrap.py — the paired, clustered bootstrap a ranking change
 ships on, the small-sample readings beside it (sign-flip test, t intervals,
-the two-sample bootstrap) — and the code-intel bench's paired comparison arm
-built on it."""
+the two-sample bootstrap and its ratio), the bootstrap of any statistic of
+clustered rows — and the code-intel bench's paired comparison arm built on it."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import itertools
 import math
 import random
 import statistics
+from collections.abc import Sequence
 
 import pytest
 
 from bench.bootstrap import (
+    bootstrap_statistic,
     cluster_means,
     cluster_of_path,
     paired_bootstrap,
@@ -21,6 +23,7 @@ from bench.bootstrap import (
     t975,
     t_interval,
     two_sample_cluster_bootstrap,
+    two_sample_ratio_bootstrap,
     welch_df,
     welch_t_interval,
 )
@@ -273,3 +276,77 @@ def test_t_table_matches_the_t_distribution() -> None:
         q = t975(df)
         assert abs(cdf(q, df) - 0.975) <= density(q, df) * 0.00005, df
     assert (t975(0), t975(34), t975(250)) == (12.7062, 2.0322, 1.9840)
+
+
+def test_a_statistic_that_is_the_mean_of_deltas_has_the_paired_bootstraps_bounds() -> None:
+    rng = random.Random(3)
+    deltas = [rng.gauss(0.05, 0.3) for _ in range(90)]
+    clusters = [f"c{i // 3}" for i in range(90)]
+    paired = paired_bootstrap(deltas, clusters, resamples=2000, seed=11)
+    stat = bootstrap_statistic(deltas, statistics.fmean, clusters, resamples=2000, seed=11)
+    assert (stat.n, stat.clusters, stat.resamples, stat.undefined) == (90, 30, 2000, 0)
+    assert stat.value == pytest.approx(paired.mean)
+    assert stat.lb == pytest.approx(paired.lb) and stat.ub == pytest.approx(paired.ub)
+    again = bootstrap_statistic(deltas, statistics.fmean, clusters, resamples=2000, seed=11)
+    assert again == stat
+
+
+def _spend_per_pass(drawn: Sequence[tuple[float, int]]) -> float | None:
+    """Spend over correct answers, as a cost-of-pass: undefined in a draw without one."""
+    correct = sum(c for _, c in drawn)
+    return sum(spend for spend, _ in drawn) / correct if correct else None
+
+
+def test_a_statistic_undefined_in_too_many_resamples_raises() -> None:
+    def rows(correct: int) -> list[tuple[float, int]]:
+        return [(1.0, int(i < correct)) for i in range(10)]
+
+    clusters = [str(i) for i in range(10)]
+    # A draw of 10 clusters misses all 3 correct ones with chance 0.7^10, about 2.8%: over
+    # the 1% allowed.
+    with pytest.raises(ValueError, match=r"undefined in \d+ of 1000 resamples"):
+        bootstrap_statistic(rows(3), _spend_per_pass, clusters, resamples=1000)
+    # It misses all 4 with chance 0.6^10, about 0.6%: those draws are counted and left out.
+    res = bootstrap_statistic(rows(4), _spend_per_pass, clusters, resamples=1000)
+    assert 0 < res.undefined <= 10 and res.resamples == 1000 - res.undefined
+    assert res.value == 2.5
+
+
+def test_the_ratio_of_two_independent_means_is_bootstrapped_within_each_arm() -> None:
+    rng = random.Random(5)
+    a = [math.exp(rng.gauss(0.0, 0.4)) for _ in range(200)]
+    b = [0.8 * x for x in a]
+    res = two_sample_ratio_bootstrap(
+        b, [f"b{i}" for i in range(200)], a, [f"a{i}" for i in range(200)], resamples=2000
+    )
+    assert abs(res.mean - 0.8) < 1e-12
+    assert res.lb <= 0.8 <= res.ub < 1
+    assert (res.n, res.clusters, res.wins, res.ties, res.losses) == (400, 400, 0, 0, 0)
+    same = two_sample_ratio_bootstrap(
+        b, [f"b{i}" for i in range(200)], a, [f"a{i}" for i in range(200)], resamples=2000
+    )
+    assert same == res
+
+    names = [f"u{i}" for i in range(200)]
+    equal = two_sample_ratio_bootstrap(a, names, a, names, resamples=2000)
+    assert equal.mean == 1.0 and equal.lb < 1 <= equal.ub
+
+
+def test_each_arm_of_the_ratio_is_drawn_from_itself_never_from_both() -> None:
+    # One cluster name in both arms: drawing from the pooled set would mix 1s and 2s.
+    res = two_sample_ratio_bootstrap([1.0] * 5, ["u"] * 5, [2.0] * 5, ["u"] * 5, resamples=500)
+    assert res.lb == res.ub == res.mean == 0.5
+
+
+@pytest.mark.parametrize(
+    "b, a",
+    [([], [1.0]), ([1.0], []), ([1.0, -1.0], [1.0, 1.0]), ([1.0], [math.nan]), ([1.0], [0.0, 0.0])],
+    ids=["empty B", "empty A", "negative", "NaN", "all-zero A"],
+)
+def test_the_ratio_refuses_an_empty_arm_a_bad_value_and_a_zero_denominator(
+    b: list[float], a: list[float]
+) -> None:
+    with pytest.raises(ValueError):
+        two_sample_ratio_bootstrap(
+            b, [str(i) for i in range(len(b))], a, [str(i) for i in range(len(a))], resamples=100
+        )

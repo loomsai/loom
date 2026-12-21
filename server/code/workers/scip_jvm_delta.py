@@ -1,30 +1,36 @@
 """JVM compiler-tier deltas per merge.
 
-For a repository entry whose `scip_producer` is "jvm" (explicit, or inferred from a root
-pom.xml) this worker compares the branch head with `scip_commit_jvm` and, when it moved,
-runs the repository's Maven build as one repository job (`run_jvm_delta.sh` in job mode),
-converts the index to a delta bounded to the JVM files the window touched (a first run
-indexes the whole tree) and applies it in process. The build runs the repository's own
-plugins, so a self-registered entry gets the tier only inside the sandbox. Linux only.
+For a repository entry whose `scip_producer` is "jvm" (explicit, or inferred from its root
+Maven, Gradle or sbt build files) this worker compares the branch head with
+`scip_commit_jvm` and, when it moved, runs the repository's Maven, Gradle and sbt builds
+as one repository job (`run_jvm_delta.sh` in job mode), converts the index to a delta
+bounded to the JVM files the window touched (a first run indexes the whole tree) and
+applies it in process. The build runs the repository's own plugins, so a self-registered
+entry gets the tier only inside the sandbox. Linux only.
 
 The tier's checkout is force-checked-out and cleaned before every build, so the worker
 takes only a tree it created or one at an exact path Loom derives for the entry
 (`tier_checkout.own_checkout`), and repacks only such a tree. Everything a pass writes
 outside the checkout lives in the entry's directory under `code_scip_jvm_cache`, marked
-as the tier's (`tier_caches`): the Maven repository and the wrapper's distributions
-stay there across passes until a full run empties the entry or the cache sweep removes
-it with the entry, and `work/` is removed after every pass.
+as the tier's (`tier_caches`): the Maven repository, the Gradle user home, the wrappers'
+distributions, sbt's directories and the coursier cache stay there across passes until a
+full run empties the entry or the cache sweep removes it with the entry, and `work/` is
+removed after every pass.
 
 A pass builds only what the entry keeps: the target's paths its prefixes and denylist
 take, listed in `work/kept.txt` for the harness (`JVM_KEPT`), which skips each root that
 holds none of them. The list saves builds; the apply's own keep rules drop every row of
 a refused path whatever was built.
 
-A note says what the last pass that succeeded left out. What its skips depend on outside
-the tree (the root rules of the harness's `jvm_roots.py` and the build tools on the
-job's PATH) is kept beside it in `scip_commit_jvm_note`, until a pass that succeeds
-leaves nothing out; a pass with higher rules or a build tool that one lacked clears the
-watermark and runs in full, whatever record stands since.
+A note says what the last pass that succeeded left out. Each pass that succeeds keeps in
+`scip_commit_jvm_note` what its skips depend on outside the tree (the root rules of the
+harness's `jvm_roots.py` and the build tools on the job's PATH), the watermark it moved
+to and whether it left sources out. While it did, a pass with higher rules or a build
+tool that one lacked clears the watermark and runs in full, whatever record stands since.
+The key counts only at the watermark it names, and only while no note stands beside a key
+that says nothing was left out. Otherwise a writer that keeps no key (an upload, an
+earlier worker build) may have run the entry since, past sources it does not read, so the
+next pass runs in full once too, and every JVM file reads as stale until that pass applies.
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -61,6 +68,7 @@ from server.code.app.index.compiler_tier import (
     run_tier,
 )
 from server.code.app.index.denylist import denylist_for, takes_path
+from server.code.app.index.entry_lock import EntryLockLost
 from server.code.app.index.sandbox import tool_mounts
 from server.code.domain.index.repos import checkout_for
 from server.code.domain.index.state import written_at
@@ -97,9 +105,15 @@ NOTES: tuple[tuple[str, str], ...] = (
     (NOTHING_BUILT, "jvm_not_built"),
     (LEFT_OUT, "jvm_partly_built"),
 )
-# The state key beside a note: what its skips depend on outside the tree, kept until a
-# pass that succeeds leaves nothing out.
+# not a setting: the line run_jvm_delta.sh prints for each build root it skips
+ROOT_SKIPPED = ">> jvm root skipped: "
+# The state key each pass that succeeds writes: what its skips depend on outside the
+# tree, the watermark it moved to, and whether it left sources out.
 NOTE_INPUTS = f"{WATERMARK}_note"
+# The time of a watermark cleared beside no key that reads: the first second
+# scip_stale_paths takes as a JVM watermark's, older than every fast-tier row, so no
+# `.java`, `.kt` or `.scala` compiler row reads as current until a full pass moves it.
+_VOUCHES_FOR_NONE = datetime(1970, 1, 1, 0, 0, 1)
 
 
 @dataclass
@@ -108,6 +122,9 @@ class CodeScipJvmDeltaResult:
     deltas_applied: int = 0
     skipped: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # each build root a pass skipped, "<namespace>: <dir> (<tool>: <reason>)": not a skip
+    # of the entry, whose note names the roots that own a source
+    roots_skipped: list[str] = field(default_factory=list)
 
 
 class _Tools(NamedTuple):
@@ -115,7 +132,15 @@ class _Tools(NamedTuple):
     java_home: Path  # the JDK _tools checked: the resolved java's bin/..
     path: str  # the job's PATH: <java_home>/bin, then the search path
     mounts: list[Path]  # read-only toolchain mounts
-    build_tools: tuple[str, ...]  # the build tools found on `path`: ("mvn",)
+    build_tools: tuple[str, ...]  # the build tools the job sees: ("mvn",) or ("mvn", "sbt")
+
+
+class _Inputs(NamedTuple):
+    """The key as the last pass that succeeded wrote it."""
+
+    rules: int  # its ROOT_RULES
+    tools: frozenset[str]  # the build tools it found
+    left_out: bool  # whether it left sources out
 
 
 class JvmDirs(NamedTuple):
@@ -127,11 +152,14 @@ class JvmDirs(NamedTuple):
     home: Path  # work/home
     m2: Path  # entry/m2: the Maven local repository
     m2_user: Path  # entry/m2-user: MAVEN_USER_HOME (the Maven wrapper's distributions)
+    gradle: Path  # entry/gradle: GRADLE_USER_HOME (caches, wrapper distributions, JDKs)
+    sbt: Path  # entry/sbt: JVM_SBT_DIR (sbt's boot, global and Ivy directories)
+    coursier: Path  # entry/coursier: JVM_COURSIER (the cache sbt resolves into)
 
     def caches(self) -> list[Path]:
         """The cache directories outside work/, each a writable mount of the job's own:
         the entry directory, which holds the marker, never is."""
-        return [self.m2, self.m2_user]
+        return [self.m2, self.m2_user, self.gradle, self.sbt, self.coursier]
 
 
 def runs_here() -> bool:
@@ -150,7 +178,13 @@ async def run_pass() -> CodeScipJvmDeltaResult:
         CodeScipJvmDeltaResult(),
         _run_repo,
         runs_repo_code=True,
+        extras=_extras,
     )
+
+
+def _extras(result: CodeScipJvmDeltaResult) -> dict[str, int]:
+    """What the pass outcome shows beside the common counts."""
+    return {"roots_skipped": len(result.roots_skipped)}
 
 
 def _bin_dirs() -> list[str]:
@@ -218,7 +252,12 @@ def _jdk_major(java_home: Path, java: str) -> int | None:
 def _tools() -> tuple[_Tools | None, str]:
     """The toolchain the build runs with, or why the tier skips (sync: it reads the JDK).
     The job's PATH starts with the checked JDK's bin, so every java and javac the build
-    finds by name is that JDK's; Maven is required whatever the tree holds."""
+    finds by name is that JDK's; Maven is required whatever the tree holds, and sbt joins
+    the build tools when the search path has it and the job can mount both the directory
+    it is found in and its home (one under HOME, var/ or the install root, which
+    `tool_mounts` refuses, is not seen inside the sandbox): without it the harness skips
+    each sbt root, and the pass after it is installed where the job sees it rebuilds every
+    root."""
     if sys.platform != "linux":
         return None, "the JVM tier runs on Linux only"
     search = _search_path()
@@ -248,7 +287,18 @@ def _tools() -> tuple[_Tools | None, str]:
         scip_java.resolve().parent,
     )
     mounts = [m for d in tool_dirs for m in tool_mounts(d)]
-    return _Tools(scip_java, java_home, path, list(dict.fromkeys(mounts)), ("mvn",)), ""
+    # the job looks sbt up by name on its PATH, and the launcher script finds its jar from
+    # its own resolved path, sbt/bin/sbt: it counts as found only with both directories
+    # mounted, so the note's key agrees with the harness's --missing
+    build_tools: tuple[str, ...] = ("mvn",)
+    sbt = shutil.which("sbt", path=path)
+    if sbt is not None:
+        home = tool_mounts(Path(sbt).resolve().parent.parent)
+        found_in = tool_mounts(Path(sbt).parent)
+        if home and found_in:
+            mounts += [*home, *found_in]
+            build_tools = ("mvn", "sbt")
+    return _Tools(scip_java, java_home, path, list(dict.fromkeys(mounts)), build_tools), ""
 
 
 def _resolve_paths(cfg: RepoConfig) -> tuple[Path, bool, _Tools | None, str]:
@@ -289,15 +339,14 @@ async def _run_repo(repo: CodeRepo, cfg: RepoConfig, result: CodeScipJvmDeltaRes
         result.skipped.append(f"{cfg.namespace}: git_head not seeded")
         return None
     scip_commit = str((state.get(WATERMARK) or {}).get("value") or "")
+    stored = _stored_inputs(state)
     if (
-        scip_commit  # an empty watermark already runs in full: nothing to clear again
-        and _note_inputs_held(state)
-        and await asyncio.to_thread(_note_outdated, state)
+        bool(scip_commit)  # an empty watermark already runs in full: nothing to clear again
+        and await asyncio.to_thread(_full_pass_due, stored)
     ):
-        # higher root rules, or a build tool the noted pass lacked, may build a root that
-        # pass left out, and no window reads an unchanged root: whatever record stands
-        # now, a failure since the note included
-        await _rebuild_every_root(repo, cfg, state)
+        # a root the last pass did not build may build now, and no window reads an
+        # unchanged root: whatever record stands now, a failure since the note included
+        await _rebuild_every_root(repo, cfg, state, stored)
         scip_commit = ""
     elif target == scip_commit:
         # current: a note stands until a pass leaves nothing out
@@ -329,6 +378,7 @@ async def _run_repo(repo: CodeRepo, cfg: RepoConfig, result: CodeScipJvmDeltaRes
             out = await _run_harness(
                 checkout, scip_commit or "--full", target, dirs, tools, cfg=cfg, kept=kept
             )
+            _roots_skipped(out, cfg, result)
             stats = await _apply(repo, cfg, scip_commit, target, dirs.work / "delta.json")
         finally:
             await asyncio.to_thread(_after_pass, dirs, checkout, cfg)
@@ -342,15 +392,15 @@ async def _run_repo(repo: CodeRepo, cfg: RepoConfig, result: CodeScipJvmDeltaRes
                 target[:8],
                 stats.model_dump(),
             )
-        if note := _note(out):
+        note = _note(out)
+        # first, so a note never stands without the inputs it was written under
+        await _keep_inputs(repo, cfg, state, _note_inputs(tools, target, left_out=note is not None))
+        if note:
             kind, text = note
-            # first, so a note never stands without the inputs it was written under
-            await repo.set_state(cfg.org, cfg.namespace, NOTE_INPUTS, _note_inputs(tools))
             await tier_health.note_unavailable(
                 repo, cfg.org, cfg.namespace, PRODUCER, text, kind=kind
             )
             return False  # the note stands for this pass: no ok record clears it
-        await _clear_note_inputs(repo, cfg, state)
     return None
 
 
@@ -381,9 +431,12 @@ async def _gc_after(cfg: RepoConfig) -> AsyncIterator[None]:
     """The tier's checkout repacked when due (`gc_tier_checkout`) once the work in it
     ends, whether the pass applied, noted or failed, so the objects a build that keeps
     failing fetches are packed too. A cancelled or stopped pass (a BaseException) leaves
-    the gc to the next one: no gc keeps a pass the supervisor cut running."""
+    the gc to the next one: no gc keeps a pass the supervisor cut running. A pass whose
+    lease was lost (EntryLockLost) runs none either: the entry may be another host's."""
     try:
         yield
+    except EntryLockLost:
+        raise
     except Exception:
         await gc_tier_checkout(cfg, PRODUCER)
         raise
@@ -401,7 +454,16 @@ def prepare_jvm_dirs(cfg: RepoConfig, *, full: bool) -> JvmDirs:
     if full:
         tier_caches.empty_entry(entry)
     work = tier_caches.fresh_dir(entry / "work")
-    dirs = JvmDirs(entry, work, work / "home", entry / "m2", entry / "m2-user")
+    dirs = JvmDirs(
+        entry,
+        work,
+        work / "home",
+        entry / "m2",
+        entry / "m2-user",
+        entry / "gradle",
+        entry / "sbt",
+        entry / "coursier",
+    )
     for d in (dirs.home, *dirs.caches()):
         tier_caches.ensure_dir(d)
     return dirs
@@ -450,6 +512,9 @@ def _harness_env(
         "JAVA_HOME": str(tools.java_home),
         "JVM_M2": str(dirs.m2),
         "MAVEN_USER_HOME": str(dirs.m2_user),
+        "JVM_GRADLE_HOME": str(dirs.gradle),
+        "JVM_SBT_DIR": str(dirs.sbt),
+        "JVM_COURSIER": str(dirs.coursier),
         "JVM_HEAP_MB": str(_heap_mb()),
         "HOME": str(dirs.home),  # the sandbox replaces it with its scratch home
         "LANG": "C.UTF-8",
@@ -489,6 +554,15 @@ async def _run_harness(
     return out
 
 
+def _roots_skipped(out: str, cfg: RepoConfig, result: CodeScipJvmDeltaResult) -> None:
+    """Each root the harness skipped, logged and counted on the pass."""
+    for line in out.splitlines():
+        if line.startswith(ROOT_SKIPPED):
+            root = line.removeprefix(ROOT_SKIPPED)
+            logger.info("code_scip_jvm_delta: %s root skipped: %s", cfg.namespace, root)
+            result.roots_skipped.append(f"{cfg.namespace}: {root}")
+
+
 def _note(out: str) -> tuple[str, str] | None:
     """(kind, entries) of the last note line the harness printed, None without one."""
     for line in reversed(out.splitlines()):
@@ -522,66 +596,85 @@ def _root_rules() -> int:
     return int(module.ROOT_RULES)
 
 
-def _note_inputs(tools: _Tools) -> str:
-    """What a note's skips depend on outside the tree: the root rules that decide which
-    roots build and why one is skipped, and the build tools found on the job's PATH."""
-    return json.dumps({"rules": _root_rules(), "tools": sorted(tools.build_tools)})
+def _note_inputs(tools: _Tools, at: str, *, left_out: bool) -> str:
+    """What a pass's skips depend on outside the tree: the root rules that decide which
+    roots build and why one is skipped, and the build tools found on the job's PATH; the
+    watermark `at` the pass moved to; and whether it left sources out (`left_out`): a key
+    whose pass left none out rebuilds nothing."""
+    rules, found = _root_rules(), sorted(tools.build_tools)
+    return json.dumps({"rules": rules, "tools": found, "at": at, "left_out": left_out})
 
 
-def _stored_inputs(state: IndexState) -> tuple[int, frozenset[str]]:
-    """(rules, tools) the last pass that left sources out was written under; a missing,
-    empty or unreadable key is (0, no tools), so a note written without one rebuilds
-    once."""
+def _stored_inputs(state: IndexState) -> _Inputs | None:
+    """The key the last pass that succeeded wrote; None when it is missing, empty or does
+    not read, or when the state contradicts it: its `at` is not the set watermark, which
+    a writer that keeps no key moved, or it says nothing was left out while a note stands,
+    which its pass did not write."""
     try:
         stored = json.loads(str((state.get(NOTE_INPUTS) or {}).get("value") or ""))
-        return int(stored["rules"]), frozenset(map(str, stored["tools"]))
+        rules, tools = int(stored["rules"]), frozenset(map(str, stored["tools"]))
+        at, left_out = stored["at"], stored["left_out"] is not False
     except (ValueError, TypeError, KeyError):
-        return 0, frozenset()
+        return None
+    if at != (state.get(WATERMARK) or {}).get("value") or (not left_out and _note_stands(state)):
+        return None
+    return _Inputs(rules, tools, left_out)
 
 
-def _note_inputs_held(state: IndexState) -> bool:
-    """Whether the last pass that succeeded left sources out: the key holds its inputs, or
-    a note stands without them. The record standing now does not decide alone: a pass
-    that failed since replaced the note's record and left the key."""
-    return bool((state.get(NOTE_INPUTS) or {}).get("value")) or _note_stands(state)
-
-
-def _note_outdated(state: IndexState) -> bool:
-    """Whether this pass can build more than the last pass that left sources out (sync:
-    _tools reads the toolchain): its root rules are higher, or it finds a build tool that
-    pass did not. Lower stored rules never rebuild, so an older build that runs the entry
-    during a roll leaves a newer build's key alone, and a lost tool can only build less.
+def _full_pass_due(stored: _Inputs | None) -> bool:
+    """Whether a pass whose watermark is set clears it and runs in full (sync: _tools
+    reads the toolchain). The key as `_stored_inputs` reads it decides, not the record
+    standing now, which a pass that failed since the key's pass may have replaced:
+    - a key whose pass left nothing out: never, and _tools is not read;
+    - no key that reads (`stored` None): a writer that keeps no key, an upload or an
+      earlier worker build, ran the entry since the key's pass, maybe past sources this
+      pass reads, whatever the entry's roots. The full pass writes a key at its
+      watermark, so this happens again only after such a writer runs the entry again;
+    - a key whose pass left sources out: when this pass can build more, its root rules
+      higher or a build tool that pass lacked. Higher stored rules never rebuild, so an
+      older build that runs the entry during a roll leaves a newer build's key alone,
+      and a lost tool can only build less.
     False when this host has no JVM toolchain (_tools gives none): a window then skips
     with the toolchain's reason, and a current pass keeps its record. The cache root is
     checked later, in _resolve_paths, after a rebuild has cleared the watermark."""
+    if stored is not None and not stored.left_out:
+        return False
     tools, _ = _tools()
     if tools is None:
         return False
-    rules, found = _stored_inputs(state)
-    return _root_rules() > rules or not found.issuperset(tools.build_tools)
+    return (
+        stored is None
+        or _root_rules() > stored.rules
+        or not stored.tools.issuperset(tools.build_tools)
+    )
 
 
-async def _rebuild_every_root(repo: CodeRepo, cfg: RepoConfig, state: IndexState) -> None:
+async def _rebuild_every_root(
+    repo: CodeRepo, cfg: RepoConfig, state: IndexState, stored: _Inputs | None
+) -> None:
     """scip_commit_jvm cleared, as a base-unknown exit clears it, so this pass and, if it
-    fails, the next ones run in full and build every root. The row keeps its time, so a
-    JVM file the fast tier rewrote after the noted pass still reads as stale. Until a
-    full pass moves the watermark the entry reads as before its first pass, with this
-    detail."""
-    at = (state.get(WATERMARK) or {}).get("updated_at")  # None: no row yet, written now
+    fails, the next ones run in full and build every root. Beside a key that reads
+    (`stored`), the watermark is at the commit that key's pass moved it to, and the row
+    keeps its time: a JVM file the fast tier rewrote since still reads as stale. Beside
+    none, a writer that keeps no key, and may have skipped sources, dated the row: it is
+    dated _VOUCHES_FOR_NONE instead, so every JVM file reads as stale. Until a full pass
+    moves the watermark the tier's card reads as before its first pass, with this detail."""
+    at = _VOUCHES_FOR_NONE if stored is None else (state.get(WATERMARK) or {}).get("updated_at")
     await repo.set_state(cfg.org, cfg.namespace, WATERMARK, "", detail="note inputs changed", at=at)
     logger.info(
-        "code_scip_jvm_delta: %s note written under %s: %s cleared for a full run",
+        "code_scip_jvm_delta: %s note inputs %s: %s cleared for a full run",
         cfg.namespace,
-        (state.get(NOTE_INPUTS) or {}).get("value") or "{}",
+        (state.get(NOTE_INPUTS) or {}).get("value") or "none",
         WATERMARK,
     )
 
 
-async def _clear_note_inputs(repo: CodeRepo, cfg: RepoConfig, state: IndexState) -> None:
-    """The key written empty by a pass that succeeded and left nothing out, so no later
-    pass rebuilds for it. No write when it is empty or missing already."""
-    if (state.get(NOTE_INPUTS) or {}).get("value"):
-        await repo.set_state(cfg.org, cfg.namespace, NOTE_INPUTS, "")
+async def _keep_inputs(repo: CodeRepo, cfg: RepoConfig, state: IndexState, inputs: str) -> None:
+    """The key written as `inputs` by a pass that succeeded, after it moved the watermark
+    the key names, so the next pass does not read the move as one a writer that keeps no
+    key made. No write when it holds `inputs` already: a full pass at that watermark."""
+    if (state.get(NOTE_INPUTS) or {}).get("value") != inputs:
+        await repo.set_state(cfg.org, cfg.namespace, NOTE_INPUTS, inputs)
 
 
 async def _move_watermark(repo: CodeRepo, cfg: RepoConfig, target: str, reached_at: int) -> None:

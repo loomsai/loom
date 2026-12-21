@@ -14,6 +14,7 @@ from collections.abc import Callable
 from datetime import UTC
 from typing import Any
 
+from server.core import pg
 from server.core.ch_errors import error_code
 from server.core.event_source import ALL_EVENTS
 from server.core.naming import not_reserved_sql
@@ -387,46 +388,113 @@ def _storage_series_from_rows(
 
 
 # How far behind Slack's deletions and edits the active Slack sources are: each one's
-# oldest finished walk and its recent reply round's served time, from its sync state. A
-# removed source keeps its state until `knowledge_sources.retire`, so only active rows
-# count; a Slack row's `kind` is empty, its `source_kind` names it.
-_SLACK_FOLLOW_SQL = """
+# oldest finished walk and its recent reply round's served time, from its sync state, and
+# since when its oldest followed channel waits for its notice. A removed source keeps its
+# state until `knowledge_sources.retire`, so only active rows count; a Slack row's `kind` is
+# empty, its `source_kind` names it. ClickHouse-only: under the Postgres authority both
+# tables' rows are the first boot's frozen copy.
+# not a setting: a bound on one gauge's read, far above any deployment's Slack sources.
+SLACK_FOLLOW_LIMIT = 100_000
+_SLACK_FOLLOW_SQL = f"""
         SELECT JSONExtractString(detail, 'slack_changes_reflected_at') AS walked,
-               JSONExtractString(detail, 'slack_reply_edits_reflected_at') AS replies
+               JSONExtractString(detail, 'slack_reply_edits_reflected_at') AS replies,
+               JSONExtractString(detail, 'follow_pending_oldest', 'since') AS waiting
         FROM loom.code_index_state FINAL
         WHERE startsWith(state_key, 'knowledge_source:')
           AND (org, namespace, state_key) IN (
               SELECT org, namespace, concat('knowledge_source:', name)
               FROM loom.knowledge_sources FINAL
               WHERE active AND source_kind = 'slack')
-        LIMIT 100000
+        LIMIT {SLACK_FOLLOW_LIMIT}
 """
 
 
 def _slack_follow_series(
-    rows: list[tuple[Any, ...]], now: Any
+    rows: list[tuple[Any, ...]], now: Any, *, notice_bound_s: float
 ) -> list[tuple[float, dict[str, str]]]:
-    """The largest lag of each check (`walk`, `recent_replies`), an empty or unreadable
-    time skipped; no point for a check no source has a time for."""
+    """The largest lag of each check (`walk`, `recent_replies`), and `notice_overdue`: the
+    seconds the longest waiting followed channel has waited past `notice_bound_s`, 0
+    inside it. An empty or unreadable time is skipped; no point for a check no source has
+    a time for."""
     import datetime as _dt
 
-    lags: dict[str, list[float]] = {"walk": [], "recent_replies": []}
-    for walked, replies in rows:
-        for check, value in (("walk", walked), ("recent_replies", replies)):
+    lags: dict[str, list[float]] = {"walk": [], "recent_replies": [], "notice_overdue": []}
+    for walked, replies, waiting in rows:
+        for check, value, bound in (
+            ("walk", walked, 0.0),
+            ("recent_replies", replies, 0.0),
+            ("notice_overdue", waiting, notice_bound_s),
+        ):
             try:
                 at = _dt.datetime.fromisoformat(str(value or ""))
             except ValueError:
                 continue
             if at.tzinfo is not None:
-                lags[check].append(max(0.0, (now - at).total_seconds()))
+                lags[check].append(max(0.0, (now - at).total_seconds() - bound))
     return [(max(found), {"check": check}) for check, found in lags.items() if found]
 
 
-def _probe_slack_follow(client: Any, now: Any) -> list[tuple[float, dict[str, str]]]:
-    """`loom.knowledge.slack_follow_lag_seconds`; nothing while source sync is off."""
+def _notice_bound_s() -> float:
+    """How long a followed channel may wait for its notice, read at each probe so the
+    `notice_overdue` check follows the live setting."""
+    return settings.knowledge_source_pending_notice_incident_days * 86_400.0
+
+
+# Under the Postgres authority, the follow times the source sync worker read after its
+# last pass (`hold_slack_follow`), with when it read them.
+_slack_follow: tuple[list[tuple[str, str, str]], float] | None = None
+
+
+def hold_slack_follow(rows: list[tuple[str, str, str]]) -> None:
+    """Under the Postgres authority, the active Slack sources' follow times, each (walk,
+    recent replies, oldest notice wait), as the source sync worker read them from Postgres
+    after a pass."""
+    global _slack_follow
+    _slack_follow = (rows, time.monotonic())
+
+
+def _slack_follow_fresh() -> bool:
+    """Whether this process holds a reading of the source sync worker's no older than
+    twice the longest gap between the ends of two passes: the longer of the sync interval
+    and the idle interval, plus a whole pass. Only the process that runs the worker does
+    (the workers child by default)."""
+    held = _slack_follow
+    gap = max(
+        settings.knowledge_source_sync_interval_seconds,
+        settings.knowledge_source_sync_idle_interval_seconds,
+    )
+    gap += settings.knowledge_source_sync_max_pass_seconds
+    return held is not None and time.monotonic() - held[1] <= 2 * gap
+
+
+def _slack_follow_reading(now: Any = None) -> _Series | None:
+    """Under the Postgres authority, `loom.knowledge.slack_follow_lag_seconds` from the
+    worker's reading while it is fresh, each lag against `now`; None (no observation)
+    otherwise."""
+    import datetime as _dt
+
+    held = _slack_follow
+    if not settings.knowledge_source_sync_enabled or held is None or not _slack_follow_fresh():
+        return None
+    now = now or _dt.datetime.now(_dt.UTC)
+    return {
+        "slack_follow_lag_s": _slack_follow_series(held[0], now, notice_bound_s=_notice_bound_s())
+    }
+
+
+setattr(_slack_follow_reading, "reads_here", _slack_follow_fresh)  # noqa: B010 — a function declares no field
+
+
+def _probe_slack_follow(now: Any = None) -> _Series:
+    """Under ClickHouse alone, `loom.knowledge.slack_follow_lag_seconds` from the sources'
+    rows and sync state, each lag against `now`; nothing while source sync is off."""
+    import datetime as _dt
+
     if not settings.knowledge_source_sync_enabled:
-        return []
-    return _slack_follow_series(list(client.query(_SLACK_FOLLOW_SQL).result_rows), now)
+        return {"slack_follow_lag_s": []}
+    rows = list(_probe_client().query(_SLACK_FOLLOW_SQL).result_rows)
+    now = now or _dt.datetime.now(_dt.UTC)
+    return {"slack_follow_lag_s": _slack_follow_series(rows, now, notice_bound_s=_notice_bound_s())}
 
 
 def _probe_storage() -> dict[str, list[tuple[float, dict[str, str]]]]:
@@ -445,13 +513,6 @@ def _probe_storage() -> dict[str, list[tuple[float, dict[str, str]]]]:
         log.debug("view_refreshes probe failed: %s", e)
         refreshes = []
     series = _storage_series_from_rows(parts, refreshes, now=_dt.datetime.now(_dt.UTC))
-    try:
-        follow = _probe_slack_follow(client, _dt.datetime.now(_dt.UTC))
-    except Exception as e:  # noqa: BLE001 — one reading must not cost the others
-        log.debug("slack follow probe failed: %s", e)
-        follow = []
-    if follow:
-        series["slack_follow_lag_s"] = follow
     try:
         lag = list(client.query(_SLI_LAG_SQL).result_rows)
     except Exception as e:  # noqa: BLE001 — a login without SELECT on loom_telemetry
@@ -511,6 +572,96 @@ _AGENT_TRUSTS_SQL = f"""
         )
         SETTINGS {integrity_census.FINAL_SINGLE_PASS}
 """
+
+
+# Under the Postgres authority the trusts live in Postgres and the namespaces in
+# ClickHouse: the auth retention worker reads the active agent trusts from Postgres and has
+# ClickHouse count the live namespaces each machine mark tags, binding no list (one row
+# per mark that tags a live namespace), then joins the two here (`read_agent_trusts`). A
+# gauge thread has no event loop to read Postgres on, so the probe exports that reading.
+_AGENT_MARKS_SQL = f"""
+        SELECT org, mark, count() AS made,
+               countIf(created_at >= now() - INTERVAL {{window:UInt32}} SECOND) AS recent
+        FROM loom.namespaces FINAL
+        ARRAY JOIN tags AS mark
+        WHERE startsWith(mark, 'machine:') AND active = 1
+        GROUP BY org, mark
+        SETTINGS {integrity_census.FINAL_SINGLE_PASS}
+"""
+# An org owing a delivery has these columns read from the head, filtered as the statement
+# filters, so only its live machine-tagged rows are bound.
+_AGENT_MARK_COLUMNS = ("org", "tags", "active", "created_at")
+_AGENT_MARK_WHERE = (
+    "active AND EXISTS (SELECT 1 FROM unnest(tags) AS mark WHERE starts_with(mark, 'machine:'))"
+)
+# not a setting: the agent trust gauges' cache period (metrics_gauges), which it matches
+AGENT_TRUSTS_PERIOD_S = 300.0
+_Series = dict[str, list[tuple[float, dict[str, str]]]]
+# The worker's last reading and the monotonic time it was taken, and when it last tried.
+_agent_trusts: tuple[_Series, float] | None = None
+_agent_trusts_tried = 0.0
+
+
+def _agent_trust_series(
+    trusts: list[tuple[str, str, int]], marks: dict[tuple[str, str], tuple[int, int]]
+) -> _Series:
+    """The four totals of `_AGENT_TRUSTS_SQL` from the trusts (org, name, max_agents) and
+    the live namespaces (made, recent) each (org, mark) tags."""
+    surge = int(settings.otel_trust_surge_agents)
+    counts = [(*marks.get((org, f"machine:{name}"), (0, 0)), cap) for org, name, cap in trusts]
+    return {
+        "agent_trust_agents": [(float(sum(made for made, _, _ in counts)), {})],
+        "agent_trusts_at_cap": [(float(sum(made >= cap for made, _, cap in counts)), {})],
+        "agent_trusts": [(float(len(counts)), {})],
+        "agent_trusts_surging": [(float(sum(recent >= surge for _, recent, _ in counts)), {})],
+    }
+
+
+async def read_agent_trusts(ch: Any) -> None:
+    """Under the Postgres authority, read the agent trusts' totals for the probe to export,
+    at most once every `AGENT_TRUSTS_PERIOD_S`, a failed try included."""
+    from server.auth import pg_machines
+
+    global _agent_trusts, _agent_trusts_tried
+    if _agent_trusts_tried and time.monotonic() - _agent_trusts_tried < AGENT_TRUSTS_PERIOD_S:
+        return
+    _agent_trusts_tried = time.monotonic()
+    trusts = [
+        (str(t["org"]), str(t["name"]), int(t["max_agents"]))
+        for t in await pg_machines.agent_trusts()
+    ]
+    _agent_trusts = (_agent_trust_series(trusts, await _agent_marks(ch)), time.monotonic())
+
+
+async def _agent_marks(ch: Any) -> dict[tuple[str, str], tuple[int, int]]:
+    """The live namespaces (made, recent) each (org, mark) tags, recent within the surge
+    window as it is set at this read."""
+    from server.core import pg_registry
+
+    # An org owing the registry a delivery, such as one provisioning agents now, is counted
+    # from the head: left out, the gauges would read its trusts as empty.
+    params: dict[str, Any] = {"window": settings.otel_trust_surge_window_s}
+    with pg_registry.patching(_AGENT_MARK_COLUMNS, _AGENT_MARK_WHERE) as registry:
+        source = await registry.source(params)
+        sql = _AGENT_MARKS_SQL.replace("loom.namespaces FINAL", source)
+        rows = await ch.query_all(sql, params=params)
+    return {(str(r["org"]), str(r["mark"])): (int(r["made"]), int(r["recent"])) for r in rows}
+
+
+def _agent_trusts_fresh() -> bool:
+    """Whether this process holds a reading younger than two probe periods: only the
+    process that runs the worker does."""
+    held = _agent_trusts
+    return held is not None and time.monotonic() - held[1] <= 2 * AGENT_TRUSTS_PERIOD_S
+
+
+def _agent_trusts_read() -> _Series | None:
+    """The worker's reading while it is fresh; None (no observation) otherwise."""
+    held = _agent_trusts
+    return held[0] if held is not None and _agent_trusts_fresh() else None
+
+
+setattr(_agent_trusts_read, "reads_here", _agent_trusts_fresh)  # noqa: B010 — a function declares no field
 
 
 def _probe_agent_trusts() -> dict[str, list[tuple[float, dict[str, str]]]]:
@@ -575,8 +726,17 @@ def _state_gauge_probes() -> dict[str, Any]:
         "ch_probe": _probe_state,
         "code_probe": _census_only(_probe_code_state),
         "storage_probe": _census_only(_probe_storage),
-        "agent_trusts_probe": _census_only(_probe_agent_trusts),
+        # Under the Postgres authority the auth retention worker's reading, exported where
+        # that worker runs.
+        "agent_trusts_probe": (
+            _agent_trusts_read if pg.enabled() else _census_only(_probe_agent_trusts)
+        ),
         "index_cache_probe": _census_only(_probe_index_cache),
+        # Under the Postgres authority the source sync worker's reading, exported where that
+        # worker runs.
+        "slack_follow_probe": (
+            _slack_follow_reading if pg.enabled() else _census_only(_probe_slack_follow)
+        ),
     }
 
 

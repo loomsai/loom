@@ -5,15 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from loom_source_worker.mapping import definition_digest, digest, fill, load
 from loom_source_worker.readers.mcp_mapped import MappedReader
-from loom_source_worker.sync_types import ToolDefinition, ToolResult
+from loom_source_worker.sync_types import ReaderError, SyncAccess, ToolDefinition, ToolResult
 
 _EXAMPLE = Path(__file__).parent / "fixtures" / "mapped" / "example" / "mapping.json"
+# The digest the example mapping's sources are approved on.
+_APPROVED = "235cfe53eb9275eb506ae3a73ae5c781893d76da41b838af5320b95756aedd58"
+_ACCESS_KEYS = (
+    "access_emails_path",
+    "access_groups_path",
+    "access_domains_path",
+    "access_anyone_path",
+)
 
 
 def test_a_placeholder_with_no_value_drops_its_key() -> None:
@@ -72,7 +81,7 @@ def _set(path: str, value: Any) -> Callable[[dict[str, Any]], None]:
 _REFUSED: dict[str, Callable[[dict[str, Any]], None]] = {
     "a key the format does not name": _set("retries", 3),
     "a key the fetch does not name": _set("fetch.cache", True),
-    "another version": _set("version", 2),
+    "another version": _set("version", 3),
     "an origin that is not https": _set("link_origins", ["http://docs.example.test"]),
     "an origin with a path": _set("link_origins", ["https://docs.example.test/pages"]),
     "a text bound over the ceiling": _set("limits.max_text_bytes", 4_000_001),
@@ -211,9 +220,106 @@ async def test_a_mapping_may_name_a_tags_field() -> None:
 
     # The digest a source is approved on: unchanged for a mapping that names no tags
     # field, written out or left out, and another one for a mapping that names one.
-    approved = "235cfe53eb9275eb506ae3a73ae5c781893d76da41b838af5320b95756aedd58"
-    assert digest(load(_EXAMPLE.read_bytes())) == approved
+    assert digest(load(_EXAMPLE.read_bytes())) == _APPROVED
     assert digest(plain) != digest(mapping)
     null = _tagged(None)
     null["fetch"]["tags_path"] = None
     assert digest(load(json.dumps(null).encode())) == digest(plain)
+
+
+def test_digest_is_unchanged_without_access_paths() -> None:
+    """Fails when a mapping that names no access path, with the keys left out or written
+    as null, changes the digest its sources are approved on, or when one that names a
+    path keeps the digest of one that does not."""
+    raw = json.loads(_EXAMPLE.read_text())
+    raw["fetch"].update(dict.fromkeys(_ACCESS_KEYS))
+    assert digest(load(json.dumps(raw).encode())) == _APPROVED
+    plain = _tagged(None)
+    named = {**plain, "fetch": {**plain["fetch"], "access_anyone_path": ["public"]}}
+    assert digest(load(json.dumps(named).encode())) != digest(load(json.dumps(plain).encode()))
+
+
+@pytest.mark.parametrize("key", _ACCESS_KEYS)
+def test_a_text_result_names_no_access_path(key: str) -> None:
+    raw = json.loads(_EXAMPLE.read_text())
+    raw["fetch"][key] = ["sharing"]
+    with pytest.raises(ValueError):
+        load(json.dumps(raw).encode())
+
+
+_FETCHED_AT = datetime(2026, 6, 1, 12, tzinfo=UTC)
+_SHARING = {
+    "people": ["ana@example.com"],
+    "teams": ["eng"],
+    "domains": ["example.com"],
+    "public": False,
+}
+_PATHS = {
+    "access_emails_path": ["sharing", "people"],
+    "access_groups_path": ["sharing", "teams"],
+    "access_domains_path": ["sharing", "domains"],
+    "access_anyone_path": ["sharing", "public"],
+}
+
+
+async def _access(upstream: _Issues, paths: dict[str, list[str]]) -> SyncAccess | None:
+    """The access list of `issue-1` as a mapping with `paths` reads it."""
+    raw = _tagged(None)
+    raw["fetch"].update(paths)
+    reader = MappedReader(
+        load(json.dumps(raw).encode()),
+        upstream,
+        items=["issue-1"],
+        scope="",
+        now=lambda: _FETCHED_AT,
+    )
+    document = await reader.fetch("issue-1", deadline=asyncio.get_running_loop().time() + 30)
+    return document.access
+
+
+async def test_access_paths_build_the_list() -> None:
+    """Fails when the access paths do not give the document the lists and the flag the
+    result holds there, read at the time of the fetch, when a path the mapping leaves
+    out reads other than empty, or when a mapping without one gives the document a
+    list."""
+    upstream = _Issues()
+    upstream.value = {"sharing": dict(_SHARING)}
+    at = "2026-06-01T12:00:00+00:00"
+
+    assert await _access(upstream, _PATHS) == SyncAccess(
+        emails=("ana@example.com",),
+        groups=("eng",),
+        domains=("example.com",),
+        anyone=False,
+        checked_at=at,
+    )
+    upstream.value = {"sharing": {"public": True, "people": []}}
+    only = {key: _PATHS[key] for key in ("access_emails_path", "access_anyone_path")}
+    assert await _access(upstream, only) == SyncAccess(anyone=True, checked_at=at)
+    assert await _access(upstream, {}) is None
+
+
+@pytest.mark.parametrize(
+    "sharing",
+    [
+        None,
+        {**_SHARING, "people": None},
+        {**_SHARING, "people": "ana@example.com"},
+        {**_SHARING, "people": ["ana@example.com", 7]},
+        {**_SHARING, "people": ["\ud800"]},
+        {key: value for key, value in _SHARING.items() if key != "teams"},
+        {**_SHARING, "domains": {"example.com": True}},
+        {**_SHARING, "public": None},
+        {**_SHARING, "public": "true"},
+        {**_SHARING, "public": 1},
+    ],
+)
+async def test_a_missing_access_value_fails_the_document(sharing: Any) -> None:
+    """Fails when a result without a list, or with a value of another type, at a path
+    the mapping names gives a document rather than failing it with `protocol`: a
+    document is never read without its list."""
+    upstream = _Issues()
+    upstream.value = {} if sharing is None else {"sharing": sharing}
+    with pytest.raises(ReaderError) as refused:
+        await _access(upstream, _PATHS)
+    assert refused.value.code == "protocol"

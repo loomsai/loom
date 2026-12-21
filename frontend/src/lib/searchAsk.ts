@@ -6,7 +6,7 @@ import { chatOff, settingUp } from "./assistantDock";
 import type { AssistantReason } from "./assistantLayout";
 import { isMemoryNamespace } from "./namespace";
 
-export const SEARCH_PLACEHOLDER = "Search profile, memories, library…";
+export const SEARCH_PLACEHOLDER = "Search profile, memories, documents…";
 export const ASK_PLACEHOLDER = "Search or ask a question";
 
 /** Whether a known reason keeps the search from offering its answer card. A configuration

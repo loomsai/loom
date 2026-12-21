@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 from server.core.schema.partition_layout import TENANT_PARTITIONED
+from server.identity.domain.vocabulary import CODE_REFS_MIGRATION, VOCABULARY_MIGRATION
 from tests.unit.schema_ddl import ddl, objects, schema_text, tables, ttl, views
 
 MIGRATIONS = Path(__file__).resolve().parents[2] / "schemas" / "migrations"
@@ -23,16 +24,18 @@ BASELINE = MIGRATIONS / "016_baseline.sql"
 TRANSIENT_TABLES = {
     "instance_transfer_orgs": "the orgs a transfer names, kept a day past its ledger row",
     "events": "the raw event stream; the per-event views copy what is kept",
+    "knowledge_source_stats": "catalogue counts and clocks per refresh generation, rebuilt",
     "search_trace_log": "a per-search trace for tuning, not a record anyone wrote",
     "search_misses": "the searches that found nothing, kept to group into knowledge gaps",
     "knowledge_gaps": "the gaps grouped from the misses, rebuilt daily",
     "memory_exposures": "an access log of which rows a read served",
-    "read_receipts": "which revision of an item a read served: identifiers and a hash",
     "code_search_trace": "a per-search trace of code search",
     "code_search_outcome": "the outcome of each traced code search",
     "code_hook_events": "a code hook's record of the local reads and searches it checked",
     "code_scip_batches": "the ledger of compiler-tier index uploads, applied into the index tables",
     "code_scip_parts": "the staged parts of an upload, applied into the index tables",
+    "code_paths_batches": "the ledger of shipped index uploads, applied into the index tables",
+    "code_paths_parts": "the uploaded parts of a shipped index, applied into the index tables",
     "code_search_memo": "memoised search results, recomputed on a miss",
     "code_commit_cache": "per-commit results kept for reuse, recomputed on a miss",
     "context_blobs": "offloaded context whose writer sets expires_at",
@@ -56,6 +59,10 @@ TRANSIENT_TABLES = {
     "memory_suggestions": (
         "advisory suggestions; every state ages out by retain_until, and a refusal stays in"
         " memory_suggestion_rejections"
+    ),
+    "live_handles": (
+        "pages of a cut live result, unread past expires_at and dropped by TTL within 90"
+        " minutes of it; the upstream remains the record"
     ),
 }
 
@@ -320,7 +327,75 @@ def test_the_journal_files() -> None:
         "257_operator_edges_declared_at.sql",
         "258_memory_suggestions.sql",
         "259_code_pr_decision_reads.sql",
+        "260_knowledge_source_rules.sql",
+        "261_speaker_suppressions.sql",
+        "262_report_resolution_action.sql",
+        "263_idempotency_row_namespace.sql",
+        "264_code_repo_removed_tokens.sql",
+        "265_idempotency_handler_checks.sql",
+        "266_conversation_states.sql",
+        "267_ledger_turn_identity.sql",
+        "268_issuer_conditions_gate.sql",
+        "269_upstream_budgets_km.sql",
+        "270_tracker_source_removed_passwords.sql",
+        "271_vector_state_class.sql",
+        "272_operator_edges_author_key.sql",
+        "273_legal_hold_targets.sql",
+        "274_egress_gate.sql",
+        "275_memory_excerpt_text_indexes.sql",
+        "276_read_receipts_private.sql",
+        "277_read_receipts_remove_ttl.sql",
+        "278_turn_usage_prompt.sql",
+        "279_governance_outbox.sql",
+        "280_knowledge_source_archive_imports.sql",
+        "281_source_max_documents_gate.sql",
+        "282_revoked_purge_gate.sql",
+        "283_relation_registry.sql",
+        "284_knowledge_source_cards.sql",
+        "285_discussion_turn_author_kind.sql",
+        "286_memory_client_op_id.sql",
+        "287_native_kind_options_gate.sql",
+        "288_suite_case_pins_gate.sql",
+        "289_removal_requester.sql",
+        "290_live_sources.sql",
+        "291_gdrive_formats_gate.sql",
+        "292_document_removal_mechanism.sql",
+        "293_dated_at_before_1970.sql",
+        "294_slack_backfill_bound_gate.sql",
+        "295_source_rule_kinds_gate.sql",
+        "296_keep_out_upstream_ids.sql",
+        "297_authority_copy_gate.sql",
+        "298_decision_lineage.sql",
+        "299_slack_follow_gate.sql",
+        "300_sql_surface_sources.sql",
+        "301_knowledge_source_stats.sql",
+        "302_card_examples.sql",
+        "303_repo_documents_collection.sql",
+        "304_source_lifecycle.sql",
+        "305_attribution_opt_out.sql",
+        "306_access_lists_gate.sql",
+        "307_control_state.sql",
+        "308_access_lists_in_mirrors.sql",
+        "309_document_screening.sql",
+        "310_discoverability_gate.sql",
+        "311_access_switch_gate.sql",
+        "312_held_decisions_gate.sql",
+        "313_knowledge_ingestion_media.sql",
+        "314_person_aliases.sql",
+        "315_ontology_vocabulary.sql",
+        "316_ontology_code_refs.sql",
+        "317_item_links.sql",
+        "318_live_handles.sql",
+        "319_code_paths_staging.sql",
+        "320_slack_private_channels_gate.sql",
     ]
+
+
+def test_the_vocabulary_constants_name_their_files() -> None:
+    """A write of a vocabulary field waits for the fleet at the constant's migration, so a
+    renumber that misses the constant would wait on another file."""
+    assert (MIGRATIONS / f"{VOCABULARY_MIGRATION}_ontology_vocabulary.sql").is_file()
+    assert (MIGRATIONS / f"{CODE_REFS_MIGRATION}_ontology_code_refs.sql").is_file()
 
 
 def test_the_baseline_covers_every_file_before_it() -> None:

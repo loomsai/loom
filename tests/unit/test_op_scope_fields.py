@@ -7,7 +7,10 @@ handler unchecked, so each is declared here with the function that checks it;
 a new such field fails this test until it is declared, and the function must
 exist (by name: that the handler calls it is the reviewer's to read). A
 `namespaces` field is declared even when its handler rewrites a one-entry list
-into `namespace`.
+into `namespace`. A field stored as sent may be checked where it is read instead:
+`preferred_namespaces` is written once `namespace_lifecycle.admit` finds each entry
+a namespace name other than the namespace's own, and every read filters it by the
+reader's reach, so it is declared with that filter (`namespace_lifecycle.reached`).
 
 Out of this pattern: names that resolve to a namespace indirectly (`code.repos`'
 `repo` / `repos`, filtered by readability; `repo_group` on `code.search`, `code.grep`,
@@ -39,18 +42,17 @@ _PROMOTE = "server.memory.app.copy_ops.handle_memory_cross_promote"
 _COPY = "server.memory.app.copy_ops.handle_memory_copy_to"
 _READABLE_INBOX = "server.tasks.app.common._load_readable_inbox"
 _INSTRUCTIONS = "server.memory.app.instructions.resolve_namespaces"
+_INBOX_OWNED = "server.tasks.app.inbox_notices.inbox_owned_by"
+# checked where it is read (the module docstring)
+_PREFERRED = "server.identity.app.namespace_lifecycle.reached"
 
 # (op, field) -> the function that authorizes the field's value.
 AUTHORIZED: dict[tuple[str, str], str] = {
-    ("collection.budget_set", "budget_alert_inbox"): (
-        "server.tasks.app.budget_notifications.inbox_owned_by"
-    ),
-    ("namespace.register", "budget_alert_inbox"): (
-        "server.tasks.app.budget_notifications.inbox_owned_by"
-    ),
-    ("namespace.register", "reminder_inbox"): (
-        "server.tasks.app.budget_notifications.inbox_owned_by"
-    ),
+    ("collection.budget_set", "budget_alert_inbox"): _INBOX_OWNED,
+    ("namespace.register", "budget_alert_inbox"): _INBOX_OWNED,
+    ("namespace.register", "reminder_inbox"): _INBOX_OWNED,
+    ("namespace.register", "preferred_namespaces"): _PREFERRED,
+    ("collection.settings_set", "preferred_namespaces"): _PREFERRED,
     ("code.search", "namespaces"): _FANOUT,
     ("code.symbol", "namespaces"): _FANOUT,
     ("code.grep", "namespaces"): _FANOUT,
@@ -80,7 +82,13 @@ AUTHORIZED: dict[tuple[str, str], str] = {
     ("knowledge.list", "namespaces"): "server.knowledge.app.readable.readable_namespaces",
     ("knowledge.grep", "namespaces"): "server.knowledge.app.readable.readable_namespaces",
     ("knowledge.covering", "namespaces"): "server.knowledge.app.readable.readable_namespaces",
+    # an unreadable name is left out of the read, never refused
+    ("knowledge.catalog", "namespaces"): "server.knowledge.app.catalog._namespaces",
     ("decision.precedents", "namespaces"): "server.knowledge.app.readable.readable_namespaces",
+    ("decision.pr_block", "namespaces"): "server.knowledge.app.readable.readable_subset",
+    ("erasure.speaker_preview", "namespaces"): (
+        "server.erasure.app.speaker_preview._authorized_namespaces"
+    ),
     ("run.reliance", "namespaces"): "server.knowledge.app.readable.readable_namespaces",
     # an unreadable name is left out of the read, never refused
     ("run.active", "namespaces"): "server.knowledge.app.readable.readable_subset",

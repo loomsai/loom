@@ -10,7 +10,7 @@ them, read one, answer it or dismiss it.
   loom questions dismiss 1a2b3c4d --reason "Settled in the design review."
 
 The namespaces read are every namespace you can read that can hold questions, at most
-20: your token's first namespace, then the rest by name. `--namespace`, which repeats,
+20: your token's default namespace, then the rest by name. `--namespace`, which repeats,
 names them instead.
 
 `list`, the default, prints the open questions for you and for anyone, oldest first:
@@ -82,6 +82,7 @@ from loom.cli_person import (
     table,
     terminal_width,
 )
+from loom.credentials import SERVER_HELP
 from loom.errors import AuthInsufficient, LoomError, NotAppliedError, NotFound
 from loom.fleet import Fleet, read_fleet
 from loom.questions import (
@@ -175,7 +176,7 @@ def _session_options(p: argparse.ArgumentParser, *, on_subcommand: bool) -> None
     p.add_argument("--org", help="its org (default: the token's)", **keywords)
     p.add_argument(
         "--server",
-        help="server URL (default: LOOM_BASE_URL, else the one `loom login` signed in to)",
+        help=SERVER_HELP,
         **keywords,
     )
     p.add_argument(
@@ -254,16 +255,18 @@ Action = Callable[[argparse.Namespace, "Agent", Fleet], Awaitable[int]]
 
 
 async def _run(args: argparse.Namespace, base_url: str | None, act: Action) -> int:
-    # The session's namespace is the token's first: `--namespace` names what is read.
+    # The session's namespace is the token's default: `--namespace` names what is read.
     session = argparse.Namespace(**{**vars(args), "namespace": None})
     try:
-        async with person_session(session, base_url, consumer=answer_consumer()) as agent:
+        async with person_session(
+            session, base_url, consumer=answer_consumer(), quiet=True
+        ) as agent:
             if (code := await require_op(agent, CMD, ANSWER_OP)) is not None:
                 return code
             fleet = await read_fleet(agent, agent.namespace, only=args.namespace or ())
             if fleet.namespaces and not args.namespace:
                 # Each read is sent from a namespace the membership list holds: the
-                # token's first when the rule keeps it. A `--namespace` value is
+                # token's default when the rule keeps it. A `--namespace` value is
                 # unchecked, so reads then stay on the token's, and the count leaves out
                 # a named namespace the caller cannot read.
                 agent.namespace = fleet.namespaces[0]

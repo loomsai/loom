@@ -6,12 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from server.auth import namespace_rows
 from server.cli._apply import add_apply_flags
 from server.cli._ch import OrgFree, check_mode_steps, dry_run_orgs, reads, run_connected, writes
+from server.core import pg, pg_mirrors, pg_registry
 from server.core.error_summary import error_summary
 from server.core.usage_counters import RECALL_COUNT, usage_join
 from server.erasure.domain.failure_reason import ABANDONED_REASON_PREFIX, REPLAY_PENDING_REASON
@@ -156,21 +158,22 @@ async def _gc_candidates(
     # to delete can be finished. Prefix scans stay
     # live-only — a tombstoned namespace is not a candidate, it is done.
     live_pred = "" if explicit else "AND tombstoned_at IS NULL"
-    rows: list[dict[str, Any]] = await ch.query_all(
-        f"""
-        SELECT namespace, count() AS rows, max(created_at) AS last_write,
-               countIf({RECALL_COUNT} > 0) AS recalled_rows,
-               countIf(tombstoned_at IS NULL) AS live_rows
-        FROM loom.memory FINAL
-        {usage_join("org")}
-        WHERE org = {{org:String}} {live_pred} AND ({name_pred})
-          {registered_pred} {exclude_pred}
-        GROUP BY namespace
-        HAVING max(created_at) < now() - INTERVAL {{idle:UInt32}} HOUR
-        ORDER BY last_write ASC
-        """,
-        params,
-    )
+    with pg_mirrors.reading(pg_mirrors.orgs([org])):
+        rows: list[dict[str, Any]] = await ch.query_all(
+            f"""
+            SELECT namespace, count() AS rows, max(created_at) AS last_write,
+                   countIf({RECALL_COUNT} > 0) AS recalled_rows,
+                   countIf(tombstoned_at IS NULL) AS live_rows
+            FROM loom.memory FINAL
+            {usage_join("org")}
+            WHERE org = {{org:String}} {live_pred} AND ({name_pred})
+              {registered_pred} {exclude_pred}
+            GROUP BY namespace
+            HAVING max(created_at) < now() - INTERVAL {{idle:UInt32}} HOUR
+            ORDER BY last_write ASC
+            """,
+            params,
+        )
     return rows
 
 
@@ -198,14 +201,17 @@ async def _gc_memoryless_explicit(
         )
     }
     if not include_registered:
-        present |= {
-            str(r["namespace"])
-            for r in await ch.query_all(
+        if pg.enabled():
+            registered = await pg_registry.select(
+                ("namespace",), "org = $1 AND namespace = ANY($2::text[])", org, list(names)
+            )
+        else:
+            registered = await ch.query_all(
                 "SELECT namespace FROM loom.namespaces FINAL "
                 "WHERE org = {org:String} AND namespace IN {names:Array(String)}",
                 params,
             )
-        }
+        present |= {str(r["namespace"]) for r in registered}
     return [n for n in names if n not in present]
 
 
@@ -315,7 +321,6 @@ async def _adopt_run(ch: Any, args: argparse.Namespace) -> int:
     from datetime import UTC, datetime
 
     import server.operations  # noqa: F401 — wires handlers before importing one
-    from server.auth.authz import identity_write
     from server.identity.api.models import NamespaceRegisterInput
     from server.identity.app.namespace import registry_row
     from server.identity.app.namespace_autoregister import (
@@ -374,8 +379,8 @@ async def _adopt_run(ch: Any, args: argparse.Namespace) -> int:
     for row in batch:
         row["updated_at"] = AUTO_ROW_VERSION  # an explicit row always wins
     for i in range(0, len(batch), 500):
-        with identity_write(args.org):
-            await ch.insert("loom.namespaces", batch[i : i + 500])
+        # Beside an autoregistration's: below any explicit row's version.
+        await namespace_rows.write(args.org, batch[i : i + 500], autoregister=True, ch=ch)
     print(f"adopted {len(batch)} namespace(s); retention_days=0 on every row, no TTL altered")
     return 0
 
@@ -603,9 +608,9 @@ async def _re_verify_completed(ch: Any, row: Mapping[str, Any], *, resume: bool)
     from server.erasure.store import mutations as erasure_mutations
 
     org = str(row["org"])
-    if row["scope_type"] == "session":
-        # Its checks are of tables a session saga never reaches.
-        print(f"  {row['id']} {org}/session completed: nothing to re-check")
+    if row["scope_type"] in ("session", "speaker"):
+        # Its checks are of tables a session or speaker saga never reaches.
+        print(f"  {row['id']} {org}/{row['scope_type']} completed: nothing to re-check")
         return 0
     scope_type, scope_value, _external = _re_verify_scope(row)
     # The orphan links and a namespace's receipts stop at the census time: what the scope
@@ -657,53 +662,91 @@ async def _living_documents_left(
     census, which an erasure run by a build with no step for them leaves: counted, and
     with `resume` deleted up to the census, so a document written since keeps its own.
     For a user, each key holding one of theirs loses every version before the census, so
-    FINAL serves no other writer's older one. The anchor reconcile then parses the touched
-    documents still live again and observes the pages whose links were scrubbed. How many
-    are left."""
+    FINAL serves no other writer's older one. For a namespace, also the decision mark rows
+    of other namespaces whose newest version names one of its decisions that holds no row
+    (`resting_documents.erased_residue`), whatever that version's time: counted, and with
+    `resume` scrubbed. The pages resting on what goes are queued to settle their decision
+    marks before the writes, since a rerun after a failure finds no row naming them, and
+    again after them with the touched documents, since an item served while the deletes
+    run reads an edge they then delete; the anchor reconcile parses the touched documents
+    still live again and observes the pages whose links were scrubbed. How many are
+    left."""
     from server.erasure.store import mutations as erasure_mutations
     from server.erasure.store import steps_living_documents
-    from server.knowledge.app import anchor_reconcile
+    from server.knowledge.app import anchor_reconcile, resting_documents
 
     org = str(row["org"])
+    namespaces = (
+        ([scope] if isinstance(scope, str) else list(scope)) if scope_type == "namespace" else []
+    )
 
     async def count() -> int:
         return await steps_living_documents.count_before(
             org, scope_type, scope, spellings=spellings, verified_at=cut, ch=ch
         )
 
-    found = await count()
-    if not found or not resume:
+    async def residue() -> resting_documents.ErasedResidue:
+        if not namespaces:
+            return resting_documents.NO_RESIDUE
+        return await resting_documents.erased_residue(org, namespaces, ch=ch)
+
+    found, named = await count(), await residue()
+    if not (found or named.rows) or not resume:
         print(f"    parse records, anchors, marks and links before the census: {found}")
-        return found
+        if namespaces:
+            print(f"    decision marks naming an erased decision: {named.rows}")
+        return found + named.rows
     from server.erasure.app.saga_steps import beside_holds
 
     documents: set[tuple[str, str]] = set()
 
+    async def settle(pages: Collection[tuple[str, str]]) -> None:
+        await anchor_reconcile.focus(org, documents=sorted(pages), live_only=True, settle=True)
+
     async def delete() -> int:
         if scope_type == "namespace":
+            resting = await steps_living_documents.resting_pages_by_namespace(
+                org, scope, before=cut, ch=ch
+            )
+            await settle(resting)
             n, docs = await steps_living_documents.delete_by_namespace(
                 org, scope, before=cut, ch=ch
             )
         else:
+            resting = await steps_living_documents.resting_pages_by_user(
+                org, spellings, before=cut, ch=ch
+            )
+            await settle(resting)
             n, docs = await steps_living_documents.delete_by_user(org, spellings, before=cut, ch=ch)
-        documents.update(docs)
+        documents.update(docs | resting)
         return n
 
+    deleted = scrubbed = 0
     with (
         erasure_mutations.saga_scope(str(row["id"])),
         erasure_mutations.step_scope("living_documents.delete"),
     ):
-        # A document under legal hold keeps its rows, as the saga's step keeps them.
-        deleted = await beside_holds(
-            org, scope_type, scope, delete, user_id=_held_user(scope_type, scope), ch=ch
-        )
-        await anchor_reconcile.focus(org, documents=sorted(documents), live_only=True)
-    left = await count()
+        if found:
+            # A document under legal hold keeps its rows, as the saga's step keeps them.
+            deleted = await beside_holds(
+                org, scope_type, scope, delete, user_id=_held_user(scope_type, scope), ch=ch
+            )
+        if named.rows:
+            await settle(named.pages)
+            scrubbed = await steps_living_documents.scrub_decision_addresses(
+                org, named.pages, named.addresses, ch=ch
+            )
+        await settle(documents)
+    left, left_named = await count(), (await residue()).rows
     print(
         f"    parse records, anchors, marks and links before the census: deleted {deleted};"
         f" left {left}"
     )
-    return left
+    if namespaces:
+        print(
+            f"    decision marks naming an erased decision: scrubbed {scrubbed}; left {left_named}"
+        )
+    return left + left_named
 
 
 async def _decision_sources_left(
@@ -908,15 +951,17 @@ async def _document_people_left(
     *,
     resume: bool,
 ) -> int:
-    """For a user saga, the document versions of any writer that name the user, before
-    its census, as the person who published them from a draft, protected them or chose
-    their hidden passages (`PERSON_COLUMNS`), which an erasure run by a build with no
-    rewrite for them leaves: counted, and with `resume` rewritten under the saga's
-    documents step, in the Postgres authority's heads and owed rows first, as the step
-    does: a head still naming the user would carry the name into the next version written
-    from it. A document under legal hold keeps the name, as the step keeps it. How many
-    are left; 0 for a namespace, whose documents are erased whole."""
-    from server.erasure.app.saga_steps import beside_holds
+    """For a user saga, the document versions of any writer that name the user, before its
+    census, as the person who published them from a draft, protected them or chose their
+    hidden passages (`PERSON_COLUMNS`), which an erasure run by a build with no rewrite for
+    them leaves: counted, and with `resume` rewritten under the saga's documents step, in
+    the Postgres authority's heads and owed rows first, as the step does: a head still
+    naming the user would carry the name into the next version written from it. Then, on
+    every `resume`, the saga's copy step takes the user's namespaces out of a
+    `loom authority migrate` pre-copy. A document under legal hold keeps the name, as the
+    step keeps it. How many are left; 0 for a namespace, whose documents are erased
+    whole."""
+    from server.erasure.app.saga_steps import beside_holds, forget_copy_by_user
     from server.erasure.store import mutations as erasure_mutations
     from server.erasure.store import steps_living_documents, steps_pg
 
@@ -930,7 +975,7 @@ async def _document_people_left(
         )
 
     found = await count()
-    if not found or not resume:
+    if not resume:
         print(f"    documents naming the user before the census: {found}")
         return found
 
@@ -938,14 +983,19 @@ async def _document_people_left(
         await steps_pg.scrub_pg_document_people(org, spellings, before=cut)
         return await steps_living_documents.scrub_document_people(org, spellings, before=cut, ch=ch)
 
-    with (
-        erasure_mutations.saga_scope(str(row["id"])),
-        erasure_mutations.step_scope("documents.tombstone"),
-    ):
-        rewritten = await beside_holds(
-            org, scope_type, scope, scrub, user_id=_held_user(scope_type, scope), ch=ch
-        )
-    left = await count()
+    rewritten = 0
+    if found:
+        with (
+            erasure_mutations.saga_scope(str(row["id"])),
+            erasure_mutations.step_scope("documents.tombstone"),
+        ):
+            rewritten = await beside_holds(
+                org, scope_type, scope, scrub, user_id=_held_user(scope_type, scope), ch=ch
+            )
+    # Even with ClickHouse clean: a run after this step failed has nothing left to rewrite,
+    # and the copy may still hold the name.
+    await forget_copy_by_user(org, str(scope))
+    left = await count() if found else 0
     print(f"    documents naming the user before the census: rewrote {rewritten}; left {left}")
     return left
 
@@ -1063,6 +1113,56 @@ async def _late_read_receipts_left(
     return left
 
 
+async def _re_verify_speaker(row: Mapping[str, Any], *, resume: bool) -> int:
+    """A failed speaker saga: its residue now (its own census, never the evidence
+    census), and with `resume` a run again of the steps that census or the last one
+    reopens. 1 while residue is left, else 0."""
+    from server.erasure.app import speaker_saga
+    from server.erasure.app.saga import input_from_ledger_row, request_row_template, run_saga
+    from server.erasure.store import census as erasure_census
+    from server.erasure.store import mutations as erasure_mutations
+
+    org, erasure_id = str(row["org"]), str(row["id"])
+    run = await speaker_saga.start_run(org, erasure_id, str(row["scope_value"]), row)
+    # The receipts and ledger rows count up to the second the erasure was recorded in.
+    with erasure_mutations.recorded_scope(row["requested_at"]):
+        residue = await speaker_saga.speaker_residue(run)
+    done = set(row.get("steps_completed") or [])
+    print(f"  {erasure_id} {org}/speaker attempts={row['attempts']} steps_done={len(done)}")
+    print(f"    last: {str(row.get('failure_reason') or '')[:160]}")
+    print(f"    residue now: {sum(residue.values())} {json.dumps(residue, sort_keys=True)}")
+    if not resume:
+        return 1 if residue else 0
+    last = erasure_census.parse_residue(row.get("residue"))
+    reopen = (
+        erasure_census.steps_to_reopen(residue, "speaker")
+        | erasure_census.steps_to_reopen(last, "speaker")
+    ) & done
+    input_obj = input_from_ledger_row(row)
+    out = await run_saga(
+        input=input_obj,
+        row=request_row_template(
+            erasure_id=erasure_id,
+            input=input_obj,
+            actor=row["actor"],
+            requested_at=row["requested_at"],
+            attempts=int(row["attempts"]) + 1,
+            mirror_marked=bool(row.get("mirror_marked")),
+            reference=str(row.get("reference") or ""),
+            detail=str(row.get("detail") or ""),
+        ),
+        erasure_id=erasure_id,
+        requested_at=row["requested_at"],
+        previously_completed=done - reopen,
+        resumes_abandoned=str(row.get("failure_reason") or "").startswith(ABANDONED_REASON_PREFIX),
+    )
+    print(
+        f"    resumed → {out.status}: residue={out.residue_count} "
+        f"{json.dumps(out.residue or {}, sort_keys=True)}"
+    )
+    return 0 if out.status == "completed" else 1
+
+
 async def _re_verify_run(ch: Any, args: argparse.Namespace) -> int:
     from server.erasure.app.saga_steps import erased_scope
     from server.erasure.store import census as erasure_census
@@ -1113,6 +1213,9 @@ async def _re_verify_run(ch: Any, args: argparse.Namespace) -> int:
             print(f"  {row['id']} {row['org']}/{row['scope_type']}: {REPLAY_PENDING_REASON}")
             rc = 1
             continue
+        if row["scope_type"] == "speaker":
+            rc = max(rc, await _re_verify_speaker(row, resume=bool(args.resume)))
+            continue
         scope_type, scope_value, _external = _re_verify_scope(row)
         spellings = await _spellings_or_none(row, scope_type, scope_value)
         if spellings is None:
@@ -1156,6 +1259,8 @@ async def _re_verify_run(ch: Any, args: argparse.Namespace) -> int:
                     requested_at=row["requested_at"],
                     attempts=int(row["attempts"]) + 1,
                     mirror_marked=bool(row.get("mirror_marked")),
+                    reference=str(row.get("reference") or ""),
+                    detail=str(row.get("detail") or ""),
                 ),
                 erasure_id=str(row["id"]),
                 requested_at=row["requested_at"],

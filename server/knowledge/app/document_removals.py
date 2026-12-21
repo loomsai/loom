@@ -10,13 +10,14 @@ walk, and the state changes the purge worker and the release write."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from server.core.datetimes import utc_now
 from server.core.errors import HoldsUnreadableError, LegalHoldError
+from server.core.logging_config import log_value
 from server.core.pg_lease import PublicationPending
 from server.knowledge.api.models_knowledge import KnowledgeBulkDeleteInput
 from server.knowledge.app import document_state, legal_holds, writes
@@ -28,18 +29,24 @@ from server.knowledge.app.removal_audit import (
     address_sha256,
     audit_removed,
 )
+from server.knowledge.domain.assigned_source import AssignedSourceRefused, assigned_config
 from server.knowledge.domain.legal_holds import HoldsUnreadable, source_names_of
+from server.knowledge.domain.mcp_worker_source import WorkerSourceRefused, worker_config
 from server.knowledge.domain.removals import (
     NIL_DOC_ID,
     OPEN_STATES,
     PRIVACY_CAUSES,
     RESTORABLE_CAUSES,
     TRANSITIONS,
+    Decided,
     HoldCheck,
+    Mechanism,
     Removal,
     deferral_id,
+    listing_digest,
     record_doc_id,
     removal_id_for,
+    retirement_id,
 )
 from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import document_removals as store
@@ -51,15 +58,18 @@ __all__ = [
     "RemoveResult",
     "Removal",
     "cancel_candidates",
+    "decided_for",
     "defer_restorable",
     "deferred_namespaces",
     "deferred_uris",
     "privacy_remove",
     "record_candidates",
+    "record_retiring",
     "removal_of",
     "removals_where",
     "removed_records_of",
     "set_state",
+    "settle_retiring",
     "tombstone_again",
 ]
 
@@ -69,6 +79,8 @@ MAX_ADDRESSES = 1000  # not a setting: the addresses one removal call takes
 MAX_CANDIDATES = 10_000  # not a setting: the addresses one candidate count takes
 TOMBSTONE_PAGE = 500  # not a setting: the addresses one bulk delete names
 REVIEW_ROUTE = "internal:privacy-removal"  # the document's owner removes it: never refused
+# The states a record settles a removal request in: done, or no longer pending.
+_SETTLING_STATES = frozenset({"removed", "purged", "cancelled"})
 
 
 @dataclass(slots=True)
@@ -82,6 +94,37 @@ def _unique(uris: Sequence[str], limit: int, what: str) -> list[str]:
     if len(wanted) > limit:
         raise ValueError(f"{what} takes at most {limit} addresses a call")
     return wanted
+
+
+def _profile_digest(src: KnowledgeSource | None) -> str:
+    """The reader profile digest a source's registration pins: a source worker's, else
+    an assigned source's, each read from its stored config alone, so a removed or paused
+    source still names it; '' for any other source, and for a config that does not
+    decode, which is refused elsewhere. Never a request's value."""
+    if src is None or src.worker_history is None:
+        return ""
+    config_json = src.worker_history.config_json
+    try:
+        return worker_config(config_json).profile_digest
+    except WorkerSourceRefused:
+        pass
+    try:
+        return assigned_config(config_json).profile_digest
+    except AssignedSourceRefused:
+        return ""
+
+
+def decided_for(
+    src: KnowledgeSource | None, mechanism: Mechanism, *, listed: Collection[str] | None = None
+) -> Decided:
+    """How a removal of `src`'s documents was decided: `mechanism` with the source's
+    profile digest, and for a listing given its item ids, the listing's count and digest
+    (`listing_digest`). Compute it once per listing, never per page."""
+    profile = _profile_digest(src)
+    if mechanism == "listing" and listed is not None:
+        ids = set(listed)
+        return Decided(mechanism, len(ids), listing_digest(ids), profile)
+    return Decided(mechanism, profile_digest=profile)
 
 
 def _names(head: HeadFacts | None, source: KnowledgeSource | None) -> list[str]:
@@ -105,6 +148,7 @@ def _new_row(
     hold_ids: Sequence[int],
     pass_id: str,
     actor: str,
+    decided: Decided,
     change_id: str = "",
     rule_id: str = "",
     deletes_at: datetime | None = None,
@@ -135,6 +179,7 @@ def _new_row(
         "actor": actor,
         "created_at": now,
         "changed_at": now,
+        **decided.columns(),
     }
 
 
@@ -147,6 +192,10 @@ def _audit_row(row: Mapping[str, Any]) -> RemovedRow:
         item_time=row.get("item_time"),
         cause=str(row["cause"]),
         source_name=str(row["source_name"]),
+        mechanism=str(row["mechanism"]),
+        listing_count=int(row["listing_count"]),
+        listing_digest=str(row["listing_digest"]),
+        profile_digest=str(row["profile_digest"]),
     )
 
 
@@ -172,6 +221,7 @@ async def privacy_remove(
     pass_id: str,
     actor: str,
     held: HoldCheck,
+    decided: Decided,
     rule_id: str = "",
     change_id: str = "",
 ) -> RemoveResult:
@@ -179,9 +229,11 @@ async def privacy_remove(
     documents out of every read at once; the purge worker then deletes every version and
     copy. A held document gets a `deferred` record and stays, and so does one whose
     tombstone a hold placed since `held` was read refuses (`_defer_refused`). Writes over
-    the open record of the same cause, or a `removed` one of the same document.
-    Idempotent per (change or pass, address). Writes the `knowledge.document.removed`
-    and `.deferred` audit rows."""
+    the open record of the same cause, or a `removed` one of the same document, naming
+    `rule_id` when given: the rule that removes it is the one a released deferral asks
+    about. A new record names `decided`; one written over keeps how it was decided, and
+    takes `decided` only when it names nothing. Idempotent per (change or pass, address).
+    Writes the `knowledge.document.removed` and `.deferred` audit rows."""
     if cause not in PRIVACY_CAUSES:
         raise ValueError(f"not a privacy cause: {cause!r}")
     wanted = _unique(uris, MAX_ADDRESSES, "privacy_remove")
@@ -212,6 +264,8 @@ async def privacy_remove(
                 pass_id=pass_id,
                 actor=actor,
                 **({"doc_id": head.doc_id or NIL_DOC_ID} if head is not None else {}),
+                **({"rule_id": rule_id} if rule_id else {}),
+                **({} if stored_row["mechanism"] else decided.columns()),
             )
         else:
             row = _new_row(
@@ -227,6 +281,7 @@ async def privacy_remove(
                 hold_ids=holds,
                 pass_id=pass_id,
                 actor=actor,
+                decided=decided,
                 change_id=change_id,
                 rule_id=rule_id,
             )
@@ -251,6 +306,9 @@ async def privacy_remove(
         event_type=DEFERRED,
         pass_id=pass_id,
         actor=actor,
+    )
+    await _after_removals(
+        org, namespace, [store.removal(r) for r in rows if r["state"] == "removed"]
     )
     return result
 
@@ -332,10 +390,13 @@ async def record_candidates(
     source: KnowledgeSource | None,
     change_id: str,
     deletes_at: datetime | None,
+    decided: Decided,
+    rule_id: str = "",
 ) -> int:
     """A `candidate` record for each address whose newest record of the cause is not
-    open: what a pending change would remove, counted before it applies. Answers the
-    records written."""
+    open: what a pending change would remove, counted before it applies. A rule change's
+    records name its rule, which a released deferral's verdict reads. Answers the records
+    written."""
     if cause not in PRIVACY_CAUSES:
         raise ValueError(f"not a privacy cause: {cause!r}")
     wanted = _unique(uris, MAX_CANDIDATES, "record_candidates")
@@ -367,7 +428,9 @@ async def record_candidates(
                     hold_ids=(),
                     pass_id="",
                     actor="",
+                    decided=decided,
                     change_id=change_id,
+                    rule_id=rule_id,
                     deletes_at=deletes_at,
                 )
             )
@@ -383,10 +446,12 @@ async def cancel_candidates(org: str, namespace: str, change_id: str) -> int:
     while page := await store.removals_where(
         org, namespace, state="candidate", change_id=change_id, limit=store.WHERE_MAX
     ):
-        cancelled += len(
-            await store.rewrite(
-                org, namespace, page, state="cancelled", hold_ids=None, pass_id=None
-            )
+        written = await store.rewrite(
+            org, namespace, page, state="cancelled", hold_ids=None, pass_id=None
+        )
+        cancelled += len(written)
+        await _after_removals(
+            org, namespace, [r for r in page if (r.address_sha256, r.removal_id) in written]
         )
         if len(page) < store.WHERE_MAX:
             break
@@ -394,7 +459,8 @@ async def cancel_candidates(org: str, namespace: str, change_id: str) -> int:
 
 
 async def removal_of(org: str, namespace: str, source_uri: str) -> Removal | None:
-    """The address's newest record that is not `cancelled`."""
+    """The address's newest privacy record that is not `cancelled`: what a removal
+    request waits on, whatever a source's retirement wrote since."""
     found = await store.latest(org, namespace, [address_sha256(source_uri)])
     return found.get(address_sha256(source_uri))
 
@@ -473,7 +539,28 @@ async def set_state(
         hold_ids=list(hold_ids) if state == "deferred" else None,
         pass_id=pass_id or None,
     )
-    return [r for r in removals if (r.address_sha256, r.removal_id) in written]
+    changed = [r for r in removals if (r.address_sha256, r.removal_id) in written]
+    if state in _SETTLING_STATES:
+        await _after_removals(org, namespace, changed)
+    return changed
+
+
+async def _after_removals(org: str, namespace: str, removals: Sequence[Removal]) -> None:
+    """The removal requests waiting on these records settle
+    (`removal_requests.after_removals`). A failure is logged: the removal stands."""
+    if not removals:
+        return
+    from server.knowledge.app import removal_requests  # in-body: it imports this module
+
+    try:
+        await removal_requests.after_removals(org, namespace, removals)
+    except Exception as e:  # noqa: BLE001 — a document removal never fails on its report
+        log.warning(
+            "removal requests on %d records of %s not settled: %s",
+            len(removals),
+            log_value(namespace),
+            type(e).__name__,
+        )
 
 
 async def defer_restorable(
@@ -485,11 +572,13 @@ async def defer_restorable(
     source_name: str,
     pass_id: str,
     actor: str,
+    decided: Decided,
     change_id: str = "",
 ) -> int:
     """A `restorable` record in state `deferred` for each held address and its hold
-    numbers: a retirement a legal hold keeps back, one record per address and cause.
-    Writes the `knowledge.document.deferred` audit rows. Answers the records written."""
+    numbers: a retirement a legal hold keeps back, one record per address and cause,
+    naming how it was decided. Writes the `knowledge.document.deferred` audit rows.
+    Answers the records written."""
     if cause not in RESTORABLE_CAUSES:
         raise ValueError(f"not a restorable cause: {cause!r}")
     wanted = _unique(list(docs), MAX_ADDRESSES, "defer_restorable")
@@ -510,6 +599,7 @@ async def defer_restorable(
             hold_ids=docs[uri],
             pass_id=pass_id,
             actor=actor,
+            decided=decided,
             change_id=change_id,
         )
         for uri in wanted
@@ -519,6 +609,63 @@ async def defer_restorable(
         [_audit_row(r) for r in rows], event_type=DEFERRED, pass_id=pass_id, actor=actor
     )
     return len(rows)
+
+
+async def record_retiring(
+    org: str,
+    namespace: str,
+    uris: Sequence[str],
+    *,
+    cause: str,
+    source_name: str,
+    pass_id: str,
+    actor: str,
+    decided: Decided,
+) -> list[dict[str, Any]]:
+    """A `restorable` record in state `candidate` for each address of one page about to
+    be retired, in one insert written before the deletes: a crash between the two leaves
+    a candidate, which no reader takes for a removal (`restorable_removal` reads
+    `removed` alone). One id per (pass, address), apart from the pass's privacy records
+    (`retirement_id`). Answers the rows for `settle_retiring`."""
+    if cause not in RESTORABLE_CAUSES:
+        raise ValueError(f"not a restorable cause: {cause!r}")
+    wanted = _unique(uris, MAX_ADDRESSES, "record_retiring")
+    if not wanted:
+        return []
+    heads = await document_state.head_facts(org, namespace, wanted)
+    rows = [
+        _new_row(
+            org,
+            namespace,
+            uri,
+            removal_id=retirement_id(pass_id, uri),
+            kind="restorable",
+            cause=cause,
+            state="candidate",
+            head=heads.get(uri),
+            source_name=source_name,
+            hold_ids=(),
+            pass_id=pass_id,
+            actor=actor,
+            decided=decided,
+        )
+        for uri in wanted
+    ]
+    await store.insert(rows)
+    return rows
+
+
+async def settle_retiring(rows: Sequence[Mapping[str, Any]], retired: Collection[str]) -> None:
+    """The records `record_retiring` wrote, in one insert: `removed` for each address in
+    `retired`, `cancelled` for the rest (no longer the source's, or kept by a hold)."""
+    if not rows:
+        return
+    await store.insert(
+        [
+            store.rewritten(r, state="removed" if r["source_uri"] in retired else "cancelled")
+            for r in rows
+        ]
+    )
 
 
 async def tombstone_again(
@@ -553,18 +700,7 @@ async def tombstone_again(
             await set_state(org, namespace, records, "deferred", hold_ids=nos, pass_id=pass_id)
         live = {u: r for u, r in live.items() if u not in kept}
     await audit_removed(
-        [
-            RemovedRow(
-                org=org,
-                namespace=namespace,
-                source_uri=uri,
-                item_type=r.item_type,
-                item_time=r.item_time,
-                cause=r.cause,
-                source_name=r.source_name,
-            )
-            for uri, r in live.items()
-        ],
+        [RemovedRow.of(org, namespace, r) for r in live.values()],
         event_type=REMOVED,
         pass_id=pass_id,
         actor=actor,

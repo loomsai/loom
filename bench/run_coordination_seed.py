@@ -171,7 +171,7 @@ from typing import Any
 
 import httpx
 
-from server.code.domain.index.remote import repo_tag
+from server.code.domain.index.remote import reference_tag
 from server.code.store import run_links
 from server.code.store.index import CodeRepo
 from server.core.ch import get_client, own_write_reads, query_tag
@@ -181,6 +181,7 @@ from server.tasks.domain.questions import QUESTION_INBOX_CREATOR, QUESTION_KIND,
 from server.tasks.store import questions as question_store
 from server.tasks.store import repo as task_repo
 from server.tasks.store import run_checks
+from server.tasks.store.rows import TASK_FIELDS
 from server.tasks.store.run_intents import overlap_hits
 from server.tasks.store.run_state import fetch_state, namespace_states
 
@@ -300,7 +301,7 @@ def state_rows(
                 "actor": f"human:dev-{i % 50}@acme.test",
                 "source_class": "observed",
                 "client": _CLIENTS[i % len(_CLIENTS)],
-                "repo_id": repo_tag(repo).removeprefix("repo:"),
+                "repo_id": reference_tag(repo).removeprefix("repo:"),
                 "repo_name": repo.split("/", 1)[1],
                 "branch": f"feature/branch-{i % 200}",
                 "head_sha": f"{i:040x}",
@@ -386,7 +387,7 @@ def link_rows(
     pending. Each row carries every column."""
     span_s = max(days * 86_400 - 3600, 3600)
     version = time.time_ns()
-    repo_id = repo_tag(f"github.com/{org}/repo").removeprefix("repo:")
+    repo_id = reference_tag(f"github.com/{org}/repo").removeprefix("repo:")
 
     def row(i: int, n: int, sha: str, state: str, source: str, at: datetime) -> dict[str, Any]:
         return {
@@ -773,7 +774,7 @@ async def _seed_code_catch_up(args: argparse.Namespace) -> dict[str, Any]:
     others = link_rows(args.org, *_OTHER_LINKS, now=now)
     for row in others:
         row["namespace"] = f"other-{row['namespace']}"
-    if repo_tag(remote).removeprefix("repo:") != others[0]["repo_id"]:
+    if reference_tag(remote).removeprefix("repo:") != others[0]["repo_id"]:
         raise SystemExit(f"{remote} is not the repository the seeded links name")
     started = time.perf_counter()
     for table, rows in (
@@ -1135,7 +1136,7 @@ def intent_rows(
 
 async def _seed_run_intents(args: argparse.Namespace) -> dict[str, Any]:
     ch = get_client()
-    repo_id = repo_tag(_INTENT_REPO).removeprefix("repo:")
+    repo_id = reference_tag(_INTENT_REPO).removeprefix("repo:")
     states, intents = intent_rows(
         args.org, repo_id, args.live, args.paths, args.finished_days, now=naive_utc_now_ms()
     )
@@ -1323,7 +1324,7 @@ async def _register(org: str, names: list[str]) -> list[str]:
             created_by="bench",
         )
         await CodeRepo().set_state(org, f"code-repo-{i}", "git_head", f"{i + 1:040x}")
-    return [repo_tag(repo_registry.remote_for(n)).removeprefix("repo:") for n in names]
+    return [reference_tag(repo_registry.remote_for(n)).removeprefix("repo:") for n in names]
 
 
 async def _seed_board(args: argparse.Namespace, repo_ids: list[str]) -> dict[str, Any]:
@@ -1780,7 +1781,7 @@ def _question_brief(run_ns: str, run_id: str, addressed_to: str, n: int) -> str:
 def _task_row(
     org: str, inbox: str, ns: str, kind: str, status: str, at: datetime, version: int, **over: Any
 ) -> dict[str, Any]:
-    row = dict.fromkeys(task_repo.TASK_FIELDS)
+    row = dict.fromkeys(TASK_FIELDS)
     row |= {
         "org": org,
         "inbox": inbox,

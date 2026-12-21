@@ -2,7 +2,7 @@
 
 The `_projection` + wrap-serializer pair on the memory rows
 is a shared `ProjectedRow` base; `knowledge.list` gains `fields`, resolved
-like memory.list's (`namespace` and `source_uri` always ride), and the Library page names
+like memory.list's (`namespace` and `source_uri` always ride), and the Documents page names
 the eleven fields its rows read — never `content_preview`."""
 
 from __future__ import annotations

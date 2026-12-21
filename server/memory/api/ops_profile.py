@@ -10,7 +10,8 @@ from server.memory.api.models_profile import (
     ProfileRenderInput,
     ProfileRenderOutput,
     ProfileReplaceInput,
-    ProfileSchemaInput,
+    ProfileSchemaClearInput,
+    ProfileSchemaGetInput,
     ProfileSchemaOutput,
     ProfileSchemaSetInput,
     ProfileSetInput,
@@ -108,7 +109,7 @@ profile_schema_set = Operation(
 profile_schema_get = Operation(
     name="profile_schema.get",
     maturity="experimental",
-    input_model=ProfileSchemaInput,
+    input_model=ProfileSchemaGetInput,
     output_model=ProfileSchemaOutput,
     handler=handle_profile_schema_get,
     idempotent=True,  # pure read
@@ -119,7 +120,7 @@ profile_schema_get = Operation(
 profile_schema_clear = Operation(
     name="profile_schema.clear",
     maturity="experimental",
-    input_model=ProfileSchemaInput,
+    input_model=ProfileSchemaClearInput,
     output_model=ProfileSchemaOutput,
     handler=handle_profile_schema_clear,
     idempotent=True,

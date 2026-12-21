@@ -7,6 +7,7 @@ schedule_code_trace with the right op/route regardless."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 from unittest.mock import patch
 
@@ -14,7 +15,9 @@ import pytest
 
 from server.code.app import common as cc
 from server.code.app import spans
+from server.core.diagnostics import public_log
 from server.settings import settings
+from tests.unit.not_public import NOT_PUBLIC, NotPublic, not_public, unfiltered_lines
 
 
 @pytest.fixture(autouse=True)
@@ -467,6 +470,59 @@ def test_freshness_status_word_and_the_as_of_cache(monkeypatch: pytest.MonkeyPat
     asyncio.run(cc.index_as_of(_Repo(), "o", "ns1"))  # type: ignore[arg-type]
     assert calls == ["ns1", "ns1"]  # refresh invalidation re-reads
     cc.invalidate_index_as_of("o", "ns1")
+
+
+async def test_a_failed_freshness_read_logs_its_code(caplog: pytest.LogCaptureFixture) -> None:
+    """Fails when a failed state read logs nothing; the note alone has no ClickHouse code.
+    Fails too when a second failed read of the same namespace within the TTL logs again,
+    or records no note."""
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    from server.observability import degradations
+
+    class _Repo:
+        async def all_state(self, org: str, ns: str) -> dict[str, Any]:
+            raise DatabaseError("Code: 241. DB::Exception: Memory limit exceeded")
+
+    degradations.begin()
+    cc.invalidate_index_as_of("o", "ns1")
+    caplog.set_level("WARNING", logger=cc.logger.name)
+    assert await cc.index_as_of(_Repo(), "o", "ns1") == {}  # type: ignore[arg-type]
+    assert degradations.current() == ["code_index: as_of_unread (DatabaseError)"]
+    degradations.begin()
+    assert await cc.index_as_of(_Repo(), "o", "ns1") == {}  # type: ignore[arg-type]
+    assert degradations.current() == ["code_index: as_of_unread (DatabaseError)"]
+    assert [r.getMessage() for r in caplog.records] == [
+        "code index freshness of o/ns1 unread: DatabaseError code 241"
+    ]
+
+
+@pytest.mark.parametrize("kind", NOT_PUBLIC)
+async def test_a_failed_freshness_read_where_diagnostics_are_not_public_keeps_no_key(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, kind: NotPublic
+) -> None:
+    """A code search under private work, or later in a marked request, whose freshness read
+    fails writes no line and keeps no key: the next ordinary search's failure logs it."""
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    from server.observability import degradations
+
+    class _Repo:
+        async def all_state(self, org: str, ns: str) -> dict[str, Any]:
+            raise DatabaseError("Code: 241. DB::Exception: Memory limit exceeded")
+
+    degradations.begin()
+    cc.invalidate_index_as_of("o", "ns2")
+    caplog.handler.addFilter(public_log)  # as the server's logging config installs it
+    lines = unfiltered_lines(monkeypatch, cc.logger)  # what caplog's filter would hide
+    with caplog.at_level(logging.WARNING, logger=cc.logger.name):
+        with not_public(kind):
+            assert await cc.index_as_of(_Repo(), "o", "ns2") == {}  # type: ignore[arg-type]
+        assert lines == []
+        assert await cc.index_as_of(_Repo(), "o", "ns2") == {}  # type: ignore[arg-type]
+    assert [r.getMessage() for r in caplog.records] == [
+        "code index freshness of o/ns2 unread: DatabaseError code 241"
+    ]
 
 
 def test_fold_skips_ops_whose_ids_are_not_unit_ids() -> None:

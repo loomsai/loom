@@ -1,0 +1,18 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/conversations.replies",
+    "query": {
+      "channel": "C0ACME0001",
+      "ts": "1767690000.000200",
+      "limit": "1000"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"ok\":true,\"messages\":[{\"type\":\"message\",\"user\":\"U0ACME0001\",\"text\":\"On-call handover notes\",\"ts\":\"1767690000.000200\",\"thread_ts\":\"1767690000.000200\",\"reply_count\":1,\"reply_users_count\":1,\"latest_reply\":\"1767690600.000200\",\"reply_users\":[\"U0ACME0002\"],\"is_locked\":false,\"subscribed\":false},{\"type\":\"message\",\"user\":\"U0ACME0002\",\"text\":\"The pager rota is updated for next week.\",\"ts\":\"1767690600.000200\",\"thread_ts\":\"1767690000.000200\",\"parent_user_id\":\"U0ACME0001\"}],\"has_more\":false,\"response_metadata\":{\"next_cursor\":\"\"}}"
+  }
+}

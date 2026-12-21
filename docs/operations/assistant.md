@@ -13,14 +13,14 @@ provider defaults to `fake-echo-1` for offline verification. Both, and
 `LOOM_LOCAL_LLM_BASE_URL`, are [live settings](runtime-settings.md): `loom settings set`
 or **Admin → Settings** changes them for every process while Loom runs, under the same
 checks as at start, so the `local` provider needs its model set first.
-`LOOM_LOCAL_LLM_BASE_URL` is also the root of every model call with
-`LOOM_LLM_PROVIDER=local` (extraction and the other jobs), so a live change moves those
-calls too.
+Local model jobs that follow the environment use `LOOM_LOCAL_LLM_BASE_URL` too.
+If **Models & keys** sets a local model server explicitly, changing the live URL
+moves the local assistant while model jobs keep using their saved API root.
 
 | Provider    | Credentials and route                                                                                                          |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `anthropic` | Existing Anthropic key or guarded inference gateway; Messages streaming tools                                                  |
-| `openai`    | Existing OpenAI key or guarded inference gateway; chat-completions streaming tools                                             |
+| `openai`    | Existing OpenAI key or guarded inference gateway; Responses API streaming tools                                                |
 | `bedrock`   | Standard AWS credential chain, `LOOM_BEDROCK_REGION`, Converse streaming permission and an explicit model or inference profile |
 | `vertex`    | Google Application Default Credentials, `LOOM_VERTEX_PROJECT`, `LOOM_VERTEX_LOCATION` and an explicit Gemini model             |
 | `local`     | `LOOM_LOCAL_LLM_BASE_URL` (Ollama's by default) and an explicit model it serves; off the gateway its answers cost nothing      |
@@ -35,8 +35,27 @@ credential or a meter to (a workload token, userinfo in `LOOM_LOCAL_LLM_BASE_URL
 billed, so it needs one like any other route. A credential added outside Loom, such as
 mesh mTLS or an egress proxy that injects a key, is yours to declare: set
 `LOOM_ASSISTANT_PRICE_MODEL` for it.
-When the assistant and the general LLM both use the `openai` provider, their shared
-API root must serve both Chat Completions and Responses.
+The `openai` provider answers through the Responses API (`LOOM_OPENAI_BASE_URL` +
+`/responses`), as Loom's other OpenAI calls do: Chat Completions refuses function tools
+beside some reasoning models' default effort. A `local` server answers through Chat
+Completions, so an endpoint that serves only Chat Completions answers as `local`: set
+`LOOM_ASSISTANT_PROVIDER=local` and point `LOOM_LOCAL_LLM_BASE_URL` at it. The `local`
+route sends no `OPENAI_API_KEY` (only an inference workload token, or userinfo in the URL
+as basic auth) and asks for `max_tokens`, so an endpoint that needs a bearer key, or
+forwards to a model that refuses `max_tokens`, has no assistant route. A refused request
+logs the field the provider named (its `error.param`), except a status the identity
+gateway's refusal table claims, which the gateway handles first. For any other non-2xx
+status but a `local` server's 404, the error's message is
+`the model provider answered HTTP <status>`. A 4xx other than 408 and 429 refuses the
+request itself (a field, a key, a model), which the same request meets again, so that
+error is not retryable (`category: configuration`); a 408, a 429 or a 5xx is retryable
+after 5 s. A hosted provider that cannot be reached answers
+`the model provider could not be reached`, also retryable. A `local` server that does not
+answer gives `no model server answers at LOOM_LOCAL_LLM_BASE_URL: start it, or point the
+setting at one`, also retryable; its 404 names the model it does not serve or the base URL's
+path, and is not retryable (`category: configuration`). The person asking reads the
+error's next step, never its message
+([failures and next steps](../architecture/assistant.md#failures-and-next-steps)).
 With `LOOM_ASSISTANT_PROVIDER=vertex`, select a Gemini model such as
 `LOOM_ASSISTANT_MODEL=gemini-3.1-flash-lite`. The general LLM provider
 (`LOOM_LLM_PROVIDER`) is independent. Bedrock and Vertex answer only over their direct
@@ -48,23 +67,27 @@ settings (and `LOOM_INFERENCE_TOKEN_AUDIENCE` with the token URL); they cover ev
 call, not only the assistant's. To answer through the gateway instead, set
 `LOOM_ASSISTANT_PROVIDER` to `anthropic` or `openai`, or to `local` with
 `LOOM_LOCAL_LLM_BASE_URL` at a host `LOOM_INFERENCE_GATEWAY_HOSTS` lists; readiness reports
-`local_requires_gateway_host` while it is at another host. That local route is billed, so
-it needs `LOOM_ASSISTANT_PRICE_MODEL` unless its model is priced. See [Vertex AI setup](../getting-started/models-and-keys.md#vertex-ai)
-for workload and local credentials.
+`local_requires_gateway_host` while it is at another host. That local route is billed, so it
+needs `LOOM_ASSISTANT_PRICE_MODEL` unless its model is priced. See [Vertex AI
+setup](../getting-started/models-and-keys.md#vertex-ai) for workload and local credentials.
 An unknown price or missing credential refuses an answer. With auth off, so does a
 revocation list or signing keyring this process has not read within
-`LOOM_JWT_REVOCATION_MAX_STALE_SECONDS`: each answer's tool calls present a token
-checked against both. The `assistant` readiness check reports it as
-`revocation_list_unready` or `signing_keyring_unready`, and the refusal is retryable
-(from the chat route; the `assistant.ask` op is not idempotent, so it answers
-`retryable: false`): `revocation_list_unready` clears once the process next reads
-`loom.revoked_tokens` from ClickHouse, and `signing_keyring_unready` once it reads
-`loom.signing_keys`. The required checks stay ready. A price reference
-records an estimate from the configured rate, not a provider invoice.
-`LOOM_ASSISTANT_ANSWER_CEILING_USD` at zero refuses every answer, and the readiness check
-reports `budget_required`. Model calls never send temperature by default and do not retry
-a paid 400 to learn which fields an endpoint supports. A provider must support the streaming tool
-contract; an incompatible endpoint fails closed.
+`LOOM_JWT_REVOCATION_MAX_STALE_SECONDS`: each answer's tool calls present a token checked
+against both. The `assistant` readiness check reports it as `revocation_list_unready` or
+`signing_keyring_unready`, and the refusal is retryable on every surface:
+`revocation_list_unready` clears once the process next reads `loom.revoked_tokens`, and
+`signing_keyring_unready` once it reads `loom.signing_keys` (each from Postgres under the
+Postgres authority). The required checks stay ready. A second check, `assistant_provider`,
+registered beside it and never required, reports `provider_failing` while this process's
+last assistant model call failed (a provider's error, or an answer cut at
+`LOOM_ASSISTANT_MAX_OUTPUT_CHARS`); `/v1/health` lists that call's error as
+`provider_failing:<provider>:assistant`. The check reads the record of calls already made
+and makes no model call; the reason refuses no answer, and the next call that succeeds
+clears it. A price reference records an estimate from the configured rate, not a provider
+invoice. `LOOM_ASSISTANT_ANSWER_CEILING_USD` at zero refuses every answer, and the readiness
+check reports `budget_required`. Model calls never send temperature by default and do not
+retry a paid 400 to learn which fields an endpoint supports. A provider must support the
+streaming tool contract; an incompatible endpoint fails closed.
 
 Configure the total deadline, model steps, tool count, context, output, token and
 cost bounds in the [configuration reference](../reference/configuration.md).

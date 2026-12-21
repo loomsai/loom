@@ -220,7 +220,7 @@ def test_a_reporter_without_a_grant_on_the_namespace_gets_no_report_id(desk: _De
     acl_change_adopted()  # every server process, not only the one that took the revoke
     read = desk.read(rita)
     assert read["found"] is True and report_id not in str(read)
-    assert read["cases"] == [{**_case(), "withdrawn": "", "origin": []}]
+    assert read["cases"] == [{**_case(), "withdrawn": "", "origin": [], "pins": []}]
 
 
 def test_republishing_what_get_served_keeps_a_report_origin_and_writes_nothing(
@@ -296,7 +296,7 @@ def test_a_user_erasure_deletes_the_origin_run_and_the_case_loads(
     after = _ok(url, both, "knowledge.suites.get", get)
     assert erased_run not in str(after)
     kept = _as_served([{"namespace": runs, "run_id": kept_run}])
-    assert after["cases"] == [{**_case(), "withdrawn": "", "origin": kept}]
+    assert after["cases"] == [{**_case(), "withdrawn": "", "origin": kept, "pins": []}]
 
 
 def test_an_erased_report_is_not_served_and_the_case_loads(
@@ -404,7 +404,7 @@ def test_an_erased_run_id_is_not_served_and_the_case_loads(url: str, mint_test_t
 
     after = _ok(url, both, "knowledge.suites.get", get)
     assert run_id not in str(after)
-    assert after["cases"] == [{**_case(), "withdrawn": "", "origin": []}]
+    assert after["cases"] == [{**_case(), "withdrawn": "", "origin": [], "pins": []}]
 
 
 def test_a_case_keeps_its_id_across_revisions(url: str, mint_test_token: Any) -> None:
@@ -969,3 +969,171 @@ def test_a_publish_at_the_selection_caps_stays_inside_its_budget(
     for name, samples in took.items():
         budget = OP_BUDGETS_P99_MS[f"knowledge.suites.{name}"] * settings.latency_budget_multiplier
         assert statistics.median(samples) <= budget, (name, sorted(samples), budget)
+
+
+# --- evidence pins -------------------------------------------------------------------
+
+
+def _drifted(url: str, admin: str, base: dict[str, str], want: list[str]) -> dict[str, Any]:
+    """The suite's current revision once `get` answers `want` as its drifted cases: a
+    write reaches the item reads after it answers."""
+
+    def read() -> dict[str, Any] | None:
+        got = _ok(url, admin, "knowledge.suites.get", {**base, "suite": "billing"})
+        return got if got["drifted"] == want else None
+
+    return wait_until(read, max_wait=15, description=f"drifted to read {want}")
+
+
+def test_a_memory_pin_drifts_when_the_key_changes_until_a_publish_pins_it_again(
+    url: str, mint_test_token: Any, ch_client: Any
+) -> None:
+    """Fails when a pin is stored without the item's version and digest, when a changed
+    or deleted key does not drift the case, when a drifted outcome still counts, when a
+    republish of what `get` served clears the drift without pinning again, or when a
+    re-pin of a deleted key is stored."""
+    org, ns = unique_org("suite-pins"), "support"
+    admin = mint_test_token(org=org, namespaces=[ns], roles=["admin"], subject="maintainer")
+    writer = mint_test_token(org=org, namespaces=[ns], roles=["writer"], subject="writer-bot")
+    base = {"org": org, "namespace": ns}
+    key = "policy/refund-window"
+    wrote = {**base, "agent": "bot", "memory_key": key}
+    first = _ok(url, writer, "memory.set", {**wrote, "value": "Refunds within thirty days."})
+    pin = {"kind": "memory_version", "key": key}
+    published = _ok(
+        url, admin, "knowledge.suites.publish", {**base, **_document([_case(pins=[pin])])}
+    )
+    assert (published["written"], published["revision"]) == (True, 1)
+    read = _drifted(url, admin, base, [])
+    assert read["cases"][0]["pins"] == [
+        {
+            "kind": "memory_version",
+            "namespace": "",
+            "key": key,
+            "path": "",
+            "revision": str(first["version"]),
+            "digest": first["content_sha256"],
+        }
+    ]
+
+    _ok(url, writer, "memory.set", {**wrote, "value": "Refunds within fourteen days."})
+    read = _drifted(url, admin, base, ["refund-window"])
+    # A passing outcome of a drifted case is no evidence.
+    sha = "ab" * 32
+    outcomes = [{"case_id": "refund-window", "candidate": "pass"}]
+    target = {"memory_key": "billing/refunds", "content_sha256": sha}
+    sent = _ok(
+        url,
+        admin,
+        "knowledge.suites.submit_results",
+        {
+            **base,
+            **target,
+            "suite": "billing",
+            "revision": 1,
+            "outcomes": outcomes,
+            "config": {"model": "scripted"},
+        },
+    )
+    results = _ok(url, admin, "knowledge.suites.results", {**base, **target})
+    counts = ("state", "passed", "failed", "unavailable", "drifted")
+    # the submit answers what the results read: a job that gates on it agrees
+    assert [sent[name] for name in counts] == ["missing", 0, 0, 0, 1]
+    assert [results[name] for name in counts] == ["missing", 0, 0, 0, 1]
+    assert [(c["case_id"], c["drifted"]) for c in results["cases"]] == [("refund-window", True)]
+
+    # What `get` served keeps the stored pin: nothing is written and the case stays drifted.
+    file = {
+        "suite": "billing",
+        "expected_revision": 1,
+        "memory_keys": read["memory_keys"],
+        "memory_key_prefixes": read["memory_key_prefixes"],
+        "cases": read["cases"],
+    }
+    again = _ok(url, admin, "knowledge.suites.publish", {**base, **file})
+    assert (again["written"], again["revision"]) == (False, 1)
+    # An empty revision pins the current version.
+    file["cases"] = [
+        {**case, "pins": [{**p, "revision": "", "digest": ""} for p in case["pins"]]}
+        for case in read["cases"]
+    ]
+    repinned = _ok(url, admin, "knowledge.suites.publish", {**base, **file})
+    assert (repinned["written"], repinned["revision"]) == (True, 2)
+    assert _drifted(url, admin, base, [])["revision"] == 2
+    assert _rows(ch_client, org, ns) == [(1, 1), (2, 1)]
+
+    # A deleted key drifts the case as a changed one does. A re-pin cannot clear it: the
+    # key is gone, so the publish names the pin, and one without the pin clears it.
+    _ok(url, writer, "memory.delete", wrote)
+    _drifted(url, admin, base, ["refund-window"])
+    file["expected_revision"] = 2
+    r = _post(url, admin, "knowledge.suites.publish", {**base, **file})
+    assert r.status_code == 422, r.text[:300]
+    assert (r.json()["detail"]["reason"], r.json()["detail"]["field"]) == (
+        "pin_not_found",
+        "pins[0].key",
+    )
+    file["cases"] = [{**case, "pins": []} for case in file["cases"]]
+    assert _ok(url, admin, "knowledge.suites.publish", {**base, **file})["revision"] == 3
+    assert _drifted(url, admin, base, [])["revision"] == 3
+
+
+def test_a_document_pin_drifts_when_the_document_is_rewritten(
+    url: str, mint_test_token: Any
+) -> None:
+    org, ns = unique_org("suite-pins"), "support"
+    admin = mint_test_token(org=org, namespaces=[ns], roles=["admin"], subject="maintainer")
+    writer = mint_test_token(org=org, namespaces=[ns], roles=["writer"], subject="writer-bot")
+    base = {"org": org, "namespace": ns}
+    address = "https://docs.example.com/policies/refunds"
+    page = {**base, "source_uri": address}
+    _ok(url, writer, "knowledge.upsert", {**page, "content": "Refunds within thirty days."})
+    pin = {"kind": "document_revision", "key": address}
+    _ok(url, admin, "knowledge.suites.publish", {**base, **_document([_case(pins=[pin])])})
+    (stored,) = _drifted(url, admin, base, [])["cases"][0]["pins"]
+    assert stored["revision"] and len(stored["digest"]) == 64
+    _ok(url, writer, "knowledge.upsert", {**page, "content": "Refunds within fourteen days."})
+    _drifted(url, admin, base, ["refund-window"])
+
+
+def test_a_pin_of_another_namespace_or_of_no_item_is_refused_alike(
+    url: str, mint_test_token: Any
+) -> None:
+    """Fails when a refusal tells a key another namespace holds, or a key the suite's
+    namespace holds only for a user, from a key nobody holds, or names the other
+    namespace."""
+    org, ns, other = unique_org("suite-pins"), "support", "finance-desk"
+    admin = mint_test_token(org=org, namespaces=[ns], roles=["admin"], subject="maintainer")
+    elsewhere = mint_test_token(org=org, namespaces=[other], roles=["writer"], subject="writer-bot")
+    writer = mint_test_token(org=org, namespaces=[ns], roles=["writer"], subject="writer-bot")
+    key, users_key = "policy/payroll-dates", "policy/my-refund-window"
+    held = {"org": org, "namespace": other, "agent": "bot", "memory_key": key}
+    _ok(url, elsewhere, "memory.set", {**held, "value": "Payroll runs on the 25th."})
+    base = {"org": org, "namespace": ns}
+    users = {**base, "agent": "bot", "user_id": "u-7", "memory_key": users_key}
+    _ok(url, writer, "memory.set", {**users, "value": "My refund window is sixty days."})
+
+    def refused(pin: dict[str, str]) -> dict[str, Any]:
+        r = _post(
+            url, admin, "knowledge.suites.publish", {**base, **_document([_case(pins=[pin])])}
+        )
+        assert r.status_code == 422, r.text[:300]
+        detail: dict[str, Any] = r.json()["detail"]
+        return detail
+
+    outside = refused({"kind": "memory_version", "namespace": other, "key": key})
+    assert (outside["reason"], outside["field"]) == ("pin_outside_namespace", "pins[0].namespace")
+    assert other not in json.dumps(outside)
+    held_there = refused({"kind": "memory_version", "key": key})
+    nowhere = refused({"kind": "memory_version", "key": "policy/no-such-key"})
+    assert held_there == nowhere
+    assert refused({"kind": "memory_version", "key": users_key}) == nowhere
+    assert (nowhere["reason"], nowhere["field"], nowhere["case_id"]) == (
+        "pin_not_found",
+        "pins[0].key",
+        "refund-window",
+    )
+    assert _ok(url, admin, "knowledge.suites.get", {**base, "suite": "billing"})["found"] is False
+    # A writer may not publish, pins or not.
+    body = {**base, **_document([_case(pins=[{"kind": "memory_version", "key": key}])])}
+    assert _post(url, writer, "knowledge.suites.publish", body).status_code == 403

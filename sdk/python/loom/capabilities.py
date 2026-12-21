@@ -14,10 +14,32 @@ token is not a JWT, or a role name is unknown.
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from loom.token import TokenClaims, role_on, role_satisfies
+
+
+async def read_every_op(
+    read: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]],
+) -> dict[str, Any] | None:
+    """The `ops.capabilities` answer `read` returns for `{}`, with the ops of each later
+    reply its `next_cursor` names: a reply cut to its budget lists the rest from there.
+    Its other fields are the last reply's, so a walk read to its end carries no cut.
+    None when a read answers none."""
+    answer = await read({})
+    if answer is None:
+        return None
+    ops, sent = list(answer.get("ops") or []), ""
+    # A cursor that does not read past the last one ends the walk.
+    while isinstance(after := answer.get("next_cursor"), str) and after > sent:
+        page = await read({"cursor": after})
+        if page is None:
+            return None
+        ops += page.get("ops") or []
+        answer, sent = page, after
+    return {**answer, "ops": ops}
 
 
 @dataclass(frozen=True)

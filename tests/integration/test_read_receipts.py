@@ -5,7 +5,8 @@ written, and a replaced document's earlier read names the revision it served. Th
 is the stored one from every op and from either table a row is read through, a governed
 definition names the shared copy it served, two writers' rows under one key each keep
 their own revision, a revision the read could not name safely reads as not recorded, no
-row holds content or query text, namespace and user erasure remove the rows, and with
+row holds content or query text, an unmapped person only a trusted caller may name is
+ignored from another token, namespace and user erasure remove the rows, and with
 receipts off a read still answers.
 """
 
@@ -592,6 +593,40 @@ async def test_a_document_read_over_mcp_names_the_agent_user_and_session_that_re
     assert set(rows) == {("mcp", "planner", user, session)}
 
 
+async def test_an_unmapped_person_from_a_caller_that_may_not_name_one_is_ignored(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any
+) -> None:
+    """Only a trusted caller acting as itself may name an upstream user with no Loom
+    account. From any other token the read is served as without the header, which the
+    answer names in `ignored_args` and `X-Loom-Ignored-Args`, and its receipt names no
+    person."""
+    ns, rid = _ns("unmapped"), _request_id("unmapped")
+    token = mint_test_token(org=ORG, namespaces=[ns], roles=["writer"], subject="reader-svc")
+    scope = {"org": ORG, "namespace": ns, "agent": "w"}
+    async with httpx.AsyncClient(
+        base_url=control_plane_url, headers={"Authorization": f"Bearer {token}"}, timeout=30.0
+    ) as c:
+        body = {**scope, "memory_key": "backup_window", "value": FIRST}
+        assert (await c.post("/v1/memory.set", json=body)).status_code == 200
+        r = await c.post(
+            "/v1/memory.get",
+            json={**scope, "memory_key": "backup_window"},
+            headers={"X-Loom-Unmapped-Person": "U0UPSTREAM1", "X-Request-Id": rid},
+        )
+    assert r.status_code == 200, r.text
+    assert r.json()["found"] is True
+    assert r.json()["ignored_args"][0] == "X-Loom-Unmapped-Person"
+    assert r.headers["X-Loom-Ignored-Args"].split(",")[0] == "X-Loom-Unmapped-Person"
+    [receipt] = await _landed(ch_client, ns, request_id=rid)
+    assert receipt["actor"] == "reader-svc"
+    [(person,)] = ch_client.query(
+        "SELECT person FROM loom.read_receipts WHERE org = {org:String}"
+        " AND namespace = {ns:String} AND request_id = {rid:String}",
+        parameters={"org": ORG, "ns": ns, "rid": rid},
+    ).result_rows
+    assert person == ""
+
+
 async def test_a_hash_that_would_name_a_secret_reads_as_not_recorded(
     control_plane_url: str, ch_client: Any
 ) -> None:
@@ -691,6 +726,146 @@ async def test_no_receipt_holds_content_or_query_text(
     text = " ".join(str(value) for row in rows for value in row.values())
     for private in ("02:00", "04:30", "nightly backup", "orders cluster", "when does"):
         assert private not in text, private
+
+
+async def test_a_list_read_leaves_one_receipt_for_each_entry_it_lists(
+    control_plane_url: str, ch_client: Any
+) -> None:
+    """A `memory.list` page and a `knowledge.list` page each leave a `list_entry` receipt
+    for every entry they return, at the version or revision it carries, under the run. A
+    count lists no entry and leaves none."""
+    from loom import Agent
+
+    ns, run, counted = _ns("list"), _run_id("list"), _request_id("count")
+    uri = f"doc://runbooks/backup-{uuid.uuid4().hex[:6]}"
+    async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
+        await a.memory.set("backup_window", FIRST, memory_type="semantic")
+        await a.memory.set("retention", SECOND, memory_type="semantic")
+        await a.knowledge.add(FIRST, source_uri=uri, tags=["runbook"])
+
+        async def all_listed() -> bool:
+            keys = await _read(a, "memory.list")
+            docs = await _read(a, "knowledge.list")
+            return len(keys["entries"]) == 2 and len(docs["rows"]) == 1
+
+        await eventually(all_listed, description="both lists return every item")
+        revision = (await _read(a, "knowledge.get", source_uri=uri))["revision"]
+        await _read(a, "memory.list", request_id=counted, count_only=True)
+        keys = await _read(a, "memory.list", run)
+        docs = await _read(a, "knowledge.list", run)
+
+    async def both_lists() -> list[dict[str, Any]]:
+        rows = _receipts(ch_client, ns, run_id=run)
+        return rows if len(rows) == 3 else []
+
+    rows = await eventually(both_lists, description="both lists' receipts land")
+    assert sorted((r["operation"], r["kind"], r["item_key"], r["version"]) for r in rows) == sorted(
+        [
+            *(
+                ("memory.list", "list_entry", e["memory_key"], e["version"])
+                for e in keys["entries"]
+            ),
+            ("knowledge.list", "list_entry", docs["rows"][0]["source_uri"], revision),
+        ]
+    )
+    assert {r["chunk_idx"] for r in rows} == {-1}
+    # The count was answered before the lists, whose rows have landed.
+    assert _receipts(ch_client, ns, request_id=counted) == []
+
+
+async def test_a_sources_copy_fetched_or_listed_is_receipted_in_the_private_store(
+    control_plane_url: str, ch_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A namespace with an active mirrored source: a `knowledge.get` of the copy and a
+    `knowledge.list` that lists it each leave one receipt of the copy, at the address and
+    under the mirror that store it, with the source's id, in `loom.read_receipts_private`,
+    and none in `loom.read_receipts`. The handlers run here as the transport runs them for
+    a person's session, on a server that requires auth, which is where a copy is served."""
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.core import instances, pg, request_work
+    from server.core.ch import get_client
+    from server.core.logging_config import request_id_var
+    from server.knowledge.api.models_knowledge import KnowledgeGetInput, KnowledgeListInput
+    from server.knowledge.domain.access_list import AccessList
+    from server.memory.store import read_receipts as store
+    from server.operations.base import Role
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.settings import settings
+    from tests.integration import _mirrored_copy
+
+    ns = _ns("copy")
+    secret = f"the vault code {uuid.uuid4().hex} opens the east archive"
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
+    # This process sends no heartbeat: the replica check reads the table's migration.
+    monkeypatch.setattr(instances, "live_rows", lambda: [{"schema_version": store.MIGRATION_V2}])
+    monkeypatch.setattr(settings, "read_receipts_enabled", True)
+
+    async def served(op: str, input: Any, request_id: str) -> Any:
+        """One request in a task of its own, as the transport runs it."""
+
+        async def call() -> Any:
+            set_current_auth(
+                AuthInfo(
+                    subject="source-owner",
+                    org=ORG,
+                    namespaces=(ns,),
+                    roles=(Role.VIEWER,),
+                    is_service_account=False,
+                    session_id=str(uuid.uuid4()),
+                )
+            )
+            request_id_var.set(request_id)
+            with request_work.bind(request_work.RequestWork()):
+                return await OPERATIONS_BY_NAME[op].handler(input)
+
+        return await asyncio.create_task(call())
+
+    ids = {"get": _request_id("get"), "list": _request_id("list")}
+    marked = {"org": ORG, "ids": list(ids.values())}
+
+    def stored(table: str) -> list[tuple[Any, ...]]:
+        return sorted(
+            ch_client.query(
+                f"SELECT request_id, kind, namespace, item_key, source_id, content_sha256"
+                f" FROM {table} WHERE org = {{org:String}} AND request_id IN {{ids:Array(String)}}",
+                parameters=marked,
+            ).result_rows
+        )
+
+    async def both_private() -> list[tuple[Any, ...]]:
+        rows = stored("loom.read_receipts_private")
+        return rows if len(rows) == 2 else []
+
+    client = get_client()
+    await client.connect()
+    try:
+        copy = await _mirrored_copy.install(ORG, ns, secret, AccessList(owner="source-owner"))
+        got = await served(
+            "knowledge.get",
+            KnowledgeGetInput(org=ORG, namespace=ns, source_uri=copy.public_uri),
+            ids["get"],
+        )
+        listed = await served(
+            "knowledge.list", KnowledgeListInput(org=ORG, namespace=ns), ids["list"]
+        )
+        private = await eventually(both_private, description="both private receipts land")
+    finally:
+        try:
+            await client.disconnect()
+        finally:
+            await pg.close_pool()
+
+    # the copy was served, by the fetch and in the listing
+    assert got.found is True and secret in got.content
+    assert [r.source_uri for r in listed.rows] == [copy.public_uri]
+    assert private == sorted(
+        [
+            (ids["get"], "source_copy", copy.mirror, copy.uri, copy.source, ""),
+            (ids["list"], "list_entry", copy.mirror, copy.uri, copy.source, ""),
+        ]
+    )
+    assert stored("loom.read_receipts") == []
 
 
 def _consumers(ch: Any, namespace: str, org: str = ORG) -> dict[str, list[str]]:

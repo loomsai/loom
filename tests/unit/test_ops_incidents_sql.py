@@ -1,10 +1,12 @@
 """The statements ops.incidents reads, on clickhouse-local over the production tables:
 the failure streaks of this deployment's enabled workers, the org's calls per SLO class
 that failed on the server (with, in the ClickHouse-only mode, the objectives' windows),
-and the org's document sources whose last turn failed."""
+the org's document sources whose last turn failed, and its Slack sources whose oldest
+followed channel waits for its notice past the cutoff."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -188,6 +190,7 @@ _REGISTRY = [
     ("o1", "team", "fixed", "namespace", "shared", "gdrive", 1, 1),
     ("o1", "team", "broke", "namespace", "shared", "gdrive", 1, 1),
     ("o1", "team", "drive", "mirrored", "shared", "gdrive", 1, 1),  # a mirrored source
+    ("o1", "team", "chat", "mirrored", "shared", "slack", 1, 1),  # a mirrored Slack source
     ("o1", "team", "mine", "mirrored", "connected", "notion", 1, 1),  # a person's own
     ("o1", "team", "linked", "namespace", "connected", "gdrive", 1, 1),  # a connected one
     ("o1", _MIRROR, "drive-id", "namespace", "shared", "gdrive", 1, 1),  # in a mirror
@@ -211,6 +214,7 @@ _STATES = [
     ("o1", "team", "knowledge_source:broke", "ok", "2026-02-01T00:00:00+00:00", 1),
     ("o1", "team", "knowledge_source:broke", "failed", "2026-03-01T00:00:00+00:00", 2),
     ("o1", "team", "knowledge_source:drive", "failed", "2026-03-09T00:00:00+00:00", 1),
+    ("o1", "team", "knowledge_source:chat", "failed", "2026-03-09T00:00:00+00:00", 1),
     ("o1", "team", "knowledge_source:mine", "credential_invalid", "2026-03-09T00:00:00+00:00", 1),
     ("o1", "team", "knowledge_source:linked", "failed", "2026-03-09T00:00:00+00:00", 1),
     ("o1", _MIRROR, "knowledge_source:drive-id", "failed", "2026-03-09T00:00:00+00:00", 1),
@@ -310,3 +314,282 @@ async def test_the_sources_read_leaves_out_the_collections_the_caller_cannot_rea
         assert (failing, names) == (4, ["minutes", "runbooks", "decks", "broke"])
     else:
         assert (failing, names) == (3, ["runbooks", "decks", "broke"])
+
+
+# Sources whose oldest followed channel waits for its notice: (namespace, source, access,
+# credential mode, source kind, active, the time its oldest channel began to wait; '' for
+# none). A mirrored Slack source's namespace row keeps the time alone.
+_FOLLOWING = [
+    ("team", "past", "namespace", "shared", "slack", 1, "2026-03-01T08:00:00+00:00"),
+    ("team", "inside", "namespace", "shared", "slack", 1, "2026-03-05T00:00:00+00:00"),
+    ("team", "edge", "namespace", "shared", "slack", 1, "2026-03-02T00:00:00+00:00"),
+    ("team", "settled", "namespace", "shared", "slack", 1, ""),  # none waits: an empty object
+    ("ops", "older", "namespace", "shared", "slack", 1, "2026-02-27T00:00:00+00:00"),
+    ("paused", "idle", "namespace", "shared", "slack", 1, "2026-02-01T00:00:00+00:00"),
+    ("col-board", "minutes", "namespace", "shared", "slack", 1, "2026-02-28T00:00:00+00:00"),
+    ("team", "drive", "mirrored", "shared", "gdrive", 1, "2026-02-01T00:00:00+00:00"),
+    ("team", "linked", "mirrored", "connected", "slack", 1, "2026-02-01T00:00:00+00:00"),
+    ("team", "private", "mirrored", "shared", "slack", 1, "2026-02-26T00:00:00+00:00"),
+    ("team", "recent", "mirrored", "shared", "slack", 1, "2026-03-04T00:00:00+00:00"),
+    ("team", "removed", "namespace", "shared", "slack", 0, "2026-02-01T00:00:00+00:00"),
+    (_MIRROR, "copy", "namespace", "shared", "slack", 1, "2026-02-01T00:00:00+00:00"),
+]
+_CUTOFF = "2026-03-02T00:00:00+00:00"
+
+
+def _waiting_rows() -> list[str]:
+    registry = ", ".join(
+        f"('o1', '{ns}', '{name}', '{access}', '{mode}', '{kind}', {active}, 1)"
+        for ns, name, access, mode, kind, active, _ in _FOLLOWING
+    )
+
+    def detail(name: str, access: str, since: str) -> str:
+        oldest = {"id": f"C0{name.upper()}", "name": f"eng-{name}", "since": since}
+        if access == "mirrored":
+            oldest = {"since": since}
+        return json.dumps({"status": "ok", "follow_pending_oldest": oldest if since else {}})
+
+    states = ", ".join(
+        f"('o1', '{ns}', 'knowledge_source:{name}', '{detail(name, access, since)}', 1)"
+        for ns, name, access, _, _, _, since in _FOLLOWING
+    )
+    return [
+        ddl("knowledge_sources"),
+        ddl("code_index_state"),
+        ddl("namespaces"),
+        "INSERT INTO loom.knowledge_sources (org, namespace, name, source_id, access, "
+        "credential_mode, source_kind, active, version) "
+        "SELECT o, ns, n, generateUUIDv4(), a, m, k, act, v FROM values("
+        "'o String, ns String, n String, a String, m String, k String, act Bool, v UInt64', "
+        f"{registry})",
+        f"INSERT INTO loom.code_index_state (org, namespace, state_key, detail, version) "
+        f"VALUES {states}",
+        "INSERT INTO loom.namespaces (org, namespace, owner_email, active) VALUES "
+        "('o1', 'team', '', true), ('o1', 'paused', '', false)",
+    ]
+
+
+async def test_the_waiting_read_names_each_served_source_past_the_cutoff_the_longest_first() -> (
+    None
+):
+    """Fails when a source inside the cutoff, one with no channel waiting, a mirrored
+    source that is not a shared Slack one, a removed source, a mirror's own state or an
+    inactive namespace's source is named, or when the sample is not the longest waiting
+    first. A shared mirrored Slack source is named with no channel id or name."""
+    from server.knowledge.store import sources
+
+    ch: Any = LocalCH(*_waiting_rows())
+
+    waiting, sample = await sources.notice_waiting_sources(
+        "o1", sample=5, cutoff=_CUTOFF, scope="", scope_params={}, ch=ch
+    )
+
+    assert waiting == 5
+    assert sample == [
+        {
+            "namespace": "team",
+            "name": "private",
+            "channel_id": "",
+            "channel_name": "",
+            "waiting_since": "2026-02-26T00:00:00+00:00",
+        },
+        {
+            "namespace": "ops",
+            "name": "older",
+            "channel_id": "C0OLDER",
+            "channel_name": "eng-older",
+            "waiting_since": "2026-02-27T00:00:00+00:00",
+        },
+        {
+            "namespace": "col-board",
+            "name": "minutes",
+            "channel_id": "C0MINUTES",
+            "channel_name": "eng-minutes",
+            "waiting_since": "2026-02-28T00:00:00+00:00",
+        },
+        {
+            "namespace": "team",
+            "name": "past",
+            "channel_id": "C0PAST",
+            "channel_name": "eng-past",
+            "waiting_since": "2026-03-01T08:00:00+00:00",
+        },
+        {
+            "namespace": "team",
+            "name": "edge",
+            "channel_id": "C0EDGE",
+            "channel_name": "eng-edge",
+            "waiting_since": "2026-03-02T00:00:00+00:00",
+        },
+    ]
+    waiting, sample = await sources.notice_waiting_sources(
+        "o1", sample=2, cutoff="2026-02-27T23:59:59+00:00", scope="", scope_params={}, ch=ch
+    )
+    assert (waiting, [s["name"] for s in sample]) == (2, ["private", "older"])
+    assert await sources.notice_waiting_sources(
+        "o2", sample=5, cutoff=_CUTOFF, scope="", scope_params={}, ch=ch
+    ) == (0, [])
+
+
+@pytest.mark.parametrize("readable", [[], ["col-board"]], ids=["no-grant", "granted"])
+async def test_the_waiting_read_leaves_out_the_collections_the_caller_cannot_read(
+    monkeypatch: pytest.MonkeyPatch, readable: list[str]
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from server.auth import context
+    from server.knowledge.store import sources
+
+    admin = SimpleNamespace(has_role=lambda role: False)
+    monkeypatch.setattr(context, "current_auth", lambda: admin)
+    monkeypatch.setattr("server.auth.sharing.readable", AsyncMock(return_value=readable))
+    where, params = await context.collection_clause("o1")
+    ch: Any = LocalCH(*_waiting_rows())
+
+    waiting, sample = await sources.notice_waiting_sources(
+        "o1", sample=5, cutoff=_CUTOFF, scope=where, scope_params=params, ch=ch
+    )
+
+    names = [s["name"] for s in sample]
+    assert (waiting, names) == (
+        (5, ["private", "older", "minutes", "past", "edge"])
+        if readable
+        else (4, ["private", "older", "past", "edge"])
+    )
+
+
+def test_the_waiting_and_failing_reads_share_one_served_source_filter() -> None:
+    """Fails when one of the two statements drifts from the filter that holds them to the
+    sources every reader of their namespace sees, on either authority, or when the failing
+    read admits a mirrored Slack source the waiting read admits."""
+    from server.knowledge.store import pg_sources, sources
+
+    scope = " AND namespace != 'x'"
+    served, waiting = sources._SERVED_STATES, sources._WAITING_STATES
+    assert f"{scope}{served}" in sources._failing_sources_sql(scope)
+    assert f"{scope}{waiting}" in sources._notice_waiting_sql(scope)
+    slack = "(access = 'mirrored' AND source_kind = 'slack')"
+    assert slack in waiting and slack not in served
+    assert pg_sources._served(scope) in pg_sources._failing(scope)
+    assert pg_sources._served(scope, mirrored_slack=True) in pg_sources._notice_waiting(scope)
+
+
+async def test_a_source_whose_only_waiting_channel_the_app_left_is_no_longer_named() -> None:
+    """Removing the app from a channel settles its wait with nothing read: fails when the
+    resolutions that drop the source's only waiting channel leave a `follow_pending_oldest`
+    the waiting read still names. The states are the follow item's own resolutions: the
+    channel found, then missing from two complete listings."""
+    from server.knowledge.domain import slack_follow
+    from server.knowledge.store import sources
+
+    notice = "a" * 64
+    found = [
+        slack_follow.Candidate("C0API", "eng-api", private=False, shared=False, archived=False)
+    ]
+
+    def resolved(
+        listings: list[list[slack_follow.Candidate]], at: str = "2026-02-27T00:00:00+00:00"
+    ) -> str:
+        entries: dict[str, Any] = {}
+        follow = slack_follow.FollowItem(("eng-*",))
+        for listed in listings:
+            entries = dict(
+                slack_follow.resolve(
+                    listed,
+                    entries,
+                    follow=follow,
+                    explicit=frozenset(),
+                    claimed=frozenset(),
+                    cap=500,
+                    notice_sha256=notice,
+                    private_allowed=False,
+                    looked_up={},
+                    confirmed={},
+                    now=at,
+                ).entries
+            )
+        count, oldest = slack_follow.pending_summary(entries, {}, follow, notice)
+        detail = {"slack_channels": entries, "follow_pending_count": count}
+        return json.dumps(detail | {"follow_pending_oldest": oldest})
+
+    states = {"waits": resolved([found]), "left": resolved([found, [], []])}
+    ch: Any = LocalCH(
+        ddl("knowledge_sources"),
+        ddl("code_index_state"),
+        ddl("namespaces"),
+        "INSERT INTO loom.knowledge_sources (org, namespace, name, source_id, access, "
+        "credential_mode, source_kind, active, version) VALUES "
+        + ", ".join(
+            f"('o1', 'team', '{n}', generateUUIDv4(), 'namespace', 'shared', 'slack', true, 1)"
+            for n in states
+        ),
+        "INSERT INTO loom.code_index_state (org, namespace, state_key, detail, version) VALUES "
+        + ", ".join(f"('o1', 'team', 'knowledge_source:{n}', '{d}', 1)" for n, d in states.items()),
+    )
+
+    waiting, sample = await sources.notice_waiting_sources(
+        "o1", sample=5, cutoff=_CUTOFF, scope="", scope_params={}, ch=ch
+    )
+
+    assert json.loads(states["left"])["slack_channels"] == {}
+    assert (waiting, [(s["name"], s["channel_id"]) for s in sample]) == (1, [("waits", "C0API")])
+
+
+async def test_a_private_channel_waiting_for_its_notice_is_named_by_its_time_alone() -> None:
+    """Fails when the waiting read answers the id or name of a private channel that waits
+    for its notice in a namespace-access source, whose sync state is its namespace row:
+    every viewer of the namespace reads the incident. A source of private channels keeps
+    the waiting time alone (`slack_follow.pending_summary`)."""
+    from server.knowledge.domain import slack_follow
+    from server.knowledge.store import sources
+
+    notice, since = "a" * 64, "2026-02-27T00:00:00+00:00"
+    follow = slack_follow.FollowItem(("secret-*",))
+    listed = [
+        slack_follow.Candidate(
+            "G0SECRET1", "secret-plans", private=True, shared=False, archived=False
+        )
+    ]
+    entries = slack_follow.resolve(
+        listed,
+        {},
+        follow=follow,
+        explicit=frozenset(),
+        claimed=frozenset(),
+        cap=500,
+        notice_sha256=notice,
+        private_allowed=True,
+        looked_up={},
+        confirmed={},
+        now=since,
+    ).entries
+    count, oldest = slack_follow.pending_summary(entries, {}, follow, notice, named=False)
+    detail = json.dumps({"follow_pending_count": count, "follow_pending_oldest": oldest})
+    ch: Any = LocalCH(
+        ddl("knowledge_sources"),
+        ddl("code_index_state"),
+        ddl("namespaces"),
+        "INSERT INTO loom.knowledge_sources (org, namespace, name, source_id, access, "
+        "credential_mode, source_kind, active, version) VALUES "
+        "('o1', 'team', 'secret', generateUUIDv4(), 'namespace', 'shared', 'slack', true, 1)",
+        "INSERT INTO loom.code_index_state (org, namespace, state_key, detail, version) VALUES "
+        f"('o1', 'team', 'knowledge_source:secret', '{detail}', 1)",
+    )
+
+    waiting, sample = await sources.notice_waiting_sources(
+        "o1", sample=5, cutoff=_CUTOFF, scope="", scope_params={}, ch=ch
+    )
+
+    assert (waiting, sample) == (
+        1,
+        [
+            {
+                "namespace": "team",
+                "name": "secret",
+                "channel_id": "",
+                "channel_name": "",
+                "waiting_since": since,
+            }
+        ],
+    )

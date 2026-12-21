@@ -11,6 +11,7 @@ const KINDS: Record<string, string> = {
   run: "A run",
   contrast: "Two sessions compared",
   document: "An imported document",
+  memory: "A memory of another namespace",
   extracted: "Extracted from messages",
   observed: "Captured from tool activity",
   consolidated: "Consolidated from other memories",

@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from server.code.app.index import bootstrap, gitrepo, mirror_locks, mirrors, pass_fetch, sandbox
+from server.code.app.index import repo_registry as reg
 from server.settings import settings
 
 
@@ -456,6 +457,23 @@ def _old_file(path: Any) -> None:
     os.utime(path, (t, t))
 
 
+# A row whose remote decides its repository's key: the port is in the key and not in the
+# name.
+_KEPT = {
+    "org": "org-a",
+    "namespace": "code-api",
+    "repo": "git.example/acme/api",
+    "git_remote": "https://git.example:8443/acme/api.git",
+    "active": True,
+}
+
+
+def _kept_names() -> tuple[str, str]:
+    """The names of the mirror and the base checkout the entry of the row `_KEPT` has."""
+    cfg = reg.row_to_config(_KEPT)
+    return os.path.basename(cfg.git_dir), os.path.basename(cfg.scip_checkout_dir)
+
+
 @pytest.mark.asyncio
 async def test_the_sweep_removes_what_no_active_entry_names(monkeypatch, tmp_path) -> None:
     from server.code.store import index as store
@@ -463,17 +481,25 @@ async def test_the_sweep_removes_what_no_active_entry_names(monkeypatch, tmp_pat
     root = tmp_path / "self"
     monkeypatch.setattr(settings, "code_repos_root", str(root))
     monkeypatch.setattr(settings, "code_self_service_enabled", True)
-    for name in ("o__kept.git", "o__removed.git", "checkout-code-kept", "checkout-code-gone"):
+    mirror, checkout = _kept_names()
+    # The row names the mirror of the remote it is fetched from and the checkout of its
+    # org and namespace. The mirror of its name with no remote, `git-example__acme__api.git`
+    # and `checkout-code-api` are no entry's directories.
+    unnamed = os.path.basename(reg.git_dir_for("org-a", "git.example/acme/api", ""))
+    assert unnamed != mirror
+    for name in (mirror, unnamed, "git-example__acme__api.git", "o__removed.git"):
         _old(root / name)
-    _old(root / "o__kept.git.partial-1234-5678")  # a half-done clone
+    for name in (checkout, "checkout-code-api", "checkout-code-gone"):
+        _old(root / name)
+    _old(root / f"{mirror}.partial-1234-5678")  # a half-done clone
     (root / "o__young.git").mkdir()  # cloned a moment ago for an entry just added
-    for lock in ("o__kept.git.fetch-lock", "o__removed.git.fetch-lock", "o__gone.git.clone-lock"):
+    for lock in (f"{mirror}.fetch-lock", "o__removed.git.fetch-lock", "o__gone.git.clone-lock"):
         _old_file(root / lock)
 
     class _Repo:
         async def registry_rows(self) -> list[dict[str, Any]]:
             return [
-                {"org": "o", "namespace": "code-kept", "repo": "o/kept", "active": True},
+                _KEPT,
                 # An operator entry's access row names no self-service clone.
                 {
                     "org": "o",
@@ -496,23 +522,89 @@ async def test_the_sweep_removes_what_no_active_entry_names(monkeypatch, tmp_pat
     _repos(monkeypatch, [])
     removed = {os.path.basename(p) for p in await mirrors.sweep()}
     assert removed == {
+        unnamed,
+        "git-example__acme__api.git",
         "o__removed.git",
+        "checkout-code-api",
         "checkout-code-gone",
-        "o__kept.git.partial-1234-5678",
+        f"{mirror}.partial-1234-5678",
         "o__removed.git.fetch-lock",
         "o__gone.git.clone-lock",
     }
-    assert {p.name for p in root.iterdir() if p.is_file()} == {
-        "o__kept.git.fetch-lock",
-        "o__kept.git.clone-lock",
-        "o__removed.git.clone-lock",  # taken to remove the mirror: a later sweep's
-        ".sweep-lock",
+    # A mirror is removed under its three locks, and their files are a later sweep's. The
+    # fetch lock of `o__removed.git` was old: this sweep removed it after its mirror.
+    taken = {
+        f"{name}{lock}"
+        for name in (unnamed, "git-example__acme__api.git", "o__removed.git")
+        for lock in (".clone-lock", ".fetch-lock", ".gc-lock")
     }
-    assert sorted(p.name for p in root.iterdir() if p.is_dir()) == [
-        "checkout-code-kept",
-        "o__kept.git",
-        "o__young.git",
-    ]
+    assert {p.name for p in root.iterdir() if p.is_file()} == {
+        f"{mirror}.fetch-lock",
+        f"{mirror}.clone-lock",  # taken to remove the half-done clone
+        ".sweep-lock",
+    } | (taken - {"o__removed.git.fetch-lock"})
+    assert sorted(p.name for p in root.iterdir() if p.is_dir()) == sorted(
+        [checkout, mirror, "o__young.git"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_keeps_a_mirror_whose_repository_is_named_like_a_checkout(
+    monkeypatch, tmp_path
+) -> None:
+    """A mirror's name starts with its repository's: one that starts `checkout-` is
+    still the mirror an entry names, and the sweep removes only the checkout no entry
+    names."""
+    from server.code.store import index as store
+
+    root = tmp_path / "self"
+    monkeypatch.setattr(settings, "code_repos_root", str(root))
+    monkeypatch.setattr(settings, "code_self_service_enabled", True)
+    row = {"org": "o", "namespace": "code-checkout-api", "repo": "o/checkout-api", "active": True}
+    mirror = os.path.basename(reg.row_to_config(row).git_dir)
+    assert mirror.startswith("checkout-api_")
+    for name in (mirror, "checkout-code-gone"):
+        _old(root / name)
+
+    class _Repo:
+        async def registry_rows(self) -> list[dict[str, Any]]:
+            return [row]
+
+    monkeypatch.setattr(store, "CodeRepo", _Repo)
+    _repos(monkeypatch, [])
+    assert {os.path.basename(p) for p in await mirrors.sweep()} == {"checkout-code-gone"}
+    assert [p.name for p in root.iterdir() if p.is_dir()] == [mirror]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock", [".clone-lock", ".fetch-lock", ".gc-lock"])
+async def test_the_sweep_leaves_a_mirror_no_entry_names_while_one_of_its_locks_is_held(
+    monkeypatch, tmp_path, lock
+) -> None:
+    """A clone, a fetch and a gc each hold their lock while they write in a mirror: the
+    sweep leaves a mirror no entry names to the job that holds one, and the next sweep
+    removes it once the lock is free."""
+    from server.code.store import index as store
+
+    root = tmp_path / "self"
+    monkeypatch.setattr(settings, "code_repos_root", str(root))
+    monkeypatch.setattr(settings, "code_self_service_enabled", True)
+    mirror = root / os.path.basename(reg.git_dir_for("org-b", "git.example/acme/team", ""))
+    _old(mirror)
+
+    class _Repo:
+        async def registry_rows(self) -> list[dict[str, Any]]:
+            return []
+
+    monkeypatch.setattr(store, "CodeRepo", _Repo)
+    _repos(monkeypatch, [])
+    held = mirror_locks.try_lock(f"{mirror}{lock}")
+    assert held is not None
+    try:
+        assert await mirrors.sweep() == [] and mirror.is_dir()
+    finally:
+        os.close(held)
+    assert await mirrors.sweep() == [str(mirror)] and not mirror.exists()
 
 
 @pytest.mark.asyncio
@@ -527,10 +619,11 @@ async def test_the_sweep_keeps_the_tier_checkouts_of_an_entry_naming_no_producer
     root = tmp_path / "self"
     monkeypatch.setattr(settings, "code_repos_root", str(root))
     monkeypatch.setattr(settings, "code_self_service_enabled", True)
+    _, checkout = _kept_names()
     kept = (
-        "checkout-code-kept",
-        "checkout-code-kept.python",
-        "checkout-code-kept.typescript",
+        checkout,
+        f"{checkout}.python",
+        f"{checkout}.typescript",
         "checkout-code-cfg",
         "checkout-code-cfg.python",
         "checkout-code-cfg.typescript",
@@ -540,7 +633,7 @@ async def test_the_sweep_keeps_the_tier_checkouts_of_an_entry_naming_no_producer
 
     class _Repo:
         async def registry_rows(self) -> list[dict[str, Any]]:
-            return [{"org": "o", "namespace": "code-kept", "repo": "o/kept", "active": True}]
+            return [_KEPT]
 
     cfg = _Cfg(str(root / "o__cfg.git"), "code-cfg")
     cfg.scip_checkout_dir = str(root / "checkout-code-cfg")
@@ -562,12 +655,13 @@ async def test_named_paths_keep_jvm_checkout(monkeypatch, tmp_path) -> None:
     root = tmp_path / "self"
     monkeypatch.setattr(settings, "code_repos_root", str(root))
     monkeypatch.setattr(settings, "code_self_service_enabled", True)
-    for name in ("checkout-code-kept.jvm", "checkout-code-cfg.jvm", "checkout-code-gone.jvm"):
+    _, checkout = _kept_names()
+    for name in (f"{checkout}.jvm", "checkout-code-cfg.jvm", "checkout-code-gone.jvm"):
         _old(root / name)
 
     class _Repo:
         async def registry_rows(self) -> list[dict[str, Any]]:
-            return [{"org": "o", "namespace": "code-kept", "repo": "o/kept", "active": True}]
+            return [_KEPT]
 
     cfg = _Cfg(str(root / "o__cfg.git"), "code-cfg")
     cfg.scip_checkout_dir = str(root / "checkout-code-cfg")
@@ -575,10 +669,9 @@ async def test_named_paths_keep_jvm_checkout(monkeypatch, tmp_path) -> None:
     _repos(monkeypatch, [cfg])
     removed = {os.path.basename(p) for p in await mirrors.sweep()}
     assert removed == {"checkout-code-gone.jvm"}
-    assert sorted(p.name for p in root.iterdir() if p.is_dir()) == [
-        "checkout-code-cfg.jvm",
-        "checkout-code-kept.jvm",
-    ]
+    assert sorted(p.name for p in root.iterdir() if p.is_dir()) == sorted(
+        ["checkout-code-cfg.jvm", f"{checkout}.jvm"]
+    )
 
 
 @pytest.mark.asyncio
@@ -652,6 +745,36 @@ async def test_an_unreadable_registry_sweeps_nothing(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(store, "CodeRepo", _Down)
     _repos(monkeypatch, [])
     assert await mirrors.sweep() == [] and (root / "o__r.git").is_dir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["git.example/acme/team", "team", ""])
+async def test_a_row_whose_mirror_cannot_be_named_sweeps_nothing(
+    monkeypatch, tmp_path, name
+) -> None:
+    """A row that holds no remote and a name that gives none has no mirror name: the
+    active entries are not known for sure, so the sweep removes nothing and does not
+    raise, as with an unreadable registry."""
+    from server.code.store import index as store
+
+    root = tmp_path / "self"
+    monkeypatch.setattr(settings, "code_repos_root", str(root))
+    monkeypatch.setattr(settings, "code_self_service_enabled", True)
+    for gone in ("o__r.git", "checkout-code-gone"):
+        _old(root / gone)
+
+    class _Repo:
+        async def registry_rows(self) -> list[dict[str, Any]]:
+            return [_KEPT, {"org": "org-a", "namespace": "code-team", "repo": name, "active": True}]
+
+    monkeypatch.setattr(store, "CodeRepo", _Repo)
+    _repos(monkeypatch, [])
+    assert await mirrors.sweep() == []
+    assert await mirrors.sweep_caches() == []
+    assert sorted(p.name for p in root.iterdir() if p.is_dir()) == [
+        "checkout-code-gone",
+        "o__r.git",
+    ]
 
 
 @pytest.mark.asyncio

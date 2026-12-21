@@ -33,8 +33,8 @@ from server.core.repo_base import _CHClient, _default_client
 
 TABLE = "loom.graph_projections"
 
-# Projections of one namespace recorded at once; one more is not
-# waited on by walks of other processes.
+# Projections of one namespace recorded at once; one whose begin claims no slot is
+# not waited on by walks of other processes.
 SLOTS = 32
 # Tries of a version-checked raise that loses to a concurrent one.
 _RAISE_TRIES = 8
@@ -128,7 +128,8 @@ class KeeperLayout:
         return True
 
     async def begin(self, ch: _CHClient, org: str, namespace: str, *, stale_s: float) -> str | None:
-        """The slot key claimed, or None when every slot is held."""
+        """The slot key claimed, or None when it claims none: every slot is held, or the
+        free ones it tried were taken first by other begins."""
         first = self._slot(org, namespace, random.randrange(SLOTS))
         if await self._claim(ch, org, namespace, first):
             return first

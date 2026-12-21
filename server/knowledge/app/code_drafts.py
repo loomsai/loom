@@ -32,7 +32,7 @@ CODE_DRAFT_READER_MIGRATION: Final = 252
 ROUTE: Final = "internal:code_draft"
 
 # The most addresses `purpose_lines` reads a call: an index page's modules.
-PURPOSE_LINES_MAX: Final = 500
+PURPOSE_LINES_MAX: Final = 500  # not a setting: equals draft_doc.INDEX_MODULES_MAX
 
 CodeDraftOutcome = Literal["draft", "unchanged", "conflict"]
 
@@ -118,6 +118,7 @@ async def refuse_protected(org: str, namespace: str, source_uri: str) -> None:
     """Raise the 423 `write_code_draft` would answer the caller at `source_uri`, an agent on
     a protected document or under a protected prefix, before any text is made for it: the
     protection does not depend on the text. A person passes with no read."""
+    # not served: the prior row a protection refusal judges; no text leaves it
     actor = document_rules.review_actor()
     if document_review.is_person(actor):
         return

@@ -28,7 +28,6 @@ from server.tasks.domain.reliance import Revision, revisions_of
 # not a setting: 512 pairs of a 20-digit version and a 64-character hash fit one bound parameter
 PAIR_CAP = 512
 DEFAULT_WINDOW_DAYS = 30  # not a setting: the default of an input
-MAX_WINDOW_DAYS = 190  # not a setting: follows the TTL of loom.read_receipts
 # A memory version inside these bounds is the write time of its row in nanoseconds
 # (2001 to 2096), as the curation reads a version. A document's and a skill's version is
 # a revision number, far below.
@@ -137,13 +136,14 @@ def written_at(kind: str, revision: Revision | None) -> datetime | None:
 
 
 def window_of(
-    since: datetime | None, until: datetime | None, now: datetime
+    since: datetime | None, until: datetime | None, now: datetime, max_days: int
 ) -> tuple[datetime, datetime] | str:
     """The window a read covers, as naive UTC whole seconds, or the reason it is refused.
 
     `until` unset or later than `now` is `now`; `since` unset is DEFAULT_WINDOW_DAYS
-    before `until`. A receipt's time is a whole second: `since` starts at its second,
-    and an `until` inside a second ends after it."""
+    before `until`. A window spans at most `max_days`, the days a read receipt is kept
+    (`retention_read_receipts_days`). A receipt's time is a whole second: `since` starts
+    at its second, and an `until` inside a second ends after it."""
     out_of_range = "since and until must be dates between 1970 and 9999"
     try:
         end = min(to_naive_utc(until) or now, now)
@@ -154,9 +154,9 @@ def window_of(
         return out_of_range
     if start >= end:
         return "since must be before until and before now"
-    if end - start > timedelta(days=MAX_WINDOW_DAYS):
+    if end - start > timedelta(days=max_days):
         return (
-            f"the window spans at most {MAX_WINDOW_DAYS} days, as long as a read receipt is"
+            f"the window spans at most {max_days} days, as long as a read receipt is"
             " kept; shorten it"
         )
     start = start.replace(microsecond=0)

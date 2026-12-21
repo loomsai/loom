@@ -60,7 +60,7 @@ jobs:
       - name: Report Go SDK changed-line coverage
         if: steps.go-coverage.outcome == 'success'
         continue-on-error: true
-        uses: ClickHouse/loom/.github/actions/patch-coverage@63aa00bd388a5636573edaa5b10f34224785e018
+        uses: ClickHouse/loom/.github/actions/patch-coverage@f6618b4849338300e5ffdb3399c812afb8294b18
         with:
           component: Go SDK
           working-directory: sdk/go
@@ -76,6 +76,10 @@ jobs:
           assert not any(row.get("Action") == "fail" for row in rows)
           vectors = any(row.get("Action") == "pass" and row.get("Test") == "TestSessionProtectionVectors" for row in rows)
           assert vectors, "The shared session protection vectors did not run"
+          applied = any(row.get("Action") == "pass" and row.get("Test") == "TestNotAppliedVectors" for row in rows)
+          assert applied, "The shared not-applied vectors did not run"
+          parity = any(row.get("Action") == "pass" and row.get("Test") == "TestReadParity" for row in rows)
+          assert parity, "The shared read parity vectors did not run"
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
               output.write(f"Go: build and vet passed; {passed} tests passed with the race detector.\n")
           PY
@@ -165,7 +169,7 @@ jobs:
       - name: Report Java SDK changed-line coverage
         if: steps.java-coverage.outcome == 'success'
         continue-on-error: true
-        uses: ClickHouse/loom/.github/actions/patch-coverage@63aa00bd388a5636573edaa5b10f34224785e018
+        uses: ClickHouse/loom/.github/actions/patch-coverage@f6618b4849338300e5ffdb3399c812afb8294b18
         with:
           component: Java SDK
           source-root: sdk/java/src/main/java
@@ -259,7 +263,7 @@ jobs:
       - name: Report .NET SDK changed-line coverage
         if: steps.dotnet-coverage.outcome == 'success'
         continue-on-error: true
-        uses: ClickHouse/loom/.github/actions/patch-coverage@63aa00bd388a5636573edaa5b10f34224785e018
+        uses: ClickHouse/loom/.github/actions/patch-coverage@f6618b4849338300e5ffdb3399c812afb8294b18
         with:
           component: .NET SDK
           working-directory: sdk/dotnet
@@ -314,7 +318,7 @@ jobs:
             sdk/ruby
             sdk/testdata
       - name: Install Ruby
-        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1.346.0
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.4.13"
           bundler-cache: false
@@ -327,7 +331,7 @@ jobs:
       - name: Report Ruby SDK changed-line coverage
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        uses: ClickHouse/loom/.github/actions/patch-coverage@63aa00bd388a5636573edaa5b10f34224785e018
+        uses: ClickHouse/loom/.github/actions/patch-coverage@f6618b4849338300e5ffdb3399c812afb8294b18
         with:
           component: Ruby SDK
           working-directory: sdk/ruby

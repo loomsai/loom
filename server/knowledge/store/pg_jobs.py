@@ -2,11 +2,11 @@
 
 A job is one row, revised in place: `row` holds every column of
 loom.knowledge_ingestions, and the queue's columns sit beside it. Once a version is
-committed here it is also inserted into loom.knowledge_ingestions, which reports,
-`knowledge.inspect` and a build that predates this table read. That projection is best
-effort: each version carries the whole row, so the next save repairs a version that did
-not land (and `ingest_run._take` projects an ended job's last one again), and a reader
-that must not miss a job (the originals sweep, `ingest_jobs`) reads this table.
+committed here it is also inserted into loom.knowledge_ingestions, which reports and
+`knowledge.inspect` read. That projection is best effort: each version carries the whole
+row, so the next save repairs a version that did not land, and an ended job's last version
+that did not land stays behind until the job expires. A reader that must not miss a job
+(the originals sweep, a user erasure, `ingest_jobs`) reads this table.
 
 A run holds the job by its row alone (`JobLease`): a take claims it only once its
 `lease_until` has passed, raises its `lease_token` and leases it, on the Postgres clock, and
@@ -23,10 +23,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from server.core import election_fence, org_registry, pg
+from server.core.datetimes import to_naive_utc
 from server.core.leases import Lease
-from server.knowledge.domain.owed_originals import OPEN_JOB
+from server.core.naming import NOT_RESERVED_PG
+from server.knowledge.domain.owed_originals import ENDED_JOB, OPEN_JOB
 from server.knowledge.store import ingestions
-from server.knowledge.store.ingestions import TIME_COLUMNS
+from server.knowledge.store.ingestions import TIME_COLUMNS, Lane
 
 log = logging.getLogger(__name__)
 
@@ -43,12 +45,6 @@ _COLUMNS = (
 )
 _VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb"
 _INSERT = f"INSERT INTO loom.knowledge_jobs ({_COLUMNS}) VALUES ({_VALUES})"
-# A version ClickHouse holds past the one held here: a build that predates this table
-# ran the job.
-_ADOPT = (
-    "UPDATE loom.knowledge_jobs SET state = $4, next_attempt_at = $5, updated_at = $6,"
-    f" version = $7, row = $8::jsonb WHERE {_KEY} AND version < $7"
-)
 _SAVE = (
     "UPDATE loom.knowledge_jobs SET state = $4, next_attempt_at = $5, updated_at = $6,"
     f" version = $7, row = $8::jsonb WHERE {_KEY} AND lease_token = $9 RETURNING 1"
@@ -71,47 +67,112 @@ _RENEW = (
 _RELEASE = (
     f"UPDATE loom.knowledge_jobs SET lease_until = '-infinity' WHERE {_KEY} AND lease_token = $4"
 )
-# A job the queue offers: its source's oldest open job, not leased, and pending and due,
-# or left processing by a run that has not saved it for $1 seconds (a pass cut off at its
-# deadline releases the lease, and its job waits that long, as under ClickHouse); not of
-# an org `work_refused` lists ($3) or a deleted one.
-_OFFERED = (
-    f"{OPEN_JOB} AND {_LIVE} AND lease_until < now()"
-    " AND ((state = 'pending' AND next_attempt_at <= now())"
-    " OR (state = 'processing' AND updated_at <= now() - make_interval(secs => $1)))"
-    # The earlier job is probed for each job the terms above let through: as NOT EXISTS the
-    # planner may make it an anti join, which reads the index from the first org.
-    # Unqualified names inside resolve to the earlier job `e`.
-    " AND (SELECT 1 FROM loom.knowledge_jobs e WHERE e.org = j.org"
-    f" AND e.namespace = j.namespace AND e.source_uri = j.source_uri AND {OPEN_JOB}"
-    f" AND {_LIVE} AND (created_at, ingestion_id) < (j.created_at, j.ingestion_id)"
-    " LIMIT 1) IS NULL"
-    f" AND {org_registry.pg_refused_sql('j.org', 3)}"
+
+
+def _lane_sql(lane: Lane, row: str = "row") -> str:
+    """Whether the job whose row is `row` is of `lane`; the two split every row. A row with
+    no `transcript_sha256` (an older build's save drops the key) is read as one with none
+    stored, as ClickHouse reads its column's default and `media.in_transcribe_lane` reads
+    it. The transcribe lane's is the text of `knowledge_jobs_transcribe_open`'s predicate,
+    whose declaration holds no comma (`pg_online_index`): `IS NULL` stands for `coalesce`."""
+    if lane is Lane.TRANSCRIBE:
+        return (
+            f"(({row}->>'format') = 'audio' OR ({row}->>'format') = 'video')"
+            f" AND (({row}->>'transcript_sha256') = '' OR ({row}->>'transcript_sha256') IS NULL)"
+        )
+    return (
+        f"NOT (coalesce({row}->>'format', '') IN ('audio', 'video')"
+        f" AND coalesce({row}->>'transcript_sha256', '') = '')"
+    )
+
+
+# The transcribe lane's open jobs: `knowledge_jobs_transcribe_open`'s predicate, so the
+# planner proves that index holds them.
+TRANSCRIBE_LANE_SQL = (
+    f"(state = 'pending' OR state = 'processing') AND {_lane_sql(Lane.TRANSCRIBE)}"
 )
-# One org a statement: the first org past $4 with a job to offer, wrapping to the first. The
-# orgs are read in order from $4, so the read ends at the first job it offers (`pg_jobs.due`
-# gives the cost). Its namespaces take turns, the one served longest ago first, each
-# offering one job, a stale run before a pending one (`ingestions.due` describes the rules).
-_DUE = f"""
+
+
+def _lane_open(lane: Lane) -> str:
+    """The open jobs of `lane`, over the unqualified columns of the statement's row; the
+    ingest lane's are nearly every open job, which `knowledge_jobs_open` holds."""
+    if lane is Lane.TRANSCRIBE:
+        return TRANSCRIBE_LANE_SQL
+    return f"{OPEN_JOB} AND {_lane_sql(lane)}"
+
+
+def _offered(lane: Lane) -> str:
+    """A job `lane` offers: its source's oldest open job of either lane, not leased, and
+    pending and due, or left processing by a run that has not saved it for $1 seconds (a
+    pass cut off at its deadline releases the lease, and its job waits that long, as under
+    ClickHouse); not of an org `work_refused` lists ($3) or a deleted one."""
+    return (
+        f"{_lane_open(lane)} AND {_LIVE} AND lease_until < now()"
+        " AND ((state = 'pending' AND next_attempt_at <= now())"
+        " OR (state = 'processing' AND updated_at <= now() - make_interval(secs => $1)))"
+        # The earlier job is probed for each job the terms above let through: as NOT EXISTS
+        # the planner may make it an anti join, which reads the index from the first org.
+        # Unqualified names inside resolve to the earlier job `e`, of either lane.
+        " AND (SELECT 1 FROM loom.knowledge_jobs e WHERE e.org = j.org"
+        f" AND e.namespace = j.namespace AND e.source_uri = j.source_uri AND {OPEN_JOB}"
+        f" AND {_LIVE} AND (created_at, ingestion_id) < (j.created_at, j.ingestion_id)"
+        " LIMIT 1) IS NULL"
+        f" AND {org_registry.pg_refused_sql('j.org', 3)}"
+    )
+
+
+_MEDIA = "coalesce(j.row->>'format', '') IN ('audio', 'video')"
+# The times of a due namespace's jobs saved within a day that are of `{served}`.
+_SAVED = (
+    "SELECT j.updated_at FROM loom.knowledge_jobs j"
+    " WHERE j.org = (SELECT org FROM pick) AND j.namespace = d.namespace"
+    " AND j.updated_at > now() - interval '1 day' AND {served}"
+)
+
+
+def _served_sql(lane: Lane) -> str:
+    """The times of the jobs `lane` took, as `ingestions.served_sql` names them, of a due
+    namespace. Its jobs past pending are read on `knowledge_jobs_served`; the audio and
+    video jobs the transcribe lane handed on, pending in the ingest queue with their
+    transcript, on `knowledge_jobs_open` among the namespace's open jobs."""
+    if lane is Lane.INGEST:
+        return _SAVED.format(served=f"j.state <> 'pending' AND {_lane_sql(lane, 'j.row')}")
+    handed = "coalesce(j.row->>'transcript_sha256', '') <> ''"
+    return (
+        _SAVED.format(served=f"j.state <> 'pending' AND {_MEDIA}")
+        + " UNION ALL "
+        + _SAVED.format(served=f"j.state = 'pending' AND {_MEDIA} AND {handed}")
+    )
+
+
+def _due_sql(lane: Lane) -> str:
+    """One org a statement: the first org past $4 with a job of `lane` to offer, wrapping to
+    the first. The orgs are read in order from $4, so the read ends at the first job it
+    offers (`pg_jobs.due` gives the cost). Its namespaces take turns, the one the lane
+    served longest ago first (`_served_sql`), each offering one job, a stale run before a
+    pending one (`ingestions.due` describes the rules)."""
+    offered = _offered(lane)
+    return f"""
 WITH pick AS (
     SELECT coalesce(
-        (SELECT org FROM loom.knowledge_jobs j WHERE {_OFFERED} AND org > $4
+        (SELECT org FROM loom.knowledge_jobs j WHERE {offered} AND org > $4
          ORDER BY org LIMIT 1),
-        (SELECT org FROM loom.knowledge_jobs j WHERE {_OFFERED} AND org <= $4
+        (SELECT org FROM loom.knowledge_jobs j WHERE {offered} AND org <= $4
          ORDER BY org LIMIT 1)) AS org
 ), due AS (
     SELECT DISTINCT ON (namespace) namespace, next_attempt_at, row
-    FROM loom.knowledge_jobs j WHERE org = (SELECT org FROM pick) AND {_OFFERED}
+    FROM loom.knowledge_jobs j WHERE org = (SELECT org FROM pick) AND {offered}
     ORDER BY namespace, state = 'processing' DESC, next_attempt_at
 )
 SELECT d.row FROM due d LEFT JOIN LATERAL (
-    SELECT max(j.updated_at) AS last_served FROM loom.knowledge_jobs j
-    WHERE j.org = (SELECT org FROM pick) AND j.namespace = d.namespace
-      AND j.state <> 'pending' AND j.updated_at > now() - interval '1 day'
+    SELECT max(updated_at) AS last_served FROM ({_served_sql(lane)}) saved
 ) s ON true
 ORDER BY s.last_served NULLS FIRST, d.next_attempt_at
 LIMIT $2
 """
+
+
+_DUE_SQL: dict[Lane, str] = {lane: _due_sql(lane) for lane in Lane}
 # As loom.knowledge_ingestions' TTL: a job no run has saved for 30 days, oldest first
 # from the retention worker's cursor ($2), on `knowledge_jobs_by_update`.
 # Leader-only (`LEADER_WRITES`): fenced by the workers election's term.
@@ -194,36 +255,13 @@ async def insert(row: dict[str, Any]) -> None:
     await project(row)
 
 
-async def adopt(row: dict[str, Any]) -> None:
-    """ClickHouse's version of a job held here at an older one. A job not held here is
-    never inserted: one an erasure or the expiry deleted stays deleted."""
-    await _write(
-        _ADOPT,
-        row["org"],
-        row["namespace"],
-        row["ingestion_id"],
-        row["state"],
-        _at(row, "next_attempt_at"),
-        _at(row, "updated_at"),
-        int(row["version"]),
-        _encode(row),
-    )
-
-
-async def get(
-    org: str, namespace: str, ingestion_id: str, *, durable: bool = False
-) -> dict[str, Any] | None:
-    """The job as Postgres holds it. `durable`: read in `pg.durable_transaction()`, so a
-    version a cut-off commit left on the primary alone is not returned until the
-    standbys hold it (what a projection to ClickHouse sends)."""
+async def get(org: str, namespace: str, ingestion_id: str) -> dict[str, Any] | None:
+    """The job as Postgres holds it."""
     if not _storable(org, namespace):
         return None
-    sql = f"SELECT row FROM loom.knowledge_jobs WHERE {_KEY}"
-    if durable:
-        async with pg.durable_transaction() as conn:
-            raw = await conn.fetchval(sql, org, namespace, ingestion_id)
-    else:
-        raw = await pg.fetchval(sql, org, namespace, ingestion_id)
+    raw = await pg.fetchval(
+        f"SELECT row FROM loom.knowledge_jobs WHERE {_KEY}", org, namespace, ingestion_id
+    )
     return None if raw is None else _decode(raw)
 
 
@@ -303,7 +341,7 @@ async def save(row: dict[str, Any], token: int) -> Literal["saved", "taken", "go
 
 async def earlier_open(row: dict[str, Any]) -> bool:
     """Whether an open job of `row`'s source held here was created before it. A key
-    Postgres cannot store holds no job here (an older build queued it)."""
+    Postgres cannot store holds no job here."""
     if pg.unstorable([row["org"], row["namespace"], row["source_uri"]]):
         return False
     hit = await pg.fetchval(
@@ -331,36 +369,6 @@ async def open_for_source(org: str, namespace: str, source_uri: str) -> bool:
         source_uri,
     )
     return hit is not None
-
-
-async def held_ids(org: str, namespace: str, ids: list[str]) -> set[str]:
-    """Which of `ids` are jobs held here."""
-    if not ids or not _storable(org, namespace):
-        return set()
-    rows = await pg.fetch(
-        "SELECT ingestion_id FROM loom.knowledge_jobs WHERE org = $1 AND namespace = $2"
-        " AND ingestion_id = ANY($3::text[])",
-        org,
-        namespace,
-        ids,
-    )
-    return {str(r["ingestion_id"]) for r in rows}
-
-
-async def open_among(jobs: Sequence[dict[str, Any]]) -> set[tuple[str, str, str]]:
-    """The (org, namespace, ingestion_id) of each of `jobs` held here open."""
-    storable = [j for j in jobs if _storable(j["org"], j["namespace"])]
-    if not storable:
-        return set()
-    rows = await pg.fetch(
-        "SELECT org, namespace, ingestion_id FROM loom.knowledge_jobs"
-        " WHERE (org, namespace, ingestion_id) IN"
-        f" (SELECT * FROM unnest($1::text[], $2::text[], $3::text[])) AND {OPEN_JOB}",
-        [j["org"] for j in storable],
-        [j["namespace"] for j in storable],
-        [j["ingestion_id"] for j in storable],
-    )
-    return {(str(r["org"]), str(r["namespace"]), str(r["ingestion_id"])) for r in rows}
 
 
 async def versions(org: str, namespace: str, limit: int) -> tuple[dict[str, int], bool]:
@@ -400,6 +408,24 @@ async def request_cancel(org: str, namespace: str, ingestion_id: str) -> None:
         )
 
 
+async def cancelled_open(org: str, namespace: str, limit: int) -> tuple[list[str], bool]:
+    """The ids of up to `limit` of the namespace's live open jobs with a cancel, and
+    whether it holds more. The read takes `knowledge_jobs_cancelled_open`'s predicate and
+    order: that index holds only the open jobs with a cancel, so the LIMIT stops the read
+    however many jobs are open."""
+    if not _storable(org, namespace):
+        return [], False
+    rows = await pg.fetch(
+        "SELECT ingestion_id FROM loom.knowledge_jobs WHERE org = $1 AND namespace = $2"
+        f" AND {OPEN_JOB} AND {_LIVE} AND cancel_requested_at IS NOT NULL"
+        " ORDER BY source_uri, created_at, ingestion_id LIMIT $3",
+        org,
+        namespace,
+        limit + 1,
+    )
+    return [str(r["ingestion_id"]) for r in rows[:limit]], len(rows) > limit
+
+
 async def cancel_requested(org: str, namespace: str, ingestion_id: str) -> bool:
     if not _storable(org, namespace):
         return False
@@ -413,18 +439,93 @@ async def cancel_requested(org: str, namespace: str, ingestion_id: str) -> bool:
 
 
 async def due(
-    limit: int, *, stale_after_s: float, refused: Sequence[str], after: str = ""
+    limit: int,
+    *,
+    stale_after_s: float,
+    refused: Sequence[str],
+    after: str = "",
+    lane: Lane = Lane.INGEST,
 ) -> list[dict[str, Any]]:
-    """The worker's queue of one org: the first org past `after` with a job to offer,
+    """The `lane`'s queue of one org: the first org past `after` with a job to offer,
     wrapping to the first, and up to `limit` of its jobs as `ingestions.due` orders them; a
     leased job is not offered. The `refused` orgs and deleted ones are left out
-    (`org_registry.work_refused`). The read covers the open jobs of the orgs from `after` to
-    the org it picks, and probes each due one for an earlier open job of its source, and the
-    picked org's due jobs again: when one org or none has a job to offer, it reads every
-    open job, and each probe of a due job waiting behind its source's oldest (leased or
-    waiting out a retry) reads that oldest job's row too."""
-    rows = await pg.fetch(_DUE, float(stale_after_s), int(limit), list(refused), after)
+    (`org_registry.work_refused`). The read covers the lane's open jobs of the orgs from
+    `after` to the org it picks (the transcribe lane's through
+    `knowledge_jobs_transcribe_open`), and probes each due one for an earlier open job of
+    its source, and the picked org's due jobs again: when one org or none has a job to
+    offer, it reads every open job of the lane, and each probe of a due job waiting behind
+    its source's oldest (leased or waiting out a retry) reads that oldest job's row too.
+    Each due namespace's last service reads its jobs saved within a day past pending, and
+    in the transcribe lane its open jobs too (`_served_sql`)."""
+    rows = await pg.fetch(_DUE_SQL[lane], float(stale_after_s), int(limit), list(refused), after)
     return [_decode(r["row"]) for r in rows]
+
+
+async def upload_ended(org: str, namespace: str, upload_id: str) -> bool:
+    """Whether a job of the upload held here has ended, which releases an audio or video
+    upload's file (`pg_uploads.held_among`): a read of the namespace's ended jobs up to
+    the first of the upload."""
+    if not _storable(org, namespace):
+        return False
+    hit = await pg.fetchval(
+        "SELECT 1 FROM loom.knowledge_jobs WHERE org = $1 AND namespace = $2"
+        f" AND {ENDED_JOB} AND row->>'upload_id' = $3 LIMIT 1",
+        org,
+        namespace,
+        upload_id,
+    )
+    return hit is not None
+
+
+async def running_in_lane(
+    org: str, namespace: str, *, lane: Lane, stale_after_s: float, other_than: str
+) -> int:
+    """How many of the namespace's jobs of `lane`, other than `other_than`, a live run
+    holds: processing and saved within `stale_after_s` seconds."""
+    if not _storable(org, namespace):
+        return 0
+    n = await pg.fetchval(
+        "SELECT count(*) FROM loom.knowledge_jobs WHERE org = $1 AND namespace = $2"
+        f" AND {_lane_open(lane)} AND state = 'processing'"
+        " AND updated_at > now() - make_interval(secs => $3) AND ingestion_id <> $4",
+        org,
+        namespace,
+        float(stale_after_s),
+        other_than,
+    )
+    return int(n or 0)
+
+
+async def open_in_lane(org: str, namespaces: Sequence[str], *, lane: Lane) -> int:
+    """How many of the namespaces' unexpired jobs of `lane` are open; the transcribe lane's
+    are read on `knowledge_jobs_transcribe_open`."""
+    names = [n for n in namespaces if _storable(org, n)]
+    if not names:
+        return 0  # no row holds what Postgres cannot store
+    n = await pg.fetchval(
+        "SELECT count(*) FROM loom.knowledge_jobs WHERE org = $1 AND namespace = ANY($2::text[])"
+        f" AND {_lane_open(lane)} AND {_LIVE}",
+        org,
+        names,
+    )
+    return int(n or 0)
+
+
+async def oldest_open(lane: Lane, *, refused: Sequence[str]) -> dict[tuple[str, str], datetime]:
+    """When the oldest unexpired open job of `lane` of each format and org was queued (naive
+    UTC), by (format, org); a pair with none is absent. Left out as `ingestions.oldest_open`
+    leaves them (mirrors, a job its namespace's quota or spend share holds back while that
+    wait lasts), and the jobs of the `refused` orgs and of deleted ones, which `due` never
+    offers. The transcribe lane's are read on `knowledge_jobs_transcribe_open`."""
+    rows = await pg.fetch(
+        "SELECT coalesce(row->>'format', '') AS format, j.org, min(created_at) AS oldest"
+        f" FROM loom.knowledge_jobs j WHERE {_lane_open(lane)} AND {_LIVE} AND {NOT_RESERVED_PG}"
+        f" AND NOT (coalesce(row->>'error_code', '') IN {ingestions.QUOTA_WAITS_SQL}"
+        " AND next_attempt_at > now())"
+        f" AND {org_registry.pg_refused_sql('j.org', 1)} GROUP BY 1, 2",
+        list(refused),
+    )
+    return {(str(r["format"]), str(r["org"])): to_naive_utc(r["oldest"]) for r in rows}
 
 
 async def expire(limit: int, after: datetime | None = None) -> tuple[int, datetime | None]:

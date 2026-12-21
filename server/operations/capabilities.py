@@ -51,6 +51,8 @@ def capability_snapshot() -> dict[str, Any]:
             # The request shapes the handler prices separately
             "shape_budgets_p99_ms": {k: int(v) for k, v in op.shape_budgets_p99_ms.items()},
             "idempotent": bool(op.idempotent),
+            # Whether a resend of a keyed call is answered with the first call's answer
+            "replays": not op.read_only and op.replays,
             "audit": bool(op.audit),
             "request_fields": sorted(op.input_model.model_fields),
             "response_fields": sorted(op.output_model.model_fields),
@@ -68,6 +70,7 @@ OPERATION_ROW_FIELDS: tuple[str, ...] = (
     "path",
     "mcp_tool",
     "idempotent",
+    "replays",
     "budget_p99_ms",
     "shape_budgets_p99_ms",
     "required_role",

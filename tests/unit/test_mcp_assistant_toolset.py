@@ -16,6 +16,7 @@ from typing import Any, get_args
 import pytest
 
 import server.transport.mcp as mcp
+from server.core import request_work
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.operations.toolsets import (
     ASSISTANT_FORCED_ARGS,
@@ -29,6 +30,7 @@ from server.operations.toolsets import (
 )
 from server.settings import settings
 from server.transport import mcp_call, mcp_op, mcp_primer
+from server.transport._common import ledger_identity
 from server.transport.mcp_schemas import PLUGIN_SCHEMA_PROFILE
 from tests.unit._mcp_request import handle_request
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
@@ -627,6 +629,20 @@ def test_an_assistant_read_naming_no_agent_keeps_the_ops_default(
     finally:
         set_assistant_call(False)
     assert arguments["agent"] == agent
+
+    # The call's ledger row names the connection's agent on either toolset: the assistant's
+    # rewrite changes what the handler receives, not the agent the call is recorded under.
+    async def filed_agent() -> str:
+        request_work.begin()
+        sent: dict[str, Any] = {"query": "when is the deploy window?"}
+        await mcp_call._bind_caller_identity(OPERATIONS_BY_NAME[op_name], sent, None, None)
+        return ledger_identity(op_name, sent)["agent"]
+
+    set_assistant_call(on_assistant)
+    try:
+        assert asyncio.run(filed_agent()) == "claude-code"
+    finally:
+        set_assistant_call(False)
     # An agent the model names is kept on any connection.
     named: dict[str, Any] = {"query": "q", "agent": "writer"}
     set_assistant_call(True)
@@ -705,7 +721,7 @@ def test_every_roster_read_of_one_writer_is_named() -> None:
     for name in MCP_ASSISTANT_OPS:
         field = OPERATIONS_BY_NAME[name].input_model.model_fields.get("agent")
         exact = field is not None and field.is_required()
-        exempt = name in mcp_call._MCP_CROSS_AGENT_READS or name == "memory.get"
+        exempt = name in mcp_call._MCP_CROSS_AGENT_READS
         assert (exact and not exempt) == (name in ASSISTANT_NAMED_AGENT_OPS), name
 
 

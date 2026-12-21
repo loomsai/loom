@@ -1,6 +1,9 @@
 import { lazy, Suspense, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Unavailable } from "../components/ui/Unavailable";
+import { callReason } from "../lib/callReason";
+import { useNamespaceRoleRead } from "../lib/namespaceRole";
+import { useStore } from "../lib/state";
 import { useOpReason } from "../lib/useOpReason";
 import type { ReportMissingProps, ReportProblemProps } from "./ReportProblemDialog";
 
@@ -13,14 +16,18 @@ const ReportProblemDialog = lazy(() =>
  *  in view for a person who cannot write the namespace that holds the item, unavailable
  *  with the role a report needs there. `onClosed` hears the dialog close, for a list that
  *  shows the item's reports. `label` is the button's text where the host reports something
- *  narrower than the item, such as one result of its schema check. */
+ *  narrower than the item, such as one result of its schema check. `placeName` words the
+ *  namespace in that role's reason: a collection's title, its address otherwise. */
 export function ReportProblemButton({
   onClosed,
   label = "Report a problem…",
+  placeName,
   ...report
-}: Omit<ReportProblemProps, "onClose"> & { onClosed?: () => void; label?: string }) {
+}: Omit<ReportProblemProps, "onClose"> & { onClosed?: () => void; label?: string; placeName?: string }) {
   const { target } = report;
-  const reason = useOpReason("knowledge.reports.submit", report.place.namespace);
+  const read = useNamespaceRoleRead(report.place.namespace);
+  const whoami = useStore((s) => s.whoami);
+  const reason = callReason("knowledge.reports.submit", read, whoami, report.place.namespace, undefined, placeName);
   const [open, setOpen] = useState(false);
   return (
     <>

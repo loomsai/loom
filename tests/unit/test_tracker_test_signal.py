@@ -196,11 +196,12 @@ def _cfg(monkeypatch):
     monkeypatch.setattr(settings, "tracker_checks_repo", "ClickHouse/ClickHouse")
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{NS}", "{PREPO}": "{PRIV}"}}', restricted=PRIV),
+        tracker_sources_json(
+            f'{{"{REPO}": "{NS}", "{PREPO}": "{PRIV}"}}', restricted=PRIV, org=ORG
+        ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_serve", True)

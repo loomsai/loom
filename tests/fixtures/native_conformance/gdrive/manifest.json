@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "transport": "http",
+  "expect": {
+    "ids": [
+      "1AcmeDocOnboarding01",
+      "1AcmeDocExpenses0002",
+      "1AcmeDocTravel000003",
+      "1AcmeDocSecurity0004"
+    ],
+    "edited": "1AcmeDocExpenses0002",
+    "unchanged": [
+      "1AcmeDocOnboarding01",
+      "1AcmeDocSecurity0004"
+    ],
+    "deleted": "1AcmeDocTravel000003",
+    "grants": {
+      "1AcmeDocOnboarding01": [
+        "e:writer@example.com",
+        "d:example.com"
+      ],
+      "1AcmeDocExpenses0002": [
+        "e:finance.lead@example.com",
+        "g:finance@example.com"
+      ],
+      "1AcmeDocTravel000003": [
+        "e:writer@example.com"
+      ],
+      "1AcmeDocSecurity0004": [
+        "e:security@example.com",
+        "anyone"
+      ]
+    }
+  }
+}

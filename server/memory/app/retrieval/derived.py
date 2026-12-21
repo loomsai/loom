@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from server.core import tenant_slots
+from server.core.tag_sql import TagFilter, tag_where
 from server.core.vectors.search_settings import vector_search_settings
 from server.memory.domain.search_parsing import _iso_date, expand_predicate_class
 from server.memory.domain.search_types import SearchHit
@@ -281,6 +282,7 @@ async def _resolve_operand_event_date(
     embedding_model: str,
     min_similarity: float = _TEMPORAL_DIFF_MIN_SIMILARITY,
     run_id: str = "",
+    tag_filter: TagFilter | None = None,
 ) -> dict[str, Any] | None:
     """Best dated fact for one operand probe, with its resolved EVENT date.
 
@@ -291,8 +293,19 @@ async def _resolve_operand_event_date(
     date precedence. Returns ``{event_date (date), similarity, excerpt}`` or
     ``None`` when nothing dated clears the similarity floor (fail-open).
     """
-    # Under a run, the date seed comes from the run's own facts.
+    params: dict[str, Any] = {
+        "q": operand_vec,
+        "org": org,
+        "ns": namespace,
+        "agent": agent,
+        **({"run_id": run_id} if run_id else {}),
+        "uid": user_id or "-",
+        "model": embedding_model,
+    }
+    # Under a run, the date seed comes from the run's own facts; under the search's hard
+    # tag filter, from the rows it keeps.
     run_sql = "AND run_id = {run_id:String}" if run_id else ""
+    tag_sql = f"AND {tag_where(tag_filter, params)}" if tag_filter is not None else ""
     sql = f"""
         SELECT toDate(coalesce(temporal_anchor, valid_at)) AS event_date,
                cosineDistance(embedding, {{q:Array(Float32)}}) AS distance,
@@ -315,19 +328,11 @@ async def _resolve_operand_event_date(
           AND (valid_to IS NULL OR valid_to > now())
           AND coalesce(temporal_anchor, valid_at) IS NOT NULL
           {run_sql}
+          {tag_sql}
         ORDER BY distance ASC
         LIMIT 3
         {vector_search_settings(limit=3, table="loom.memory_embeddings")}
     """
-    params = {
-        "q": operand_vec,
-        "org": org,
-        "ns": namespace,
-        "agent": agent,
-        **({"run_id": run_id} if run_id else {}),
-        "uid": user_id or "-",
-        "model": embedding_model,
-    }
     try:
         # On the request's vector-scan slot; a refusal means no date answer, as any error.
         with tenant_slots.vector_scan(org):
@@ -376,6 +381,7 @@ async def fetch_current_state_observation(
     query_vec: list[float],
     embedding_model: str,
     entity_filter: list[str],
+    tag_filter: TagFilter | None = None,
 ) -> list[SearchHit]:
     """The LATEST-dated value of one single-valued attribute.
 
@@ -389,6 +395,7 @@ async def fetch_current_state_observation(
     Fail-open ``[]`` on any error or when no dated, entity-matching row exists.
     The caller gates this on ``parsed_intent.stated_value_update``; an empty
     ``entity_filter`` also yields ``[]`` (no entity to scope the attribute).
+    ``tag_filter`` is the search's hard tag filter: the value comes from a row it keeps.
     """
     ents = [e for e in (entity_filter or []) if e]
     if not ents:
@@ -420,6 +427,8 @@ async def fetch_current_state_observation(
     if agent and agent not in ("*", "-"):
         where.append("agent = {agent:String}")
         params["agent"] = agent
+    if tag_filter is not None:
+        where.append(tag_where(tag_filter, params))
     where_sql = " AND ".join(where)
     sql = f"""
         SELECT memory_key, content_excerpt, event_date, distance FROM (
@@ -488,6 +497,7 @@ async def fetch_temporal_diff(
     observation_date: str | None = None,
     to_observation: bool = False,
     run_id: str = "",
+    tag_filter: TagFilter | None = None,
 ) -> dict[str, Any] | None:
     """Deterministic interval between two event dates, computed server-side.
 
@@ -532,6 +542,7 @@ async def fetch_temporal_diff(
                 operand_vec=v,
                 embedding_model=embedding_model,
                 run_id=run_id,
+                tag_filter=tag_filter,
             )
             for v in operand_vecs
         ]

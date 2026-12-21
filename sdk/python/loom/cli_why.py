@@ -14,10 +14,9 @@ may not be the ones read. When the indexed commit does not contain that commit y
 right after a pull, the lines are read at the indexed commit, where the checkout's line
 numbers may name other lines: standard error says so, and `--json` adds
 `at_commit_refused` to the answer. Outside a checkout, with `--namespace` and no
-`--repo`, or with a `--repo` that names another repository than the checkout's origin,
-`--repo` or `--namespace` (a code namespace, such as a release branch's) names the
-repository, the path is the file's path in it, and the lines are read at the indexed
-commit.
+`--repo`, or with a `--repo` the command does not read as the checkout, `--repo` or
+`--namespace` (a code namespace, such as a release branch's) names the repository, the
+path is the file's path in it, and the lines are read at the indexed commit.
 
 The answer names each pull request with the runs linked to it that you read in full:
 their goal, what they did and dropped, the decisions they recorded, their checks and the
@@ -164,15 +163,15 @@ def run(args: argparse.Namespace, base_url: str | None) -> int:
     if checkout is not None and _checkout.reads_checkout(checkout, repo, args.namespace):
         try:
             path = _checkout.relative_path(checkout, path)
+            # what the checkout's origin sends, never the `--repo` that names it
+            repo, pushed = _checkout.checkout_sent(checkout), not at
         except ValueError as e:
             return _usage(str(e))
-        # the canonical remote, never a URL `--repo` named: it can hold a credential
-        repo, pushed = checkout.remote, not at
         at = at or _checkout.pushed_commit(checkout)
         differs = bool(at) and _checkout.differs(checkout, path, at)
     else:
         try:
-            repo = _checkout.repo_reference(repo)
+            repo = _checkout.repo_sent(repo)
         except ValueError as e:
             return _usage(str(e))
     if not repo and not args.namespace:
@@ -184,7 +183,8 @@ def run(args: argparse.Namespace, base_url: str | None) -> int:
 async def _run(args: argparse.Namespace, base_url: str | None, ask: _Ask) -> int:
     refusal: dict[str, str] = {}
     try:
-        async with person_session(args, base_url) as agent:
+        # The read names the namespace it asks; the session takes no default.
+        async with person_session(args, base_url, defaults_namespace=False, plane=True) as agent:
             if (code := await require_op(agent, "why", OP)) is not None:
                 return code
             try:

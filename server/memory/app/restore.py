@@ -16,7 +16,12 @@ from server.core import pg
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now
 from server.core.error_summary import error_summary
-from server.core.errors import BackendUnavailableError, ChecksRequiredError, LoomServerError
+from server.core.errors import (
+    BackendUnavailableError,
+    ChecksRequiredError,
+    LoomServerError,
+    ValidationError,
+)
 from server.core.hashing import served_content_sha256
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_crud import (
@@ -320,7 +325,12 @@ async def _restore_live(
         ):
             await blacklist_guard.enforce_rows([build_memory_version_row(existing)])
             await _restore_embedding_mirror(
-                ch, input, existing, row["memory_type"], version=existing.version
+                ch,
+                input,
+                existing,
+                row["memory_type"],
+                version=existing.version,
+                status=str(existing.status or "active"),
             )
             return MemoryRestoreOutput(
                 restored=True,
@@ -496,8 +506,34 @@ async def _status_before_retirement(row: MemoryRow, *, ch: Any) -> str:
     original is still served; `active` otherwise."""
     import server.memory.store as memory_repo
 
-    was = await memory_repo.status_before(row, ch=ch)
-    if was == "duplicate" and row.duplicate_of:
+    # A swept retirement restored retired holds the sweep's `tombstoned` below it.
+    was = await memory_repo.status_before(row, skipping=("superseded", "tombstoned"), ch=ch)
+    status = await _standing(row, was, ch=ch)
+    return status if status in ("duplicate", "conflicted") else "active"
+
+
+async def _status_before_delete(row: MemoryRow, *, ch: Any) -> str:
+    """The status a restore of the deleted `row` brings back: the one it held before its
+    delete, as it stands now (`_standing`). memory.delete leaves it on the tombstone; a
+    by-id tombstone (memory.dedup_resolve, a blacklist sweep, a resolve's `contract`)
+    stamps `tombstoned` instead, so it is read from the version below."""
+    import server.memory.store as memory_repo
+
+    was = str(row.status or "active")
+    if was == "tombstoned":
+        was = await memory_repo.status_before(row, skipping=("tombstoned",), ch=ch) or "active"
+    return await _standing(row, was, ch=ch)
+
+
+async def _standing(row: MemoryRow, was: str, *, ch: Any) -> str:
+    """`was`, a status `row` held before it was deleted or retired, as reads can serve it
+    now: a duplicate whose original is no longer served, and a conflicted row no peer
+    still in conflict lists back, come back `active`."""
+    import server.memory.store as memory_repo
+
+    if was == "duplicate":
+        if not row.duplicate_of:
+            return "active"
         # Still hidden behind the row it repeats, unless that one is gone.
         original = await memory_repo.get_by_id(
             row.duplicate_of,
@@ -511,8 +547,8 @@ async def _status_before_retirement(row: MemoryRow, *, ch: Any) -> str:
         # Reads only stand the original in for it while it is served and not ended.
         return "duplicate" if original is not None and served_now(original) else "active"
     if was != "conflicted":
-        return "active"
-    # A peer deleted or resolved while this row was retired leaves nothing to review.
+        return was
+    # A peer deleted or resolved while this row was away leaves nothing to review.
     for peer_id in row.conflict_with:
         peer = await memory_repo.get_by_id(
             peer_id,
@@ -538,21 +574,20 @@ def _attested(row: MemoryRow) -> bool:
     return state in ("human", "process")
 
 
-def _invalid_at_after_restore(existing: MemoryRow) -> datetime | None:
+def _invalid_at_after_restore(existing: MemoryRow, status: str) -> datetime | None:
     """A tombstone that also stamped invalid_at (a summary that lost its last source)
-    stamped both at once: undoing it clears both. A retirement (`superseded`) keeps
-    its stamp, even one deleted in the same second."""
-    retired = existing.status == "superseded"
-    if not retired and existing.invalid_at == existing.tombstoned_at:
+    stamped both at once: undoing it clears both. A retirement (restored as `status`
+    `superseded`) keeps its stamp, even one deleted in the same second."""
+    if status != "superseded" and existing.invalid_at == existing.tombstoned_at:
         return None
     return existing.invalid_at
 
 
 async def _restore_embedding_mirror(
-    ch: Any, input: Any, existing: MemoryRow, memory_type: str, *, version: int
+    ch: Any, input: Any, existing: MemoryRow, memory_type: str, *, version: int, status: str
 ) -> None:
     """Propagate a restore to memory_embeddings, for every memory type (delete's mirror),
-    at the restore's `version`, which is above the delete's search tombstone.
+    at the restore's `version`, which is above the delete's search tombstone, as `status`.
     A 'high' row gets none: its key's last rows are a retired vector or a fence, and
     reviving either would serve it."""
     import server.memory.store as memory_repo
@@ -630,12 +665,12 @@ async def _restore_embedding_mirror(
             files=list(getattr(existing, "files", None) or []),
             content_sha256=served_content_sha256(existing.value),
             concepts=list(getattr(existing, "concepts", None) or []),
-            status=str(existing.status or "active"),
+            status=status,
             temporal_anchor=existing.temporal_anchor,
             temporal_confidence=getattr(existing, "temporal_confidence", 0.0),
             valid_at=existing.valid_at,
             valid_to=existing.valid_to,
-            invalid_at=_invalid_at_after_restore(existing),
+            invalid_at=_invalid_at_after_restore(existing, status),
             source_class=existing.source_class,
             verified=1 if _attested(existing) else 0,
             # Must match the loom.memory restore row's cleared
@@ -651,11 +686,20 @@ async def _restore_embedding_mirror(
         await insert_embedding_rows([restore_emb_row], ch=ch)
 
 
+def _deleted(tombstoned_at: Any, status: Any) -> bool:
+    """Whether a head is a tombstone to restore: one with a delete time, or a live head
+    still at the `tombstoned` status a by-id tombstone records, which no read serves
+    (rolling-upgrades rule 438)."""
+    return tombstoned_at is not None or str(status or "") == "tombstoned"
+
+
 async def handle_memory_restore(input: MemoryRestoreInput) -> MemoryRestoreOutput:
     """Reverse an automatic tombstone or supersession when consent permits it.
 
     Within the 14-day grace window, a restorable tombstone is copied forward with
-    a higher version and tombstoned_at=NULL on memory and its search mirror.
+    a higher version and tombstoned_at=NULL on memory and its search mirror, at the
+    status it held before its delete (`_status_before_delete`); so is a live head still
+    at `tombstoned` (`_deleted`), at any age.
     An older tombstone answers expired=True. Explicit deletion or clearing leaves
     permanent refusal, so its content cannot be republished.
 
@@ -671,11 +715,13 @@ async def handle_memory_restore(input: MemoryRestoreInput) -> MemoryRestoreOutpu
     """
     import server.memory.store as memory_repo
 
+    if input.agent == "*":
+        raise ValidationError("memory.restore needs a concrete agent, not '*'")
     ch = get_client()
     row = await _key_head(input, ch)
     if row is None:
         return MemoryRestoreOutput(restored=False)
-    live = row.get("tombstoned_at") is None
+    live = not _deleted(row.get("tombstoned_at"), row.get("status"))
     memory_id, version = str(row.get("memory_id") or ""), int(row.get("version") or 0)
     guarded = input.if_superseded_by or input.only_if_superseded
     retired = live and str(row.get("status") or "") == "superseded"
@@ -707,7 +753,7 @@ async def handle_memory_restore(input: MemoryRestoreInput) -> MemoryRestoreOutpu
         # write drawing a version above the restore's outranks it.
         drawn = next_version()
         existing = await _read_restorable(input)
-        if existing is None or existing.tombstoned_at is None:
+        if existing is None or not _deleted(existing.tombstoned_at, existing.status):
             # Race: tombstone vanished between the SELECT above and here.
             return MemoryRestoreOutput(
                 restored=False,
@@ -722,21 +768,35 @@ async def handle_memory_restore(input: MemoryRestoreInput) -> MemoryRestoreOutpu
                 version=int(existing.version),
                 redacted=True,
             )
+        status = await _status_before_delete(existing, ch=ch)
         new_version = version_over(existing, drawn)
         restore_row = memory_repo.build_memory_version_row(
             existing,
             version=new_version,
             updated_at=memory_repo.written_now(),
+            status=status,
             tombstoned_at=None,
-            invalid_at=_invalid_at_after_restore(existing),
+            invalid_at=_invalid_at_after_restore(existing, status),
             expires_at=None,
             # A move's tombstone names the row it moved to; the restored row stays at its
-            # key. A deleted duplicate keeps naming its original.
-            duplicate_of=existing.duplicate_of if existing.status == "duplicate" else "",
+            # key. A restored duplicate keeps naming its original, and so does a retired
+            # row a by-id tombstone removed, which keeps the row's own for an Undo.
+            duplicate_of=(
+                existing.duplicate_of
+                if status == "duplicate"
+                or (status == "superseded" and existing.status == "tombstoned")
+                else ""
+            ),
         )
         # Its search document mirrors the delete's logic, for every memory type.
         mirror = functools.partial(
-            _restore_embedding_mirror, ch, input, existing, row["memory_type"], version=new_version
+            _restore_embedding_mirror,
+            ch,
+            input,
+            existing,
+            row["memory_type"],
+            version=new_version,
+            status=status,
         )
 
         # Announced once the row is live, before anything else can fail: a retry finds
@@ -771,49 +831,51 @@ async def handle_memory_restore(input: MemoryRestoreInput) -> MemoryRestoreOutpu
     # If this row was tombstoned inside an erasure's scope + time window,
     # record the restore as a reversal so the audit log stops claiming
     # "completed". Match is generous (scope overlap) — better to over-count
-    # than to silently lie in the audit trail.
-    try:
-        scope_match = (
-            "(scope_type = 'namespace' AND scope_value = {ns:String})"
-            " OR (scope_type = 'user_id' AND scope_value = {uid:String})"
-        )
-        matching = await ch.query_all(
-            f"""
-            SELECT id AS erasure_id, scope_type, scope_value
-            FROM loom.erasure_requests FINAL
-            WHERE org = {{org:String}}
-              AND ({scope_match})
-              AND requested_at <= {{tombstoned_at:DateTime}}
-              AND (completed_at IS NULL
-                   OR completed_at >= {{tombstoned_at:DateTime}} - INTERVAL 1 HOUR)
-            ORDER BY requested_at DESC
-            LIMIT 5
-            """,
-            params={
-                "org": input.org,
-                "ns": input.namespace,
-                "uid": input.user_id,
-                "tombstoned_at": (tombstoned_at.replace(tzinfo=None) if tombstoned_at else None),
-            },
-        )
-        if matching:
-            await ch.insert(
-                "loom.erasure_reversals",
-                [
-                    {
-                        "erasure_id": str(m["erasure_id"]),
-                        "org": input.org,
-                        "scope_type": str(m["scope_type"]),
-                        "scope_value": str(m["scope_value"]),
-                        "memory_id": str(row.get("memory_id") or ""),
-                        "memory_key": input.memory_key,
-                        "restored_by": writer_actor(),
-                    }
-                    for m in matching
-                ],
+    # than to silently lie in the audit trail. A head with no delete time had its
+    # delete undone, and recorded, by the restore that left it `tombstoned`.
+    if tombstoned_at is not None:
+        try:
+            scope_match = (
+                "(scope_type = 'namespace' AND scope_value = {ns:String})"
+                " OR (scope_type = 'user_id' AND scope_value = {uid:String})"
             )
-    except Exception as e:  # noqa: BLE001 — audit insert failure must not undo the restore
-        log.warning("erasure-reversal audit insert failed (non-fatal): %s", error_summary(e))
+            matching = await ch.query_all(
+                f"""
+                SELECT id AS erasure_id, scope_type, scope_value
+                FROM loom.erasure_requests FINAL
+                WHERE org = {{org:String}}
+                  AND ({scope_match})
+                  AND requested_at <= {{tombstoned_at:DateTime}}
+                  AND (completed_at IS NULL
+                       OR completed_at >= {{tombstoned_at:DateTime}} - INTERVAL 1 HOUR)
+                ORDER BY requested_at DESC
+                LIMIT 5
+                """,
+                params={
+                    "org": input.org,
+                    "ns": input.namespace,
+                    "uid": input.user_id,
+                    "tombstoned_at": tombstoned_at.replace(tzinfo=None),
+                },
+            )
+            if matching:
+                await ch.insert(
+                    "loom.erasure_reversals",
+                    [
+                        {
+                            "erasure_id": str(m["erasure_id"]),
+                            "org": input.org,
+                            "scope_type": str(m["scope_type"]),
+                            "scope_value": str(m["scope_value"]),
+                            "memory_id": str(row.get("memory_id") or ""),
+                            "memory_key": input.memory_key,
+                            "restored_by": writer_actor(),
+                        }
+                        for m in matching
+                    ],
+                )
+        except Exception as e:  # noqa: BLE001 — audit insert failure must not undo the restore
+            log.warning("erasure-reversal audit insert failed (non-fatal): %s", error_summary(e))
 
     return MemoryRestoreOutput(
         restored=True,

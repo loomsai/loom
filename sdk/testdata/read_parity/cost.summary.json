@@ -1,0 +1,44 @@
+{
+  "op": "cost.summary",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "agent": "parity",
+    "from_date": "2026-01-01",
+    "to_date": "2026-01-02"
+  },
+  "answer": {
+    "rows": [],
+    "total_ops": 0,
+    "total_errors": 0,
+    "total_unpriced_ops": 0,
+    "total_cost_usd": 0.0,
+    "cache_hits": 0,
+    "cache_saved_usd": 0.0,
+    "group_by_values": [
+      "namespace",
+      "agent",
+      "day",
+      "operation",
+      "memory_key",
+      "user_id",
+      "model",
+      "traffic_class",
+      "instance_label",
+      "build_commit",
+      "prompt_id",
+      "run_id",
+      "session_id",
+      "bot",
+      "source",
+      "idp_group"
+    ],
+    "total_storage_bytes": null,
+    "total_index_memory_bytes": null,
+    "total_compute_cpu_s": null,
+    "total_estimated_cost_usd": null,
+    "estimated": false,
+    "compute_from": null
+  },
+  "volatile": []
+}

@@ -12,6 +12,7 @@ from server.code.app.search.state import _POOL, _model_name
 from server.code.app.spans import code_span, span_attrs
 from server.code.domain.search_scope import SearchScope
 from server.code.store.index import CodeRepo
+from server.core.diagnostics import public_diagnostics
 from server.llm import customer
 from server.observability import degradations
 from server.settings import settings
@@ -24,8 +25,9 @@ _DEFAULT_VECTOR_MODEL_WARNED: set[str] = set()
 
 def _warn_default_vector_model_once(spec: str) -> None:
     """A misconfigured served default degrades to the full scan and says so once per
-    process, not once per search."""
-    if spec not in _DEFAULT_VECTOR_MODEL_WARNED:
+    process, not once per search. Where diagnostics are not public the line is dropped,
+    so it keeps no key."""
+    if public_diagnostics() and spec not in _DEFAULT_VECTOR_MODEL_WARNED:
         _DEFAULT_VECTOR_MODEL_WARNED.add(spec)
         logger.warning(
             "code.search: LOOM_CODE_SEARCH_VECTOR_MODEL_DEFAULT=%r is not usable "

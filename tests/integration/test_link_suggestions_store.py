@@ -180,11 +180,11 @@ async def test_pending_naming_matches_either_end() -> None:
     rev = "c" * 64
     rows = [
         _link(org, 1, memory_key="k", from_key="k", memory_sha256=rev),
-        _link(org, 2, target_key="k", to_key="k", target_sha256=rev),
+        _link(org, 2, target_key="k", to_key="k", target_memory_id="m-1", target_sha256=rev),
         _link(org, 3, memory_key="k", from_key="k", memory_sha256="d" * 64),
     ]
     await store.put_suggestions(rows)
-    named = await store.pending_naming(org, "team", "k", rev)
+    named = await store.pending_naming(org, "team", "k", "m-1", rev)
     assert sorted(r["id"] for r in named) == sorted(r["id"] for r in rows[:2])
     by_row = await store.pending_for_rows(org, "team", ["m-1"])
     assert sorted(r["id"] for r in by_row) == sorted(r["id"] for r in rows)

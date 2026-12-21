@@ -17,16 +17,13 @@ vi.mock("../api", async (importOriginal) => ({
   listGrants: vi.fn(async () => ({ rows: [{ subject: "alice", role: "admin", status: "active" }] })),
   getNamespace: async () => ({ namespace: "code-app", join_policy: "approval" }),
   createGrant: vi.fn(async () => ({})),
+  codeIndexStatus: async () => ({ org_readable: false }),
 }));
 vi.mock("../api/invites", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/invites")>()),
   invite: vi.fn(),
   listInvites: vi.fn(async () => ({ rows: [], truncated: false })),
   cancelInvite: vi.fn(async () => ({ cancelled: true })),
-}));
-vi.mock("../lib/sharedReads", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../lib/sharedReads")>()),
-  sharedIndexStatus: async () => ({ org_readable: false }),
 }));
 vi.mock("../components/Toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../components/Toast")>()),

@@ -22,9 +22,8 @@ import { Modal, ModalFooter } from "../components/ui/Modal";
 import { EXPIRE_IN_HINT } from "../lib/bulkChangeWords";
 import { RULE_TYPES } from "../lib/copyRules";
 import { humanizeError } from "../lib/errorWords";
-import { ApiError } from "../lib/errors";
+import { ApiError, firstFieldError } from "../lib/errors";
 import { fmtInt } from "../lib/format";
-import { isRecord } from "../lib/guards";
 import {
   type ApplyShown,
   ApplyRowsTable,
@@ -82,9 +81,8 @@ interface Refusal {
  *  input's name when the form has no field for it. A preview writes nothing, so with `read`
  *  the line never says that work may have been saved. */
 function refusalOf(e: unknown, read: boolean): Refusal {
-  const first = e instanceof ApiError && Array.isArray(e.detail.errors) ? e.detail.errors[0] : null;
-  if (!(e instanceof ApiError) || !isRecord(first) || !Array.isArray(first.loc) || typeof first.msg !== "string")
-    return { field: null, text: humanizeError(e, { read }) };
+  const first = firstFieldError(e);
+  if (!(e instanceof ApiError) || !first) return { field: null, text: humanizeError(e, { read }) };
   const input = first.loc.join(".");
   const named = Object.keys(FIELD_OF).find((name) => input === name || input.startsWith(`${name}.`));
   const said = new ApiError({

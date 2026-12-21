@@ -17,12 +17,11 @@ This directly exercises two invariants:
     key wins as-of now, and the historical value is recoverable via the
     as-of read path.
 
-Two planes, two as-of shapes (see bench/temporal_assertions.py):
-  • Triple plane: facts.list(as_of=…) is a full interval test.
-  • Memory plane: memory.get(as_of=…) is lower-bound only
-    (coalesce(valid_at, created_at) <= as_of), so we assert the latest
-    value wins NOW and the earlier value is recoverable at an as_of
-    that predates the later write.
+Two planes, one interval shape (see bench/temporal_assertions.py):
+  • Triple plane: facts.list(as_of=…) tests `[valid_from, valid_to)`.
+  • Memory plane: memory.get(as_of=…) serves the newest version that has
+    started by `as_of`, unless it has ended by then; this harness asserts
+    the latest value wins NOW.
 
 LLM-FREE write path: memory.bulk_set with explicit relations/valid_at/
 valid_to plus memory.set for the same-key memory-plane stream.

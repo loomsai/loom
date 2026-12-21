@@ -8,11 +8,12 @@ a mirrored document, read it from here. Pure: no I/O.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel
 
 from server.code.domain.index.repo_documents import repo_document_of
+from server.core.content_tag import CONTENT
 from server.knowledge.domain.code_doc_meta import redraft_command
 from server.knowledge.domain.mcp_identity import resource_address
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
@@ -33,7 +34,7 @@ class TextOwner(BaseModel):
     # repository root, and the file's link at the code host ('' none).
     repo: str = ""
     repo_name: str = ""
-    repo_path: str = ""
+    repo_path: Annotated[str, CONTENT] = ""
     link: str = ""
     # source: the source's name and the document's link at the source ('' none).
     source_name: str = ""

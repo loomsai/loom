@@ -33,8 +33,9 @@ NAMES = {
 @pytest.fixture(autouse=True)
 def _resolver(monkeypatch: pytest.MonkeyPatch) -> None:
     def resolve(host: str) -> list[str]:
-        if host in NAMES:
-            return NAMES[host]
+        name = host.lower().rstrip(".")  # a resolver answers both spellings of a name
+        if name in NAMES:
+            return NAMES[name]
         return [host]  # an address literal resolves to itself
 
     resolves(monkeypatch, resolve)
@@ -77,6 +78,55 @@ async def test_a_public_host_on_an_allowed_port_is_vetted_to_its_address() -> No
         443,
     )
     assert (await egress.vet_connect("CONNECT public.example:22 HTTP/1.1", ALLOWED))[0] == 200
+
+
+async def test_a_listed_private_host_is_vetted_to_its_address_on_the_allowed_ports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "code_egress_private_hosts", "Private.Example, 127.0.0.1")
+    assert await egress.vet_connect("CONNECT private.example:443 HTTP/1.1", ALLOWED) == (
+        200,
+        "",
+        "10.0.0.5",
+        443,
+    )
+    assert (await egress.vet_connect("CONNECT 127.0.0.1:22 HTTP/1.1", ALLOWED))[0] == 200
+    assert (await egress.vet_connect("CONNECT private.example:8080 HTTP/1.1", ALLOWED))[0] == 403
+
+
+@pytest.mark.parametrize(
+    ("listed", "line"),
+    [
+        ("Private.Example.", "CONNECT Private.Example.:443 HTTP/1.1"),
+        ("Private.Example.", "CONNECT private.example:443 HTTP/1.1"),
+        ("Private.Example", "CONNECT PRIVATE.EXAMPLE.:443 HTTP/1.1"),
+    ],
+)
+async def test_a_listed_host_matches_with_or_without_its_final_dot(
+    monkeypatch: pytest.MonkeyPatch, listed: str, line: str
+) -> None:
+    """The setting is read without the final dot, so the host asked for is too."""
+    monkeypatch.setattr(settings, "code_egress_private_hosts", listed)
+    assert await egress.vet_connect(line, ALLOWED) == (200, "", "10.0.0.5", 443)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "CONNECT metadata.example:443 HTTP/1.1",  # listed, resolves link-local
+        "CONNECT 169.254.169.254:443 HTTP/1.1",  # listed literal
+        "CONNECT split.example:443 HTTP/1.1",  # not listed, one private answer
+        "CONNECT mapped.example:443 HTTP/1.1",  # not listed
+    ],
+)
+async def test_a_listed_host_never_admits_a_link_local_address_nor_another_host(
+    monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    monkeypatch.setattr(
+        settings, "code_egress_private_hosts", "private.example,metadata.example,169.254.169.254"
+    )
+    got, _reason, address, _port = await egress.vet_connect(line, ALLOWED)
+    assert (got, address) == (403, "")
 
 
 async def test_the_jobs_own_remote_port_is_allowed_and_no_other(sock_dir: Path) -> None:
@@ -169,7 +219,7 @@ async def test_a_job_holds_at_most_max_tunnels_and_close_ends_every_one(
     in_flight = 0
     gate = asyncio.Event()
 
-    async def slow_vet(host: str) -> tuple[str, str]:
+    async def slow_vet(host: str, **_: bool) -> tuple[str, str]:
         nonlocal in_flight
         in_flight += 1
         await gate.wait()
@@ -199,7 +249,7 @@ async def test_a_connection_past_the_tunnel_cap_is_refused_after_a_short_wait(
     caplog.set_level(logging.WARNING, logger="loom.code_index.egress")
     gate = asyncio.Event()
 
-    async def slow_vet(host: str) -> tuple[str, str]:
+    async def slow_vet(host: str, **_: bool) -> tuple[str, str]:
         await gate.wait()
         return "refused", ""
 
@@ -494,7 +544,7 @@ async def test_a_client_that_gives_up_while_its_name_is_vetted_is_not_dialled(
 ) -> None:
     dialled = []
 
-    async def slow_vet(host: str) -> tuple[str, str]:
+    async def slow_vet(host: str, **_: bool) -> tuple[str, str]:
         await asyncio.sleep(0.2)
         return "", PUBLIC
 

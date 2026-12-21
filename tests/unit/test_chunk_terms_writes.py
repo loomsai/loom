@@ -75,7 +75,7 @@ async def test_every_insert_into_loom_chunks_sends_the_view_deduplication_settin
         for path, text in _sources().items()
         if _CHUNK_INSERT.search(text)
     }
-    assert sites == {"server/knowledge/store/chunks.py": 2}
+    assert sites == {"server/knowledge/store/chunks.py": 3}
 
     ch = _Recorder()
     assert await chunks_repo.insert_chunks([{"org": "o"}], ch=ch) == 1  # type: ignore[list-item,arg-type]
@@ -91,10 +91,13 @@ async def test_every_insert_into_loom_chunks_sends_the_view_deduplication_settin
         stamp=(0, 0, 0),
         ch=ch,  # type: ignore[arg-type]
     )
+    move = chunks_repo.RevisionMove("u", revision=1, upto_version=7, to_version=8, tags=["t"])
+    assert await chunks_repo.copy_revisions("o", "n", [move], stamp=(0, 0, 0), ch=ch)  # type: ignore[arg-type]
     [(table, insert_settings)] = ch.inserts
-    [(copy, _, copy_settings)] = ch.executed
+    [(copy, _, copy_settings), (copies, _, copies_settings)] = ch.executed
     assert table == "loom.chunks" and copy.startswith("INSERT INTO loom.chunks SELECT")
-    for sent in (insert_settings, copy_settings):
+    assert copies.startswith("INSERT INTO loom.chunks SELECT")
+    for sent in (insert_settings, copy_settings, copies_settings):
         assert sent == mirrored_insert_settings()
         assert sent[VIEW_SETTING] == 1 and sent["async_insert"] == 0
 

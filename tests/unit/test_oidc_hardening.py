@@ -65,6 +65,49 @@ def test_email_counts_only_when_verified_is_really_true(flag: Any, want: str) ->
     assert oidc.verified_email({"email": " a@x.io ", "email_verified": flag}) == want
 
 
+# Addresses that spell another subject: a grant principal, an end user's revocation
+# key (`<org>/user:<id>`) or a service account's subject (`sa:`) in any case, or a NUL.
+_NO_SUBJECT_ADDRESSES = [
+    "acme/user:u-1@acme.example",
+    "Acme/User:u-1@acme.example",
+    "user:u-1@acme.example",
+    "a/group:eng@x.example",
+    "agent:x@y.example",
+    "lee\x00@acme.example",
+    "lee@corp.example/Everyone",
+    "sa:ci@corp.example-0a1b2c",
+    "SA:ci@corp.example-0a1b2c",
+]
+
+
+@pytest.mark.parametrize("flag", [True, "true"])
+@pytest.mark.parametrize("address", _NO_SUBJECT_ADDRESSES)
+def test_an_address_that_spells_a_subject_key_is_no_verified_email(address: str, flag: Any) -> None:
+    """A provider's address that spells a grant principal, an end user's key or a
+    service account's subject is not a verified email, whatever `email_verified` says:
+    a sign-in stores no such address."""
+    assert oidc.verified_email({"email": address, "email_verified": flag}) == ""
+    assert oidc.verified_email({"email": f" {address} ", "email_verified": flag}) == ""
+
+
+@pytest.mark.parametrize(
+    ("address", "want"),
+    [
+        (" Lee@Acme.Example ", "Lee@Acme.Example"),  # stripped, its case kept
+        ("first/last@corp.example", "first/last@corp.example"),
+        ("everyone@corp.example", "everyone@corp.example"),
+        ('"lee smith"@corp.example', '"lee smith"@corp.example'),  # a quoted local part
+        ("lee@localhost", "lee@localhost"),  # a dotless domain
+        ("acme/sa:ci@corp.example", "acme/sa:ci@corp.example"),  # `sa:` after a `/`
+    ],
+)
+def test_an_address_that_only_holds_a_principals_word_is_verified(address: str, want: str) -> None:
+    """A `/` or the word `everyone` in an address refuses nothing, and neither does a
+    quoted local part or a dotless domain, which a provider may verify."""
+    assert oidc.verified_email({"email": address, "email_verified": True}) == want
+    assert oidc.verified_email({"email": address, "email_verified": False}) == ""
+
+
 def _serve_discovery(monkeypatch: pytest.MonkeyPatch, doc: dict[str, Any]) -> None:
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json=doc))
     real = httpx.AsyncClient
@@ -280,6 +323,40 @@ async def test_an_unverified_email_is_refused_at_the_callback(
     assert page.status_code == 403
     assert b"verified email required" in page.body
     assert denied == ["auth.signin_denied"]
+
+
+@pytest.mark.parametrize("address", _NO_SUBJECT_ADDRESSES)
+async def test_a_verified_address_that_spells_a_subject_key_is_refused_at_the_callback(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    """A sign-in whose provider vouches for such an address is answered as one with no
+    verified email, and no account is looked for or made."""
+    store = MemoryOAuthStore()
+    monkeypatch.setattr(oauth, "store", store)
+
+    async def exchange(**kw: Any) -> dict[str, str]:
+        return {"id_token": "t", "access_token": "a", "token_type": "Bearer"}
+
+    async def verify(token: str, *, nonce: str, **kw: Any) -> dict[str, Any]:
+        return {"email": address, "email_verified": True}
+
+    async def account_for(*a: Any, **kw: Any) -> None:
+        raise AssertionError("the directory is asked for an address that is not verified")
+
+    denied: list[tuple[str, str]] = []
+
+    async def emit(event_type: str, **kw: Any) -> str:
+        denied.append((event_type, kw["subject"]["reason"]))
+        return ""
+
+    monkeypatch.setattr(oidc, "exchange_code", exchange)
+    monkeypatch.setattr(oidc, "verify_id_token", verify)
+    monkeypatch.setattr(oauth, "_account_for", account_for)
+    monkeypatch.setattr(oauth.audit, "emit", emit)
+    page = await oauth.oidc_callback(_Req())  # type: ignore[arg-type]
+    assert page.status_code == 403
+    assert b"verified email required" in page.body
+    assert denied == [("auth.signin_denied", "verified email required")]
 
 
 @pytest.mark.parametrize(
@@ -606,7 +683,7 @@ async def test_a_missing_or_malformed_tab_mark_is_not_sealed(
 async def _landing(monkeypatch: pytest.MonkeyPatch, pending: dict[str, Any]) -> str:
     from server.auth import revocation
 
-    async def not_revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def not_revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         return False
 
     async def emit(event_type: str, **kw: Any) -> str:

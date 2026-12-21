@@ -73,7 +73,7 @@ import { RepoMarkdownDocuments, sameOption, type StoredOption } from "./RepoMark
 import { RepoPrDecisions, type StoredSwitches } from "./RepoPrDecisions";
 import { oneOf } from "../lib/oneOf";
 import { canCallOwnConnections } from "../lib/ownConnections";
-import { canCallOn } from "../lib/canCall";
+import { canCallOn } from "../lib/namespaceUpdate";
 import { hasAdminClaim } from "../lib/role";
 import { useStore } from "../lib/state";
 
@@ -956,6 +956,7 @@ export const RepositoryCard = memo(function RepositoryCard({
   adminOpsPresent = false,
   defaultOpen = false,
   trackerNote,
+  openDocuments = 0,
 }: {
   card: CardModel;
   busy: string | null;
@@ -966,8 +967,13 @@ export const RepositoryCard = memo(function RepositoryCard({
   defaultOpen?: boolean;
   /** Why no tracker can be shown here (the deployment serves none, or the read failed). */
   trackerNote?: string;
+  /** Changes each time the page asks to open the row at its Documents panel. */
+  openDocuments?: number;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  useEffect(() => {
+    if (openDocuments) setOpen(true);
+  }, [openDocuments]);
   const bodyId = useId();
   const anyBusy = busy !== null;
   const health = card.code ? worstHealth(card.code.branches) : null;
@@ -1086,6 +1092,7 @@ export const RepositoryCard = memo(function RepositoryCard({
                     entry={documents}
                     editable={canCallOn("code.repo.set_documents", docs, whoami)}
                     busy={anyBusy}
+                    focus={openDocuments}
                     onSaved={(answer) => {
                       // What the save replaced: the row, and the answer the card showed over it.
                       if (row) setStored({ answer, replaced: [...(stored?.replaced ?? []), row, documents] });

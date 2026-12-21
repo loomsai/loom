@@ -116,7 +116,8 @@ async def test_a_row_link_lands_before_its_triple() -> None:
     [
         ({}, True),
         ({"sensitivity": "high"}, False),
-        ({"valid_to": datetime(2020, 1, 1)}, False),
+        ({"valid_to": datetime(2020, 1, 1)}, True),
+        ({"valid_to": datetime(2020, 1, 1, tzinfo=UTC)}, True),
         ({"expires_at": datetime(2020, 1, 1)}, False),
         ({"expires_at": datetime(2020, 1, 1, tzinfo=UTC)}, False),
         ({"valid_to": datetime(2999, 1, 1)}, True),
@@ -128,9 +129,8 @@ async def test_a_row_link_lands_before_its_triple() -> None:
 async def test_a_point_write_states_relations_only_for_a_row_that_may_hold_them(
     monkeypatch, extra, written
 ) -> None:
-    # The rule `GRAPH_HOLDER_SQL` keeps for the rows a fact stays open for: a row
-    # already expired or past its validity holds none, as a 'high' row, a proposal or a
-    # deleted row holds none.
+    # Live, unexpired, non-deleted, non-'high' rows state relations, including ended
+    # historical records (`valid_to` in the past) so point writes match `memory.bulk_set`.
     from server.memory.app import triple_projections
 
     seen: list = []

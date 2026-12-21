@@ -286,6 +286,22 @@ The optional fields are:
   absent, `null` or empty revision counts as none.
 - `require_output_schema`: default `true`; set `false` only for a tool that
   advertises no `outputSchema`.
+- `fields`: a field profile, which names the fields of the document object that
+  may leave the worker and how the kept ones are redacted first. Every path the
+  mapping reads must lie inside `keep`, and no redaction lies at, above or inside
+  the ID path or the revision path. With it, `text_path` may be `[]`: the text is then the
+  profiled object, one `path: value` line per kept value. A search row is not
+  read through it, so a profile with one answers each search row's ID as its
+  title. The
+  [field profiles](../docs/architecture/mcp-source-worker.md#field-profiles)
+  section has the format:
+
+  ```json
+  {
+    "keep": ["id", "title", "uri", "status", "contact.email"],
+    "redact": { "contact.email": "domain" }
+  }
+  ```
 
 The value at `id_path` must equal the selected resource ID.
 
@@ -299,6 +315,22 @@ from pathlib import Path
 from loom_source_worker.main import profile_digests
 
 print(profile_digests(Path("config.json").read_bytes()))
+PYTHON
+```
+
+A routes file may state each profile's field profile beside its digest, for an
+administrator to read when approving it. `profile_fields` gives, for each
+profile in order, the `keep` paths and the `redact` lines (`<path>: <form>`) of
+its read mapping's field profile, or `None` for a profile without one. Printed
+as JSON, each entry is the `fields` value of that profile's routes entry:
+
+```sh
+python - <<'PYTHON'
+import json
+from pathlib import Path
+from loom_source_worker.main import profile_fields
+
+print(json.dumps(profile_fields(Path("config.json").read_bytes()), indent=2))
 PYTHON
 ```
 
@@ -1140,6 +1172,15 @@ claim from the checkpoint Loom holds. The
 [guide](../docs/guides/document-worker-as-a-service.md) has the deployment from
 profile to status.
 
+A turn paces its reader's steps (a page of the listing, a fetch, a removal or
+move check) to a share of its source's upstream budget, and a step that sends
+more than one request sends the rest at the reader's own pace: Loom answers the
+share on the claim, each later exchange renews it
+(`knowledge.source.worker.renew` when no other is due), and a rate-limit answer
+from the upstream ends the turn and rides its last commit, so every caller of
+the budget waits as the upstream asked
+([upstream budgets](../docs/architecture/upstream-budgets.md#remote-holders)).
+
 The process reads one settings file, named by the environment variable
 `LOOM_SOURCE_SYNC_CONFIG`. It is a JSON object; an unknown or repeated key
 stops the process.
@@ -1173,9 +1214,11 @@ canonical JSON (sorted keys, no spaces, UTF-8), so every spelling of one profile
 has one digest. `loom-source-sync --check` parses the settings and the profiles,
 prints each profile's digest beside its file name, and exits without sending a
 request; an administrator passes that digest as `--profile-digest` when
-assigning a source. The worker claims only a source whose digest it holds. What
-a reader reaches comes from its profile alone: a claim names no address, root
-or credential. Two keys are the same for every reader:
+assigning a source. A profile with a field profile (`fields`) adds how many
+paths it keeps and redacts: `<digest>  wiki.json  fields keep=3 redact=1`. The
+worker claims only a source whose digest it holds. What a reader reaches comes
+from its profile alone: a claim names no address, root or credential. Two keys
+are the same for every reader:
 
 - `origin`: the upstream's `https://host[:port]`, or `http://address[:port]` where
   the address is a loopback literal.
@@ -1188,6 +1231,32 @@ A `profiles_dir` that cannot be listed, a file that is not a profile, more than
 process when it starts. A profile whose reader this build has no class for is
 held: its source's turn ends `blocked` with the reason `tool_not_allowed`. The
 profiles are read when the process starts; restart it after changing one.
+
+A profile may claim capability words in a `conformance` block, judged on fixtures
+recorded from its upstream. `loom-source-sync qualify --offline --profile FILE`
+runs the conformance harness on the fixtures, `--live` then against the upstream,
+reading the profile as the source `--namespace` and `--item` name, and
+`--fixtures-digest DIR` prints the digest the block pins its fixtures by; it exits
+0 when every claimed word is proven, 1 when one failed and 2 for a profile it
+cannot qualify. `--offline --mapping FILE` qualifies a read mapping's block the
+same way, and exits 0 with the digest of a mapping that loads and holds no block.
+A turn runs the same harness when the server asks it to
+([qualify a profile](../docs/guides/document-worker-as-a-service.md#qualify-a-profile)).
+
+`loom-source-sync spec-check [MAPPING] [--profile FILE]` checks a read mapping, a
+profile or both offline, before anything is recorded: the format, the complexity
+budget and no credential written in either. It reads no settings file, opens no
+connection and never opens the credential file a profile names. Each finding is a
+line, `<file>: <JSON path>: <reason> (<code>)`, and never shows a value; with
+none, each file's digest is printed. A field profile (`fields`) in a mapping or a
+table profile is checked as the worker loads it. A refused entry is named
+`keep[<n>]` or `redact[<n>]`, and a key written twice in it or a key beside
+`keep` and `redact` by the object that holds it, such as `$.fields.redact`, never
+by its path; the credential rules do not read it, since its paths are the
+upstream record's. It exits 0 when nothing
+is found, 1 with a finding and 2 for a usage error or a file it cannot read.
+`qualify` runs the same checks first and exits 2 on a finding
+([draft and check a spec](../docs/guides/document-worker-as-a-service.md#draft-and-check-a-spec)).
 
 **The loop.** After a turn that ended, the next claim follows at once. When
 nothing is due, or a rate limit of Loom ended the turn, the worker waits what

@@ -1,7 +1,9 @@
 """Knowledge uploads under the Postgres authority (`loom.knowledge_uploads`,
 server/knowledge/store/pg_uploads.py), on a database of the test's own (LOOM_PG_DSN): an
-upload reads back with every field; the originals sweep and another user's erasure keep
-what an unexpired upload holds and nothing else; the knowledge erasure step deletes a
+upload reads back with every field, and a batch read answers the namespace's uploads by
+id; the originals sweep and another user's erasure keep
+what an unexpired upload holds and nothing else, an audio or video upload only until a job
+of it ends; the knowledge erasure step deletes a
 namespace's or a user's uploads, which the residue census, the in-use check and a failover
 reconcile's count of later writes count; the retention sweep deletes an upload 7 days past
 its expiry; and the first boot's step copies the unexpired ClickHouse uploads page by
@@ -16,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from server.core import mode_steps, pg, pg_cursors
+from server.core import mode_steps, pg, pg_code_repos, pg_cursors
 from server.erasure.domain.scopes import Unfinished
 from server.erasure.store import steps_memory, steps_pg
 from server.knowledge.app import uploads_boot
@@ -34,6 +36,9 @@ async def dsn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
         monkeypatch.setattr(settings, "pg_dsn", target)
         monkeypatch.setattr(settings, "storage_authority", "postgres")
         monkeypatch.setattr(pg_cursors, "_done", set())
+        # The repository registry's head was copied, as a boot leaves it: the in-use
+        # check reads it.
+        monkeypatch.setattr(mode_steps, "_passed", {pg_code_repos.STEP})
         try:
             # The sync states' copy has ended, as a boot leaves it: a namespace's
             # knowledge step waits for it.
@@ -93,6 +98,24 @@ async def test_an_upload_reads_back_with_every_field(dsn: str) -> None:
     }
     assert await pg_uploads.get("o", "other", row["upload_id"]) is None
     assert await pg_uploads.get("o\x00", "docs", row["upload_id"]) is None
+
+
+async def test_a_batch_read_answers_the_namespace_s_uploads_by_id(dsn: str) -> None:
+    past = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
+    first, expired = _upload(size=10), _upload(size=20, sha256="b" * 64, expires_at=past)
+    foreign = _upload(namespace="elsewhere")
+    for row in (first, expired, foreign):
+        await pg_uploads.insert(row)
+    asked = [expired["upload_id"], foreign["upload_id"], str(uuid.uuid4()), first["upload_id"]]
+
+    got = await pg_uploads.get_many("o", "docs", asked)
+
+    # By id, so the caller keeps the order it asked in. An expired upload is answered with
+    # its naive UTC expiry for the caller to refuse; another namespace's is not answered.
+    columns = ("upload_id", "sha256", "size", "actor", "expires_at")
+    assert got == {r["upload_id"]: {c: r[c] for c in columns} for r in (first, expired)}
+    assert await pg_uploads.get_many("o", "docs", []) == {}
+    assert await pg_uploads.get_many("o\x00", "docs", [first["upload_id"]]) == {}
 
 
 async def test_the_sweep_keeps_what_the_namespace_s_unexpired_uploads_hold(dsn: str) -> None:
@@ -233,3 +256,64 @@ async def test_the_first_boot_copies_the_unexpired_uploads_once_page_by_page(
     assert sorted(await _upload_ids()) == sorted(expected)
     assert (await pg_uploads.get("o", "b", held["upload_id"]) or {})["filename"] == "kept.md"
     assert await mode_steps.open_steps(["queue_carried:knowledge_uploads"]) == []
+
+
+async def test_an_audio_upload_is_held_until_a_job_of_it_ends(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The media is its job's to read, not the document's to keep: once a job of it ended
+    the upload holds nothing; a document upload is held to its expiry."""
+    from server.knowledge.store import pg_jobs
+
+    async def unprojected(row: dict[str, Any]) -> None:
+        return None  # no ClickHouse here
+
+    monkeypatch.setattr(pg_jobs, "project", unprojected)
+    audio = _upload(sha256="a" * 64, filename="call.mp3", content_type="audio/mpeg", format="audio")
+    notes = _upload(sha256="b" * 64)
+    for row in (audio, notes):
+        await pg_uploads.insert(row)
+
+    async def job_of(upload: dict[str, Any], state: str) -> None:
+        job = ingestions.ingestion_row(
+            org="o",
+            namespace="docs",
+            ingestion_id=str(uuid.uuid4()),
+            source_uri="up://x",
+            upload_id=upload["upload_id"],
+            sha256=upload["sha256"],
+            state=state,
+        )
+        await pg_jobs._write(pg_jobs._INSERT, *pg_jobs._args(job))
+
+    shas = ["a" * 64, "b" * 64]
+    await job_of(audio, "pending")
+    assert await pg_uploads.held_among("o", "docs", shas) == set(shas)
+    assert not await pg_jobs.upload_ended("o", "docs", audio["upload_id"])
+    await job_of(audio, "ready")
+    await job_of(notes, "ready")
+    assert await pg_uploads.held_among("o", "docs", shas) == {"b" * 64}
+    # knowledge.ingest refuses the released upload on this read.
+    assert await pg_jobs.upload_ended("o", "docs", audio["upload_id"])
+    assert not await pg_jobs.upload_ended("o", "other", audio["upload_id"])
+
+
+async def test_the_ended_jobs_uploads_are_read_once_a_sweep(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uncorrelated, so Postgres hashes them once, not once an audio or video upload."""
+    sent: list[tuple[str, tuple[Any, ...]]] = []
+    fetch = pg.fetch
+
+    async def recorded(sql: str, *args: Any) -> list[Any]:
+        sent.append((sql, args))
+        return await fetch(sql, *args)
+
+    await pg_uploads.insert(
+        _upload(sha256="a" * 64, filename="call.mp3", content_type="audio/mpeg", format="audio")
+    )
+    monkeypatch.setattr(pg, "fetch", recorded)
+    assert await pg_uploads.held_among("o", "docs", ["a" * 64]) == {"a" * 64}
+    ((sql, args),) = sent
+    plan = "\n".join(r[0] for r in await pg.fetch(f"EXPLAIN {sql}", *args))
+    assert "hashed SubPlan" in plan, plan

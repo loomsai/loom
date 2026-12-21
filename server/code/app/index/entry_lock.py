@@ -47,7 +47,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import fcntl
 import os
 from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
@@ -56,6 +55,7 @@ from urllib.parse import quote
 from server.code.app.index.repo_modes import prepare_lock_file
 from server.code.store.index.base import write_fence
 from server.core import leases
+from server.core.file_lock import lock_exclusive
 from server.settings import settings
 
 # The shortest TTL of an entry lease (`entry_lease_ttl_s`).
@@ -139,7 +139,7 @@ async def _acquire(path: Path, *, wait: bool) -> int | None:
     try:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_exclusive(fd)
                 return fd
             except BlockingIOError:
                 if not wait:

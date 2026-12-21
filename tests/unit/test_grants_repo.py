@@ -93,3 +93,51 @@ async def test_find_active_grant_returns_none_when_revoked() -> None:
     ch.query_one_returns.append(None)
     out = await find_active_grant("clickhouse", "ns", "alice", ch=ch)
     assert out is None
+
+
+@pytest.mark.asyncio
+async def test_lineage_reach_reads_each_subjects_best_live_grant_in_clickhouse() -> None:
+    """A collection's lineage reach: each subject's highest live grant over the lineage,
+    read at sequential consistency, a subject with no rank left out."""
+    from server.core.ch import sequential_reads_active
+    from server.identity.store.grants import lineage_reach
+
+    seen: list[bool] = []
+
+    class Reach(StubCH):
+        async def query_all(self, sql, params=None):
+            seen.append(sequential_reads_active())
+            return await super().query_all(sql, params)
+
+    ch = Reach()
+    ch.query_all_returns.append(
+        [
+            {"subject": "user:ada@example.com", "rank": 2},
+            {"subject": "user:bo@example.com", "rank": 0},
+        ]
+    )
+    reach = await lineage_reach("acme", ["team/docs", "team"], ch=ch)
+    assert reach == {"user:ada@example.com": 2}
+    sql, params = ch.query_all_calls[0]
+    assert "FINAL" in sql and "revoked_at IS NULL AND status = 'active'" in sql
+    assert params == {"org": "acme", "nss": ["team/docs", "team"]}
+    assert seen == [True]
+
+
+@pytest.mark.asyncio
+async def test_lineage_reach_reads_the_postgres_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.identity.store import grants
+
+    calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch_rows(sql: str, *args: Any) -> list[dict[str, Any]]:
+        calls.append((sql, args))
+        return [{"subject": "everyone", "rank": 1}]
+
+    monkeypatch.setattr(grants.pg, "enabled", lambda: True)
+    monkeypatch.setattr(grants.pg, "fetch_rows", fetch_rows)
+    assert await grants.lineage_reach("acme", ["team"]) == {"everyone": 1}
+    ((sql, args),) = calls
+    assert "namespace = ANY($2::text[])" in sql and "GROUP BY subject" in sql
+    assert args == ("acme", ["team"])
+    assert await grants.lineage_reach("acme", []) == {} and len(calls) == 1

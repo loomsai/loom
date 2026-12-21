@@ -1,9 +1,19 @@
 """The rows the cost caps' one statement (`server.observability.budget.spend_sql`) returns
-for a namespace, for the unit fakes that answer it."""
+for a namespace, for the unit fakes that answer it, and the age of a process's entry."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
+
+from server.observability import budget
+
+
+def age_entry(pair: tuple[str, str], seconds: float) -> None:
+    """Make this process's budget entry of `pair` as old as `seconds`."""
+    entry = budget._entries.get(pair)
+    assert entry is not None
+    budget._entries.put(pair, replace(entry, read_at=entry.read_at - seconds))
 
 
 def spend_rows(

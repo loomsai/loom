@@ -17,6 +17,7 @@ from server.memory.app.ask.question_shapes import (
     is_mention_time_question,
 )
 from server.memory.app.ask.result import _is_chunk_hit
+from server.memory.domain.query_planner import IDENTIFIER_STOP_WORDS, technical_identifiers
 from server.memory.domain.search_types import row_identity
 from server.memory.domain.sensitivity import HELD_MARGIN, without_high
 from server.observability import degradations
@@ -189,60 +190,6 @@ async def _mention_window_chunks(search_input: Any, question: str, ranked: list[
     return out
 
 
-# The humps are one run, as in _INJECT_HANDLE_RE.
-_TECH_PASCAL_RE = re.compile(r"\b([A-Z][a-z0-9]++[A-Z][a-zA-Z0-9]++(?:::\w+)?)\b")
-_TECH_CAMEL_RE = re.compile(r"\b([a-z]{2,}[A-Z][A-Za-z0-9]+)\b")
-# group 1, read from a path's first word only, so a long path costs one pass
-_TECH_FILE_RE = re.compile(
-    r"(?<![\w/.-])[/.-]*+\b([\w/.-]+\.(?:cpp|hpp|cc|cxx|h|py|sql|go|rs|cmake|sh|yml|yaml|reference|xml)"
-    r"(?::\d+)?)\b"
-)
-_TECH_QUOTE_RE = re.compile(r"[\"“'‘]([^\"”'’\n]{8,120})[\"”'’]")
-_TECH_SNAKE_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+){1,})\b")
-# Product and prose words that match the shapes above but name nothing.
-_TECH_STOP = {
-    "clickhouse",
-    "github",
-    "zookeeper",
-    "postgresql",
-    "clickstack",
-    "youtube",
-    "javascript",
-    "typescript",
-    "pull request",
-    "linkedin",
-    "wikipedia",
-    "stackoverflow",
-}
-
-
-def _technical_identifiers(text: str) -> list[str]:
-    """Identifier shapes a coding agent's questions and rows carry that the
-    number/@handle set (retrieval_calibration._salient_identifiers) and the
-    planner's UUID/hex/mixed tokens both miss: PascalCase and
-    camelCase symbols, bare file names, snake_case names and quoted phrases
-    (an error string is the identifier of its bug). First-seen order, deduped
-    case-insensitively, product words dropped. Pure."""
-    t = text or ""
-    out: list[str] = []
-    seen: set[str] = set()
-
-    def _add(tok: str) -> None:
-        k = tok.strip().lower()
-        if len(k) < 5 or k in seen or k in _TECH_STOP:
-            return
-        seen.add(k)
-        out.append(tok.strip())
-
-    for m in _TECH_QUOTE_RE.finditer(t):
-        _add(m.group(1))
-    # each pattern's identifier is its group 1
-    for pat in (_TECH_FILE_RE, _TECH_PASCAL_RE, _TECH_CAMEL_RE, _TECH_SNAKE_RE):
-        for m in pat.finditer(t):
-            _add(m.group(1))
-    return out[:12]
-
-
 def _injectable_identifiers(query_text: str) -> list[str]:
     """The salient identifiers (numbers + @handles) PLUS entity shapes semantic
     recall tends to miss when the query is about the topic, not the entity:
@@ -263,9 +210,9 @@ def _injectable_identifiers(query_text: str) -> list[str]:
     ):
         for m in pat.finditer(query_text or ""):
             t = m.group(1)
-            # A product word is not an identifier: OR-ed into the exact fetch
+            # A stop word is not an identifier: OR-ed into the exact fetch
             # it would crowd the numbered rows out.
-            if len(t) >= 5 and t.lower() not in seen and t.lower() not in _TECH_STOP:
+            if len(t) >= 5 and t.lower() not in seen and t.lower() not in IDENTIFIER_STOP_WORDS:
                 seen.add(t.lower())
                 out.append(t)
     for marker in ordinal_line_markers(query_text):
@@ -274,7 +221,7 @@ def _injectable_identifiers(query_text: str) -> list[str]:
             out.append(marker)
     for m in _INJECT_ACCOUNT_RE.finditer(query_text or ""):
         t = m.group(1)
-        if len(t) >= 5 and t.lower() not in seen and t.lower() not in _TECH_STOP:
+        if len(t) >= 5 and t.lower() not in seen and t.lower() not in IDENTIFIER_STOP_WORDS:
             seen.add(t.lower())
             out.append(t)
     # The planner's identifier shapes — UUIDs, hash-like hex
@@ -290,7 +237,7 @@ def _injectable_identifiers(query_text: str) -> list[str]:
     except Exception as exc:  # noqa: BLE001 — injection is additive; the shapes above still apply
         degradations.partial("memory.ask", "identifiers_dropped", exc)
     # Symbols, file names and quoted phrases.
-    for t in _technical_identifiers(query_text or ""):
+    for t in technical_identifiers(query_text or ""):
         if t.lower() not in seen:
             seen.add(t.lower())
             out.append(t)
@@ -325,7 +272,7 @@ def next_identifiers(hits: list[Any], *, seen: list[str]) -> list[str]:
         text = str(getattr(h, "content_excerpt", "") or "")
         # A symbol, file or quoted error string the window names
         # is a hop too — that is where a coding agent's mechanism rows live.
-        for tok in list(identifier_tokens(text)) + _technical_identifiers(text):
+        for tok in list(identifier_tokens(text)) + technical_identifiers(text):
             t = tok.lower()
             if any(t == x or t in x for x in seen_l) or t in (o.lower() for o in out):
                 continue

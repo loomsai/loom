@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -21,7 +22,7 @@ import server.auth.bearer as bearer_mod
 from server.auth import authz, context, fail_closed
 from server.auth.directory import ClassificationUnavailable
 from server.auth.jwt import AuthInfo
-from server.core import request_work
+from server.core import org_admins, request_work
 from server.identity.api.models_admin_users import AdminUsersInput, AdminUsersOutput
 from server.identity.api.ops_admin_users import admin_users as admin_users_op
 from server.identity.app import admin_users
@@ -29,7 +30,7 @@ from server.identity.app import namespace_classification as nc
 from server.observability import degradations
 from server.operations.base import Role
 from server.settings import settings
-from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
+from tests.unit.clickhouse_local import CLICKHOUSE, FieldBoundCH, LocalCH, ddl
 from tests.unit.nesting_transports import Transports, wire
 
 needs_clickhouse = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -42,6 +43,7 @@ _ROWS = (
     ddl("namespaces"),
     ddl("namespace_grants"),
     ddl("sso_links"),
+    ddl("person_aliases"),
     ddl("audit_log"),
     "INSERT INTO loom.namespaces (org, namespace, owner_email, contact_email, classification,"
     " active, created_at, updated_at) VALUES"
@@ -95,6 +97,12 @@ class _Recording(LocalCH):
     async def query_all(self, sql: str, params: dict[str, Any] | None = None, **kw: Any) -> Any:
         self.sent.append((sql, dict(params or {})))
         return await super().query_all(sql, params, **kw)
+
+
+@pytest.fixture(autouse=True)
+def _no_org_admins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The org holds no org admin row; the rows here hold no `loom.org_admins`."""
+    monkeypatch.setattr(org_admins, "admins", AsyncMock(return_value=set()))
 
 
 @pytest.fixture
@@ -213,6 +221,44 @@ async def test_a_restricted_namespace_the_caller_may_not_read_is_left_out(
     assert degradations.current() == []
 
 
+# 1,100 more restricted namespaces of 64 characters each, nobody's token naming one: with
+# `vault`, more names than one parameter carries. Each has an owner and a member who hold
+# no other membership.
+_MANY_RESTRICTED = (
+    "INSERT INTO loom.namespaces (org, namespace, owner_email, classification, active,"
+    " created_at, updated_at)"
+    " SELECT 'o', concat('r', leftPad(toString(number), 63, '0')),"
+    " concat('owner-', toString(number)), 'restricted', 1, now(), now() FROM numbers(1100)",
+    "INSERT INTO loom.namespace_grants (org, namespace, subject, role, status, granted_by,"
+    " pending_role, version)"
+    " SELECT 'o', concat('r', leftPad(toString(number), 63, '0')),"
+    " concat('member-', toString(number)), 'viewer', 'active', 'cy', NULL, 1 FROM numbers(1100)",
+)
+
+
+@needs_clickhouse
+async def test_more_restricted_namespaces_than_one_parameter_carries_are_all_left_out(
+    handler_client: _Recording, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """1,101 restricted namespaces the gate refuses a `*` claim, their names longer
+    together than one parameter may be, on a client that refuses a longer parameter:
+    the listing holds the four subjects of the standard namespaces and `total` counts
+    them. No owner or member of a restricted namespace is listed, the first name's and
+    the last's included. Fails when a statement binds the list whole, and when one binds
+    part of it."""
+    client = FieldBoundCH(tmp_path, *_ROWS, *_MANY_RESTRICTED)
+    directory_client = LocalCH(*_ROWS, *_MANY_RESTRICTED)
+    monkeypatch.setattr(admin_users, "get_client", lambda: client)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: directory_client)
+
+    out = await _users(_caller("boss", "*"))
+    assert _memberships(out) == _OUTSIDE_VAULT
+    assert (out.total, out.total_pending_elevations) == (4, 0)
+    # the subjects, their count, their memberships, their last activity, their contacts,
+    # their aliases
+    assert client.statements == 6
+
+
 @needs_clickhouse
 async def test_naming_it_answers_as_a_namespace_with_no_members(
     handler_client: _Recording,
@@ -317,7 +363,7 @@ def test_a_call_repeated_with_one_idempotency_key_runs_the_handler_again(
         served.auth = caller
         handler_client.sent.clear()
         assert _listed(_sent(served, transport, "one-key")) == memberships
-        assert len(handler_client.sent) == 5  # the handler's statements, sent for this call
+        assert len(handler_client.sent) == 6  # the handler's statements, sent for this call
     assert noted == []
 
     served.auth = names_vault
@@ -372,3 +418,64 @@ async def test_with_no_caller_nothing_is_left_out_and_no_access_row_is_written(
     assert _memberships(named) == _IN_VAULT
     assert named.total == 5
     assert noted == []
+
+
+# Who reads as a person, as a service account, or as neither, by the evidence each leaves:
+# ann's contact email, pat's provisioned namespace, gil's audit row as a person; the
+# service-account form of `sa:bot`. ivy was granted before any call, and the `process:` row
+# of ci-bot is a token's claim, not the subject's form: neither shows which it is.
+# `everyone` and `group:eng` are a collection's grant principals, no one's account.
+_KINDS_ROWS = (
+    ddl("namespaces"),
+    ddl("namespace_grants"),
+    ddl("sso_links"),
+    ddl("person_aliases"),
+    ddl("audit_log"),
+    "INSERT INTO loom.namespaces (org, namespace, owner_email, contact_email, classification,"
+    " active, created_at, updated_at) VALUES"
+    " ('o', 'ann', 'ann', 'ann@example.com', 'standard', 1, now(), now()),"
+    " ('o', 'personal-pat', 'pat', '', 'standard', 1, now(), now())",
+    "INSERT INTO loom.namespace_grants (org, namespace, subject, role, status, granted_by,"
+    " pending_role, version) VALUES"
+    " ('o', 'ann', 'ci-bot', 'writer', 'active', 'ann', NULL, 1),"
+    " ('o', 'ann', 'everyone', 'viewer', 'active', 'ann', NULL, 1),"
+    " ('o', 'ann', 'group:eng', 'viewer', 'active', 'ann', NULL, 1),"
+    " ('o', 'ann', 'gil', 'writer', 'active', 'ann', NULL, 1),"
+    " ('o', 'ann', 'ivy', 'viewer', 'active', 'ann', NULL, 1),"
+    " ('o', 'ann', 'sa:bot', 'writer', 'active', 'ann', NULL, 1)",
+    "INSERT INTO loom.audit_log (event_type, org, namespace, actor, subject, request_id) VALUES"
+    " ('memory.set', 'o', 'ann', 'human:gil', '{}', 'r1'),"
+    " ('memory.set', 'o', 'ann', 'process:ci-bot', '{}', 'r2')",
+)
+
+
+@needs_clickhouse
+async def test_an_account_is_a_person_or_a_service_account_only_by_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a person granted before their first call (no provisioned namespace, no
+    email, no password) is left out of the listing of people or called a service account,
+    or when a service account's subject or a collection's grant principal is listed without
+    `include_service_accounts`."""
+    client = LocalCH(*_KINDS_ROWS)
+    monkeypatch.setattr(admin_users, "get_client", lambda: client)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: LocalCH(*_KINDS_ROWS))
+    nc.reset()
+    boss = _caller("boss", "*")
+    try:
+        everyone = await _users(boss)
+        people = await _users(boss, include_service_accounts=False)
+    finally:
+        nc.reset()
+    assert {u.subject: u.is_service_account for u in everyone.users} == {
+        "ann": False,
+        "ci-bot": None,
+        "everyone": None,
+        "gil": False,
+        "group:eng": None,
+        "ivy": None,
+        "pat": False,
+        "sa:bot": True,
+    }
+    assert [u.subject for u in people.users] == ["ann", "ci-bot", "gil", "ivy", "pat"]
+    assert people.total == 5

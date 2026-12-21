@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from server.code.domain.index.repo_documents import rid_of
 from server.core.errors import HoldsUnreadableError, OverloadedError
 from server.erasure.app import hold_waits, saga, saga_steps
 from server.erasure.domain.held_scope import DocFilter, HeldScope
@@ -130,10 +131,10 @@ def scope(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
     """What `held_scope` answers, and the pages of a held namespace's erasable documents."""
     state: dict[str, Any] = {"held": HeldScope(namespaces=()), "pages": [], "fits": True}
 
-    async def held_namespaces(*_a: Any, **_k: Any) -> list[str]:
+    async def scope_holders(*_a: Any, **_k: Any) -> tuple[list[str], dict[str, str]]:
         if isinstance(state["held"], Exception):
             raise state["held"]
-        return list(state["held"].namespaces)
+        return list(state["held"].namespaces), {}
 
     async def held_scope(*_a: Any, **_k: Any) -> HeldScope:
         if isinstance(state["held"], Exception):
@@ -150,7 +151,7 @@ def scope(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
     async def spellings(_org: str, user: str) -> list[str]:
         return [user]
 
-    monkeypatch.setattr(steps_held, "held_namespaces", held_namespaces)
+    monkeypatch.setattr(steps_held, "scope_holders", scope_holders)
     monkeypatch.setattr(steps_held, "held_scope", held_scope)
     monkeypatch.setattr(steps_held, "exclusion", exclusion)
     monkeypatch.setattr(steps_held, "erasable_pages", pages)
@@ -333,6 +334,44 @@ def test_a_done_row_stays_done_unless_reopened(waits: _WaitStore) -> None:
     assert row["version"] == far + 1
 
 
+def test_a_rewritten_row_keeps_its_decision_keys_and_gains_new_ones(waits: _WaitStore) -> None:
+    """A speaker row's keys name decisions whose heads an unconfirmed purge deleted: a
+    rewrite that dropped them would leave them to no later purge."""
+    waits.stored = {
+        "doc://a": {"state": "waiting", "version": 1, "created_at": None, "decision_keys": ["k1"]}
+    }
+    _record(held={"doc://a": (3,), "doc://b": (3,)}, decision_keys={"doc://a": ["k2", "k1"]})
+    by_uri = {r["source_uri"]: r for r in waits.written}
+    assert by_uri["doc://a"]["decision_keys"] == ["k1", "k2"]
+    assert by_uri["doc://b"]["decision_keys"] == []
+
+
+@pytest.mark.parametrize(("state", "keys"), [("waiting", ("k1",)), ("done", ())])
+def test_a_waiting_rows_decision_keys_are_read_and_a_done_rows_are_not(
+    waits: _WaitStore, state: str, keys: tuple[str, ...]
+) -> None:
+    """A done row's release confirmed its keys: purging them again buys nothing."""
+    waits.stored = {"doc://a": {"state": state, "decision_keys": ["k1"]}}
+    read = hold_waits.waiting_decision_keys("o", "legal", ERASURE, "doc://a")
+    assert asyncio.run(read) == keys
+    waits.stored = {}
+    assert asyncio.run(hold_waits.waiting_decision_keys("o", "legal", ERASURE, "doc://a")) == ()
+
+
+def test_noting_decision_keys_writes_a_version_above_the_row_and_updates_it(
+    waits: _WaitStore,
+) -> None:
+    row = {"erasure_id": ERASURE, "source_uri": "doc://a", "version": 2**62, "decision_keys": []}
+    asyncio.run(hold_waits.note_decision_keys(row, ["k1"]))
+    (written,) = waits.written
+    assert written["decision_keys"] == ["k1"] and written["version"] == 2**62 + 1
+    # The runner's caller writes `done` from the row it holds: above the noted version.
+    assert row["version"] == written["version"] and row["decision_keys"] == ["k1"]
+    assert hold_waits._done_row(row, hold_waits._now())["version"] > written["version"]
+    asyncio.run(hold_waits.note_decision_keys(row, ["k1"]))
+    assert len(waits.written) == 1
+
+
 # ---- the request gate ----
 
 
@@ -415,6 +454,8 @@ class _PgConn:
 
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
         self.statements.append((sql, args))
+        if sql.startswith("SELECT namespace, source_uri FROM loom.knowledge_heads"):
+            return [{"namespace": "docs", "source_uri": "doc://named"}]
         return []
 
 
@@ -445,8 +486,12 @@ def test_the_postgres_people_scrub_keeps_a_held_documents_head(
     monkeypatch.setattr(steps_pg.pg, "wait_out", wait_out)
     held = DocFilter(mode="exclude", docs=(("legal", "doc://held"),), namespaces=("legal",))
     with mutations.doc_filter_scope(held):
-        asyncio.run(steps_pg.scrub_pg_document_people("o", ["ana"], before=None))
+        done = asyncio.run(steps_pg.scrub_pg_document_people("o", ["ana"], before=None))
     assert len(conn.statements) == 7  # the lock, then a head and an owed update per column
+    # The lock statement answers the addresses of the heads it locks, for the step to
+    # wait out their writes.
+    assert conn.statements[0][0].endswith("ORDER BY org, namespace, source_uri FOR UPDATE")
+    assert done == (0, [("docs", "doc://named")])
     for sql, args in conn.statements:
         assert "AND NOT (namespace, source_uri) IN (SELECT * FROM unnest(" in sql
         # Every placeholder has its argument, the held addresses last.
@@ -612,8 +657,8 @@ def test_the_record_step_counts_the_rows_it_wrote(
         docs=(("legal", "doc://a", "planning"), ("legal", "doc://b", "")),
     )
 
-    async def held_namespaces(*_a: Any, **_k: Any) -> list[str]:
-        return ["legal"]
+    async def scope_holders(*_a: Any, **_k: Any) -> tuple[list[str], dict[str, str]]:
+        return ["legal"], {}
 
     async def held_scope(*_a: Any, **_k: Any) -> HeldScope:
         return held
@@ -624,7 +669,7 @@ def test_the_record_step_counts_the_rows_it_wrote(
     async def by_tags(*_a: Any, **_k: Any) -> dict[str, tuple[int, ...]]:
         return {}
 
-    monkeypatch.setattr(steps_held, "held_namespaces", held_namespaces)
+    monkeypatch.setattr(steps_held, "scope_holders", scope_holders)
     monkeypatch.setattr(steps_held, "held_scope", held_scope)
     monkeypatch.setattr(legal_holds, "held_set", held_set)
     monkeypatch.setattr(legal_holds, "held_documents", by_tags)
@@ -659,11 +704,13 @@ def fields(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return state["counts"]
 
     def kept_otherwise(r: dict[str, Any]) -> bool:
-        """At a document target, or held through a head tag when its source is not."""
+        """At a document target, or held through a head tag or in a held repository's
+        document set when its source is not."""
         held = state["sets"][r["namespace"]]
         names = state["heads"].get(r["source_uri"], ())
         return r["source_uri"] in held.docs or (
-            r["source_name"] not in held.sources and any(n in held.sources for n in names)
+            r["source_name"] not in held.sources
+            and (any(n in held.sources for n in names) or rid_of(r["source_uri"]) in held.repos)
         )
 
     async def waiting_rows_held_otherwise(_org: str, ids: Any, names: Any, **_k: Any) -> list[Any]:
@@ -792,6 +839,34 @@ def test_rows_whose_recorded_source_is_held_are_counted_without_a_row_read(
         {"hold_id": "H-1", "namespace": "legal", "documents": 4, "turns": 0}
     ]
     assert fields["asked"] == [("counts", [ERASURE]), ("targeted", [])]
+
+
+def test_a_repository_holds_waiting_documents_show_the_hold_that_keeps_them(
+    fields: dict[str, Any],
+) -> None:
+    """A repository's document records no source: under a hold on the repository alone,
+    its rows are read apart and shown under that hold, never as kept by none."""
+    from server.knowledge.domain.legal_holds import HeldSet
+
+    rid = "0a1b2c3d4e"
+    fields["sets"]["legal"] = HeldSet(sources={}, docs={}, repos={rid: (7,)})
+    fields["counts"] = [_group(ERASURE, "legal", "waiting", "", [7], 2)]
+    fields["targeted"] = [
+        {
+            "erasure_id": ERASURE,
+            "namespace": "legal",
+            "source_uri": f"repo-doc:{rid}:{path}",
+            "source_name": "",
+            "hold_ids": [7],
+            "turns": 0,
+        }
+        for path in ("README.md", "docs/a.md")
+    ]
+    out = asyncio.run(hold_waits.hold_fields("o", [(ERASURE, "namespace", "legal")]))
+    assert out[ERASURE].waiting_on_holds == [
+        {"hold_id": "H-7", "namespace": "legal", "documents": 2, "turns": 0}
+    ]
+    assert fields["asked"] == [("counts", [ERASURE]), ("targeted", ["legal"])]
 
 
 def test_hold_fields_leave_out_a_namespace_the_caller_does_not_administer(

@@ -111,6 +111,7 @@ def test_full_oauth_handshake(oauth_server) -> None:
     # 1. discovery
     md = httpx.get(f"{base}/.well-known/oauth-authorization-server").json()
     assert md["code_challenge_methods_supported"] == ["S256"]
+    assert md["authorization_response_iss_parameter_supported"] is True
     prm = httpx.get(f"{base}/.well-known/oauth-protected-resource").json()
     assert prm["authorization_servers"] == [md["issuer"]]
 
@@ -140,6 +141,7 @@ def test_full_oauth_handshake(oauth_server) -> None:
     assert r.status_code == 302, r.text[:300]
     q = urllib.parse.parse_qs(urllib.parse.urlparse(r.headers["location"]).query)
     assert q["state"] == ["xyz"]
+    assert q["iss"] == [md["issuer"]]  # the issuer discovery named (RFC 9207)
     code = q["code"][0]
 
     # 5. token (code + PKCE → loom JWT)

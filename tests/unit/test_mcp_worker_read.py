@@ -302,6 +302,7 @@ class TestWorkerReadChannel(unittest.IsolatedAsyncioTestCase):
         from server.knowledge.app.mcp_worker_live_op import read_source_live
         from server.transport.arg_check import response_body
         from server.transport.mcp_outcome import _success_response
+        from server.transport.next_render import mcp_listing
 
         channel = self._channel(
             httpx.MockTransport(partial(self._wire_fixture, text=text)),
@@ -334,6 +335,9 @@ class TestWorkerReadChannel(unittest.IsolatedAsyncioTestCase):
             request_id="request",
             rl_ns=request.namespace,
             rl_org=request.org,
+            toolset=None,
+            listing=lambda: mcp_listing(None, None),
+            reads_by_address=lambda: True,
         )
         with (
             patch("server.knowledge.app.mcp_worker_live_op.protected_live_read", read),

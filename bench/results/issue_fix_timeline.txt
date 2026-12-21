@@ -1,0 +1,147 @@
+Loom (arm L) against the same agent without it (arm N) on issue fixes in the order they were fixed; two repetitions.
+Sessions of arm N that were not valid: 1 (the agent did not run to its own end)
+Sessions of arm L that were not valid: 1 (the agent did not run to its own end)
+Spend: arm N 34.7616 dollars, arm L 36.2745; the server's model dollars that no session took: 0.0000 (in arm L's spend; added to arm L's dollars a session and dollars per resolved issue in the reading of all tasks alone)
+Task-repetitions left out of every figure (no valid session in each arm): 1
+  sympy__sympy-16498 repetition 1: arm N not_ended, arm L not_ended
+Sessions set aside, by reason and arm (a session set aside takes the other arm's session of its task and repetition with it):
+  a read of the code host's history, or a command that asks the code host or git for a pull request, an issue or a commit the checkout does not hold: N 0, L 0
+  a commit later than the base commit in the checkout: N 0, L 0
+  a web tool: N 0, L 0
+  a request to a code host that was not blocked: N 6, L 3
+  a request to a package index that names the task's own project: N 0, L 0
+  in arm N, a request to Loom: N 0, L 0
+  in arm L, a plugin that is not the pin's or a session outside its repository's namespace: N 0, L 0
+  a reason of the harness's audit that the list above does not hold: N 0, L 0
+Later arm L sessions of a repetition that ran in a namespace after an arm L session that was set aside or left out: 20
+Every figure is arm L over arm N, less one. Intervals: the 2.5% and 97.5% points of 10000 draws of tasks inside their repositories, seed 20261216.
+All tasks: 153 tasks, 152 with a repetition that counts, 297 task-repetitions that count, 290 of them in the per-resolved figures; sessions that resolved their issue: N 123, L 130
+  arm N: 0.1110 dollars, 67.6 seconds and 8.3 requests a session; 0.2581 dollars and 155.5 seconds per resolved issue
+  arm L: 0.1159 dollars, 61.0 seconds and 7.3 requests a session; 0.2549 dollars and 131.4 seconds per resolved issue
+  dollars per resolved: -1.2% (interval -9.2% to +6.6%, 10000 draws with a value); test over repositories (8 values): p lower 0.6797, p higher 0.3242
+  seconds per resolved: -15.5% (interval -29.3% to +0.6%, 10000 draws with a value); test over repositories (8 values): p lower 0.2891, p higher 0.7148
+  dollars a session: +4.5% (interval +0.7% to +8.4%, 10000 draws with a value); test over repositories (8 values): p lower 0.9766, p higher 0.0273; inside the instrument's spread
+  seconds a session: -9.7% (interval -22.3% to +5.0%, 10000 draws with a value); test over repositories (8 values): p lower 0.4766, p higher 0.5273
+  requests a session: -11.9% (interval -16.2% to -7.1%, 10000 draws with a value); test over repositories (8 values): p lower 0.0039, p higher 1.0000
+  issues resolved, L less N: +7 (interval -1 to +16, 10000 draws with a value); test over repositories (8 values): p lower 1.0000, p higher 0.2500
+  the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 145 tasks: dollars a session +5.8% (interval -0.6% to +12.8%); seconds a session +40.6% (interval +11.6% to +79.2%); requests a session +8.8% (interval -0.2% to +18.8%)
+PRIMARY, dollars per resolved issue on the graded tasks: NOT SHOWN. Sessions the one-hour limit stopped (left out): arm N 0, arm L 0.
+Draws in which an arm resolved nothing (no per-resolved value): 0.
+Along the timeline (a repository's order cut into a first third, the tasks between, and a last third; each third a reading of its own):
+ first third: 50 tasks, 100 task-repetitions that count; sessions that resolved their issue: N 36, L 39
+  dollars a session: +2.0% (interval -4.1% to +9.1%, 10000 draws with a value); inside the instrument's spread
+  issues resolved, L less N: +3 (interval -2 to +8, 10000 draws with a value)
+ middle third: 53 tasks, 106 task-repetitions that count; sessions that resolved their issue: N 47, L 49
+  dollars a session: +1.5% (interval -2.8% to +5.8%, 10000 draws with a value); inside the instrument's spread
+  issues resolved, L less N: +2 (interval -2 to +7, 10000 draws with a value)
+ last third: 50 tasks, 91 task-repetitions that count; sessions that resolved their issue: N 40, L 42
+  dollars a session: +12.0% (interval +8.6% to +15.4%, 10000 draws with a value)
+  issues resolved, L less N: +2 (interval -2 to +6, 10000 draws with a value)
+  dollars a session, the last third less the first, on the draws of the reading of all tasks: +9.9 points (interval +1.6 points to +17.5 points); test over repositories (8 values): p lower 0.9062, p higher 0.0977
+Loom's reading improves along the timeline: NOT SHOWN.
+That Loom's memory took part (arm L sessions that count): the rows the namespace held at the session's start, the mean over the sessions, by kind; and the sessions a hook's text handed a row an earlier session of the repetition stored, by the same kinds
+  all (297 of 297 sessions hold the counts): fix records 5.24; the three rows of a repository (test cost, command conventions, command cost) 0.70; the working-memory note 0.95; other memory rows 0.00. Counted apart: the sessions' own records, one row a tool call 65.10; the sessions' own records, the turns they sent 24.70. Handed a row: 281 of 297 sessions (fix records 261; the three rows of a repository (test cost, command conventions, command cost) 153; the working-memory note 281; the sessions' own records 81)
+  first third (100 of 100 sessions hold the counts): fix records 1.36; the three rows of a repository (test cost, command conventions, command cost) 0.39; the working-memory note 0.84; other memory rows 0.00. Counted apart: the sessions' own records, one row a tool call 18.87; the sessions' own records, the turns they sent 7.69. Handed a row: 84 of 100 sessions (fix records 64; the three rows of a repository (test cost, command conventions, command cost) 29; the working-memory note 84; the sessions' own records 63)
+  middle third (106 of 106 sessions hold the counts): fix records 5.20; the three rows of a repository (test cost, command conventions, command cost) 0.86; the working-memory note 1.00; other memory rows 0.00. Counted apart: the sessions' own records, one row a tool call 69.03; the sessions' own records, the turns they sent 25.68. Handed a row: 106 of 106 sessions (fix records 106; the three rows of a repository (test cost, command conventions, command cost) 67; the working-memory note 106; the sessions' own records 15)
+  last third (91 of 91 sessions hold the counts): fix records 9.54; the three rows of a repository (test cost, command conventions, command cost) 0.85; the working-memory note 1.00; other memory rows 0.00. Counted apart: the sessions' own records, one row a tool call 111.34; the sessions' own records, the turns they sent 42.26. Handed a row: 91 of 91 sessions (fix records 91; the three rows of a repository (test cost, command conventions, command cost) 57; the working-memory note 91; the sessions' own records 3)
+Printed with no verdict word, whatever they read:
+ The multi_file tasks: 90 tasks, 90 with a repetition that counts, 177 task-repetitions that count, 170 of them in the per-resolved figures; sessions that resolved their issue: N 45, L 50
+   arm N: 0.1260 dollars, 88.1 seconds and 9.8 requests a session; 0.4690 dollars and 326.0 seconds per resolved issue
+   arm L: 0.1292 dollars, 75.4 seconds and 8.5 requests a session; 0.4315 dollars and 246.2 seconds per resolved issue
+   dollars per resolved: -8.0% (interval -22.7% to +5.6%, 10000 draws with a value); test over repositories (8 values): p lower 0.2930, p higher 0.7109
+   seconds per resolved: -24.5% (interval -42.7% to -2.6%, 10000 draws with a value); test over repositories (8 values): p lower 0.1211, p higher 0.8828
+   dollars a session: +2.5% (interval -2.2% to +7.5%, 10000 draws with a value); test over repositories (8 values): p lower 0.9727, p higher 0.0312; inside the instrument's spread
+   seconds a session: -14.5% (interval -29.1% to +3.3%, 10000 draws with a value); test over repositories (8 values): p lower 0.4102, p higher 0.5938
+   requests a session: -13.0% (interval -18.1% to -7.0%, 10000 draws with a value); test over repositories (8 values): p lower 0.0078, p higher 0.9961
+   issues resolved, L less N: +5 (interval -1 to +12, 10000 draws with a value); test over repositories (8 values): p lower 1.0000, p higher 0.2500
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 87 tasks: dollars a session +3.0% (interval -4.4% to +11.1%); seconds a session +32.6% (interval +2.4% to +75.1%); requests a session +4.7% (interval -4.9% to +15.5%)
+ The long tasks: 23 tasks, 23 with a repetition that counts, 44 task-repetitions that count, 37 of them in the per-resolved figures; sessions that resolved their issue: N 14, L 13
+   arm N: 0.2379 dollars, 242.0 seconds and 22.2 requests a session; 0.6616 dollars and 694.0 seconds per resolved issue
+   arm L: 0.2104 dollars, 164.9 seconds and 16.8 requests a session; 0.6132 dollars and 479.2 seconds per resolved issue
+   dollars per resolved: -7.3% (interval -19.1% to +8.9%, 10000 draws with a value); test over repositories (3 values): p lower 0.2500, p higher 0.8750
+   seconds per resolved: -30.9% (interval -47.8% to -7.1%, 10000 draws with a value); test over repositories (3 values): p lower 0.3750, p higher 0.7500
+   dollars a session: -11.6% (interval -18.7% to -3.4%, 10000 draws with a value); test over repositories (6 values): p lower 0.0781, p higher 0.9375
+   seconds a session: -31.9% (interval -47.2% to -11.2%, 10000 draws with a value); test over repositories (6 values): p lower 0.1094, p higher 0.9062
+   requests a session: -24.3% (interval -31.0% to -16.8%, 10000 draws with a value); test over repositories (6 values): p lower 0.0156, p higher 1.0000
+   issues resolved, L less N: -1 (interval -2 to +0, 10000 draws with a value); test over repositories (6 values): p lower 0.5000, p higher 1.0000
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 21 tasks: dollars a session +12.8% (interval -2.9% to +32.9%); seconds a session +42.7% (interval +4.1% to +97.0%); requests a session +14.5% (interval -1.9% to +35.0%)
+ pylint-dev/pylint: 30 tasks, 29 with a repetition that counts, 53 task-repetitions that count, 53 of them in the per-resolved figures; sessions that resolved their issue: N 32, L 32
+   arm N: 0.0915 dollars, 32.2 seconds and 6.6 requests a session; 0.1515 dollars and 53.3 seconds per resolved issue
+   arm L: 0.0990 dollars, 35.6 seconds and 6.0 requests a session; 0.1640 dollars and 58.9 seconds per resolved issue
+   dollars per resolved: +8.3% (interval -5.8% to +27.6%, 10000 draws with a value)
+   seconds per resolved: +10.6% (interval -7.8% to +31.2%, 10000 draws with a value)
+   dollars a session: +8.3% (interval +2.6% to +14.6%, 10000 draws with a value); inside the instrument's spread
+   seconds a session: +10.6% (interval -7.1% to +26.9%, 10000 draws with a value); inside the instrument's spread
+   requests a session: -8.6% (interval -17.1% to +2.1%, 10000 draws with a value); inside the instrument's spread
+   issues resolved, L less N: +0 (interval -5 to +5, 10000 draws with a value)
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 24 tasks: dollars a session +8.1% (interval -5.9% to +25.3%); seconds a session +50.8% (interval -11.6% to +158.8%); requests a session +10.1% (interval -16.4% to +43.0%)
+ sympy/sympy: 27 tasks, 27 with a repetition that counts, 53 task-repetitions that count, 50 of them in the per-resolved figures; sessions that resolved their issue: N 18, L 21
+   arm N: 0.1286 dollars, 105.9 seconds and 9.2 requests a session; 0.3522 dollars and 275.8 seconds per resolved issue
+   arm L: 0.1291 dollars, 87.7 seconds and 8.0 requests a session; 0.3004 dollars and 185.9 seconds per resolved issue
+   dollars per resolved: -14.7% (interval -40.1% to +6.9%, 10000 draws with a value)
+   seconds per resolved: -32.6% (interval -59.0% to +1.9%, 10000 draws with a value)
+   dollars a session: +0.4% (interval -8.8% to +12.1%, 10000 draws with a value); inside the instrument's spread
+   seconds a session: -17.2% (interval -34.9% to +8.7%, 10000 draws with a value); inside the instrument's spread
+   requests a session: -12.7% (interval -22.1% to -1.2%, 10000 draws with a value)
+   issues resolved, L less N: +3 (interval +0 to +8, 10000 draws with a value)
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 26 tasks: dollars a session +9.9% (interval -5.0% to +32.5%); seconds a session +47.7% (interval -28.1% to +217.8%); requests a session +18.9% (interval -1.5% to +47.9%)
+ pydata/xarray: 21 tasks, 21 with a repetition that counts, 42 task-repetitions that count, 42 of them in the per-resolved figures; sessions that resolved their issue: N 20, L 24
+   arm N: 0.1010 dollars, 49.3 seconds and 6.6 requests a session; 0.2120 dollars and 103.5 seconds per resolved issue
+   arm L: 0.1124 dollars, 62.4 seconds and 6.0 requests a session; 0.1968 dollars and 109.1 seconds per resolved issue
+   dollars per resolved: -7.2% (interval -35.1% to +14.5%, 10000 draws with a value)
+   seconds per resolved: +5.5% (interval -26.7% to +31.0%, 10000 draws with a value)
+   dollars a session: +11.4% (interval +4.7% to +17.9%, 10000 draws with a value); inside the instrument's spread
+   seconds a session: +26.6% (interval +13.0% to +39.2%, 10000 draws with a value); inside the instrument's spread
+   requests a session: -8.3% (interval -17.5% to +2.8%, 10000 draws with a value); inside the instrument's spread
+   issues resolved, L less N: +4 (interval +0 to +9, 10000 draws with a value)
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 21 tasks: dollars a session +5.4% (interval -3.8% to +17.9%); seconds a session +5.8% (interval -18.5% to +39.2%); requests a session +9.1% (interval -9.6% to +30.2%)
+ django/django: 19 tasks, 19 with a repetition that counts, 38 task-repetitions that count, 38 of them in the per-resolved figures; sessions that resolved their issue: N 20, L 20
+   arm N: 0.0821 dollars, 22.3 seconds and 5.3 requests a session; 0.1560 dollars and 42.4 seconds per resolved issue
+   arm L: 0.0917 dollars, 25.8 seconds and 5.0 requests a session; 0.1742 dollars and 49.0 seconds per resolved issue
+   dollars per resolved: +11.7% (interval +7.0% to +17.2%, 10000 draws with a value)
+   seconds per resolved: +15.5% (interval +1.3% to +37.0%, 10000 draws with a value)
+   dollars a session: +11.7% (interval +7.0% to +17.2%, 10000 draws with a value)
+   seconds a session: +15.5% (interval +1.3% to +37.0%, 10000 draws with a value); inside the instrument's spread
+   requests a session: -5.9% (interval -17.2% to +7.4%, 10000 draws with a value); inside the instrument's spread
+   issues resolved, L less N: +0 (interval +0 to +0, 10000 draws with a value)
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 19 tasks: dollars a session -1.1% (interval -10.9% to +7.9%); seconds a session +7.8% (interval -11.5% to +25.7%); requests a session -3.9% (interval -24.2% to +18.4%)
+ pytest-dev/pytest: 18 tasks, 18 with a repetition that counts, 36 task-repetitions that count, 36 of them in the per-resolved figures; sessions that resolved their issue: N 14, L 14
+   arm N: 0.0809 dollars, 25.9 seconds and 5.4 requests a session; 0.2079 dollars and 66.5 seconds per resolved issue
+   arm L: 0.0906 dollars, 35.3 seconds and 5.0 requests a session; 0.2330 dollars and 90.8 seconds per resolved issue
+   dollars per resolved: +12.1% (interval +8.6% to +15.6%, 9999 draws with a value)
+   seconds per resolved: +36.6% (interval +11.1% to +63.7%, 9999 draws with a value)
+   dollars a session: +12.1% (interval +8.6% to +15.6%, 10000 draws with a value)
+   seconds a session: +36.6% (interval +11.1% to +63.7%, 10000 draws with a value); inside the instrument's spread
+   requests a session: -7.3% (interval -14.8% to +1.1%, 10000 draws with a value); inside the instrument's spread
+   issues resolved, L less N: +0 (interval +0 to +0, 10000 draws with a value)
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 18 tasks: dollars a session -0.6% (interval -11.0% to +8.8%); seconds a session +14.3% (interval -30.8% to +73.7%); requests a session +1.0% (interval -14.9% to +19.3%)
+ python/mypy: 16 tasks, 16 with a repetition that counts, 32 task-repetitions that count, 30 of them in the per-resolved figures; sessions that resolved their issue: N 11, L 11
+   arm N: 0.1901 dollars, 193.6 seconds and 18.4 requests a session; 0.5216 dollars and 551.3 seconds per resolved issue
+   arm L: 0.1760 dollars, 131.3 seconds and 14.4 requests a session; 0.4739 dollars and 367.0 seconds per resolved issue
+   dollars per resolved: -9.1% (interval -19.8% to +3.0%, 9992 draws with a value)
+   seconds per resolved: -33.4% (interval -56.7% to +4.7%, 9992 draws with a value)
+   dollars a session: -7.4% (interval -18.0% to +4.6%, 10000 draws with a value); inside the instrument's spread
+   seconds a session: -32.2% (interval -55.4% to +5.4%, 10000 draws with a value)
+   requests a session: -22.0% (interval -32.0% to -9.6%, 10000 draws with a value)
+   issues resolved, L less N: +0 (interval +0 to +0, 10000 draws with a value)
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 16 tasks: dollars a session +2.6% (interval -15.3% to +25.2%); seconds a session +56.0% (interval +4.2% to +118.9%); requests a session +4.9% (interval -13.6% to +30.4%)
+ psf/black: 13 tasks, 13 with a repetition that counts, 25 task-repetitions that count, 25 of them in the per-resolved figures; sessions that resolved their issue: N 4, L 4
+   arm N: 0.1222 dollars, 71.0 seconds and 9.6 requests a session; 0.7638 dollars and 443.4 seconds per resolved issue
+   arm L: 0.1289 dollars, 71.4 seconds and 9.1 requests a session; 0.8055 dollars and 446.5 seconds per resolved issue
+   dollars per resolved: +5.5% (interval -6.7% to +21.2%, 8850 draws with a value)
+   seconds per resolved: +0.7% (interval -22.5% to +54.0%, 8850 draws with a value)
+   dollars a session: +5.5% (interval -7.5% to +21.0%, 10000 draws with a value); inside the instrument's spread
+   seconds a session: +0.7% (interval -23.1% to +53.3%, 10000 draws with a value); inside the instrument's spread
+   requests a session: -4.6% (interval -18.9% to +15.4%, 10000 draws with a value); inside the instrument's spread
+   issues resolved, L less N: +0 (interval +0 to +0, 10000 draws with a value)
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 12 tasks: dollars a session +14.8% (interval -7.0% to +39.2%); seconds a session +33.4% (interval -10.7% to +83.2%); requests a session +17.0% (interval -9.0% to +44.1%)
+ astropy/astropy: 9 tasks, 9 with a repetition that counts, 18 task-repetitions that count, 16 of them in the per-resolved figures; sessions that resolved their issue: N 4, L 4
+   arm N: 0.1047 dollars, 51.7 seconds and 7.0 requests a session; 0.3749 dollars and 193.9 seconds per resolved issue
+   arm L: 0.1117 dollars, 40.1 seconds and 6.4 requests a session; 0.4197 dollars and 150.2 seconds per resolved issue
+   dollars per resolved: +11.9% (interval -46.7% to +133.3%, 8959 draws with a value)
+   seconds per resolved: -22.6% (interval -70.1% to +139.0%, 8959 draws with a value)
+   dollars a session: +6.7% (interval -3.8% to +20.8%, 10000 draws with a value); inside the instrument's spread
+   seconds a session: -22.4% (interval -58.4% to +46.7%, 10000 draws with a value)
+   requests a session: -8.7% (interval -23.8% to +15.9%, 10000 draws with a value)
+   issues resolved, L less N: +0 (interval -3 to +3, 10000 draws with a value)
+   the instrument's own spread, arm N of repetition 2 over repetition 1 less one, on 9 tasks: dollars a session +6.6% (interval -4.8% to +15.8%); seconds a session +57.5% (interval +7.6% to +104.6%); requests a session +6.6% (interval -6.4% to +15.7%)

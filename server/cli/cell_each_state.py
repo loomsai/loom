@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -382,6 +381,8 @@ def read_private(path: Path, limit: int) -> bytes:
 @contextmanager
 def run_lock(path: Path) -> Iterator[None]:
     """Admit one local coordinator; lock release never settles a remote action."""
+    import fcntl
+
     with private_parent(Path(path)) as (parent, name):
         descriptor = os.open(
             f".{name}.lock",

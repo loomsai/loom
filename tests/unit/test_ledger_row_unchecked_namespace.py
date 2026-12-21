@@ -574,6 +574,7 @@ def test_every_identifier_key_is_kept_or_left_out_of_a_row_no_check_placed() -> 
         "pattern",
         "locations",
         "source",
+        "source_id",
         "source_uri",
         # Names, subjects and entities.
         "name",

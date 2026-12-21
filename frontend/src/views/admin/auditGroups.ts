@@ -51,7 +51,7 @@ const plural = (n: number, one: string, many = `${one}s`) => (n === 1 ? one : ma
 
 /** The words an event type's group reads as, where the dashboard calls it something else. */
 const GROUP_NOUN: Record<string, string> = {
-  knowledge: "Library",
+  knowledge: "Document",
   grants: "Access",
   blacklist: "Guardrail",
   code: "Repository",
@@ -61,7 +61,7 @@ const DOCUMENT_LABELS: Record<string, string> = {
   [REMOVED]: "Deleted for good",
   [DEFERRED]: "Deletion deferred by a legal hold",
   [PURGED]: "Purged",
-  [REWRITTEN]: "Rewritten by a speaker erasure",
+  [REWRITTEN]: "Document rewritten",
   [HOLD_WAIT_FINISHED]: "Waiting erasure finished",
 };
 /** A document check's timeline labels; an exclusion and a refused restore read by row. */
@@ -72,6 +72,12 @@ const TIMELINE_LABELS: Record<string, string> = {
   [MOVE]: "Moved",
   [RESTORE]: "Restored",
 };
+/** A rewrite's timeline label by its `cause` (server/knowledge/app/speaker_documents.py). */
+const REWRITE_LABELS: Record<string, string> = {
+  erasure: "Rewritten by a speaker erasure",
+  retention: "Older messages removed for retention",
+  attribution_opt_out: "Names removed for the attribution opt-out",
+};
 /** A retention row's label by its `action` (server/knowledge/app/source_controls.py). */
 const RETENTION_LABELS: Record<string, string> = {
   set: "Retention changed",
@@ -79,12 +85,20 @@ const RETENTION_LABELS: Record<string, string> = {
   cancel: "Retention change cancelled",
   preview: "Retention previewed",
   unchanged: "Retention saved unchanged",
+  store_check: "Store check started",
+};
+const RULES_LABELS: Record<string, string> = {
+  add: "Exclusion rule added",
+  remove: "Exclusion rule removed",
+  change: "Exclusion rules changed",
+  cancel: "Exclusion rule removed, its deletion stopped",
+  preview: "Exclusion rules previewed",
 };
 const EXCLUDED = "Excluded from its source";
 const LET_BACK_IN = "Let back in";
 
 /** A plain label for an event type: a document row's own label, else "memory.restore"
- *  reads "Memory restore", "knowledge.restore" "Library restore"; a type with no group is
+ *  reads "Memory restore", "knowledge.restore" "Document restore"; a type with no group is
  *  "Other event". */
 export function eventLabel(eventType: string): string {
   const own = DOCUMENT_LABELS[eventType];
@@ -101,6 +115,11 @@ export function eventLabel(eventType: string): string {
 /** A retention row's label by its action. */
 export function retentionLabel(subject: Record<string, unknown>): string {
   return RETENTION_LABELS[text(subject["action"])] ?? RETENTION_LABELS.set;
+}
+
+/** An exclusion rules row's label by its action. */
+export function rulesLabel(subject: Record<string, unknown>): string {
+  return RULES_LABELS[text(subject["action"])] ?? RULES_LABELS.change;
 }
 
 /** Whether an exclusion row only lets documents back in. Read from the counts, which
@@ -162,7 +181,27 @@ export function kindOf(row: Row, rows: readonly Row[], kinds: SourceKinds): stri
   return kinds[text(removalOf(row, rows)["source"])] ?? "";
 }
 
-/** (turns, participants) of a speaker erasure's rewrite; a missing or non-integer value reads 0. */
+/** Whether a rewrite took a chat thread's messages past its source's retention, rather
+ *  than a person's words for an erasure. */
+export function retentionRewrite(row: Row): boolean {
+  return row.event_type === REWRITTEN && subjectRecord(row.subject)["cause"] === "retention";
+}
+
+/** Whether a rewrite read people on the namespace's attribution opt-out list as
+ *  `Participant`, keeping their words. */
+export function optOutRewrite(row: Row): boolean {
+  return row.event_type === REWRITTEN && subjectRecord(row.subject)["cause"] === "attribution_opt_out";
+}
+
+/** Whether a purge took only the versions below a document's head, which stays: its row
+ *  says so (`older_versions`), or it is the attribution opt-out's, which never purges a whole
+ *  meeting and whose rows written before the key existed lack it. */
+export function olderVersionsPurge(row: Row): boolean {
+  if (row.event_type !== PURGED) return false;
+  return subjectRecord(row.subject)["older_versions"] === true || causeOf(row) === "attribution_opt_out";
+}
+
+/** (turns, participants) of a rewrite; a missing or non-integer value reads 0. */
 export function rewriteCounts(row: Row): [number, number] {
   const s = subjectRecord(row.subject);
   const count = (v: unknown) => (typeof v === "number" && Number.isInteger(v) ? v : 0);
@@ -222,6 +261,8 @@ function sentence(
   switch (row.event_type) {
     case PURGED:
     case REMOVED:
+      if (olderVersionsPurge(row))
+        return `Older versions of it were deleted for good ${causeBy(causeOf(row), kind)} on ${at}${passed}.`;
       return `Deleted for good ${causeBy(causeOf(row), kind)} on ${at}${passed}.`;
     case DEFERRED: {
       const cause = causeOf(row);
@@ -229,6 +270,12 @@ function sentence(
     }
     case REWRITTEN: {
       const [turns, participants] = rewriteCounts(row);
+      if (retentionRewrite(row))
+        return `Older messages were removed from it by its source's retention on ${at}${passed}.`;
+      if (optOutRewrite(row))
+        return turns === 0 && participants > 0
+          ? `People on the attribution opt-out list were removed from its participant list on ${at}.`
+          : `People on the attribution opt-out list were renamed Participant in it on ${at}; their words stay.`;
       return turns === 0 && participants > 0
         ? `A person was removed from its participant list by a speaker erasure on ${at}.`
         : `A person's words were removed from it by a speaker erasure on ${at}.`;
@@ -291,6 +338,8 @@ export interface TimelineEntry {
 function timelineLabel(row: Row, known: KnownHashes): string {
   if (row.event_type === EXCLUDE) return letBackIn(row, known) ? LET_BACK_IN : EXCLUDED;
   if (row.event_type === RESTORE && subjectRecord(row.subject)["restored"] === false) return "Restore refused";
+  if (row.event_type === REWRITTEN)
+    return REWRITE_LABELS[retentionRewrite(row) ? "retention" : optOutRewrite(row) ? "attribution_opt_out" : "erasure"];
   return TIMELINE_LABELS[row.event_type] ?? row.event_type;
 }
 
@@ -365,13 +414,16 @@ export type AuditItem<R extends Row = AuditEntry> =
 /** The key that groups a row with the other rows of its pass: the namespace, the type and
  *  the pass id, and for a removal or a deferral its cause too (one pass id covers one
  *  `govern_source` call, whose retention, follow-the-store and rule legs each remove, and
- *  one label names one cause); null for a row of no pass. */
+ *  one label names one cause), and for a purge of older versions alone a mark of it (one
+ *  erasure id names its purges of kept documents' older versions and of deleted documents
+ *  whole); null for a row of no pass. */
 export function groupKey(row: Row): string | null {
   const s = subjectRecord(row.subject);
   const pass = text(s["pass_id"]);
   if (!pass) return null;
   const parts = [row.namespace ?? "", row.event_type, pass];
   if (row.event_type === REMOVED || row.event_type === DEFERRED) parts.push(text(s["cause"]));
+  if (olderVersionsPurge(row)) parts.push("older_versions");
   return parts.join("\n");
 }
 
@@ -420,6 +472,25 @@ export function groupLabel(
   const n = item.rows.length;
   const count = `${n.toLocaleString()}${item.more ? "+" : ""}`;
   const s = subjectRecord(first.subject);
+  // One pass id names a retention pass alone: an erasure's rewrite names its erasure.
+  if (retentionRewrite(first))
+    return { lead: `Older messages removed from ${count} ${plural(n, "thread")} for retention`, source: "", tail: "" };
+  if (optOutRewrite(first))
+    return {
+      lead: `Names removed from ${count} ${plural(n, "meeting")} for the attribution opt-out`,
+      source: "",
+      tail: "",
+    };
+  if (olderVersionsPurge(first)) {
+    // The opt-out rewrites meetings alone; an erasure rewrites any discussion.
+    const cause = causeOf(first);
+    const noun = cause === "attribution_opt_out" ? "meeting" : "document";
+    return {
+      lead: `Older versions purged from ${count} ${plural(n, noun)} ${causeBy(cause, "")}`,
+      source: "",
+      tail: "",
+    };
+  }
   switch (first.event_type) {
     case REMOVED: {
       const types = new Set(item.rows.map((r) => text(subjectRecord(r.subject)["item_type"])));
@@ -449,6 +520,16 @@ export function groupLabel(
 /** One line of an expanded group, for one document: its item type, item time and cause;
  *  never a title. */
 export function groupLine(row: Row, rows: readonly Row[], kinds: SourceKinds): string {
+  if (retentionRewrite(row)) {
+    const [turns] = rewriteCounts(row);
+    return `${turns.toLocaleString()} older ${plural(turns, "message")} removed`;
+  }
+  if (optOutRewrite(row)) {
+    const [turns, participants] = rewriteCounts(row);
+    if (turns === 0 && participants > 0)
+      return `${participants.toLocaleString()} ${plural(participants, "participant")} removed`;
+    return `${turns.toLocaleString()} ${plural(turns, "turn")} renamed Participant`;
+  }
   const facts = removalOf(row, rows);
   const type = text(facts["item_type"]);
   const started = text(facts["item_time"]);

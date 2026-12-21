@@ -138,7 +138,8 @@ export function whoCanSee({
     : more > 0
       ? `${head.join(", ")} and ${fmtInt(more)} more`
       : andList(head);
-  // Counted here only: grants.list folds a person's spellings within one place, not across the lineage.
+  // Counted on this collection only, as granted here, since the names above include the
+  // parents': grants.list folds a person's spellings within one place, not across the lineage.
   const here = new Set<string>();
   for (const r of grants[0]?.rows ?? []) {
     if (r.status === "active") here.add(namesMe(r, mine) ? "" : r.subject);
@@ -155,7 +156,7 @@ export function whoCanSee({
       hereAgents > 0 ? plural(hereAgents, "agent", "agents") : "",
     ].filter(Boolean),
   );
-  const counted = counts ? `${counts} here${grants[0]?.cut ? ", or more" : ""}` : "";
+  const counted = counts ? `${counts} granted here${grants[0]?.cut ? ", or more" : ""}` : "";
   return { who, how: [counted, ...tail, shared].filter(Boolean).join(" · "), onlyYou: false };
 }
 
@@ -470,7 +471,7 @@ export function useCollectionSharing({
       }}
       org={org}
       namespace={shown.namespace}
-      // A title, with the address beneath it; an untitled collection is named by its address once.
+      // By its title; an untitled collection is named by its address.
       label={shown.title?.trim() || undefined}
       // The collection's role decides, not a token claim: none reaches a collection.
       manage={shown.role === "admin"}

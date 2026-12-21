@@ -68,3 +68,45 @@ test("renderHint + hintPayload: one line naming the code and the tool, as additi
   assert.equal(Object.keys(payload).length, 1); // never a permission decision
   assert.equal(hintPayload(""), null);
 });
+
+test("the hook prints a tool result's hint with what is not drawn escaped", async () => {
+  const { spawn } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { hostEnv } = await import("./host-env.mjs");
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "loom-mentor-hint-")));
+  const env = hostEnv({ PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, LOOM_BASE_URL: "http://127.0.0.1:9" });
+  const hook = fileURLToPath(new URL("../hooks/loom-mentor-hint.mjs", import.meta.url));
+  const hint = {
+    hint_code: "get_miss",
+    hint: "no row at deploy\u202e\u{e0049}_window: memory.search recalls by meaning",
+  };
+  try {
+    const out = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [hook, "PostToolUse"], { cwd: tmp, env });
+      let text = "";
+      child.stdout.on("data", (c) => (text += c));
+      child.on("close", () => resolve(text));
+      child.stdin.end(
+        JSON.stringify({
+          session_id: "s1",
+          cwd: tmp,
+          tool_name: "mcp__loom__loom_memory_get",
+          tool_response: { structuredContent: { found: false, ...hint } },
+        }),
+      );
+    });
+    assert.deepEqual(JSON.parse(out), {
+      hookSpecificOutput: {
+        hookEventName: "PostToolUse",
+        additionalContext:
+          "Loom mentor (get_miss, after loom_memory_get): no row at deploy\\u202e\\udb40\\udc49_window: " +
+          "memory.search recalls by meaning — /loom-mentor has the table; mentor.brief the evidence.",
+      },
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

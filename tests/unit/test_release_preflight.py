@@ -205,7 +205,7 @@ def test_the_image_and_the_release_ask_for_latest_when_they_apply_it() -> None:
     """Asked in the job that applies it, so a re-run after a newer tag shipped
     does not take Latest back, and of the tags, which exist from the push on."""
     jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
-    for name in ("docker-tag", "github-release", "npm"):
+    for name in ("docker-tag", "github-release", "npm", "npm-lite"):
         (answer,) = [s for s in jobs[name]["steps"] if s.get("id") == "latest"]
         # An assignment, which fails the step under `bash -e` when the listing fails.
         assert answer["run"].startswith(
@@ -258,7 +258,8 @@ def test_a_dry_run_smokes_its_own_images_and_a_release_the_published_ones() -> N
     ]
     # Which jobs run on each path: tests/unit/test_release_job_paths.py.
     loads = [s for s in smoke["steps"] if s.get("if") == "${{ inputs.dry_run }}"]
-    assert loads[0]["with"]["pattern"] == "scanned-*-${{ matrix.arch }}"
+    # The two images the smoke runs, not the transcriber's.
+    assert loads[0]["with"]["pattern"] == "scanned-{server,extractor}-${{ matrix.arch }}"
     assert "docker load" in loads[1]["run"]
     # The docker job exports under the very names the smoke runs.
     (build,) = [s for s in jobs["docker"]["steps"] if s.get("id") == "build"]
@@ -420,7 +421,9 @@ def test_a_run_on_a_published_tag_builds_and_tags_no_image() -> None:
     assert "needs.preflight.outputs.images_published != 'true'" in jobs["docker-tag"]["if"]
 
 
-@pytest.mark.parametrize("name", ["pypi", "pypi-lite", "npm", "mcp-registry", "crates-io"])
+@pytest.mark.parametrize(
+    "name", ["pypi", "pypi-lite", "npm", "npm-lite", "mcp-registry", "crates-io"]
+)
 def test_the_registries_publish_after_a_release_that_skipped_its_image_jobs(name: str) -> None:
     """An implicit success() reads every job upstream: on a dispatch on a
     published tag the skipped docker jobs would skip every registry publish."""
@@ -447,17 +450,19 @@ def test_only_the_signing_jobs_and_the_registries_get_an_oidc_token() -> None:
         "pypi",
         "pypi-lite",
         "npm",
+        "npm-lite",
         "mcp-registry",
         "crates-io",
     }
 
 
-def test_npm_publishes_only_through_its_trusted_publisher() -> None:
+@pytest.mark.parametrize("name", ["npm", "npm-lite"])
+def test_npm_publishes_only_through_its_trusted_publisher(name: str) -> None:
     """A token in the npm job would publish where the trusted publisher refuses."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
     assert (
         "secrets"
-        not in yaml.safe_dump({"env": workflow["env"], "npm": workflow["jobs"]["npm"]}).lower()
+        not in yaml.safe_dump({"env": workflow["env"], "npm": workflow["jobs"][name]}).lower()
     )
 
 
@@ -547,18 +552,20 @@ def test_a_missing_version_or_image_is_a_usage_error(args: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("version", "prerelease", "latest", "tag"),
+    ("job", "version", "prerelease", "latest", "tag"),
     [
-        ("1.3.0", "false", "true", "latest"),
-        ("1.2.4", "false", "false", "release-1.2"),  # a patch to an older line
-        ("1.3.0-rc.1", "true", "false", "next"),
+        ("npm-lite", "1.3.0", "false", "true", "latest"),
+        ("npm-lite", "1.2.4", "false", "false", "release-1.2"),
+        ("npm", "1.3.0", "false", "true", "latest"),
+        ("npm", "1.2.4", "false", "false", "release-1.2"),  # a patch to an older line
+        ("npm", "1.3.0-rc.1", "true", "false", "next"),
     ],
 )
 def test_npm_latest_follows_the_github_releases_latest(
-    tmp_path: Path, version: str, prerelease: str, latest: str, tag: str
+    tmp_path: Path, job: str, version: str, prerelease: str, latest: str, tag: str
 ) -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
-    (step,) = [s for s in jobs["npm"]["steps"] if s.get("id") == "publish"]
+    (step,) = [s for s in jobs[job]["steps"] if s.get("id") == "publish"]
     assert step["env"]["LATEST"] == "${{ steps.latest.outputs.latest }}"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -577,6 +584,8 @@ def test_npm_latest_follows_the_github_releases_latest(
     result = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True)
     assert result.returncode == 0, result.stderr
     (call,) = (tmp_path / "calls").read_text().splitlines()
+    if job == "npm-lite":
+        assert call.startswith(f"publish dist/clickhouse-loom-lite-{version}.tgz --provenance ")
     assert call.endswith(f"--tag {tag}")
 
 

@@ -27,6 +27,7 @@ import { ApiError } from "../../lib/errors";
 import { errorLine } from "../../lib/errorWords";
 import { useMounted } from "../../lib/hooks";
 import { TARGET_ROW_UNSERVED, TARGET_UNREADABLE } from "../../lib/reportReasons";
+import { reviewDecided } from "../../lib/state";
 import {
   ADD_SUITE_CASE,
   CHANGED_ELSEWHERE,
@@ -37,6 +38,7 @@ import {
   WRITING,
 } from "../../lib/reportWords";
 import { useOpReason } from "../../lib/useOpReason";
+import { RemovalActions } from "./RemovalActions";
 import { ReportResolveDialog } from "./ReportResolveDialog";
 
 // The suite picker, with the suites client, loads when an administrator presses its action.
@@ -141,6 +143,10 @@ const GONE_REASON = "The reason will not be shown while the item is gone.";
 
 const isReasoned = (control: Control): control is Reasoned => control in REASON_LABEL;
 
+/** The controls a removal request keeps: what settles one is `RemovalActions`'. A request
+ *  asks for nothing a reporter's evidence or a suite case adds to. */
+const REMOVAL_KEEPS: readonly Control[] = ["take", "release", "reopen", "link"];
+
 /** The reference of one piece of evidence, or null for an id the server would refuse. A
  *  pasted reference of the chosen kind loses its prefix once, so it is not doubled. */
 function evidenceReference(kind: EvidenceKind, typed: string): string | null {
@@ -219,9 +225,12 @@ export function ReportActions({ org, namespace, report, correctionOpen, onChange
   const errorId = useId();
 
   const state = report.state;
-  const maintainer = MAINTAINER.filter(([, states]) => states === null || states.includes(state)).map(([c]) => c);
+  const removal = report.kind === "remove";
+  const maintainer = MAINTAINER.filter(([, states]) => states === null || states.includes(state))
+    .map(([c]) => c)
+    .filter((c) => !removal || REMOVAL_KEEPS.includes(c));
   // The reporter is whom the server says, and only while the report still waits on someone.
-  const reporter = OPEN_STATES.includes(state) && report.filed_by_me === true;
+  const reporter = !removal && OPEN_STATES.includes(state) && report.filed_by_me === true;
   const offered: Control[] = reporter ? [...maintainer, "evidence"] : maintainer;
   // A form whose action the report no longer offers is closed, with its text.
   const open = form !== null && offered.includes(form) ? form : null;
@@ -327,6 +336,7 @@ export function ReportActions({ org, namespace, report, correctionOpen, onChange
     setLine(null);
     try {
       await write();
+      reviewDecided();
       // Another control's form stays: the report may still offer its action.
       if (control === open) {
         setForm(null);
@@ -515,6 +525,10 @@ export function ReportActions({ org, namespace, report, correctionOpen, onChange
         </form>
       )}
       {line && <Alert role="alert" state="danger" text={line} />}
+      {/* What settles a removal request, to an administrator while it waits. */}
+      {removal && updateReason === null && OPEN_STATES.includes(state) && (
+        <RemovalActions org={org} namespace={namespace} report={report} onChanged={onChanged} />
+      )}
       {resolveOpen && (
         <ReportResolveDialog
           org={org}

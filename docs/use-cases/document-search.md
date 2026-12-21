@@ -2,7 +2,7 @@
 title: "ClickHouse Loom: internal docs search linked to code"
 description: ClickHouse Loom searches a team's internal documents and returns cited passages, including documents kept beside the repository they describe.
 seo:
-  title: "ClickHouse Loom: internal docs search linked to code"
+  title: "ClickHouse Loom: document search MCP server for coding agents, with cited passages"
 ---
 
 # ClickHouse Loom: internal docs search linked to code
@@ -95,7 +95,7 @@ Retrieval quality over documents is measured only in part;
 ## Start
 
 The [quickstart](../getting-started/quickstart.md) runs the stack with the extractor
-service. Add a document from the dashboard's Library page, with `knowledge.add` for text,
+service. Add a document from the dashboard's Documents page, with `knowledge.add` for text,
 or, for a file the extractor converts, with `knowledge.upload` then `knowledge.ingest`
 ([ingesting files](../features/knowledge.md#ingesting-files)).
 [`document_search.py`](../../sdk/python/examples/document_search.py) runs the whole loop

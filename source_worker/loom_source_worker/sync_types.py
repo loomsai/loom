@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
+
+from .budget import Observation
+from .field_profile import FieldCounts
 
 ReaderCode = Literal[
     "reconnect_required",
@@ -18,14 +21,20 @@ ReaderCode = Literal[
     "protocol",
     "too_large",
     "denied",
+    # The record does not have the shape the reader's field profile needs: none of it
+    # left the worker.
+    "profile_refused",
 ]
 
 
 class ReaderError(Exception):
-    """Only a fixed code leaves a reader: no upstream text, id or argument."""
+    """Only a fixed code leaves a reader: no upstream text, id or argument. With
+    `rate_limited`, the upstream's answer may come too, as its status and its rate-limit
+    headers alone (`budget.observation`), which the turn reports to the server."""
 
-    def __init__(self, code: ReaderCode) -> None:
+    def __init__(self, code: ReaderCode, *, observation: Observation | None = None) -> None:
         self.code = code
+        self.observation = observation
         super().__init__(code)
 
 
@@ -38,6 +47,8 @@ class Listed:
     modified_at: str
     title: str
     link: str
+    created_at: str = ""
+    author: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,10 +68,26 @@ class Page:
 
 
 @dataclass(frozen=True, repr=False)
+class SyncAccess:
+    """Who may read a document upstream, as the upstream listed it at `checked_at`
+    (ISO 8601 with an offset)."""
+
+    emails: tuple[str, ...] = ()
+    groups: tuple[str, ...] = ()
+    domains: tuple[str, ...] = ()
+    anyone: bool = False
+    checked_at: str = ""
+
+
+@dataclass(frozen=True, repr=False)
 class SyncDocument:
     """One fetched document. `tags` are the reader's own, stored after the tags that
     mark the copy as its source's; `mime_type` says what `text` is, `text/plain` or
-    `text/markdown`."""
+    `text/markdown`. `access` is the upstream's list of who may read it, from a reader
+    that reads one; None when the document carries none. `created_at` (ISO 8601 with an
+    offset) and `author` (a display name) are empty when the upstream gives none: a date
+    is never filled from the other one. `fields_digest` names the field profile its
+    record was read through, '' for none."""
 
     id: str
     title: str
@@ -70,6 +97,10 @@ class SyncDocument:
     modified_at: str
     tags: tuple[str, ...] = ()
     mime_type: str = "text/plain"
+    access: SyncAccess | None = None
+    created_at: str = ""
+    author: str = ""
+    fields_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -102,12 +133,83 @@ class ToolCaller(Protocol):
 
 
 class SourceReader(Protocol):
+    # True: the turn paces each step of the reader (a page, a fetch, a removal or move
+    # check) to its share of the source's upstream budget. False, for an upstream that
+    # answers no rate limit to learn from, such as a database: the reader is paced only
+    # when a namespace admin declared the source's rate, and paces itself otherwise.
+    budgeted: ClassVar[bool]
+
     def list_since(
         self, checkpoint: str | None, *, full: bool, deadline: float
     ) -> AsyncIterator[Page]: ...
 
-    async def fetch(self, document_id: str, *, deadline: float) -> SyncDocument: ...
+    async def fetch(self, document_id: str, *, deadline: float) -> SyncDocument:
+        """The document `document_id`. One answered under another id moved there: the
+        engine compares it with the copy at that id, and once the source holds it
+        reports the copy at `document_id` gone. A reader answers the id it was asked
+        for unless the upstream itself says the document lives elsewhere, and one that
+        may answer another id is a `FollowsMoves`."""
+        ...
 
     async def removed(
         self, document_id: str, *, deadline: float
-    ) -> Literal["gone", "present", "unknown"]: ...
+    ) -> Literal["gone", "present", "unknown"]:
+        """Whether the upstream still has the document `document_id`. A failure is
+        `unknown`, but for the upstream's rate limit, which raises `rate_limited` and
+        ends the turn as at any step."""
+        ...
+
+
+@runtime_checkable
+class ReportsOptions(Protocol):
+    """A reader that reports its profile's options and its own counts for the turn,
+    which the turn's last commit carries for the source's readers to see. Neither holds
+    a credential or a document's id, title or text.
+
+    The server refuses the whole commit when either breaks the commit op's bounds, and
+    the turn then ends `stopped` without its last commit. Each holds at most 16 keys,
+    a lower-case letter then up to 39 lower-case letters, digits or `_`. A count is a
+    whole number of 0 or more. An option is a bool, a whole number from 0 to
+    10,000,000, a text of at most 200 characters, None, or one level of nesting: a map
+    of such values other than None, under keys of the same form. The options are at
+    most 4,096 bytes as JSON."""
+
+    def options(self) -> dict[str, Any]: ...
+
+    def counters(self) -> dict[str, int]: ...
+
+
+@runtime_checkable
+class Profiled(Protocol):
+    """A reader that reads each record through a field profile before it builds the
+    record's document: `fields_digest` names the profile, '' for none, and each document
+    it builds carries it; `field_counts` is what the profile did over the turn's
+    fetches."""
+
+    fields_digest: str
+    field_counts: FieldCounts
+
+
+@runtime_checkable
+class FollowsMoves(Protocol):
+    """A reader whose `fetch` may answer a document under another id than the one it
+    was listed at, when `follows_moves` answers True. A listing names where a document
+    was, so the id it moved to is known only from the upstream. A fetch that failed
+    after the move still names the id through `moved_to`. A listed document that holds
+    no copy and gets no put, after `over_cap` or `over_budget`, is not fetched: when a
+    full listing leaves a copy unnamed, the engine asks `locate` where such documents
+    live instead."""
+
+    def follows_moves(self) -> bool: ...
+
+    async def locate(self, document_id: str, *, deadline: float) -> str | None:
+        """The id the document `document_id` moved to, as its fetch would answer it,
+        from the fewest requests that tell; None when it did not move. A failure raises
+        `ReaderError` as `fetch` does, and `moved_to` then names a move found first."""
+        ...
+
+    def moved_to(self, document_id: str) -> str | None:
+        """The id this turn's fetch or `locate` of `document_id` found the document
+        moved to, also when that call failed there; None when it found no move, or
+        found nothing at that id."""
+        ...

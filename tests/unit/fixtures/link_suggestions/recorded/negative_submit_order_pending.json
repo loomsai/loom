@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "41aecbe8a097349e71e314e36fb6d89d04fedcdd63a85a849129cbfa4be94321",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "submit_order_pending",
+      "value": "The pay button disables itself while submitOrder is pending.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "exp:checkout-latency",
+      "value": "Measured checkout latency at the 95th percentile last week.",
+      "kind": "experiment",
+      "status": "done"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

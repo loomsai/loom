@@ -80,3 +80,74 @@ async def test_entire_recipe_execution_is_private_when_the_shared_plan_is_marked
         is expected
     )
     assert not codes_only()
+
+
+@pytest.fixture
+def collection_tree(monkeypatch):
+    """A tree under `col-eng`, a gate that refuses `col-eng-secret`, and the names each
+    search asked the gate about."""
+    import server.auth.gateway as gateway
+    from server.auth import authz, sharing
+
+    monkeypatch.setattr(gateway, "is_end_user", lambda _: False)
+    tree = sharing.Tree(
+        parent={
+            "col-eng": "",
+            "col-eng-db": "col-eng",
+            "col-eng-api": "col-eng",
+            "col-eng-secret": "col-eng",
+            "col-eng-db-pg": "col-eng-db",
+            "col-other": "",
+        }
+    )
+    monkeypatch.setattr(app.sharing, "tree", AsyncMock(return_value=tree))
+    asked: list[str] = []
+
+    async def check(_auth, _role, *, org, namespace):
+        assert org == "acme"
+        asked.append(namespace)
+        if namespace == "col-eng-secret":
+            raise PermissionError("no grant")
+
+    monkeypatch.setattr(authz, "check_authorized", check)
+    return asked
+
+
+async def test_a_collection_search_reads_the_collections_inside_it_the_caller_reads(
+    collection_tree, settings_override
+):
+    """Fails when a search of a collection under `this` reads the collection alone, reads
+    one inside it the caller may not read, refuses the search for it, or cuts past the cap
+    without naming the collections it left out."""
+    settings_override(knowledge_search_max_namespaces=8)
+    this = KnowledgeSearchInput(org="acme", namespace="col-eng", query="q", namespace_scope="this")
+    recipe = await app.resolve_search(this)
+    assert recipe.namespaces == ("col-eng", "col-eng-api", "col-eng-db", "col-eng-db-pg")
+    assert recipe.skipped == ()
+    assert collection_tree == ["col-eng-api", "col-eng-db", "col-eng-secret", "col-eng-db-pg"]
+
+    settings_override(knowledge_search_max_namespaces=1)
+    recipe = await app.resolve_search(this)
+    assert recipe.namespaces == ("col-eng", "col-eng-api")
+    assert recipe.skipped == ("col-eng-db", "col-eng-db-pg")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"namespace": "col-eng", "namespaces": ["col-other"]},
+        {"namespace": "col-eng", "known_as_of": "2026-01-01T00:00:00Z"},
+        {"namespace": "team"},
+    ],
+)
+async def test_a_search_that_names_its_places_reads_no_collection_inside(
+    collection_tree, monkeypatch, fields
+):
+    """Fails when a search that names its namespaces, one at a record time (which reads one
+    namespace) or one of a namespace that is no collection reads the tree."""
+    monkeypatch.setattr(app, "readable_namespaces", AsyncMock(return_value=["col-eng"]))
+    tree = app.sharing.tree
+    await app.resolve_search(
+        KnowledgeSearchInput(org="acme", query="q", namespace_scope="this", **fields)
+    )
+    tree.assert_not_awaited()

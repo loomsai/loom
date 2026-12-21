@@ -14,6 +14,7 @@ from server.memory.app.ask import pool, retrieval_legs
 from server.memory.app.loom_search import fanout, repo_decisions
 from server.memory.app.loom_search.answer_first import Lead
 from server.memory.app.search import consistency, fallbacks
+from tests.unit._search_plan import NO_DEADLINE, search_plan
 
 
 def _input(**changes: Any) -> MemorySearchInput:
@@ -212,37 +213,32 @@ async def test_section_gather_preserves_typed_refusal(
     monkeypatch.setattr("server.auth.fanout.namespaces_to_search", namespaces)
     monkeypatch.setattr(fanout, "request_scope", lambda: None)
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory)
-    monkeypatch.setattr(fanout, "_prepare_knowledge", prepare)
+    monkeypatch.setattr("server.memory.app.loom_search.plan._prepare_knowledge", prepare)
     monkeypatch.setattr(fanout, "_run_knowledge", unavailable)
     monkeypatch.setattr(fanout, "search_profile", _nothing)
     monkeypatch.setattr(fanout, "_conversation_leg", unavailable)
     monkeypatch.setattr(fanout, "tracker_leg", _nothing)
     monkeypatch.setattr(fanout, "answer_first", lambda *_a, **_k: Lead())
-    kwargs = dict(
+    plan = await search_plan(
         org="org",
         namespace="home",
-        agent="a",
         query="question",
         top_k=3,
-        tags=[],
-        kinds_first=[],
         namespace_scope="this",
-        recipe="",
-        bodies="excerpt",
-        page="",
-        explain=False,
-        repo_namespace="",
-        tracker_plan=None,
+        narrowed=False,
     )
     if isinstance(failure, VectorInputTooLargeError):
         with pytest.raises(VectorInputTooLargeError) as raised:
-            await fanout.search_sections(**kwargs)
+            await fanout.search_sections(plan, NO_DEADLINE)
         assert raised.value is failure
     else:
-        result = await fanout.search_sections(**kwargs)
+        result, coverage = await fanout.search_sections(plan, NO_DEADLINE)
         assert result["memory"]["results"] == []
         assert result["memory"]["error"] == "RuntimeError"
         assert result["knowledge"]["results"] == []
+        legs = {leg.leg: leg for leg in coverage.legs}
+        assert legs["memory"].state == legs["knowledge"].state == "unavailable"
+        assert legs["memory"].reason == "INTERNAL_ERROR"
 
 
 async def test_repository_base_failure_joins_its_owned_sibling(

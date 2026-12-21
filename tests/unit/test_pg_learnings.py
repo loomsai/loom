@@ -938,9 +938,10 @@ async def test_clickhouse_only_sends_clickhouse_statements_and_opens_no_postgres
     await learnings_repo.supporter_stats(ORG, NS, [CID])
     await learnings_repo.rule_promoted(ORG, NS, "bot", "k")
     await learnings_repo.open_curator_drafts(ORG, NS, limit=20)
+    await learnings_repo.open_learnings(ORG, NS, excluded=("curator_draft",), limit=20)
     await learnings_repo.curator_draft_decisions(ORG, NS)
     await learnings_repo.insert_row(_draft())
     await learnings_repo.find_candidate_for_promotion(ORG, NS, "k", PROPOSED, 60)
     tables = [sql for sql, _ in ch.sent]
-    assert len(tables) == 8
+    assert len(tables) == 9
     assert all("loom.learnings_queue" in sql or "learnings_supporters" in sql for sql in tables)

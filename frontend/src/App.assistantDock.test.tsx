@@ -640,7 +640,7 @@ describe("the phone sheet", () => {
     expect(document.querySelector("[aria-modal]")).toBeNull();
     expect((history.state as Record<string, unknown>).loomSheet).toBeUndefined();
     expect(history.length).toBe(length + 1);
-    expect(location.pathname).toBe("/library");
+    expect(location.pathname).toBe("/documents");
   });
 
   it("a resize to a docked width drops the sheet's stamp, and the open state stays", async () => {

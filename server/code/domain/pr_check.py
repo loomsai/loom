@@ -102,14 +102,17 @@ class Draft:
         symbols: list[str],
         issues: list[int],
         pr_number: int = 0,
+        repo: str = "",
     ) -> Draft:
+        """`repo` is the namespace's `owner/name`: a closing reference to another
+        repository's issue is not one of the draft's issues."""
         # A reference in the Loom decisions block is not one of the draft's issues.
         own = strip_block(body or "")
         clean_body = strip_pr_template(own)
         nums = list(
             dict.fromkeys(
                 [int(n) for n in issues if int(n) > 0]
-                + linked_issues(own)
+                + linked_issues(own, repo=repo)
                 + [int(m.group(1)) for m in _MENTION_RE.finditer(f"{title}\n{own}")]
             )
         )

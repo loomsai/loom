@@ -19,7 +19,7 @@ type SetResult struct {
 	Version int64 `json:"version"`
 	// ContentSHA256 is the SHA-256 of the value just written.
 	ContentSHA256 string `json:"content_sha256"`
-	// Status is the row's lifecycle status (active, duplicate, proposed);
+	// Status is the row's lifecycle status (active, conflicted, duplicate, proposed);
 	// blank on a write that stored no row.
 	Status string `json:"status"`
 	// Noop is true when the call wrote nothing because the store already held the fact.
@@ -80,9 +80,12 @@ type SearchOptions struct {
 	MemoryType string
 	// Tags keeps only rows carrying any of these tags.
 	Tags []string
+	// Agent reads only the rows this agent wrote; blank reads every agent's.
+	Agent string
 }
 
-// SearchHit is one ranked memory.
+// SearchHit is one ranked memory. A decision hit holds pointers, so it equals only a
+// copy of itself: to match hits across searches, key them by MemoryKey and Version.
 type SearchHit struct {
 	MemoryKey      string  `json:"memory_key"`
 	MemoryType     string  `json:"memory_type"`
@@ -96,8 +99,10 @@ type SearchHit struct {
 	// a meeting or chat decision whose State is unconfirmed is a lead to check. Nil on any
 	// other row.
 	Confirmation *Confirmation `json:"confirmation,omitempty"`
-	// CheckFlags are a meeting decision's words to check against the recording.
-	CheckFlags []CheckFlagOut `json:"check_flags,omitempty"`
+	// CheckFlags are a meeting decision's words to check against the recording: an empty
+	// list on another decision, nil on any other row. A pointer, so SearchHit stays
+	// comparable.
+	CheckFlags *[]CheckFlagOut `json:"check_flags,omitempty"`
 }
 
 // SearchResult is what memory.search answers.
@@ -108,8 +113,8 @@ type SearchResult struct {
 	Degraded []string `json:"degraded"`
 }
 
-// Search ranks the memories that answer query. With no agent bound, it reads every
-// agent's rows in the namespace; with one, only that agent's.
+// Search ranks the memories that answer query from every agent's rows in the namespace,
+// the bound agent's or not; SearchOptions.Agent reads one agent's alone.
 func (c *Client) Search(ctx context.Context, query string, opts *SearchOptions) (*SearchResult, error) {
 	in := struct {
 		identity
@@ -118,8 +123,12 @@ func (c *Client) Search(ctx context.Context, query string, opts *SearchOptions) 
 		MemoryType string   `json:"memory_type,omitempty"`
 		Tags       []string `json:"tags,omitempty"`
 	}{identity: c.identity, Query: query}
+	in.Agent = "*"
 	if opts != nil {
 		in.TopK, in.MemoryType, in.Tags = opts.TopK, opts.MemoryType, opts.Tags
+		if opts.Agent != "" {
+			in.Agent = opts.Agent
+		}
 	}
 	var out SearchResult
 	if err := c.call(ctx, "memory.search", in, &out); err != nil {

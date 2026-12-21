@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
 import {
-  claimStanding,
   canReadNamespace,
   deepLinkNamespace,
   isMemoryNamespace,
@@ -17,6 +16,7 @@ import {
   WILDCARD_NAMESPACE,
   withReached,
 } from "./namespace";
+import { claimStanding } from "./namespaceUpdate";
 
 // The landing rule: saved pick if reachable → the user's own namespace → the first real
 // claim → nothing. `*` is never a name and a code index is never a memory identity.

@@ -1,6 +1,7 @@
 """Distributed admission census.
 
-A participant counts as stopped only by its own retirement, an acknowledgement
+On chDB only the process holding the directory can write. On a shared server
+a participant counts as stopped only by its own retirement, an acknowledgement
 of the transition, a later process on its host that proves it gone
 (`retire_dead_here`), or an operator's retirement (`loom participant retire`).
 An expired heartbeat proves nothing: a paused process can hold admitted work
@@ -229,9 +230,18 @@ async def acknowledge_drain(transition: UUID) -> bool:
     return True
 
 
+def _model_participants(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Only the process holding the chDB directory can write to this engine. A copy
+    # or restart can contain registrations from another boot or another host.
+    if settings.storage == "chdb":
+        me = str(process_identity())
+        return [r for r in rows if str(r["participant_id"]) == me]
+    return rows
+
+
 async def distributed_drain(transition: UUID) -> bool:
     """Caller serializes every effect with configuration_lock; newcomers start closed."""
-    rows = await participants()
+    rows = _model_participants(await participants())
     me = str(process_identity())
     if not rows or not any(str(r["participant_id"]) == me for r in rows):
         return False
@@ -421,7 +431,7 @@ async def _retire_dead_row(ch: Any, row: dict[str, Any], *, end: float) -> bool:
     proof = retirement.death_proof(participant, physical, after=int(row["version"]))
     if proof is None:
         return False
-    await record_retirement(proof, ch=ch)
+    await record_retirement(proof, ch=ch, last_beat=row.get("heartbeat_at"))
     return True
 
 
@@ -505,7 +515,9 @@ async def sweep_stopped(*, end: float, now: float | None = None) -> None:
             _last_prune = t
             await prune_retired(ch=ch)
         me = str(process_identity())
-        rows = sorted(await participants(ch=ch), key=lambda r: str(r["participant_id"]))
+        rows = sorted(
+            _model_participants(await participants(ch=ch)), key=lambda r: str(r["participant_id"])
+        )
         for row in rows:
             participant = str(row["participant_id"])
             seen = (str(row.get("version", "")), str(row.get("heartbeat_at", "")))

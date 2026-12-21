@@ -429,7 +429,7 @@ export class LoomStore extends BaseStore {
           scope: "private",
           namespace_scope: "this", // Match the namespace used by memory.bulk_get.
         },
-        {},
+        { agentId: this.agent.agent },
         scope,
       );
       const ranked = under(results.map((h) => [h.memory_key, h.similarity]));

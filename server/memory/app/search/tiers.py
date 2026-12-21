@@ -9,14 +9,13 @@ from typing import Any
 
 from server.core.error_summary import error_summary
 from server.core.hashing import hash_text
-from server.core.tag_sql import TagFilter
 from server.identity.app.request_scope import request_scope
 from server.memory.app.instruction_hide import count_stated, drop_stated
 from server.memory.app.read_receipts import note_row
 from server.memory.app.search import pg_validation
 from server.memory.app.search.context import StaleVersions
-from server.memory.app.search_tag_filter import request_hard_tags as _request_hard_tags
 from server.memory.app.search_tag_filter import stamp_row_tags
+from server.memory.domain.search_sql import hard_tag_filter
 from server.observability import degradations
 
 log = logging.getLogger(__package__)
@@ -86,13 +85,12 @@ async def _prepend_tier(
             session_id=str(getattr(input, "session_id", None) or "-"),
         )
         run_id = str(getattr(input, "run_id", "") or "")
-        hard_tags = _request_hard_tags(input)
         rows = await list_by_namespace(
             ident,
             order_by=_TIER_ORDER[tier],
             limit=n * 4 if run_id else n,
             # The request's hard filter, matched exactly as every memory.search leg does.
-            tag_filter=TagFilter(tuple(hard_tags), "exact_any") if hard_tags else None,
+            tag_filter=hard_tag_filter(input),
             scope=request_scope(),
             # A 'high' row is never in a search leg; it is readable by key only.
             exclude_high_sensitivity=True,

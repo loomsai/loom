@@ -17,13 +17,17 @@ arbitration without one.
 Expiry is judged on the ClickHouse server's clock. A holder renews every sixth of
 the TTL (a twelfth after a failed renewal), gives each attempt at most a twelfth of
 the TTL, and counts the lease lost half the TTL after the last renewal it saw land,
-before another process can take it over. A key has no fencing token: a statement
-already sent still lands.
+before another process can take it over. A renewal that waits for the event loop is
+overdue whenever a step holds the loop for half the TTL, so the deployment's own
+client renews from a thread of its own, one thread and blocking client per lease
+(`renew_on_thread`, `_ThreadRenewals`), and the loop only judges the deadline
+from the renewals that landed; a client without a blocking twin is renewed by the
+loop. A key has no fencing token: a statement already sent still lands.
 
 `cluster_lease` holds a name for a block and cancels the block once the lease is
 lost, `cluster_leases` several names; `take` returns a `Lease` to release yourself.
-`holding` is a claim: a check-then-insert (a sign-up's "is the name free", an OAuth
-code's "not consumed yet") runs under it, so two replicas inside ClickHouse's
+`holding` is a claim: a check-then-insert (a sign-up's "is the name free", a personal
+namespace's "no row yet") runs under it, so two replicas inside ClickHouse's
 visibility lag cannot both pass the check. The boot migrator blocks, and uses
 `server.core.schema.migrate_lease`, which runs the same statements on a synchronous client
 and keeps its KeeperMap key in both modes; so does the workers supervisor's lease thread
@@ -39,10 +43,11 @@ import math
 import os
 import random
 import socket
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -240,12 +245,162 @@ def _pause(seconds: float, jitter: bool) -> float:
     return seconds * random.uniform(0.5, 1.0) if jitter else seconds
 
 
+def _has_blocking_twin(ch: Any) -> bool:
+    if ch is None:
+        return True
+    from server.core.ch import CHClient
+
+    return isinstance(ch, CHClient)
+
+
 def _client(ch: Any) -> Any:
     if ch is not None:
         return ch
     from server.core.ch import get_client
 
     return get_client()
+
+
+def renew_on_thread(
+    renew: Callable[[], None],
+    period_s: Callable[[], float],
+    *,
+    name: str,
+    on_error: Callable[[Exception], None],
+    wake: threading.Event | None = None,
+) -> threading.Event:
+    """Call `renew` every `period_s()` seconds on a daemon thread until the returned
+    event is set; setting `wake` ends the wait early, for a caller whose period just
+    got shorter. A renewal that fails goes to `on_error` and is tried again: the
+    holder's deadline, not this thread, decides that the lease is lost."""
+    stop = threading.Event()
+
+    def run() -> None:
+        while True:
+            (wake or stop).wait(period_s())
+            if wake is not None:
+                wake.clear()
+            if stop.is_set():
+                return
+            try:
+                renew()
+            except Exception as e:  # noqa: BLE001 — a lease that stays unrenewed is lost at its deadline
+                on_error(e)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return stop
+
+
+def _renewal_timeout_s(ttl_s: float) -> int:
+    """One renewal statement's bound: a twelfth of this lease's TTL, at least one second."""
+    return max(1, int(ttl_s / 12))
+
+
+class _ThreadRenewal:
+    """One lease's renewal thread on a blocking client of its own, timed at a twelfth of
+    that lease's TTL. A renewal that hangs holds no other lease's deadline, and stopping
+    the worker wakes it and closes its client."""
+
+    def __init__(self, lease: Lease) -> None:
+        self.lease = lease
+        self.timeout_s = _renewal_timeout_s(lease.ttl_s)
+        self._stop = threading.Event()
+        self._client: Any = None
+        self._thread = threading.Thread(target=self._run, name="lease-renewals", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def request_stop(self) -> None:
+        """Tell the worker to end, without waiting: a renewal hung on a statement ends
+        on its own statement bound, so waking the thread costs the caller nothing."""
+        self._stop.set()
+
+    def stop(self) -> None:
+        """End the worker and wait for it: a release sent while its renewal is still
+        being sent races it for the key's version, and under strict mode that conflict
+        can fail the delete and leave the key held until its TTL. The wait is bounded by
+        the renewal's own statement bound plus a margin: a client that never answers must
+        not hold the release past the lease's deadline. A caller on the event loop uses
+        `astop` instead, so a renewal hung on a statement never holds the loop."""
+        self.request_stop()
+        if self._thread.is_alive():
+            self._thread.join(self.timeout_s + 1.0)
+
+    async def astop(self) -> None:
+        """`stop` with its bounded join on a worker thread: the event loop keeps running
+        while a hung renewal ends on its own statement bound."""
+        await asyncio.to_thread(self.stop)
+
+    def _run(self) -> None:
+        try:
+            while not self._stop.wait(self.lease.ttl_s / 12):
+                if not self.lease.renewal_due():
+                    continue
+                try:
+                    if self._client is None:
+                        from server.core.schema.migrate import client
+
+                        # one statement gets a twelfth of this lease's TTL, as the loop's own
+                        # attempt does; a hung renewal costs only this lease's thread
+                        self._client = client(
+                            receive_timeout_s=self.timeout_s,
+                            connect_timeout_s=self.timeout_s,
+                            retries=False,
+                            session=False,
+                        )
+                    self.lease.renew_blocking(self._client)
+                except Exception as e:  # noqa: BLE001 — retried until the lease's deadline
+                    log.warning("lease renewals: %s", log_value(e))
+        finally:
+            ch, self._client = self._client, None
+            if ch is not None:
+                with suppress(Exception):
+                    ch.close()
+
+
+class _ThreadRenewals:
+    """The renewals of every lease this process keeps renewed, each from a thread and a
+    blocking client of its own: a renewal that hangs holds no other lease's deadline, and
+    the thread and its client end with the lease (`discard`)."""
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self._held: dict[Lease, _ThreadRenewal] = {}
+
+    def add(self, lease: Lease) -> None:
+        with self._mutex:
+            if lease in self._held:
+                return
+            worker = _ThreadRenewal(lease)
+            self._held[lease] = worker
+        try:
+            worker.start()
+        except BaseException:
+            # A worker that never started: unwind the registration, so the lease is not
+            # left registered with no renewal behind it.
+            self.discard(lease)
+            raise
+
+    def request_stop(self, lease: Lease) -> _ThreadRenewal | None:
+        """Unregister `lease` and wake its worker, without waiting for it: the answer is
+        the worker whose bounded join the caller runs where it holds no event loop."""
+        with self._mutex:
+            worker = self._held.pop(lease, None)
+        if worker is not None:
+            worker.request_stop()
+        return worker
+
+    def discard(self, lease: Lease) -> None:
+        worker = self.request_stop(lease)
+        if worker is not None:
+            worker.stop()
+
+
+_thread_renewals = _ThreadRenewals()
+
+# The off-loop bounded joins of stopped renewal workers, held until each ends.
+_renewal_stops = TaskSet()
 
 
 class Lease:
@@ -267,6 +422,8 @@ class Lease:
         self.name = name
         self.ttl_s = ttl_s
         self._ch = ch
+        # Only the deployment's own client has a blocking twin to renew from a thread.
+        self._on_thread = _has_blocking_twin(ch)
         self.holder = holder or default_holder()
         self.may_take_over = may_take_over
         self.expect_free = expect_free
@@ -280,6 +437,8 @@ class Lease:
         # Whether a statement that may have written my key was sent.
         self._sent = False
         self._renewer: asyncio.Task[None] | None = None
+        # The bounded off-loop join of this lease's stopped renewal worker, once asked.
+        self._renewal_stop: asyncio.Task[None] | None = None
         # The leases taken with this one in one insert (`take_free`): releasing any of
         # them releases them all, in one statement.
         self.wave: list[Lease] | None = None
@@ -314,13 +473,64 @@ class Lease:
         sent = time.monotonic()
         ours = await self._try_renew()
         if ours:
-            self._renewed = sent
+            self._renewed = max(self._renewed, sent)
         return ours
+
+    def renewal_due(self) -> bool:
+        """Whether the thread's renewal of this lease is due: not lost, a sixth of the
+        TTL since the last one that landed."""
+        return not self.lost and time.monotonic() - self._renewed >= self.ttl_s / 6
+
+    def renew_blocking(self, ch: Any) -> None:
+        """`renew` on a blocking client, from the renewal thread. Only a renewal that
+        landed moves the deadline: a refusal or an error leaves it where it was."""
+        sent = time.monotonic()
+        try:
+            ch.command(LOCK_RENEW, parameters=self._params())
+            rows = ch.query(LOCK_HOLDER, parameters={"name": self.name}).result_rows
+        except Exception as e:  # noqa: BLE001 — retried until the deadline
+            log.warning(
+                "lease %s: renewal failed: %s: %s",
+                log_value(self.name),
+                type(e).__name__,
+                log_value(e),
+            )
+            return
+        if rows and rows[0][0] == self.holder and not rows[0][3]:
+            self._renewed = max(self._renewed, sent)
+
+    def _stop_renewing(self) -> None:
+        if self._renewer is not None:
+            self._renewer.cancel()
+        self._request_renewal_stop()
+
+    def _request_renewal_stop(self) -> None:
+        """Wake this lease's renewal worker and keep its bounded join running off-loop,
+        so a deadline that fired on a hung renewal neither holds the event loop nor
+        delays the loss: the join ends when the renewal ends or when its bound passes."""
+        if self._renewal_stop is not None:
+            return
+        worker = _thread_renewals.request_stop(self)
+        if worker is None:
+            return
+        try:
+            self._renewal_stop = _renewal_stops.spawn(
+                worker.astop(), name=f"lease {self.name} renewal stop"
+            )
+        except RuntimeError:
+            # No loop left to run the join on: wait for the worker here, bounded.
+            worker.stop()
+
+    async def _await_renewal_stop(self) -> None:
+        """Wait (off-loop, bounded) for the renewal worker to end: a release sent while
+        its renewal is still being sent races it for the key's version."""
+        if self._renewal_stop is not None:
+            await asyncio.shield(self._renewal_stop)
 
     async def release(self) -> None:
         """Give the lease up; never raises (an unreleased lease expires by its TTL)."""
-        if self._renewer is not None:
-            self._renewer.cancel()
+        self._stop_renewing()
+        await self._await_renewal_stop()  # the delete never races the renewal in flight
         if self.wave is not None:
             await release_wave(self.wave)  # the first of the wave releases it all
             return
@@ -341,13 +551,22 @@ class Lease:
         server's clock: `release` then deletes nothing. For a holder that cannot
         tell whether its last write will still land, so no other process may
         start on what the lease guards until that write has landed or stopped."""
-        if self._renewer is not None:
-            self._renewer.cancel()
+        self._stop_renewing()
         self._sent = False
 
     def keep_renewed(self, on_lost: Callable[[], Any] | None = None) -> None:
-        """Renew from a task until `release`; call `on_lost` once the lease is lost."""
+        """Renew until `release` (from the renewal thread when the client has a blocking
+        twin, else from a task); call `on_lost` once the lease is lost. A renewal thread
+        that fails to start unwinds the monitor task, so the caller's cleanup block
+        (`release`, `let_expire`) still stops it."""
         self._renewer = asyncio.create_task(self._renew_loop(on_lost), name=f"lease {self.name}")
+        if self._on_thread:
+            try:
+                _thread_renewals.add(self)
+            except BaseException:
+                self._renewer.cancel()
+                self._renewer = None
+                raise
 
     @asynccontextmanager
     async def renewed(self) -> AsyncIterator[Lease]:
@@ -355,7 +574,13 @@ class Lease:
         when the block's task is cancelled meanwhile. Once the lease is lost the block
         is cancelled and LeaseLost raised."""
         body = asyncio.current_task()
-        self.keep_renewed(on_lost=body.cancel if body is not None else None)
+        try:
+            self.keep_renewed(on_lost=body.cancel if body is not None else None)
+        except BaseException:
+            # The renewal thread never started: give the key back — the block never
+            # entered, so no block cleanup will release it.
+            await finish_cleanup(self.release(), name="lease.renewed.enter")
+            raise
         try:
             yield self
         except asyncio.CancelledError:
@@ -364,8 +589,7 @@ class Lease:
             raise
         finally:
             # stopped here, not in the release's task: no loss cancels a block that ended
-            if self._renewer is not None:
-                self._renewer.cancel()
+            self._stop_renewing()
             # a deadline that lands on the release would hold the name until its TTL
             await release_shielded(self)
 
@@ -374,9 +598,19 @@ class Lease:
         while True:
             deadline = self._renewed + self.ttl_s / 2
             await asyncio.sleep(max(0.0, min(pause, deadline - time.monotonic())))
-            left = deadline - time.monotonic()
+            # a renewal the thread landed while this task waited for the loop moves it
+            renewed = self._renewed
+            left = renewed + self.ttl_s / 2 - time.monotonic()
             if left <= 0:
-                break
+                # A thread renewal can land between the read and the comparison: one
+                # last look after the clock, so it is counted before the lease is lost.
+                left = self._renewed + self.ttl_s / 2 - time.monotonic()
+                if left <= 0:
+                    break
+            if self._on_thread:
+                # The thread is the only sender: a second write would race it for the
+                # key's version, and the loser's refusal says nothing about the holder.
+                continue
             try:
                 # one attempt gets a twelfth of the TTL, so a call that hangs leaves room
                 # for retries before half the TTL has passed
@@ -392,6 +626,10 @@ class Lease:
                 )
                 pause = self.ttl_s / 12
         self.lost = True
+        # Waking the worker is enough here: a renewal hung on a statement is the usual
+        # reason this deadline just fired, and the holder must be cancelled now, not
+        # when that renewal ends. The bounded join runs off-loop for the release's sake.
+        self._request_renewal_stop()
         log.error("lease %s lost: another process may hold it now", log_value(self.name))
         if on_lost is not None:
             on_lost()
@@ -602,6 +840,8 @@ class RowLease(Lease):
     ) -> None:
         _storable([name])
         super().__init__(name, ttl_s=ttl_s, holder=holder, may_take_over=may_take_over)
+        # A row has no KeeperMap key: its renewals stay on the event loop, unchanged.
+        self._on_thread = False
         self.nonce = nonce or uuid.uuid4()
         # A take of a row renewed within this many seconds keeps its `acquired_at`.
         self.keeps_within_s = keeps_within_s
@@ -790,7 +1030,13 @@ async def _attempts(
             raise LeaseBusy(lease.name, lease.blocker)
         return None
     if renew:
-        lease.keep_renewed()
+        try:
+            lease.keep_renewed()
+        except BaseException:
+            # The renewal thread never started: the caller never gets the lease, so
+            # unwind the acquired key here.
+            await finish_cleanup(lease.release(), name="lease.take.renew.release")
+            raise
     return lease
 
 
@@ -827,6 +1073,7 @@ class _Keys:
     `keeper_holding` addresses."""
 
     def __init__(self, ch: Any) -> None:
+        self._raw_ch = ch
         self.ch = _client(ch)
 
     def lease(
@@ -838,7 +1085,7 @@ class _Keys:
         may_take_over: Callable[[str], Awaitable[bool]] | None = None,
         expect_free: bool = False,
     ) -> Lease:
-        return Lease(
+        lease = Lease(
             name,
             ttl_s=ttl_s,
             ch=self.ch,
@@ -846,6 +1093,9 @@ class _Keys:
             may_take_over=may_take_over,
             expect_free=expect_free,
         )
+        # Only a client with a blocking twin has its KeeperMap key renewed from the thread.
+        lease._on_thread = _has_blocking_twin(self._raw_ch)
+        return lease
 
     async def any_held(self, names: list[str]) -> Any:
         """A held name of `names` with its `stale`, a live one first; None when none is."""

@@ -1,0 +1,18 @@
+{
+  "name": "count-open-items",
+  "arguments": {
+    "project": "acme-web"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"open\":3}"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "open": 3
+    }
+  }
+}

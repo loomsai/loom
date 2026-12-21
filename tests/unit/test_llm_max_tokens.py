@@ -11,10 +11,12 @@ import pytest
 from pydantic import ValidationError
 
 from server.core import settings_overrides as so
-from server.settings import Settings, settings
+from server.core.diagnostics import public_log
+from server.settings import Settings, budgets, settings
 from server.settings._live import coerce
 from server.settings.budgets import llm_max_tokens
 from server.settings.catalog import LLM_MAX_TOKENS
+from tests.unit.not_public import NOT_PUBLIC, NotPublic, not_public, unfiltered_lines
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -86,6 +88,30 @@ def test_a_call_this_build_lacks_is_logged_and_ignored(
     with caplog.at_level(logging.WARNING):
         assert llm_max_tokens("hyde") == 64
     assert "a_later_call" in caplog.text
+
+
+@pytest.mark.parametrize("kind", NOT_PUBLIC)
+def test_a_call_this_build_lacks_met_where_diagnostics_are_not_public_is_logged_later(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: NotPublic
+) -> None:
+    """An LLM call under private work, or later in a marked request, that first reads an
+    override naming a call this build lacks writes no line and keeps no parse of it: the
+    next ordinary call logs it, once."""
+    raw = '{"hyde": 64, "a_call_for_later": 100}'
+    monkeypatch.setattr(budgets, "_parsed", ("", {}))
+    monkeypatch.setattr(settings, "llm_max_tokens_overrides", raw)
+    caplog.handler.addFilter(public_log)  # as the server's logging config installs it
+    lines = unfiltered_lines(monkeypatch, budgets.log)  # what caplog's filter would hide
+    with caplog.at_level(logging.WARNING, logger=budgets.log.name):
+        with not_public(kind):
+            assert llm_max_tokens("hyde") == 64
+        assert lines == []
+        assert llm_max_tokens("hyde") == 64
+        assert llm_max_tokens("hyde") == 64
+    assert [r.getMessage() for r in caplog.records] == [
+        "LOOM_LLM_MAX_TOKENS_OVERRIDES names no LLM call of this build, ignored: "
+        "['a_call_for_later']"
+    ]
 
 
 def test_a_stored_count_this_build_refuses_is_skipped_when_adopted(

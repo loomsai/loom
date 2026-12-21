@@ -35,6 +35,9 @@ from server.knowledge.domain.extract.artifact import (
 from server.knowledge.store import datasets as repo
 from tests.unit.schema_ddl import column_names
 
+# The store's own, which the `stores` fixture fakes.
+_FORGET_SNAPSHOT = repo.forget_snapshot
+
 
 def _table(columns: list[tuple[str, str]], rows: list[list[Any]], **kw: Any) -> Table:
     return Table(
@@ -451,7 +454,7 @@ def stores(monkeypatch: pytest.MonkeyPatch) -> Stores:
             version=s.doc_version, revision=3, format="csv", agent="a", user_id="u",
             session_id="-", actor="user:u", source_class="imported", doc_id="doc-1",
             source_uri=uri, tags=[], metadata="{}", ingestion_id="i-1", superseded_at=None,
-            protected_by="", protected_at=None,
+            namespace=ns, content_sha256="a" * 64, protected_by="", protected_at=None,
         )  # fmt: skip
 
     async def at_version(
@@ -598,6 +601,30 @@ def test_a_retype_writes_a_new_snapshot_from_the_stored_artifact(stores: Stores)
     assert {r["snapshot_id"] for r in stores.rows} == {after["snapshot_id"]}
     assert {r["user_id"] for r in stores.rows} == {"u"}
     assert sorted(r["n1"] for r in stores.rows) == [Decimal("7.000000000"), Decimal("10.000000000")]
+
+
+def test_a_retype_forgets_the_replaced_snapshot_with_no_journal_bypass(
+    stores: Stores, strict_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store's own delete of the replaced snapshot runs on a replace path, so the
+    governance guard counts nothing for `ops.health` to report."""
+    from server.core import governance_journal
+
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    class Client:  # hands each statement to the guard, as `CHClient.execute` does
+        async def execute(self, sql: str, *, params: dict[str, Any], **_: Any) -> None:
+            sent.append((sql, params))
+            governance_journal.observe_statement(sql)
+
+    monkeypatch.setattr(governance_journal, "_census", frozenset({repo.ROWS}))
+    monkeypatch.setattr(repo, "_default_client", Client)
+    monkeypatch.setattr(repo, "forget_snapshot", _FORGET_SNAPSHOT)
+    (before,) = stores.served(100)
+    assert _run_approve(_approve_input(stores, columns={"amount": "number"})).retyped
+    [(sql, params)] = sent
+    assert sql.startswith(f"DELETE FROM {repo.ROWS} ") and params["snap"] == before["snapshot_id"]
+    assert governance_journal.bypasses() == []
 
 
 def test_an_approval_refuses_an_unknown_column_and_a_stale_snapshot(stores: Stores) -> None:
@@ -939,7 +966,7 @@ def test_under_postgres_a_publish_names_its_held_job_and_an_erased_one_stops_the
             run()
     finally:
         ingest_run._RUN_TOKEN.reset(reset)
-    run()  # no token: a job only ClickHouse holds, published with no fence
+    run()  # no token: a run under the ClickHouse authority, published with no fence
     assert passed == [("o", "ns", "j"), None]
 
 

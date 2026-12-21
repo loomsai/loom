@@ -6,6 +6,7 @@ LOOM_CH_HOST."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -14,9 +15,11 @@ from typing import Any
 import pytest
 
 from server.core.ch import get_client
+from server.erasure.app import saga_steps
 from server.erasure.store import mutations as erasure_mutations
 from server.erasure.store import steps_memory as memory_steps
-from server.memory.store import entity_identity
+from server.memory.app import graph_write_marks
+from server.memory.store import entity_identity, graph_projections
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -183,3 +186,34 @@ async def test_step_check_fails(ch: Any, ch_client: Any, monkeypatch: pytest.Mon
     with pytest.raises(memory_steps.EntityNamesLeft) as failed:
         await _prune(org, ch)
     assert "ada" not in str(failed.value) and str(failed.value)[0].isdigit()
+
+
+async def test_the_saga_step_waits_out_a_projection_in_flight(ch: Any, ch_client: Any) -> None:
+    """A projection alice's write started before the tombstone writes its key and map row
+    after it: the saga's step prunes once it ends, so those rows go with the rest, even
+    after a walk here gave up on it."""
+    org = unique_org("eprune")
+    await _seed(ch, ch_client, org)
+    stale_s = graph_write_marks.STALE_PENDING_S
+    token = await graph_projections.begin(org, "ns", stale_s=stale_s)
+    assert token is not None
+    assert (await graph_write_marks.last_write(org, "ns", wait_s=0.2)).write_now
+
+    async def step() -> int:
+        with erasure_mutations.step_scope("entity_names.prune"):
+            return await dict(saga_steps.USER_STEPS)["entity_names.prune"](org, "alice")
+
+    pruned = asyncio.create_task(step())
+    await asyncio.sleep(1.0)
+    assert not pruned.done()
+    await entity_identity.insert_keys(ch, entity_identity.key_rows(org, "ns", ["ada lovelace"]))
+    await _map(ch, org, ("ada lovelace", "ada lovelace"))
+    await graph_projections.end(org, "ns", token, held_s=1.0, stale_s=stale_s)
+    assert await pruned > 0
+    left = await ch.query_one(
+        "SELECT (SELECT count() FROM loom.entity_canonical_map WHERE org = {org:String} "
+        "AND 'ada lovelace' IN (mention_text, canonical_text)) + (SELECT count() FROM "
+        "loom.entity_name_keys WHERE org = {org:String} AND name = 'ada lovelace') AS n" + _SEQ,
+        params={"org": org},
+    )
+    assert left == {"n": 0}

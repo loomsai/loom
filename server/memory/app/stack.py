@@ -320,6 +320,7 @@ async def _stack_pinned(ch: Any, input: MemoryStackInput, fill: _StackFill) -> N
             kind_state=kind_state(memory_type, r.get("tags") or ()),
         )
         entry._scope_label = line_scope_label(r.get("tags") or ())
+        entry._memory_id = str(r["memory_id"])
         entry._upstream_change = changed
         apply_trust(entry, t)
         fill.add(entry, r)
@@ -412,6 +413,7 @@ async def _stack_recent(ch: Any, input: MemoryStackInput, fill: _StackFill) -> s
             kind_state=kind_state(memory_type, r.get("tags") or ()),
         )
         entry._scope_label = line_scope_label(r.get("tags") or ())
+        entry._memory_id = str(r["memory_id"])
         entry._upstream_change = changed
         apply_trust(entry, t)
         fill.add(entry, r)

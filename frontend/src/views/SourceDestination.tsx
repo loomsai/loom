@@ -132,8 +132,9 @@ export function AddSourceToDestination({
   admin: boolean;
   destinations: SourceDestinations;
   onOpenChange: (open: boolean) => void;
-  /** `shared`: everyone who can see `to` reads the source's copies. */
-  onAdded: (name: string, to: { namespace: string; title: string }, shared: boolean) => void;
+  /** `shared`: everyone who can see `to` reads the source's copies. `complete`: false when
+   *  the server stored the source without a field the form sent, which the dialog says. */
+  onAdded: (name: string, to: { namespace: string; title: string }, shared: boolean, complete: boolean) => void;
   /** A source was assigned to a worker subject at `to`. `answered`: the server answered the
    *  save; false when its answer was lost. */
   onAssigned?: (name: string, to: { namespace: string; title: string } | undefined, answered: boolean) => void;
@@ -218,7 +219,7 @@ export function AddSourceToDestination({
       for (const c of last.current.created) {
         const empty = c.made && c.namespace !== addedTo.current && c.namespace !== adding.current;
         const left = empty ? last.current.byName.get(c.namespace) : undefined;
-        if (left) toast(`${distinctTitle(left, last.current.repeated)} stays in the Library, with no source.`, "info");
+        if (left) toast(`${distinctTitle(left, last.current.repeated)} stays in Documents, with no source.`, "info");
       }
     },
     [],
@@ -533,10 +534,10 @@ export function AddSourceToDestination({
         noun={openedNoun ?? "collection"}
         destination={destination}
         onOpenChange={onOpenChange}
-        onAdded={(name, to, shared) => {
+        onAdded={(name, to, shared, complete) => {
           if (!to) return;
           addedTo.current = to.namespace;
-          onAdded(name, to, shared);
+          onAdded(name, to, shared, complete);
         }}
         onAssigned={(name, to, answered) => {
           if (!to) return;

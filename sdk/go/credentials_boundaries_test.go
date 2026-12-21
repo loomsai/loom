@@ -18,7 +18,7 @@ import (
 func TestCredentialReadsFractionalExpiryFromOtherSDKs(t *testing.T) {
 	path := credentialHome(t)
 	saveTestSession(t, path, "https://example.org", 3600)
-	data, err := readCredentialFile(path)
+	data, err := readCredentialFile(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,8 +74,8 @@ func TestCredentialRefreshMarginAndFallbackRechecksExpiry(t *testing.T) {
 			}))
 			defer server.Close()
 			saveTestSession(t, path, server.URL, seconds)
-			data, _ := readCredentialFile(path)
-			entry, _, _ := data.entry("work")
+			data, _ := readCredentialFile(path, "")
+			entry, _, _ := data.entry("work", "")
 			now.Store(int64(entry.ExpiresAt) - seconds)
 			retry := DefaultRetryPolicy()
 			retry.MaxAttempts = 1

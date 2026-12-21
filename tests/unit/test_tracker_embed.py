@@ -34,6 +34,8 @@ from server.tracker.store import embed as qr
 from server.tracker.workers import embed as wk
 from tests.unit._tracker_config import tracker_credentials_json, tracker_sources_json
 
+pytestmark = pytest.mark.usefixtures("seed_relations")
+
 ORG, NS, REPO = "clickhouse", "tracker-clickhouse", "ClickHouse/ClickHouse"
 PRIV, PREPO = "tracker-priv", "ClickHouse/example-private"
 T0 = datetime(2026, 9, 16, 12, 0, 0)
@@ -43,11 +45,12 @@ T0 = datetime(2026, 9, 16, 12, 0, 0)
 def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG, raising=False)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json({REPO: NS, PREPO: PRIV}, restricted=PRIV),
+        tracker_sources_json(
+            {REPO: NS, PREPO: PRIV}, restricted=PRIV, audience={"containers": [PREPO]}, org=ORG
+        ),
         raising=False,
     )
     monkeypatch.setattr(
@@ -485,7 +488,8 @@ async def test_a_private_row_lands_only_under_the_restricted_namespace(monkeypat
     assert {r["source_id"] for r in repo.rows if r["namespace"] == NS} == {f"{REPO}#1"}
 
     # the statements: the standard namespace's carry the privacy predicate and its own
-    # repositories; the restricted one's name only ITS repositories
+    # repositories; the restricted one's name only ITS repositories, and its private rows
+    # only in the containers its audience declares
     async def _restricted(org, ns):
         return True
 
@@ -499,8 +503,10 @@ async def test_a_private_row_lands_only_under_the_restricted_namespace(monkeypat
             )
             await src.TrackerSource(ORG, ns).embed_window_keys(ORG, ns, kind=kind, closed_days=365)
             for sql, params in up.calls[-2:]:
-                assert ("is_private = 0 AND" in sql) is priv, (ns, kind, sql)
-                assert params["repos"] == repos
+                assert sql.startswith("is_private = 0 AND", sql.index("WHERE ") + 6) is priv
+                assert params["scope_repos"] == repos
+                assert ("{scope_containers:Array(String)}" in sql) is not priv
+                assert params.get("scope_containers", repos) == repos
     assert wk.due_scope() == [(ORG, NS), (ORG, PRIV)]
 
 
@@ -657,7 +663,7 @@ async def test_upstream_statements_carry_the_predicate_the_window_and_the_cursor
     sql, params = up.calls[-1]
     q = _norm(sql)
     assert (
-        "FROM qa_intelligence.github_issues FINAL WHERE is_private = 0 AND splitByChar('#', source_id)[1] IN {repos:Array(String)}"
+        "FROM qa_intelligence.github_issues FINAL WHERE is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)}"
         in q
     )
     assert (
@@ -698,7 +704,7 @@ async def test_upstream_statements_carry_the_predicate_the_window_and_the_cursor
     q = _norm(up.calls[-1][0])
     assert "countIf(arraySum(arrayMap(x -> abs(x), embedding)) > 0) AS nonzero, count() AS n" in q
     assert (
-        "WHERE is_private = 0 AND splitByChar('#', source_id)[1] IN {repos:Array(String)} ORDER BY created_at DESC LIMIT 200"
+        "WHERE is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND 1 ORDER BY created_at DESC LIMIT 200"
         in q
     )
     src.reset_cache_for_tests()
@@ -1022,8 +1028,8 @@ async def test_vector_leg_serves_fuses_with_lexical_and_names_the_recorded_relat
             _cand(116490, "columns.txt missing after ATTACH", distance=0.12),
         ],
         edges=[
-            {"source_id": f"{REPO}#116490", "rel_type": "related_to", "direction": "out"},
-            {"source_id": f"{REPO}#116481", "rel_type": "related_to", "direction": "out"},
+            {"source_id": f"{REPO}#116490", "rel_type": "references", "direction": "out"},
+            {"source_id": f"{REPO}#116481", "rel_type": "references", "direction": "out"},
             {"source_id": f"{REPO}#116481", "rel_type": "duplicate_of", "direction": "in"},
         ],
         fixes=[119582],
@@ -1052,8 +1058,8 @@ async def test_vector_leg_serves_fuses_with_lexical_and_names_the_recorded_relat
     assert [i["number"] for i in out.items] == [116490, 100000, 116481]
     top = out.items[0]
     assert (
-        top["why"] == ["lexical", "component", "vector", "related_to"]
-        and top["relation"] == "related_to"
+        top["why"] == ["lexical", "component", "vector", "references"]
+        and top["relation"] == "references"
     )
     assert out.items[1]["relation"] == "none" and out.items[1]["why"] == ["lexical", "component"]
     assert (
@@ -1159,7 +1165,7 @@ def test_fuse_agreement_boost_lifts_a_candidate_both_legs_found() -> None:
         return {"source_id": f"r#{n}", "number": n, **k}
 
     # the 120416 → 117420 shape: lexical ranks the target 4th, vector 1st
-    lexical = [row(1), row(2), row(3), row(4, why=["lexical", "related_to"])]
+    lexical = [row(1), row(2), row(3), row(4, why=["lexical", "references"])]
     vector = [
         row(4, distance=0.21),
         row(1, distance=0.30),
@@ -1177,7 +1183,7 @@ def test_fuse_agreement_boost_lifts_a_candidate_both_legs_found() -> None:
         k + 1
     )  # boosted once, not twice for the duplicate row
     assert on[2]["score"] == 1 / (k + 2) and on[3]["score"] == 1 / (k + 3)
-    assert on[1]["why"] == ["lexical", "related_to", "vector"] and on[1]["distance"] == 0.21
+    assert on[1]["why"] == ["lexical", "references", "vector"] and on[1]["distance"] == 0.21
     # 9 is vector-only: still appended below every ranked candidate, never boosted into the set
     assert on[4]["why"] == ["vector"] and on[4]["score"] < on[3]["score"]
     # scores stay monotone

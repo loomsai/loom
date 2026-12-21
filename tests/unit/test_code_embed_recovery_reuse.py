@@ -76,7 +76,7 @@ def _run(
     repo: _Repo, rows: list[dict[str, Any]], emb: _Embedder
 ) -> tuple[int, w.CodeEmbedRecoveryResult]:
     result = w.CodeEmbedRecoveryResult()
-    embedded = asyncio.run(
+    embedded, _ = asyncio.run(
         w._embed_rows(
             repo,
             "code_chunks",
@@ -85,6 +85,7 @@ def _run(
             text_of=lambda r: str(r["context_text"]),
             max_attempts=5,
             result=result,
+            calls=w.OrgCalls(),
             refused=[],
         )
     )

@@ -1,0 +1,64 @@
+{
+  "op": "live.query",
+  "request": {
+    "org": "acme",
+    "calls": [
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      },
+      {
+        "op": "team/events/daily"
+      }
+    ]
+  },
+  "refusal": {
+    "status": 422,
+    "code": "VALIDATION_FAILED",
+    "why": "The test registers no live source, so the vector sends one call more than live_query_max_calls allows (16), which is refused before any call is resolved."
+  }
+}

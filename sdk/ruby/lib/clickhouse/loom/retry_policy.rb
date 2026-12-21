@@ -11,9 +11,10 @@ module ClickHouse
     #   marks idempotent, and for any other op only on a 408 or a refusal the server
     #   makes before running it (503 AUTH_UNAVAILABLE), since a 5xx after the handler
     #   started may follow a write;
-    # - a timeout or a response cut off after sending is resent only for an op whose
-    #   Idempotency-Key the server deduplicates (idempotent and not read-only), unless
-    #   +retry_timeouts+ says :never or :always;
+    # - a timeout or a response cut off after sending is resent only for an idempotent op
+    #   that is not read-only, whose Idempotency-Key the server deduplicates or, for an op
+    #   that keeps no replay, which runs again, unless +retry_timeouts+ says :never or
+    #   :always;
     # - a 429 is not a retry but pacing: the client waits out the server's Retry-After
     #   for at most the client's +rate_limit_max_wait+ seconds per call.
     #

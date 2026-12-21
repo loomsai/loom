@@ -9,9 +9,11 @@ import {
   NO_CHANGES,
   rebase,
   removeCase,
+  repin,
   sameOrigin,
   saveCase,
   setName,
+  setRequired,
   type SuiteChanges,
   unreadDocuments,
 } from "./suiteChanges";
@@ -77,6 +79,52 @@ describe("suiteChanges", () => {
     const changes = saveCase(BASE, NO_CHANGES, make("a", { prompt: "Reworded", origin: [] }), "a");
     const head = { ...BASE, cases: [make("a", { origin: [{ namespace: "team", run_id: "run-9" }] })] };
     expect(applyChanges(head, changes).cases[0].origin).toEqual([{ namespace: "team", run_id: "run-9" }]);
+  });
+
+  const PIN = {
+    kind: "memory_version" as const,
+    namespace: "",
+    key: "billing/refund-window",
+    path: "",
+    revision: "7",
+    digest: "1".repeat(64),
+  };
+  const PINNED: SuiteDocument = { ...BASE, cases: [make("a", { pins: [PIN] }), make("b"), make("c")] };
+
+  // Fails if an edit drops or replaces the pins the head serves: the publish would leave
+  // the case pinning nothing, which the page cannot edit.
+  it("an edited case keeps the pins the head serves, as it keeps the origin", () => {
+    const changes = saveCase(PINNED, NO_CHANGES, make("a", { prompt: "Reworded" }), "a");
+    expect(applyChanges(PINNED, changes).cases[0].pins).toEqual([PIN]);
+    const head = { ...PINNED, cases: [make("a", { pins: [{ ...PIN, revision: "8" }] })] };
+    expect(applyChanges(head, changes).cases[0].pins).toEqual([{ ...PIN, revision: "8" }]);
+    expect(rebase(head, changes).cases).toEqual([
+      {
+        case_id: "a",
+        change: "edit",
+        next: { ...make("a", { prompt: "Reworded" }), pins: [{ ...PIN, revision: "8" }] },
+      },
+    ]);
+  });
+
+  // Fails if a re-pin is not counted, sends the stored revision or digest, survives the
+  // removal of its case, or is lost when the requirement changes or a newer head is read.
+  it("a re-pinned case sends its pins with no revision and no digest", () => {
+    let changes = repin(NO_CHANGES, "a");
+    expect(changeCount(changes)).toBe(1);
+    expect(applyChanges(PINNED, changes).cases[0].pins).toEqual([{ ...PIN, revision: "", digest: "" }]);
+    // with an edit of the same case
+    changes = saveCase(PINNED, changes, make("a", { prompt: "Reworded" }), "a");
+    const sent = applyChanges(PINNED, changes).cases[0];
+    expect([sent.prompt, sent.pins]).toEqual(["Reworded", [{ ...PIN, revision: "", digest: "" }]]);
+    expect(setRequired(PINNED, changes, true).repin).toEqual(["a"]);
+    expect(rebase(PINNED, changes).repin).toEqual(["a"]);
+    // a head that no longer pins the case has nothing to re-pin
+    expect(rebase(BASE, repin(NO_CHANGES, "a"))).toEqual(NO_CHANGES);
+    expect(removeCase(PINNED, repin(NO_CHANGES, "a"), "a")).toEqual({
+      ...NO_CHANGES,
+      cases: [{ case_id: "a", change: "remove" }],
+    });
   });
 
   // Fails if a concurrent edit of one case is merged silently: the case is not named, or

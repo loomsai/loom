@@ -39,10 +39,14 @@ def test_the_counted_worker_is_the_retirement_pass() -> None:
         WORKER,
         "audit_verifier",
         "decision_cascade",
+        "doc_decision_links",
         "oauth_signin_state_sweep",
         "code_pr_history",
+        "code_pr_decisions",
         "knowledge_document_purge",
         "knowledge_source_governance",
+        "link_suggestions",
+        "knowledge_store_check",
         "discussion_turn_backfill",
     }
     assert status.PUBLIC_COUNTS[WORKER] == frozenset(COUNTS)
@@ -144,7 +148,6 @@ def test_a_pass_that_did_no_private_work_keeps_its_counts(
 
 def test_a_count_declared_outside_a_pass_changes_nothing_and_does_not_raise() -> None:
     """Fails when `public_counts` outside a supervised pass raises or binds a context."""
-    pass_context.clear()
     pass_context.public_counts(**COUNTS)
     assert pass_context.current() is None
     with pass_context.ensure_pass(WORKER) as ctx:

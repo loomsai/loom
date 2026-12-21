@@ -4,12 +4,9 @@ commit; a rerun on unchanged inputs that writes nothing and asks no model; the p
 from a docstring, a README or nothing; a tree that drafts ten modules a call and stops at
 the author's drafts cap; two repositories drafted into one namespace; a rejection, a
 redraft anyway, a person's edit and its replacement; the trunk's decisions as a public
-document may show them, with the undecided ones counted; and a published draft marked
-when its code changes.
-
-The halves that rest on later behaviour are written after a named skip, which goes once
-that behaviour exists: the decision marks a change to a published draft's decisions
-opens. Skips without LOOM_CH_HOST (house rule)."""
+document may show them, with the undecided ones counted and the set-aside ones left out
+of both; and a published draft marked when its code changes, and again when a decision
+it lists is superseded. Skips without LOOM_CH_HOST (house rule)."""
 
 from __future__ import annotations
 
@@ -99,7 +96,7 @@ async def space(
     from server.code.app.index import repo_registry
     from server.code.domain.index.repos import set_registry_repos
     from server.core.ch import get_client
-    from server.knowledge.app import document_rules
+    from server.knowledge.app import decision_gate, decision_link_pass, document_rules
     from server.settings import settings
 
     await get_client().connect()
@@ -114,6 +111,9 @@ async def space(
 
     monkeypatch.setattr(machines, "fleet_at", fleet_at)
     monkeypatch.setattr(document_rules, "fleet_at", fleet_at)
+    monkeypatch.setattr(decision_gate, "links_open", lambda: fleet_at(None, 0))
+    # the decision-link pass reads the orgs holding rests_on edges again, this test's too
+    monkeypatch.setattr(decision_link_pass, "_ORGS", None)
     monkeypatch.setattr(repo_registry, "refresh_db_repos", no_refresh)
     monkeypatch.setattr(repo_registry, "registry_read", lambda: True)
     monkeypatch.setattr(draft_doc, "_model", lambda: None)
@@ -229,6 +229,26 @@ async def _record(
             )
         )
     return str(out.memory_key)
+
+
+async def _set_aside(trunk: str, key: str, *, restore: bool = False) -> None:
+    """`memory.set_aside` of the trunk's team decision at `key` for priority, or with
+    `restore` its restore."""
+    from server.memory.api.models_kinds import MemorySetAsideInput
+    from server.memory.app.kind_records import handle_memory_set_aside
+
+    with acting(ALICE, trunk, role="writer"):
+        out = await handle_memory_set_aside(
+            MemorySetAsideInput(
+                org=ORG,
+                namespace=trunk,
+                agent="claude",
+                memory_key=key,
+                reason=None if restore else "priority",
+                restore=restore,
+            )
+        )
+    assert [row.changed for row in out.rows] == [True], out
 
 
 async def _live(namespace: str, source_uri: str) -> Any:
@@ -511,7 +531,6 @@ async def test_undecided_then_decided_is_listed_on_redraft(space: _Space) -> Non
         f"- `{key}`: How uploads are named. Decided: By content hash"
     ]
     assert other not in second and "1 undecided decision touches these files" in second
-    pytest.skip("decision marks are not opened yet")
     from server.knowledge.app import decision_link_pass
 
     with acting(MAINTAINER, r.trunk):
@@ -521,6 +540,42 @@ async def test_undecided_then_decided_is_listed_on_redraft(space: _Space) -> Non
         )
     await decision_link_pass.run()
     assert await _marks(r.trunk, row.source_uri) == []
+
+
+async def test_a_set_aside_decision_is_listed_again_once_restored(space: _Space) -> None:
+    """A decided decision on a covered file is listed; once it is set aside the redraft
+    lists none, and once it is restored the next redraft lists it again."""
+    r = await space.repo(FILES)
+    key = await _record(r.trunk, "How uploads retry", outcome="Retry twice, then fail")
+    line = f"- `{key}`: How uploads retry. Decided: Retry twice, then fail"
+
+    async def redraft() -> tuple[str, str]:
+        with acting(MAINTAINER, r.trunk):
+            row = await _one(r, "services/upload")
+            return row.outcome, (await _text(r.trunk, row)).content or ""
+
+    _, listed = await redraft()
+    await _set_aside(r.trunk, key)
+    aside_outcome, aside = await redraft()
+    await _set_aside(r.trunk, key, restore=True)
+    restored_outcome, restored = await redraft()
+    assert _frontmatter_decisions(listed) == [key] and _decision_lines(listed) == [line]
+    assert aside_outcome == "draft" and _frontmatter_decisions(aside) == []
+    assert key not in aside and "Retry twice" not in aside
+    assert restored_outcome == "draft"
+    assert _frontmatter_decisions(restored) == [key] and _decision_lines(restored) == [line]
+
+
+async def test_a_set_aside_proposed_decision_is_not_counted_undecided(space: _Space) -> None:
+    """Of two proposed decisions on a covered file, one set aside, the draft counts only
+    the other as undecided. The count alone redrafts nothing, so this is the first draft."""
+    r = await space.repo(FILES)
+    idea = await _record(r.trunk, "Whether uploads resume", stage="proposed")
+    await _record(r.trunk, "Whether uploads expire", stage="proposed")
+    await _set_aside(r.trunk, idea)
+    with acting(MAINTAINER, r.trunk):
+        text = (await _text(r.trunk, await _one(r, "services/upload"))).content or ""
+    assert "1 undecided decision touches these files" in text
 
 
 async def test_many_undecided_rows_do_not_hide_decided_ones(space: _Space) -> None:
@@ -567,7 +622,6 @@ async def test_after_publication_marks_follow_code_and_decisions(space: _Space) 
         marked = await _marks(r.trunk, row.source_uri)
     assert _frontmatter_decisions(text) == [key]
     assert marked and {m.cause for m in marked} == {"code"}
-    pytest.skip("decision marks are not opened yet")
     from server.knowledge.app import decision_link_pass
 
     await _record(r.trunk, "How uploads retry with backoff", supersedes=[key])

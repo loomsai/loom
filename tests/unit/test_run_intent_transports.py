@@ -17,6 +17,7 @@ from server.auth.jwt import AuthInfo
 from server.operations.base import Role
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
+from tests.unit._health_client import health_client
 from tests.unit.ch_fake import RecordingCH
 
 CLAIMED = {"org": "o", "namespace": "n", "run_id": "cc-1", "status": "active", "user_id": "-"}
@@ -137,22 +138,6 @@ def test_an_mcp_connection_claims_the_headers_run_except_on_the_assistant_toolse
     assert bound == [claimed]
 
 
-def _health(monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    """`GET /v1/health` over a ClickHouse that answers."""
-    from server import boot
-    from server.health import health_router
-
-    class _Answering:
-        async def query_one(self, sql: str, params: Any = None) -> dict[str, Any]:
-            return {"one": 1}
-
-    monkeypatch.setattr("server.core.ch.get_client", lambda: _Answering())
-    monkeypatch.setattr(boot, "SKIPPED_PENDING_MIGRATIONS", ())
-    app = FastAPI()
-    app.include_router(health_router)
-    return TestClient(app)
-
-
 def test_health_advertises_the_edit_hook_by_its_live_setting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -160,7 +145,7 @@ def test_health_advertises_the_edit_hook_by_its_live_setting(
     off at run time changes the next answer, with no restart."""
     from server.settings.catalog import TaskSettings
 
-    client = _health(monkeypatch)
+    client = health_client(monkeypatch)
     assert TaskSettings.model_fields["run_intent_hook_enabled"].default is True
     monkeypatch.setattr(settings, "run_intent_hook_enabled", True)
     assert client.get("/v1/health").json()["run_intent_hook"] is True
@@ -175,4 +160,4 @@ def test_health_advertises_the_presence_scope_by_its_live_setting(
     """A plugin's presence notice says who sees the run from this key, and reads a
     missing key as `off`; a change of the setting at run time is in the next answer."""
     monkeypatch.setattr(settings, "run_presence_scope", scope)
-    assert _health(monkeypatch).get("/v1/health").json()["run_presence_scope"] == scope
+    assert health_client(monkeypatch).get("/v1/health").json()["run_presence_scope"] == scope

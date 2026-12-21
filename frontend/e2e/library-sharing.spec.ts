@@ -50,7 +50,7 @@ async function open(
     }
     await route.fulfill({ json: { rows } });
   });
-  await page.goto(`/library?collection=${collection}`);
+  await page.goto(`/documents?collection=${collection}`);
 }
 
 const header = (page: Page) => page.getByRole("group", { name: "Who can see it" });
@@ -59,7 +59,7 @@ const button = (page: Page, name: string) => page.getByRole("main").getByRole("b
 test("Share opens the members dialog in place, and closing it leaves the person in the Library", async ({ page }) => {
   await open(page, "col-runbooks");
   await expect(header(page)).toHaveText(
-    "You, group eng, sam@example.com and 1 more · 2 people here · Inherited from Engineering",
+    "You, group eng, sam@example.com and 1 more · 2 people granted here · Inherited from Engineering",
   );
   expect(await violations(page)).toEqual([]);
   await button(page, "Share").click();

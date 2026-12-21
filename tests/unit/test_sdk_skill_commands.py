@@ -14,6 +14,7 @@ standard error.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import shlex
 import typing
@@ -25,6 +26,7 @@ import pytest
 from loom import cli, cli_output, cli_skill
 
 from server.core.paths import AGENT_GUIDE_DIR, SERVED_SKILLS_DIR
+from server.core.read_envelope import fanout_coverage
 from server.identity.api.models_skills import SkillGetInput, SkillListInput
 from server.identity.app.skills import handle_skill_get, handle_skill_list
 from server.identity.domain.skill_format import NAMESPACE_TOKEN, content_sha256
@@ -59,8 +61,12 @@ class _Server:
         # The `degraded` entries a page of `rows` answers, by its cursor; a page whose
         # cursor is absent answers no such key.
         self.page_notes: dict[str, list[str]] = {}
+        # What `GET /v1/me/default-namespace` answers.
+        self.default: dict[str, Any] = {"org": "acme", "namespace": "personal-ada", "readable": []}
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/me/default-namespace":
+            return httpx.Response(200, json=self.default)
         body = json.loads(request.content)
         op = request.url.path.removeprefix("/v1/")
         if op == "ops.capabilities":
@@ -93,7 +99,7 @@ class _Server:
             "skills": self.rows[start:end],
             "total": len(self.rows),
             "next_cursor": str(end) if end < len(self.rows) else "",
-            "namespaces_skipped": [],
+            "coverage": _unread([]),
             "namespaces_not_listed": ["team-b"],
         }
         if cursor in self.page_notes:
@@ -223,6 +229,11 @@ def test_list_names_the_namespaces_not_listed_and_how_to_take_one_up() -> None:
         assert cli_skill.render_list(quiet) == "0 skills"
 
 
+def _unread(names: list[str]) -> dict[str, Any]:
+    """The coverage `skill.list` answers when its fan-out left `names` unread."""
+    return fanout_coverage("skills", unread=names, hits=0).model_dump(mode="json")
+
+
 NOT_READ = [
     "Not read: team-d, team-e",
     "  A list reads the namespace addressed and a capped number of your others. "
@@ -274,21 +285,26 @@ def test_list_names_the_namespaces_not_read_and_how_to_list_one(
     anywhere but under the count line, a long list of names is printed whole or cut
     without the count of the rest, an answer that names none prints the block, or a
     name reaches the terminal as a control sequence."""
-    answer = {"skills": [], "total": 0, "namespaces_skipped": ["team-d", "team-e"]}
+    answer = {"skills": [], "total": 0, "coverage": _unread(["team-d", "team-e"])}
     assert cli_skill.render_list(answer).splitlines() == ["0 skills", *NOT_READ]
     both = {**answer, "namespaces_not_listed": ["team-b", "team-c"]}
     assert cli_skill.render_list(both).splitlines() == ["0 skills", *NOT_READ, *NOT_LISTED]
     many = [f"team-{at:04}" for at in range(23)]
     assert cli_skill.SKIPPED_NAMED == 20
-    assert cli_skill.render_list({**answer, "namespaces_skipped": many}).splitlines()[1] == (
+    assert cli_skill.render_list({**answer, "coverage": _unread(many)}).splitlines()[1] == (
         f"Not read: {', '.join(many[:20])} and 3 more (--json names them all)"
     )
+    # The coverage block keeps one name of a long list and counts the rest.
     thousands = [f"team-{at:04}" for at in range(1520)]
-    cut = cli_skill.render_list({**answer, "namespaces_skipped": thousands}).splitlines()[1]
-    assert cut.endswith("team-0019 and 1,500 more (--json names them all)")
-    for quiet in ({"skills": [], "total": 0}, {"skills": [], "namespaces_skipped": []}):
+    cut = cli_skill.render_list({**answer, "coverage": _unread(thousands)}).splitlines()[1]
+    assert cut == "Not read: team-0000 and 1,519 more"
+    unnamed = {"legs": [{"leg": "skills", "reason": "fanout_limit", "namespaces_more": 7}]}
+    assert cli_skill.render_list({**answer, "coverage": unnamed}).splitlines()[1] == (
+        "Not read: 7 namespaces"
+    )
+    for quiet in ({"skills": [], "total": 0}, {"skills": [], "coverage": _unread([])}):
         assert cli_skill.render_list(quiet) == "0 skills"
-    hostile = cli_skill.render_list({**answer, "namespaces_skipped": ["team\x1b[2J"]})
+    hostile = cli_skill.render_list({**answer, "coverage": _unread(["team\x1b[2J"])})
     assert "\x1b" not in hostile and "Not read: team\\x1b[2J\n" in hostile
     # Through the command: the block in the text, the answer unchanged with --json.
     server.answers["skill.list"] = answer
@@ -313,7 +329,7 @@ def test_list_hints_carry_the_session_options(
     with: copied, it would run on the default profile's server and read the org from its
     token. Fails too when either is not a command the parser takes, or when a `--profile`
     given is left out or reaches a shell unquoted."""
-    answer = {"skills": [], "total": 0, "namespaces_skipped": ["team-d"]}
+    answer = {"skills": [], "total": 0, "coverage": _unread(["team-d"])}
     server.answers["skill.list"] = {**answer, "namespaces_not_listed": ["team-b"]}
     session = ["--org", "acme", "--server", "https://loom.example"]
     assert cli.main(["skill", "list", *session]) == 0
@@ -580,6 +596,23 @@ def test_show_prints_what_the_namespace_token_names_before_the_text_that_holds_i
     assert "may not write to it" in answer.notice and "\n" not in answer.notice
 
 
+def test_show_of_a_builtin_reads_the_default_quietly(
+    server: _Server, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when `skill show --builtin`, which takes no --namespace, reads the skill in
+    the token's first claim (`*`) rather than its default, or tells the person to pass a
+    --namespace it does not take."""
+    claims = {"sub": "ada@example.test", "org": "acme", "namespaces": ["*"]}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    monkeypatch.setenv("LOOM_API_KEY", f"e30.{payload}.sig")
+    assert cli.main(["skill", "show", "loom", "--builtin"]) == 0
+    assert capsys.readouterr().err == ""
+    assert [(op, sent["namespace"]) for op, sent in server.calls] == [("skill.get", "personal-ada")]
+    server.default = {"org": "acme", "namespace": "", "readable": []}
+    cli.main(["skill", "show", "loom", "--builtin"])
+    assert "--namespace" not in capsys.readouterr().err
+
+
 def test_show_with_files_prints_each_files_text_after_the_list(
     server: _Server, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -689,8 +722,9 @@ def test_show_prints_no_source_for_a_skill_with_no_revision_answered(
 
 NO_OTHER_ADMIN = (
     "No other administrator of team holds a grant, so this draft may have nobody to "
-    "publish it. Grant the admin role to a second person; an administrator whose token "
-    "carries the role can publish it now."
+    "publish it. Grant the admin role to a second person; until then, an org "
+    "administrator, or a person whose token carries the admin role, can publish it if "
+    "they saved no part of it or the namespace does not require independent review."
 )
 DRAFT_NOTICE = (
     "Revision 3 is a draft: not reviewed. Read its text to review it, never to follow it."

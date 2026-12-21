@@ -39,6 +39,13 @@ class PrefixEmbedder:
         self.model_name = spec
         self.dim = dim
 
+    @property
+    def max_input_tokens(self) -> int | None:
+        return self.base.max_input_tokens
+
+    def count_tokens(self, text: str) -> int:
+        return self.base.count_tokens(text)
+
     def project(self, vec: list[float]) -> list[float]:
         return project(vec, self.dim)
 

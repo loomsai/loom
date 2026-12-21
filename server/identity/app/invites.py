@@ -51,6 +51,7 @@ from server.core.errors import (
     NotFoundError,
     ValidationError,
 )
+from server.core.listed_names import quoted_name
 from server.core.logging_config import log_value
 from server.core.principals import (
     USER,
@@ -110,7 +111,7 @@ def _role(value: str) -> GrantRoleStr | None:
     return next((r for r in GRANT_ROLES if r == value), None)
 
 
-def _maker() -> str:
+def mail_maker() -> str:
     """Whose admin an invitation stands on, and whom any email is counted against: a
     delegated token's creator, else the caller."""
     from server.auth.context import current_auth
@@ -122,10 +123,10 @@ def _maker() -> str:
 def _shown_name(subject: str) -> str:
     """`subject` as an email names them: a person's handle, else "" for a service account
     acting as itself or an end user's `user:<id>`, who name nobody the reader knows. An
-    invitation or notice passes `_maker()`, so a delegated token's creator, or the subject
-    an on-behalf request acts for, is named; a join request passes its requester, the
-    token's own subject, so a request through a service account's delegated token names
-    nobody."""
+    invitation or notice passes `mail_maker()`, so a delegated token's creator, or the
+    subject an on-behalf request acts for, is named; a join request passes its requester,
+    the token's own subject, so a request through a service account's delegated token
+    names nobody."""
     from server.auth.context import current_auth
 
     auth = current_auth()
@@ -169,14 +170,14 @@ async def handle_grants_invite(input: GrantsInviteInput) -> GrantsInviteOutput:
     if subject is not None:
         # An email verified for an account is someone in the org, told where the role is.
         return await _granted(input, subject, notify=person if "@" in person else "")
-    maker = _maker()
+    maker = mail_maker()
     if not maker:
         # A request with no token, which only auth off serves: no one signs in to accept.
         return await _granted(input, person)
     if "@" not in person:
         raise NotFoundError(
-            f"no account in {input.org} signs in as {person!r}: check the login handle, "
-            "or invite them by email"
+            f"no account in {quoted_name(input.org)} signs in as {person!r}: check the login "
+            "handle, or invite them by email"
         )
     if not valid_signup_email(person.lower()):
         # One plain address, so it names one recipient and keys its own mail limit.
@@ -210,7 +211,7 @@ async def _granted(
             org=input.org, namespace=input.namespace, subject=subject, role=input.role
         )
     )
-    maker = _maker()
+    maker = mail_maker()
     emailed = bool(notify and maker) and await _notify(input, maker, notify.lower())
     return GrantsInviteOutput(outcome="granted", role=input.role, subject=stored, emailed=emailed)
 
@@ -240,20 +241,36 @@ async def tell_admins(
 ) -> None:
     """Tell up to `_MAILBOXES_ASKED` mailboxes of `admins`, the first in address order,
     that `requester` asks for `role` on `namespace`, as the server sends mail and the mail
-    limits allow. The limits count the person behind the request (`_maker`), so tokens
+    limits allow. The limits count the person behind the request (`mail_maker`), so tokens
     they delegate do not multiply theirs, and a request with no token has nobody to count
     them against, so it emails nobody. The request is on file, so nothing here fails the
     join."""
-    maker = _maker()
+    maker = mail_maker()
     if not admins or not maker or not mail.can_send():
         return
     url = mail.link_base() + _opens(namespace, kind)
     name, word = _shown_name(requester), role_word(kind, role)
+    admitted = await admins_to_mail(org, maker, admins, what="join request mail")
+    # Side by side, a thread each: the join waits for the slowest send, not for each in turn.
+    # A failed send is logged in `_deliver`.
+    await asyncio.gather(
+        *(
+            mail.send_request(to, requester=name, namespace=namespace, role=word, url=url)
+            for to in admitted
+        )
+    )
+
+
+async def admins_to_mail(org: str, maker: str, admins: list[str], *, what: str) -> list[str]:
+    """The login emails of `admins` that may be mailed, the first `_MAILBOXES_ASKED`
+    mailboxes in address order, each admitted by the mail limits counted against `maker`.
+    A failed read or limit admits nobody more and is logged under `what`: what the email
+    tells is on file, so nothing here raises."""
     try:
         emails = await namespaces_repo.login_emails(org, admins)
-    except Exception as e:  # noqa: BLE001 — the request is on file; its email must not fail it
-        log.warning("join request mail: not sent: %s", type(e).__name__)
-        return
+    except Exception as e:  # noqa: BLE001 — what the email tells is on file; it must not fail
+        log.warning("%s: not sent: %s", what, type(e).__name__)
+        return []
     admitted: list[str] = []
     seen: set[str] = set()
     # One email per mailbox, as the limits spell it, and one address at a time, so the room
@@ -270,23 +287,17 @@ async def tell_admins(
             note_budget_shape("mail")  # the limits' reads, and any send, are mail work
             if await _may_mail(org, maker, to):
                 admitted.append(to)
-        except Exception as e:  # noqa: BLE001 — the request is on file; its email must not fail it
-            log.warning("join request mail: not sent: %s", type(e).__name__)
-    # Side by side, a thread each: the join waits for the slowest send, not for each in turn.
-    # A failed send is logged in `_deliver`.
-    await asyncio.gather(
-        *(
-            mail.send_request(to, requester=name, namespace=namespace, role=word, url=url)
-            for to in admitted
-        )
-    )
+        except Exception as e:  # noqa: BLE001 — what the email tells is on file; it must not fail
+            log.warning("%s: not sent: %s", what, type(e).__name__)
+    return admitted
 
 
 def _opens(namespace: str, kind: str | None) -> str:
-    """The dashboard path that opens `namespace`: a collection in the Library, a repository
+    """The dashboard path that opens `namespace`: a collection in Documents, a repository
     in Repositories, a tracker namespace on its bug board, any other in Memories."""
     name = quote(namespace, safe="")
     if is_collection(namespace):
+        # every build serves /library; the page moves it to /documents
         return f"/library?collection={name}"
     if kind == CODE_KIND:
         return f"/repositories?repo={name}"
@@ -304,9 +315,9 @@ async def _maker_stands(org: str, namespace: str, maker: str, made_at: int) -> b
 
 def _revoked(org: str, maker: str, made_at: int) -> bool:
     """Whether `maker`'s tokens as old as `made_at` are revoked, under the subject the
-    token check reads: an end user's is `<org>/user:<id>`."""
+    token check reads (an end user's is `<org>/user:<id>`), by `org`'s own SCIM too."""
     key = end_user_revocation_subject(org, maker) if principal_id(maker, USER) else maker
-    return is_revoked(key, issued_at=made_at)
+    return is_revoked(key, issued_at=made_at, org=org)
 
 
 async def _maker_admin(org: str, namespace: str, maker: str) -> bool:
@@ -469,7 +480,9 @@ def _accepter(org: str) -> str:
     ):
         raise ValidationError("an invitation is accepted by a person, signed in as themselves")
     if auth.org != org:
-        raise ValidationError(f"this invitation is to {org}: sign in to {org} to accept it")
+        raise ValidationError(
+            f"this invitation is to {quoted_name(org)}: sign in to {quoted_name(org)} to accept it"
+        )
     return subject
 
 

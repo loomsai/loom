@@ -1,8 +1,10 @@
 """The reads that tell when a memory kept for one session or one branch has ended: the
 namespace's session and branch rows, the runs of their sessions, and the caller's own
-session and branch rows. Each reads one (org, namespace) prefix of its table and is
-bounded by its `LIMIT`; the two row reads carry the request's read scope. Whether a
-branch merged is read through the code plane (`memory_links.branch_states`)."""
+session and branch rows. Each reads one (org, namespace) prefix of its table, is
+bounded by its `LIMIT` and carries the request's read scope: under a narrowed one the
+runs read counts only the runs of the scope's user, and under `own_session` only those
+in its session. Whether a branch merged is read through the code plane
+(`memory_links.branch_states`)."""
 
 from __future__ import annotations
 
@@ -45,7 +47,8 @@ _SCOPED_LINES_SQL = f"""
 _SESSIONS_PER_READ = 1000
 # `session_id_bloom_idx` skips the granules that hold none of the sessions, so they are
 # matched as stored and grouped lowercased. The goal is cut here so a long one is not
-# read whole; the caller cleans it for a label.
+# read whole; the caller cleans it for a label. `{scope}` is the request's read scope
+# (`scope_and`): no text for a request that reads the whole namespace.
 _SESSION_RUNS_SQL = f"""
     SELECT lower(session_id) AS sid, countIf(status = 'active') AS active,
            max(coalesce(completed_at, started_at)) AS last_at,
@@ -54,7 +57,7 @@ _SESSION_RUNS_SQL = f"""
            argMax(JSONExtractBool(metadata, 'off_record'), started_at) AS off_record
     FROM loom.agent_runs FINAL
     WHERE org = {{org:String}} AND namespace = {{ns:String}}
-      AND session_id IN {{sids:Array(String)}}
+      AND session_id IN {{sids:Array(String)}}{{scope}}
     GROUP BY sid
     LIMIT {_SESSIONS_PER_READ}
 """
@@ -134,16 +137,23 @@ async def scoped_lines(
 
 
 async def session_runs(
-    org: str, ns: str, sessions: Mapping[str, Iterable[str]], *, ch: _CHClient | None = None
+    org: str,
+    ns: str,
+    sessions: Mapping[str, Iterable[str]],
+    scope: ReadFilters,
+    *,
+    ch: _CHClient | None = None,
 ) -> dict[str, SessionRuns]:
-    """The runs of each session of `sessions` (lowercased id -> the ids its rows store it
-    under) that has any, by its lowercased id: those stored under one of those ids or the
-    lowercased one. A thousand sessions a statement."""
+    """The runs inside `scope` of each session of `sessions` (lowercased id -> the ids its
+    rows store it under) that has any, by its lowercased id: those stored under one of
+    those ids or the lowercased one. A thousand sessions a statement."""
     client = ch or _default_client()
     out: dict[str, SessionRuns] = {}
     for part in batched(sorted(sessions), _SESSIONS_PER_READ):
         ids = sorted({s for sid in part for s in (sid, *sessions[sid])})
-        rows = await client.query_all(_SESSION_RUNS_SQL, params={"org": org, "ns": ns, "sids": ids})
+        params: dict[str, Any] = {"org": org, "ns": ns, "sids": ids}
+        sql = _SESSION_RUNS_SQL.replace("{scope}", scope_and(scope, params))
+        rows = await client.query_all(sql, params=params)
         for r in rows:
             out[str(r["sid"])] = SessionRuns(
                 active=int(r["active"]),

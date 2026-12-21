@@ -16,9 +16,9 @@ from server.code.app.spans import code_span
 from server.code.domain.units import CodeUnit
 from server.core.errors import ModelCallRefused
 from server.core.llm_free import reads_llm_free
-from server.llm import customer
+from server.llm import customer, endpoint_posture
 from server.llm.traits import is_complete_stop
-from server.memory.domain.rerank_names import BUILTIN_PICK
+from server.memory.domain.rerank_names import BUILTIN_PICK, scored_top
 from server.observability import degradations
 from server.settings import settings
 
@@ -40,7 +40,9 @@ async def _rerank_stage(
     rerank_endpoint, top, chars, picker = plan
     if not rerank_endpoint:
         return ranked, frozenset()
-    # under a budget: skipped when what is left cannot pay for it, cut at what is left
+    # under a budget: skipped when what is left cannot pay for it, cut at what is left. A
+    # builtin:local search waiting for its inference slot is cut here too, as the request's
+    # deadline (`partial_reason`), not as a busy reranker.
     budget = result.budget
     left_ms = None if budget is None else budget.left_ms() - _PAGE_RESERVE_MS
     floor_ms = _RERANK_MIN_MS if picker is None else MODEL_LEG_MIN_MS
@@ -91,7 +93,9 @@ def _rerank_plan(
     """(endpoint, top, excerpt_chars, pick client) of the reranker `_rerank_stage` calls
     for this search, or ("", 0, 0, None) when it has none to call: the request's endpoint
     over the top 50, or the deployment's kind-gated default over its own top and excerpt
-    size when the request names none and the question is prose; "none" turns both off. A
+    size when the request names none and the question is prose, either cut to the
+    candidates the reranker orders (`scored_top`: builtin:local's 30), so the units the
+    stage names as ordered are the ones it scored; "none" turns both off. A
     request's `builtin:pick` is the listwise pick (`_pick_units`) over its own pool, for
     an issue-shaped query (`issue`) on a deployment that names a pick model; anywhere
     else it has none to call. Resolved once, before the kind stage, which reads whether
@@ -102,7 +106,7 @@ def _rerank_plan(
         picker = _pick_client(issue=issue)
         return ("", 0, 0, None) if picker is None else (rerank_endpoint, _PICK_POOL, 0, picker)
     if rerank_endpoint:
-        return rerank_endpoint, 50, 300, None
+        return rerank_endpoint, scored_top(rerank_endpoint, 50), 300, None
     return (*_default_rerank(work), None) if prose else ("", 0, 0, None)
 
 
@@ -137,7 +141,7 @@ def _default_rerank(work: dict[str, Any]) -> tuple[str, int, int]:
     work["rerank_default"] = 1
     return (
         endpoint,
-        max(1, int(settings.code_search_rerank_top)),
+        scored_top(endpoint, max(1, int(settings.code_search_rerank_top))),
         max(60, int(settings.code_search_rerank_excerpt_chars)),
     )
 
@@ -171,13 +175,15 @@ async def _rerank_units(
         for u in head
     ]
     try:
-        ordered = await rerank(
-            endpoint=endpoint,
-            prompt_template="",
-            query=query,
-            candidates=candidates,
-            excerpt_chars=excerpt_chars,
-        )
+        # A search over several namespaces judges the call by each unit's (`u.namespace`).
+        with endpoint_posture.carrying(u.namespace for u in head):
+            ordered = await rerank(
+                endpoint=endpoint,
+                prompt_template="",
+                query=query,
+                candidates=candidates,
+                excerpt_chars=excerpt_chars,
+            )
     except customer.HOLDS:
         raise  # a refusal or an unread switch, not a provider fault
     except Exception as e:  # noqa: BLE001 — fail-open keeps fused order
@@ -315,7 +321,8 @@ async def _pick_units(
         "Return the JSON object now."
     )
     try:
-        with llm_stage("code_pick"):
+        # Judged by the namespace of each unit the pool sends, as the cross-encoder is.
+        with llm_stage("code_pick"), endpoint_posture.carrying(u.namespace for u in candidates):
             reply = await client.complete(
                 _PICK_SYSTEM,
                 user,
@@ -423,7 +430,10 @@ async def _cause_stage(report: str, ranked: list[CodeUnit], st: _SearchState) ->
             budget.drop("cause skipped")
             return
     noted = degradations.current()
-    with code_span("search.cause", results=len(places)):
+    with (
+        code_span("search.cause", results=len(places)),
+        endpoint_posture.carrying(u.namespace for u in places),
+    ):
         try:
             async with asyncio.timeout(None if left_ms is None else left_ms / 1000.0):
                 sentence = await _cause_sentence(st.picker, report, places)

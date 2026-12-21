@@ -9,20 +9,21 @@ needs neither, and names no cluster. Both forms pass the read-only grant review.
 
 from __future__ import annotations
 
+import contextlib
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
-import aiohttp
-from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
+from clickhouse_connect.driver.exceptions import DatabaseError
 
-from server.core import lease_writes, leases
+from server.core import lease_writes, leases, remote_ch
 from server.core.ch import get_client
 from server.core.ch_errors import error_code
 from server.core.datetimes import naive_utc_now_seconds
-from server.core.errors import OverloadedError, ValidationError
-from server.core.schema.preflight import AUTH_FAILED
-from server.core.secrets_at_rest import seal
+from server.core.errors import ErasureRunningError, OverloadedError, ValidationError
+from server.core.listed_names import quoted_scope
+from server.core.secrets_at_rest import resealed, seal, unseal
 from server.knowledge.api.models_query_history import (
     QueryHistoryAddInput,
     QueryHistoryListInput,
@@ -52,6 +53,8 @@ _UNREACHABLE = "the source could not be reached"
 # number of the migration that adds `query_log`
 # (tests/unit/test_query_history_add_refusals.py ties it to the file).
 QUERY_LOG_MIGRATION = 158
+# not a setting: how long a one-off `loom secrets reseal` waits out an add or remove
+_RESEAL_WAIT_S = 5.0
 
 
 async def require_check_only_fleet() -> None:
@@ -71,19 +74,13 @@ def _probe_refusal(e: DatabaseError | TimeoutError) -> str | None:
     """The sentence for a probe failure the caller corrects, None for any other. It is
     read from the driver's exception type and ClickHouse's code, and its words are fixed:
     the driver's text names the account and the address, and can hold a credential."""
-    if isinstance(e, TimeoutError):  # the probe's own deadline on the connection or a read
-        return _UNREACHABLE
-    if e.code in AUTH_FAILED:
-        return "the source refused the login"
-    if e.code == _UNKNOWN_TABLE:
+    match remote_ch.failure(e):
+        case "auth":
+            return "the source refused the login"
+        case "unreachable":
+            return _UNREACHABLE
+    if isinstance(e, DatabaseError) and e.code == _UNKNOWN_TABLE:
         return "the source has no readable query log"
-    # The driver raises OperationalError from its transport's error for an address with
-    # no route, a refused or dropped connection, a failed TLS handshake and a timeout. A
-    # proxy's status and the source's own states have no such cause.
-    if isinstance(e, OperationalError) and isinstance(
-        e.__cause__, aiohttp.ClientConnectionError | TimeoutError
-    ):
-        return _UNREACHABLE
     return None
 
 
@@ -180,11 +177,7 @@ async def handle_add(input: QueryHistoryAddInput) -> QueryHistorySource:
             raise
         # `from None`: a traceback of the refusal does not print the driver's text either.
         raise ValidationError(refusal) from None
-    async with leases.holding(
-        f"query_history.sources/{input.org}/{input.namespace}", ttl_s=30
-    ) as held:
-        if not held:
-            raise OverloadedError("query-history sources are being changed", retry_after_s=1)
+    async with _registry_lease(input.org, input.namespace):
         old = await repo.find(input.org, input.namespace, input.name)
         if old is not None and old["tombstoned_at"] is None:
             raise ValidationError(
@@ -224,11 +217,7 @@ async def handle_list(input: QueryHistoryListInput) -> QueryHistoryListOutput:
 
 async def handle_remove(input: QueryHistoryRemoveInput) -> QueryHistoryRemoveOutput:
     started = int(time.time())
-    async with leases.holding(
-        f"query_history.sources/{input.org}/{input.namespace}", ttl_s=30
-    ) as held:
-        if not held:
-            raise OverloadedError("query-history sources are being changed", retry_after_s=1)
+    async with _registry_lease(input.org, input.namespace):
         row = await repo.find(input.org, input.namespace, input.name)
         if row is None or row["tombstoned_at"] is not None:
             return QueryHistoryRemoveOutput(removed=False)
@@ -246,11 +235,67 @@ async def handle_remove(input: QueryHistoryRemoveInput) -> QueryHistoryRemoveOut
     return QueryHistoryRemoveOutput(removed=True)
 
 
+async def reseal_registry(*, dry_run: bool, ch: Any) -> tuple[int, list[str]]:
+    """`loom secrets reseal` of the registered passwords. A namespace erasure deletes the
+    namespace's rows, so each row is sealed again from a re-read under its namespace's
+    lease and written only while no erasure has reached the namespace since: a row erased
+    since the scan is not written back. Such an erasure stops the reseal with
+    ERASURE_RUNNING naming the namespace, and a lease held past its wait with OVERLOADED;
+    either way, run it again. How many were resealed (with `dry_run`, would be), and the
+    keys of those neither root opens."""
+    count = 0
+    lost: list[str] = []
+    for seen in await repo.sealed_keys(ch=ch):
+        org, namespace, name = seen["org"], seen["namespace"], seen["name"]
+        started = int(time.time())
+        async with _registry_lease(org, namespace, wait_s=_RESEAL_WAIT_S, ch=ch):
+            row = await repo.find(org, namespace, name, ch=ch)
+            if row is None or not row["password_enc"]:
+                continue
+            new = resealed(remote.PASSWORD_PURPOSE, row["password_enc"])
+            if new is None:
+                if not unseal(remote.PASSWORD_PURPOSE, row["password_enc"], warn=False):
+                    lost.append(f"{org}/{namespace}/{name}")
+                continue
+            # The lease orders this write after every other write of the row.
+            row = {**row, "password_enc": new, "version": int(row["version"]) + 1}
+            if not (dry_run or await _write(row, started, ch=ch)):
+                # `--check` counts the row until the erasure deletes it.
+                raise ErasureRunningError(
+                    f"an erasure of {quoted_scope(org, namespace)} may still run, or the "
+                    "erasure ledger could not be read; reseal again once it finishes"
+                )
+            count += 1
+    return count, lost
+
+
+@contextlib.asynccontextmanager
+async def _registry_lease(
+    org: str, namespace: str, *, wait_s: float = 0.0, ch: Any = None
+) -> AsyncIterator[None]:
+    """Hold the lease that orders every write of a namespace's registrations; OVERLOADED
+    while another holder keeps it past `wait_s`."""
+    async with leases.holding(
+        f"query_history.sources/{org}/{namespace}", ttl_s=30, wait_s=wait_s, ch=ch
+    ) as held:
+        if not held:
+            raise OverloadedError("query-history sources are being changed", retry_after_s=1)
+        yield
+
+
 async def _persist(row: dict[str, Any], started: int) -> None:
+    if not await _write(row, started):
+        raise ValidationError("an erasure reached this namespace; retry the source change")
+
+
+async def _write(row: dict[str, Any], started: int, *, ch: Any = None) -> bool:
+    """Insert `row` under its org's writer fence, which the registry's eraser takes too,
+    unless an erasure reached its namespace since `started`; whether it was written."""
     org, namespace = row["org"], row["namespace"]
-    async with lease_writes.fenced(f"query_history.writer/{org}") as uncertain:
+    async with lease_writes.fenced(f"query_history.writer/{org}", ch=ch) as uncertain:
         if await erasure_since(org, namespace, started, set()):
-            raise ValidationError("an erasure reached this namespace; retry the source change")
+            return False
         uncertain(True)
-        await repo.insert(row)
+        await repo.insert(row, ch=ch)
         uncertain(False)
+    return True

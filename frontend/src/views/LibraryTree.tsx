@@ -34,6 +34,7 @@ import {
   isUnder,
   MAX_TITLE,
   namespaceLabel,
+  newCollectionReaders,
   titleTooLong,
 } from "../lib/collections";
 import { LIBRARY_PLACES_LABEL } from "../lib/useTreeFocusHandoff";
@@ -443,6 +444,7 @@ export const LibraryTree = memo(function LibraryTree({
             org={org}
             parent={into?.namespace ?? ""}
             label={into ? `New collection in ${distinctTitle(into, repeated)}` : "New collection at the top level"}
+            hint={newCollectionReaders(!!into, current === null ? (namespace ?? "") : "")}
             claimCreateVersion={claimCreateVersion}
             onClose={stopMaking}
             onCreated={onCreated}
@@ -637,6 +639,7 @@ function NewCollectionForm({
   org,
   parent,
   label,
+  hint,
   claimCreateVersion,
   onClose,
   onCreated,
@@ -644,6 +647,8 @@ function NewCollectionForm({
   org: string;
   parent: string;
   label: string;
+  /** Who can read the collection once made. */
+  hint: string;
   claimCreateVersion: ClaimCreateVersion;
   onClose: (focusBack: boolean) => void;
   onCreated: MadeCollection;
@@ -696,7 +701,11 @@ function NewCollectionForm({
           readOnly={busy}
           onChange={setTitle}
           {...fieldError("library-tree-title-error", tooLong ? `At most ${MAX_TITLE} characters.` : null)}
+          aria-describedby={tooLong ? "library-tree-title-error library-tree-title-hint" : "library-tree-title-hint"}
         />
+        <p id="library-tree-title-hint" className="m-0 mt-1 text-xs text-text-muted">
+          {hint}
+        </p>
       </div>
       <Button type="secondary" htmlType="submit" disabled={busy || !trimmed || tooLong} loading={busy}>
         Create

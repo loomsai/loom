@@ -14,6 +14,9 @@ export const STATE_UNKNOWN_TIP =
 /** In the toolbar: how many rows that are on carry no state this build knows. */
 export const stateUnknownFor = (n: number) => `State unknown for ${plural(n, "worker", "workers")}`;
 
+/** After a failure's class, on a row the server sent without the error's text. */
+export const ERROR_TEXT_IN_LOG = "the error's text is in the server log";
+
 /** A worker the process that answers does not run, because of the mode it runs in. */
 export const NOT_RUN_IN_THIS_MODE = "Not run in this mode";
 

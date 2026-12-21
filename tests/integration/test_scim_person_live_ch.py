@@ -11,10 +11,18 @@ from typing import Any
 
 import pytest
 
-from server.auth import authz, oauth, scim, service_accounts
-from server.core import cell, ch
+from server.auth import (
+    authz,
+    oauth,
+    pg_scim,
+    pg_service_accounts,
+    scim,
+    scim_people,
+    service_accounts,
+)
+from server.core import cell, ch, pg
 from server.settings import settings
-from tests.integration._resources import unique_org
+from tests.integration._resources import register_rows, unique_org
 
 pytestmark = pytest.mark.usefixtures("ch_target_required")
 
@@ -32,19 +40,31 @@ class People:
         self.emails.append(email)
         return email
 
-    async def account(self, owner: str, email: str, *, password: bool = False) -> str:
-        namespace = "account-" + uuid.uuid4().hex[:12]
-        now = datetime.now(UTC)
-        await self.client.insert(
-            "loom.namespaces",
+    async def account(
+        self,
+        owner: str,
+        email: str,
+        *,
+        password: bool = False,
+        org: str = "",
+        active: bool = True,
+        namespace: str = "",
+        at: datetime | None = None,
+    ) -> str:
+        """One account row, written at `at` (now by default). Naming a `namespace`
+        written before writes that account again, as its newer version."""
+        namespace = namespace or "account-" + uuid.uuid4().hex[:12]
+        now = at or datetime.now(UTC)
+        await register_rows(
+            self.client,
             [
                 {
-                    "org": self.org,
+                    "org": org or self.org,
                     "namespace": namespace,
                     "owner_email": owner,
                     "contact_email": email,
                     "password_hash": "unit-hash" if password else "",
-                    "active": True,
+                    "active": active,
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -52,29 +72,55 @@ class People:
         )
         return namespace
 
-    async def provision(
-        self, email: str, *, active: bool = True, deleted: bool = False, work: tuple[str, ...] = ()
+    async def link(
+        self,
+        email: str,
+        namespace: str,
+        at: datetime,
+        *,
+        org: str = "",
+        linked: int = 1,
+        by: str = "test",
     ) -> None:
-        now = datetime.now(UTC)
+        """One link row of `email` to the account `namespace`, written at `at` by `by`.
+        A row written again for the same account is its newer version."""
         await self.client.insert(
-            "loom.scim_users",
+            "loom.sso_links",
             [
                 {
-                    "id": scim.user_id(email),
-                    "user_name": email,
                     "email": email,
-                    "emails": "[]",
-                    "addresses": [email, *work],
-                    "work_addresses": list(work),
-                    "active": active,
-                    "deleted": deleted,
-                    "subjects": [],
-                    "created_at": now,
-                    "updated_at": now,
+                    "org": org or self.org,
+                    "namespace": namespace,
+                    "linked": linked,
+                    "linked_by": by,
+                    "linked_at": at,
                     "version": time.time_ns(),
                 }
             ],
         )
+
+    async def provision(
+        self, email: str, *, active: bool = True, deleted: bool = False, work: tuple[str, ...] = ()
+    ) -> None:
+        now = datetime.now(UTC)
+        row = {
+            "id": scim.user_id(email),
+            "user_name": email,
+            "email": email,
+            "emails": "[]",
+            "addresses": [email, *work],
+            "work_addresses": list(work),
+            "active": active,
+            "deleted": deleted,
+            "subjects": [],
+            "created_at": now,
+            "updated_at": now,
+            "version": time.time_ns(),
+        }
+        if pg.enabled():  # the authority's table, which every SCIM read under Postgres serves
+            await pg_scim.upsert(row)
+        else:
+            await self.client.insert("loom.scim_users", [row])
 
     async def personal(
         self,
@@ -85,26 +131,25 @@ class People:
         expires_at: datetime | None = None,
         revoked_at: datetime | None = None,
     ) -> None:
-        await self.client.insert(
-            "loom.service_accounts",
-            [
-                {
-                    "org": self.org,
-                    "name": subject.removeprefix("sa:"),
-                    "sa_subject": subject,
-                    "namespaces": [],
-                    "roles": [],
-                    "created_by": creator,
-                    "created_at": datetime.now(UTC),
-                    "lineage": lineage or [],
-                    "inherit_creator_grants": True,
-                    "kind": "personal",
-                    "expires_at": expires_at,
-                    "revoked_at": revoked_at,
-                    "version": time.time_ns(),
-                }
-            ],
-        )
+        row = {
+            "org": self.org,
+            "name": subject.removeprefix("sa:"),
+            "sa_subject": subject,
+            "namespaces": [],
+            "roles": [],
+            "created_by": creator,
+            "created_at": datetime.now(UTC),
+            "lineage": lineage or [],
+            "inherit_creator_grants": True,
+            "kind": "personal",
+            "expires_at": expires_at,
+            "revoked_at": revoked_at,
+            "version": time.time_ns(),
+        }
+        if pg.enabled():  # the authority's head, which every read under Postgres serves
+            await pg_service_accounts.upsert(row)
+        else:
+            await self.client.insert("loom.service_accounts", [row])
 
     async def refused(self, subject: str, **kwargs: Any) -> bool:
         authz.forget_ended("identity", "")
@@ -201,6 +246,176 @@ async def test_owner_ambiguity_is_not_hidden_by_limit(people: People) -> None:
     await people.account("second-owner", contact)
     await people.provision(contact)
     assert await people.refused(contact)
+
+
+async def test_another_org_admits_through_the_one_owner_that_holds_the_address_verified(
+    people: People,
+) -> None:
+    """The owner another org holds for a person is read from that org's active accounts
+    that hold the person's address verified: one a sign-in made, in any letter case, and
+    a linked password account count; an unlinked password account, an inactive account
+    and an account of any other org do not. One owner admits the person, under any
+    name; no owner and two owners refuse."""
+    home, asked, third = people.org, unique_org("scim-asked"), unique_org("scim-third")
+    address, other = people.email("tie"), people.email("other")
+    await people.account("pat", address)
+    await people.provision(address)
+    await people.provision(other)
+
+    async def holder() -> str | None:
+        decision = scim_people._Decision(asked, "pat", "", scim_people._now() + 30.0, home=home)
+        with ch.own_write_reads(), ch.query_tag("auth.scim_people"):
+            return await decision.holder([address])
+
+    async def refused(org: str) -> bool:
+        authz.forget_ended("identity", "")
+        return await scim.refuses_subject("pat", org=org, home=home, issued_at=int(time.time()))
+
+    await people.account("unlinked", address, password=True, org=asked)
+    await people.account("inactive", address, org=asked, active=False)
+    await people.account("pat", address, org=third, active=False)
+    # An account that held the address and is inactive at its newest version holds none.
+    earlier = datetime.now(UTC) - timedelta(minutes=1)
+    left = await people.account("left", address, org=asked, at=earlier)
+    await people.account("left", address, org=asked, active=False, namespace=left)
+    assert await holder() is None
+    assert await refused(asked)
+
+    linked = await people.account("Patricia", address, password=True, org=asked)
+    await people.client.insert(
+        "loom.sso_links",
+        [
+            {
+                "email": address,
+                "org": asked,
+                "namespace": linked,
+                "linked": 1,
+                "linked_by": "test",
+                "linked_at": datetime.now(UTC),
+                "version": time.time_ns(),
+            }
+        ],
+    )
+    assert await holder() == "patricia"
+    await people.account("patricia", address.upper(), org=asked)
+    assert await holder() == "patricia"
+    assert not await refused(asked)
+    tie = next(row for sql, _, row in reversed(people.results) if "lower(contact_email) IN" in sql)
+    assert tie == [{"owner": "patricia", "oversized": 0}]
+
+    # The same name with another person's address is no account of the person.
+    await people.account("pat", other, org=third)
+    assert await refused(third)
+
+    await people.account("second", address.upper(), org=asked)
+    with pytest.raises(scim_people._Refused):
+        await holder()
+    assert await refused(asked)
+
+
+@pytest.fixture
+async def versions_kept(people: People) -> AsyncIterator[None]:
+    """Merges of the link and account tables paused for the case, so every version of a
+    row written twice is still a row when a statement reads it: a merge keeps only the
+    newest, as `FINAL` does."""
+    try:
+        await people.client.execute("SYSTEM STOP MERGES loom.sso_links")
+        await people.client.execute("SYSTEM STOP MERGES loom.namespaces")
+        yield
+    finally:
+        await people.client.execute("SYSTEM START MERGES loom.sso_links")
+        await people.client.execute("SYSTEM START MERGES loom.namespaces")
+
+
+@pytest.mark.destructive
+@pytest.mark.usefixtures("versions_kept")
+@pytest.mark.parametrize("by", ["cli:operator", "self", "password-link"])
+async def test_another_org_reads_the_newest_link_of_the_persons_password_accounts(
+    people: People, by: str
+) -> None:
+    """Another org admits a name of the token's org only on a token issued after every
+    live link of an active password account of the person in the token's org: whole
+    seconds of the link's time, from the end of its margin on
+    (`scim_people.link_margin_seconds`). The link counts whoever wrote it (`by`), and so
+    do one of an account stored under another letter case of its owner and one whose
+    account names its address with a capital. A row unlinked at its newest version, a
+    live row of an address its account no longer names, a passwordless account's row,
+    another owner's, the row of an account inactive at its newest version and another
+    org's row refuse no token. The token's own org reads no link time."""
+    home, asked, third = people.org, unique_org("scim-asked"), unique_org("scim-third")
+    address, old, more = people.email("linked"), people.email("old"), people.email("more")
+    margin = scim_people.link_margin_seconds()
+    second = int(time.time()) - 5000
+    newest = datetime.fromtimestamp(second + 0.9, UTC)
+    never = datetime.fromtimestamp(second + 100_000, UTC)  # past every token asked below
+
+    account = await people.account("Pat", address, password=True)
+    await people.link(address, account, newest, by=by)
+    earlier = await people.account("pat", more, password=True)
+    await people.link(more, earlier, newest - timedelta(seconds=5000))
+    await people.account("patricia", address, org=asked)
+    for email in (address, old, more):
+        await people.provision(email)
+
+    unlinked = await people.account("pat", address, password=True)
+    await people.link(address, unlinked, never)
+    await people.link(address, unlinked, never, linked=0)  # its newer version
+    await people.link(old, account, never)  # the account names `address`, not `old`
+    passwordless = await people.account("pat", old)
+    await people.link(old, passwordless, never)
+    another = await people.account("lee", address, password=True)
+    await people.link(address, another, never)
+    before = datetime.now(UTC) - timedelta(minutes=1)
+    inactive = await people.account("pat", address, password=True, at=before)
+    await people.account("pat", address, password=True, active=False, namespace=inactive)
+    await people.link(address, inactive, never)
+    elsewhere = await people.account("pat", address, password=True, org=third)
+    await people.link(address, elsewhere, never, org=third)
+
+    async def refused(org: str, after: int) -> bool:
+        authz.forget_ended("identity", "")
+        people.results.clear()
+        return await scim.refuses_subject("pat", org=org, home=home, issued_at=second + after)
+
+    def link_times() -> list[Any]:
+        return [row for sql, _, row in people.results if "AS newer" in sql]
+
+    assert not await refused(home, -600)
+    assert link_times() == []
+    for after in (-600, -1, 0, 1, margin - 1):
+        assert await refused(asked, after), after
+        assert link_times() == [{"newer": 1}], after
+    for after in (margin, margin + 300):
+        assert not await refused(asked, after), after
+        assert link_times() == [None], after
+
+    # A later link whose account names its address with a capital, linked to that spelling.
+    relinked = 2000
+    lower = people.email("spelled")
+    spelled = lower.capitalize()
+    capital = await people.account("pat", spelled, password=True)
+    await people.link(spelled, capital, newest + timedelta(seconds=relinked), by=by)
+    await people.provision(lower)
+    for after in (margin + 300, relinked + margin - 1):
+        assert await refused(asked, after), after
+        assert link_times() == [{"newer": 1}], after
+    assert not await refused(asked, relinked + margin)
+    assert link_times() == [None]
+
+
+async def test_another_inactive_user_holds_the_subject_its_email_reaches(people: People) -> None:
+    # The answers the Postgres authority gives on the same rows: test_scim_users_pg.py.
+    owner, contact = people.email("held-owner"), people.email("held")
+    await people.account(owner, contact)
+    other = scim.user_id(people.email("someone"))
+    await people.provision(contact, active=False)
+    assert await scim._held_by_another_inactive(other, owner)
+    await people.provision(contact)
+    assert not await scim._held_by_another_inactive(other, owner)
+    # The user itself is not another.
+    await people.provision(contact, active=False)
+    assert not await scim._held_by_another_inactive(scim.user_id(contact), owner)
+    assert not await scim._held_by_another_inactive(other, people.email("nobody"))
 
 
 @pytest.mark.parametrize("count,refused", [(1024, False), (1025, True)])

@@ -242,8 +242,9 @@ describe("One correction", () => {
   });
 
   // Fails if a report or a run the correction read is text, opens another page or another
-  // namespace, if a reference the server withheld or a record no page opens is a link, or
-  // if text the server never read (an output, an external address) becomes one.
+  // namespace, if a reference the server withheld or a record no page opens is a link, if
+  // text the server never read (an output, an external address) becomes one, or if a report
+  // with no name to hand is linked by its whole id.
   it("links a report and a run reference of an input and of a stage, and no withheld one", async () => {
     const report = "0123456789abcdef0123456789abcdef";
     await open(
@@ -267,14 +268,15 @@ describe("One correction", () => {
       }),
     );
     const reports = (id: string) => ({ tab: "reports", report: id, namespace: "team" });
+    // Opened outside the Corrections tab, no report has a name to hand: the head of its id.
     expect(links()).toEqual([
-      [`report:${report}`, "/admin/review_queue", reports(report)],
+      ["Report 0123456789ab", "/admin/review_queue", reports(report)],
       ["run:run-7", "/runs", { run: "run-7", namespace: "team" }],
-      ["report:rep-2", "/admin/review_queue", reports("rep-2")],
+      ["Report rep-2", "/admin/review_queue", reports("rep-2")],
       ["run:run-9", "/runs", { run: "run-9", namespace: "team" }],
     ]);
     // A linked reference keeps the revision that was read beside it.
-    expect(within(line(`report:${report}`)).getByText("revision 4")).toBeInTheDocument();
+    expect(within(line("Report 0123456789ab")).getByText("revision 4")).toBeInTheDocument();
     for (const text of ["A report that is not shown to you", "memory:mem-1", "report:rep-3", "run:run-1"])
       expect(screen.getByText(text).closest("a")).toBeNull();
   });
@@ -501,12 +503,14 @@ describe("One correction", () => {
     expect(screen.getAllByText(markup)).toHaveLength(2);
     expect(fact("Reason")).toHaveTextContent(markup);
     expect(screen.getByText(`wiki ${markup}`)).toBeInTheDocument();
-    expect(screen.getByText(`report:${markup}`)).toBeInTheDocument();
+    // A report with no name to hand: the head of its id.
+    const named = `Report ${markup.slice(0, 12)}`;
+    expect(screen.getByText(named)).toBeInTheDocument();
     expect(screen.getByText(`https://example.com/${markup}`)).toBeInTheDocument();
     expect(screen.getByText(`document:${markup}`)).toBeInTheDocument();
     expect(container.querySelector("img, b")).toBeNull();
     // The one link is the report reference's, and its address holds the id as a query value.
-    const link = screen.getByRole("link", { name: `report:${markup}` });
+    const link = screen.getByRole("link", { name: named });
     expect([...container.querySelectorAll("a")]).toEqual([link]);
     expect(new URL(link.getAttribute("href") ?? "", window.location.origin).searchParams.get("report")).toBe(markup);
     // The idle limit the correction was opened with.

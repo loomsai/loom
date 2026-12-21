@@ -88,7 +88,7 @@ describe("Agent", () => {
         | "loom_recall"
         | "loom_ask"
         | "loom_offload"
-        | "loom_fetch"
+        | "loom_read_parked"
         | "loom_note"
         | "loom_code_lookup"
         | "loom_update"

@@ -5,15 +5,18 @@ guidance an agent has is read before its first call (the primer, the skills) or
 after its namespace is already an object store (`namespace.audit`). Nothing else
 tells an agent, from what it is actually doing, which plane it is not using.
 
-`mentor_profile(org, namespace, agent)` reads (through `insights.store.mentor`)
-the agent's operation counts for the window from `loom.agent_events`, the
-namespace facts a rule needs (indexed repos, a tracker source, documents,
-records, writers, open conflicts, the row shapes the audit already grades)
-and evaluates a fixed rule table: each rule is a hint code, a condition on
-those counts, a sentence of at most `HINT_CHARS` naming the situation and the
-op (as stored; MCP renders each op for the listing afterwards), and the ops it
-recommends. The profile is cached per (org, namespace, agent) for
-`settings.mentor_ttl_seconds`; a failed read is None, held briefly, never
+`mentor_profile(org, namespace, agent, auth=...)` reads (through
+`insights.store.mentor`) the agent's operation counts for the window from
+`loom.agent_events`, the namespace facts a rule needs (a tracker source, documents,
+records, writers, open conflicts, the row shapes the audit already grades), and
+for the calling token the repositories `code.repos` lists to it as readable with
+the `code.*` calls made in their code namespaces, and evaluates a fixed rule
+table: each rule is a hint code, a condition on those counts, a sentence of at
+most `HINT_CHARS` naming the situation and the op (as stored; MCP renders each op
+for the listing afterwards), and the ops it recommends. The agent's read is
+cached per (org, namespace, agent) and the profile as each token is told it under
+that token's claims and the host org of its request, both for
+`settings.mentor_ttl_seconds` at most; a failed read is None, held briefly, never
 raised.
 
 Three channels read it: `context.pack` renders up to three hints as its
@@ -24,12 +27,22 @@ with the evidence per hint. Every hint that reaches a response also reaches
 the ledger as `out_hint_code` through `hint_context`, so whether hints are
 followed is a query.
 
+A profile hint shown in `MUTE_AFTER_SESSIONS` sessions of the window and followed in none
+(`adoption_counts`, the pairs `mentor.brief` reports) is muted: the pack section, the call
+hint and the handshake line skip it, `mentor.brief` still lists it, and it returns once the
+window holds fewer such sessions.
+
 A profile counts the calls every user made under the agent, and its hints quote
-a repository name and counts from them. So it reaches only a call that reads the
+counts from them. So it reaches only a call that reads the
 whole namespace. A call narrowed to one user or session gets no `mentor` section
 and only the hints fired by its own arguments and result, and its session's
-earlier calls for the same user. A token narrowed to one user or session gets no
-mentor line at the MCP handshake and is refused `mentor.brief`.
+earlier calls under the same token subject for the same user (the subject the
+call acts as: under `X-Loom-On-Behalf-Of`, the one it acts for). Of those it is told one
+only when the read scope list serves every op the hint points at to a token
+narrowed to one user or session, the call's own scope completes on each of them
+(the transport hands `call_hint` the gate's answer; with none, no hint), and the
+hint's advice is not namespace-wide (`NAMESPACE_WIDE_ADVICE`). Such a token gets
+no mentor line at the MCP handshake and is refused `mentor.brief`.
 
 Nothing here writes, refuses or rewrites a call. The rules are the checks a
 reviewer would run; when a rule is wrong it is edited, not re-prompted.
@@ -38,26 +51,38 @@ reviewer would run; when a rule is wrong it is edited, not re-prompted.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
+from server.auth import fail_closed, org_host
+from server.auth.context import current_auth, org_quota_key
+from server.auth.jwt import AuthInfo
 from server.core.background import create_deferred_task
 from server.core.diagnostics import public_diagnostics
+from server.core.errors import BackendUnavailableError
+from server.core.single_flight import SingleFlight
 from server.core.ttl_cache import RECENT_USE_S, TtlCache
 from server.identity.app.request_scope import request_narrowed
+from server.identity.domain.read_scope import honours_read_scope
 from server.insights.app.mentor_rules import (
+    CALL_HINT_OPS,
     CALL_RULES,
     GETS,
     HUGE_VALUE_CHARS,
     LARGE_VALUE_CHARS,
+    NAMESPACE_WIDE_ADVICE,
     PACKS,
+    READS,
     RECORDS_MIN_SAME_PREFIX,
     SEARCHES,
     SETS,
+    UNNAMED_AGENTS,
+    Hint,
     MentorProfile,
     clip_keeping_note,
     coordination_key,
@@ -66,9 +91,12 @@ from server.insights.app.mentor_rules import (
     fired_on_writes,
     without_listing_note,
 )
+from server.insights.store import mentor as mentor_store
 from server.insights.store.mentor import ProfileReads
+from server.memory.app.provenance import writer_actor
 from server.memory.domain.excerpt import EXCERPT_LIMIT
 from server.memory.domain.namespace_shapes import EPISODIC_BLOB_CHARS
+from server.observability import degradations
 from server.observability.consumer import INSPECTOR_CONSUMERS, startup_recall
 from server.settings import settings
 
@@ -78,10 +106,15 @@ WINDOW_SECONDS_DEFAULT = 7 * 86400
 # The pack section: three hints, hard-capped in characters.
 PACK_MAX_HINTS = 3
 PACK_CHARS = 480
+# A profile hint shown in this many sessions of the window and followed in none is muted:
+# the call hint, the pack section and the handshake line skip it. `mentor.brief` still lists it.
+MUTE_AFTER_SESSIONS = 5
 # A failed profile read is remembered this long (bounded by the TTL).
 FAILURE_TTL_SECONDS = 300
 # The `skipped` label of the repository fact: a profile missing it is kept briefly.
 REPOS_FACT = "repos"
+# The hint that quotes the `code.*` calls beside the repository count.
+CODE_UNUSED = "code_index_unused"
 
 # ---------------------------------------------------------------------------
 # Caches
@@ -98,18 +131,44 @@ class _Kept:
 
     profile: MentorProfile | None
     shown: set[str]
+    # The agent's read the entry was built from.
+    read: _AgentRead
 
 
-# (org, namespace, agent, window seconds) -> the profile read for it: counts, flags, hint
-# codes and names from the server's configuration, never a memory key or a part of one.
-_cache: TtlCache[tuple[str, str, str, int], _Kept] = TtlCache(
-    lambda: settings.mentor_ttl_seconds, name="insights.mentor_profiles", maxsize=4096
+@dataclass
+class _AgentRead:
+    """One agent's read: its calls and its namespace's facts with no code fact and no
+    hint (None: the read failed), and the profile hint codes already shown to the agent,
+    one set for every token's entry."""
+
+    profile: MentorProfile | None
+    shown: set[str]
+
+
+# (org, namespace, agent, window seconds) -> the agent's read: counts, flags and names
+# from the server's configuration, never a memory key or a part of one.
+_reads: TtlCache[tuple[str, str, str, int], _AgentRead] = TtlCache(
+    lambda: settings.mentor_ttl_seconds, name="insights.mentor_reads", maxsize=4096
 )
-# (org, namespace, user, session key) -> the per-call channel's state: the codes shown,
-# the hints sent and how often each key was set, for at most `SET_KEYS_MAX` keys. The
-# first three are the tenant part of the identity the call is filed under, so one session
-# id sent by two of them is two states.
-_sessions: TtlCache[tuple[str, str, str, str], dict[str, Any]] = TtlCache(
+# The agent's read while it runs: callers that overlap wait for the one read.
+_reading: SingleFlight[tuple[str, str, str, int], _AgentRead] = SingleFlight()
+# (org, namespace, agent, window seconds, the calling token's claims, None with no
+# principal bound, and the host org of its request, '' off an org host) -> the profile as
+# that token is told it there: the agent's read, the repositories `code.repos` lists to the
+# token as readable, the `code.*` calls made in their namespaces and the hints those fire.
+# The listing's gate reads the host org, so a token is counted on each host apart. An
+# entry ends with the read it was built from.
+_cache: TtlCache[tuple[str, str, str, int, AuthInfo | None, str], _Kept] = TtlCache(
+    lambda: settings.mentor_ttl_seconds, name="insights.mentor_profiles", maxsize=8192
+)
+# (org, namespace, caller, user, session key) -> the per-call channel's state: the codes
+# shown, the hints sent and, for at most `SET_KEYS_MAX` keys, how often each was set,
+# counted under a digest of the key (`mentor_rules._set_key_digest`). It holds no memory
+# key. The org, namespace and user are the tenant part of the identity the call is filed
+# under, and the caller is the actor of the subject the call acts as (`writer_actor`, ""
+# with no token), so one session id sent by two of them, or by calls that act as two
+# subjects, is two states, and two bearers that act for one subject share one.
+_sessions: TtlCache[tuple[str, str, str, str, str], dict[str, Any]] = TtlCache(
     6 * 3600.0, name="insights.mentor_sessions", maxsize=8192, fresh_s=RECENT_USE_S
 )
 _inflight: dict[tuple[str, str, str], asyncio.Task[Any]] = {}
@@ -146,9 +205,18 @@ _CARRIES_PROFILE_HINTS = (
 def reset_cache() -> None:
     global _not_started
     _cache.clear()
+    _reads.clear()
     _sessions.clear()
     _inflight.clear()
     _not_started = 0
+
+
+def _shown_codes(profile: MentorProfile | None) -> set[str]:
+    # A fresh read starts a fresh "already said" set, seeded with the codes the ledger
+    # saw this agent shown within the TTL: each uvicorn worker keeps its own set, so a
+    # session spread over four workers would read one profile hint four times.
+    shown = (profile.facts.get("shown_codes") if profile is not None else None) or ()
+    return {str(c) for c in shown}
 
 
 def _cache_put(
@@ -156,24 +224,43 @@ def _cache_put(
     ttl_s: float,
     value: MentorProfile | None,
     *,
+    auth: AuthInfo | None,
+    read: _AgentRead,
     window_seconds: int = WINDOW_SECONDS_DEFAULT,
     started: float | None = None,
 ) -> None:
-    # A fresh profile starts a fresh "already said" set, seeded with the codes the ledger
-    # saw this agent shown within the TTL: each uvicorn worker keeps its own set, so a
-    # session spread over four workers would read one profile hint four times.
-    shown = (value.facts.get("shown_codes") if value is not None else None) or ()
-    kept = _Kept(value, {str(c) for c in shown})
-    _cache.put((*identity, window_seconds), kept, ttl_s=ttl_s, started=started)
+    """Keep `value` as the profile `auth` is told on the host of the request in hand.
+    `read` is the agent's read it was built from, whose `shown` set every token's entry
+    of the agent shares."""
+    key = (*identity, window_seconds, auth, org_host.current())
+    _cache.put(key, _Kept(value, read.shown, read), ttl_s=ttl_s, started=started)
 
 
-def _kept(org: str, namespace: str, agent: str) -> _Kept | None:
-    return _cache.get((str(org), str(namespace), str(agent), WINDOW_SECONDS_DEFAULT))
+def _kept(
+    org: str,
+    namespace: str,
+    agent: str,
+    auth: AuthInfo | None,
+    window_seconds: int = WINDOW_SECONDS_DEFAULT,
+) -> _Kept | None:
+    """The token's entry for the host of the request in hand, while the agent's read it
+    was built from is the kept one. The two caches drop entries at their own caps, so an
+    entry whose read ended, was dropped or was replaced by a later read ends here: every
+    live entry of an agent shares one `shown` set. Asking marks the agent's read as in
+    use."""
+    key = (str(org), str(namespace), str(agent), window_seconds)
+    kept = _cache.get((*key, auth, org_host.current()))
+    if kept is None or _reads.get(key) is not kept.read:
+        return None
+    return kept
 
 
-def cached_profile(org: str, namespace: str, agent: str) -> MentorProfile | None:
-    """The live default-window profile if cached; no read otherwise."""
-    kept = _kept(org, namespace, agent)
+def cached_profile(
+    org: str, namespace: str, agent: str, *, auth: AuthInfo | None
+) -> MentorProfile | None:
+    """The live default-window profile as `auth` is told it, if cached; no read
+    otherwise."""
+    kept = _kept(org, namespace, agent, auth)
     return kept.profile if kept is not None else None
 
 
@@ -187,11 +274,13 @@ def profile_read_applies(org: str, namespace: str) -> bool:
     return _ttl() > 0 and bool(org) and bool(namespace)
 
 
-def _session(org: str, namespace: str, user_id: str, session_key: str) -> dict[str, Any]:
-    key = (org, namespace, user_id, session_key)
+def _session(
+    org: str, namespace: str, caller: str, user_id: str, session_key: str
+) -> dict[str, Any]:
+    key = (org, namespace, caller, user_id, session_key)
     st = _sessions.get(key)
     if st is None:
-        st = {"shown": set(), "count": 0, "set_keys": {}}
+        st = {"shown": set(), "count": 0, "set_counts": {}}
         _sessions.put(key, st)
     return st
 
@@ -209,7 +298,7 @@ def _profile_reads(org: str, namespace: str, agent: str, window_seconds: int) ->
         namespace,
         agent,
         window_seconds,
-        ops={"sets": SETS, "gets": GETS, "searches": SEARCHES, "packs": PACKS},
+        ops={"sets": SETS, "gets": GETS, "searches": SEARCHES, "packs": PACKS, "reads": READS},
         limits={
             "ttl": max(1, _ttl()),
             "large": LARGE_VALUE_CHARS,
@@ -226,15 +315,12 @@ class _Read:
     filled and the steps that failed."""
 
     def __init__(self, org: str, namespace: str, agent: str, window_seconds: int) -> None:
-        self.org, self.namespace = org, namespace
+        self.org, self.namespace, self.agent = org, namespace, agent
         self.store = _profile_reads(org, namespace, agent, window_seconds)
         self.usage: dict[str, int] = {}
         self.sessions = 0
         self.facts: dict[str, Any] = {}
         self.skipped: list[str] = []
-        self.code_entries: list[Any] = []
-        self.code_subjects: list[str] = []
-        self.code_namespaces: list[str] = []
 
     async def guarded(self, name: str, step: Callable[[], Any]) -> None:
         try:
@@ -248,6 +334,13 @@ class _Read:
     async def usage_by_op(self) -> None:
         self.usage = await self.store.op_counts()
         self.sessions = await self.store.named_sessions()
+
+    async def every_agent_reads(self) -> None:
+        """The agent's reads across agents, filed under `*` or `-` outside its rows: a fact
+        `writes_never_read` alone counts, so `usage` stays the agent's own calls. An agent
+        named `*` or `-` holds them as its own rows and reads none."""
+        named = self.agent not in UNNAMED_AGENTS
+        self.facts["every_agent_reads"] = await self.store.every_agent_reads() if named else 0
 
     async def shown_hints(self) -> None:
         self.facts["shown_codes"] = await self.store.shown_codes()
@@ -279,7 +372,10 @@ class _Read:
         # row read in a loop is a memory recalled by key (a 1.8 KB finding
         # read 75× during a curation pass is not coordination state).
         if hot["hot_get_key"]:
-            self.facts["hot_get_key_chars"] = await self.store.live_value_chars(hot["hot_get_key"])
+            # A key no live row holds counts as one of unknown length: the rule is about
+            # the reads, a miss among them.
+            chars = await self.store.live_value_chars(hot["hot_get_key"])
+            self.facts["hot_get_key_chars"] = chars or 0
 
     async def id_prefixes(self) -> None:
         """How many numbered writes share the most common prefix; the prefix is not kept."""
@@ -309,78 +405,47 @@ class _Read:
         self.facts["shape_json_prefix_excerpts"] = r["json_prefix"]
         self.facts["shape_episodic_blobs"] = r["episodic_blobs"]
 
-    async def code_access(self) -> None:
-        """The indexed repos this agent may read — the plane is "available"
-        only then. A code namespace is read through a grant
-        or a token naming it; `org_readable` widens a standard entry to the
-        whole org; `standard` alone is not a read right. The principals are
-        the subjects the agent called under this week, and a service account
-        inherits its creator's live grants (auth.context). Counted as
-        DISTINCT repositories: nine release tiers of one repo are one repo."""
-        if not self.code_entries:
-            self.facts["repos"] = 0
-            return
-        subjects = await self.store.subjects()
-        granted = await self.store.granted_namespaces(subjects) if subjects else set()
-        readable = [c for c in self.code_entries if _readable_entry(c, self.namespace, granted)]
-        names = list(dict.fromkeys(str(getattr(c, "repo", "")) for c in readable))
-        self.facts["repos"] = len(names)
-        self.facts["repo_entries"] = len(readable)
-        self.facts["repo_names"] = names[:3]
-        self.code_subjects = subjects
-        self.code_namespaces = list(
-            dict.fromkeys(str(getattr(c, "namespace", "")) for c in readable)
-        )
-
-    async def code_calls(self) -> None:
-        """The `code.*` calls the model made over MCP in the code namespaces the agent may
-        read, added to its usage: such a call fills in no agent, so the agent's rows do
-        not hold it. A plugin hook's calls are not the model's and stay out."""
-        if not (self.code_subjects and self.code_namespaces):
-            return
-        for op, n in (
-            await self.store.code_calls(self.code_namespaces, self.code_subjects)
-        ).items():
-            self.usage[op] = self.usage.get(op, 0) + n
-
     def in_process_facts(self) -> None:
-        # Indexed repos in the org (which of them this agent may read is
-        # `code_access`, a ledger + grants read) and the tracker source registry.
-        try:
-            from server.code.domain.index.repos import configured_repos
-
-            self.code_entries = [
-                c for c in configured_repos() if str(getattr(c, "org", "")) == self.org
-            ]
-            self.facts["repos_total"] = len(self.code_entries)
-        except Exception as exc:  # noqa: BLE001 — optional fact source: named in skipped
-            self.skipped.append(f"{REPOS_FACT}: {type(exc).__name__}")
+        # The org's tracker sources.
         try:
             from server.tracker.domain import sources
 
-            eps = sources.endpoints()
-            names = [n for n in sorted(eps) if sources.credential_configured(n)]
+            eps = sources.endpoints_for(self.org)
+            names = [n for n in sorted(eps) if sources.credential_configured(eps[n].key)]
             self.facts["tracker_sources"] = names
         except Exception as exc:  # noqa: BLE001 — optional fact source: named in skipped
             self.skipped.append(f"tracker_sources: {type(exc).__name__}")
 
 
-def _readable_entry(cfg: Any, namespace: str, granted: set[str]) -> bool:
-    """authz's read rule for a code-plane entry, without a request: the
-    namespace's own entry, a granted namespace, or an org-readable standard
-    entry. A restricted entry is never org-readable, whatever the flag says."""
-    entry_ns = str(getattr(cfg, "namespace", ""))
-    if entry_ns == namespace or entry_ns in granted:
-        return True
-    restricted = str(getattr(cfg, "classification", "standard")) == "restricted"
-    return bool(getattr(cfg, "org_readable", False)) and not restricted
+def adoption_counts(
+    shown: list[dict[str, Any]], later: list[dict[str, Any]], ops_for: dict[str, tuple[str, ...]]
+) -> dict[str, list[int]]:
+    """Per hint code, [sessions it was shown in, sessions where one of its ops was called
+    after it]. `shown` is `hints_shown`, `later` is `last_calls`, `ops_for` maps a code to the
+    ops that follow it."""
+    last_call = {(str(r["session_id"]), str(r["operation"])): r["last_ts"] for r in later}
+    per_code: dict[str, list[int]] = {}
+    for r in shown:
+        code = str(r["code"])
+        sid = str(r["session_id"])
+        followed = any(
+            (sid, op) in last_call and last_call[(sid, op)] > r["first_ts"]
+            for op in ops_for.get(code, ())
+        )
+        cell = per_code.setdefault(code, [0, 0])
+        cell[0] += 1
+        cell[1] += 1 if followed else 0
+    return per_code
 
 
 async def _compute(org: str, namespace: str, agent: str, window_seconds: int) -> MentorProfile:
+    """The agent's read: its calls and its namespace's facts, the same for every caller.
+    It holds no code fact and no hint; `_for_caller` adds both for one token."""
     rd = _Read(org, namespace, agent, window_seconds)
     rd.in_process_facts()
     for name in (
         "usage_by_op",
+        "every_agent_reads",
         "session_shape",
         "outcomes",
         "reliance",
@@ -391,12 +456,9 @@ async def _compute(org: str, namespace: str, agent: str, window_seconds: int) ->
         "documents",
         "records",
         "row_shapes",
-        "code_access",
-        "code_calls",
         "shown_hints",
     ):
         await rd.guarded(name, getattr(rd, name))
-    hints = evaluate_rules(rd.usage, rd.sessions, rd.facts, agent=agent)
     return MentorProfile(
         org=org,
         namespace=namespace,
@@ -405,9 +467,151 @@ async def _compute(org: str, namespace: str, agent: str, window_seconds: int) ->
         usage=rd.usage,
         sessions=rd.sessions,
         facts=rd.facts,
-        hints=tuple(hints),
+        hints=(),
         skipped=tuple(rd.skipped),
     )
+
+
+async def _read_and_keep(identity: tuple[str, str, str], window_seconds: int) -> _AgentRead:
+    """Read the agent and keep the read; a failed one is remembered for
+    `FAILURE_TTL_SECONDS` at most. Its statements carry their own tag and the org's
+    quota key. Never raises."""
+    from server.core.ch import set_query_tag, set_quota_key
+
+    set_query_tag("insights.mentor_read")
+    set_quota_key(org_quota_key(identity[0]))
+    started = time.monotonic()
+    try:
+        profile: MentorProfile | None = await _compute(*identity, window_seconds)
+    except Exception as exc:  # noqa: BLE001 — advisory; the caller must not fail on it
+        log.warning("mentor profile %s/%s/%s failed: %s", *identity, exc)
+        profile = None
+    life = _ttl() if profile is not None else min(_ttl(), FAILURE_TTL_SECONDS)
+    read = _AgentRead(profile, _shown_codes(profile))
+    _reads.put((*identity, window_seconds), read, ttl_s=life, started=started)
+    return read
+
+
+async def _agent_read(identity: tuple[str, str, str], window_seconds: int) -> _AgentRead:
+    """The agent's read for this window, made once per TTL. Callers that ask while it
+    runs wait for the one read, so the entries of an agent's tokens are built from the
+    same one. Never raises."""
+    key = (*identity, window_seconds)
+    read = _reads.get(key)
+    if read is not None:
+        return read
+    # Every token of the agent is told from this read: no caller's context, so no
+    # caller's deadline or cut is kept as everyone's answer.
+    return await _reading.run(
+        key, lambda: _read_and_keep(identity, window_seconds), context=contextvars.Context()
+    )
+
+
+async def _readable_code(auth: AuthInfo | None, org: str) -> tuple[list[str], int] | None:
+    """The code namespaces of `org` that `code.repos` lists to this token as readable
+    (every entry with no principal bound) and the distinct repositories they hold: nine
+    release tiers of one repository are one. None when the listing's answer rests on a
+    read that failed, which its gate noted or marked (`fail_closed`): the count is then
+    unknown. The note and the mark stay off the caller's request."""
+    from server.auth.aliases import aliases_of
+    from server.auth.service_accounts import read_sa_creator
+    from server.code.app.repos import readable_namespaces
+    from server.code.domain.index.repos import configured_repos
+
+    marked = fail_closed.unreadable()
+    fail_closed.reset()
+    try:
+        with degradations.scoped() as noted:
+            if auth is not None:
+                # The listing reads the token's spellings (its creator's and its own) and,
+                # with no creator claim, its account's row in tasks of their own, whose
+                # mark does not reach this one. Read here first: a failure raises, and an
+                # answer found is kept for the listing.
+                for subject in dict.fromkeys((auth.creator or auth.subject, auth.subject)):
+                    await aliases_of(org, subject)
+                if not auth.creator:
+                    await read_sa_creator(org, auth.subject)
+            readable = await readable_namespaces(auth, org)
+            held = set(readable)
+            names = {c.repo for c in configured_repos() if c.org == org and c.namespace in held}
+        unread = bool(noted) or fail_closed.unreadable()
+    finally:
+        fail_closed.reset()
+        if marked:
+            fail_closed.note_unreadable()
+    return None if unread else (readable, len(names))
+
+
+async def _muted_hints(read: MentorProfile, hints: list[Hint], facts: dict[str, Any]) -> None:
+    """The hints of one token's profile shown in at least `MUTE_AFTER_SESSIONS` sessions
+    and followed in none (`adoption_counts`), named in `facts`. Such a hint comes back
+    once the window has gone quiet."""
+    if not hints:
+        return
+    # The brief declares the bound of the adoption read, and it imports this module.
+    from server.insights.app.mentor_brief import ADOPTION_ROW_CAP
+
+    who = (read.org, read.namespace, read.agent, read.window_seconds)
+    shown = await mentor_store.hints_shown(*who, cap=ADOPTION_ROW_CAP)
+    codes = {h.code for h in hints}
+    shown = [r for r in shown if str(r["code"]) in codes]
+    if not shown:
+        return
+    sessions = sorted({str(r["session_id"]) for r in shown})
+    later = await mentor_store.last_calls(*who, sessions=sessions)
+    counts = adoption_counts(shown, later, {h.code: h.ops for h in hints})
+    facts["muted_codes"] = sorted(
+        code for code, (n, followed) in counts.items() if n >= MUTE_AFTER_SESSIONS and not followed
+    )
+
+
+async def _for_caller(read: MentorProfile, auth: AuthInfo | None) -> tuple[MentorProfile, bool]:
+    """The agent's read as this token is told it, and whether its code facts were
+    decided: `repos` and `repo_entries` count what `code.repos` lists to the token as
+    readable, `usage` adds the `code.*` calls made over MCP in those code namespaces by
+    the subjects the agent called under (such a call is filed in its code namespace, so
+    the agent's rows hold it only where that namespace is the agent's own; a plugin hook's
+    calls are not the model's and stay out), and the rules run on both. A token that reads
+    no code namespace issues no calls statement, and a calls statement that failed tells
+    no `CODE_UNUSED`, which quotes its count. Of the hints the token is told,
+    `muted_codes` names the muted ones; a failed read of them mutes none and is named in
+    `skipped`. The agent's read is shared by every token's copy and is never written
+    into."""
+    usage, facts, skipped = {**read.usage}, {**read.facts}, list(read.skipped)
+    readable: list[str] = []
+    calls_read = True
+    try:
+        counted = await _readable_code(auth, read.org)
+        unread = BackendUnavailableError.__name__  # the gate noted a read that failed
+    except Exception as exc:  # noqa: BLE001 — advisory; an unread registry leaves the count unknown
+        log.warning("mentor %s skipped: %s", REPOS_FACT, exc)
+        counted, unread = None, type(exc).__name__
+    if counted is None:
+        skipped.append(f"{REPOS_FACT}: {unread}")
+    else:
+        readable, facts["repos"] = counted
+        facts["repo_entries"] = len(readable)
+    if readable:
+        store = _profile_reads(read.org, read.namespace, read.agent, read.window_seconds)
+        try:
+            # With no principal bound, the calls that carry no subject are the caller's.
+            calls = await store.code_calls(readable, no_subject=auth is None)
+            for op, n in calls.items():
+                usage[op] = usage.get(op, 0) + n
+        except Exception as exc:  # noqa: BLE001 — advisory; one failed fact must not sink the rest
+            log.warning("mentor code_calls skipped: %s", exc)
+            skipped.append(f"code_calls: {type(exc).__name__}")
+            calls_read = False
+    hints = evaluate_rules(usage, read.sessions, facts, agent=read.agent)
+    if not calls_read:
+        hints = [h for h in hints if h.code != CODE_UNUSED]
+    try:
+        await _muted_hints(read, hints, facts)
+    except Exception as exc:  # noqa: BLE001 — advisory; one failed fact must not sink the rest
+        log.warning("mentor muted_hints skipped: %s", exc)
+        skipped.append(f"muted_hints: {type(exc).__name__}")
+    told = replace(read, usage=usage, facts=facts, hints=tuple(hints), skipped=tuple(skipped))
+    return told, counted is not None and calls_read
 
 
 async def mentor_profile(
@@ -415,33 +619,41 @@ async def mentor_profile(
     namespace: str,
     agent: str,
     *,
+    auth: AuthInfo | None,
     window_seconds: int = WINDOW_SECONDS_DEFAULT,
 ) -> MentorProfile | None:
-    """The cached profile for this agent and window; None when no profile is read
-    (`profile_read_applies`), when the read failed, or while a failure is still
-    remembered. Never raises."""
+    """The cached profile for this agent and window as `auth` is told it (None: no
+    principal is bound, and every repository of the org is counted); None when no
+    profile is read (`profile_read_applies`), when the read failed, or while a failure is
+    still remembered. `auth` has no default: the handshake binds no request and a
+    warm-up outlives its own, so a caller that forgot it would count for everyone. Never
+    raises."""
     if not profile_read_applies(org, namespace):
         return None
-    ttl = _ttl()
     agent = str(agent or "-")
     identity = (str(org), str(namespace), agent)
-    now = time.monotonic()
-    hit = _cache.get((*identity, window_seconds))
+    hit = _kept(*identity, auth, window_seconds)
     if hit is not None:
         return hit.profile
-    try:
-        profile: MentorProfile | None = await _compute(org, namespace, agent, window_seconds)
-    except Exception as exc:  # noqa: BLE001 — advisory; the caller must not fail on it
-        log.warning("mentor profile %s/%s/%s failed: %s", org, namespace, agent, exc)
-        profile = None
-    # A profile whose repository fact failed (the code registry unread, say) is short-lived.
-    whole = profile is not None and not any(s.startswith(f"{REPOS_FACT}:") for s in profile.skipped)
+    read = await _agent_read(identity, window_seconds)
+    started = time.monotonic()
+    profile, decided = None, read.profile is None
+    if read.profile is not None:
+        try:
+            profile, decided = await _for_caller(read.profile, auth)
+        except Exception as exc:  # noqa: BLE001 — advisory; the caller must not fail on it
+            log.warning("mentor profile %s/%s/%s failed: %s", *identity, exc)
+    # The entry is served while the agent's read is the kept one (`_kept`), so it ends
+    # with that read; one whose code facts were not decided (the code registry unread, a
+    # calls statement that failed) or whose rules failed is short-lived.
     _cache_put(
         identity,
-        ttl if whole else min(ttl, FAILURE_TTL_SECONDS),
+        _ttl() if decided else min(_ttl(), FAILURE_TTL_SECONDS),
         profile,
         window_seconds=window_seconds,
-        started=now,
+        started=started,
+        auth=auth,
+        read=read,
     )
     return profile
 
@@ -449,22 +661,24 @@ async def mentor_profile(
 def warm_up_limit() -> int:
     """Warm-ups in flight at once in this process: an eighth of the pool (8 of the
     default 64), the share the code plane's lead lane takes; 8 when the pool is unbounded.
-    A warm-up's reads run one after another and wait for a pool slot as a request's do, so
-    this is also the most slots warm-ups hold or wait for."""
+    A warm-up's reads wait for a pool slot as a request's do. The agent's reads run one
+    after another; the listing's directory read for the token sends its policies and
+    maintainers statements together, with an alias read on a cache miss, so warm-ups hold
+    or wait for at most three slots each."""
     size = int(settings.ch_pool_maxsize)
     return max(1, size // 8) if size > 0 else 8
 
 
-def warm_profile(org: str, namespace: str, agent: str) -> None:
-    """Start the read in the background when nothing is cached and fewer than
-    `warm_up_limit()` are in flight; the next call or pack reads the result. A read that
-    was not started caches nothing, so a later call of the identity starts it. Never
-    blocks the caller."""
+def warm_profile(org: str, namespace: str, agent: str, *, auth: AuthInfo | None) -> None:
+    """Start the read for `auth` in the background when the token has no entry, no read
+    of the agent is in flight and fewer than `warm_up_limit()` are; the next call or pack
+    of the token reads the result. A read that was not started caches nothing, so a later
+    call of the identity starts it. Never blocks the caller."""
     global _not_started
     key = (str(org), str(namespace), str(agent or "-"))
     if (
         not profile_read_applies(org, namespace)
-        or (*key, WINDOW_SECONDS_DEFAULT) in _cache
+        or _kept(*key, auth) is not None
         or key in _inflight
     ):
         return
@@ -483,7 +697,7 @@ def warm_profile(org: str, namespace: str, agent: str) -> None:
 
     async def _run() -> None:
         try:
-            await mentor_profile(org, namespace, agent)
+            await mentor_profile(org, namespace, agent, auth=auth)
         finally:
             _inflight.pop(key, None)
 
@@ -492,16 +706,21 @@ def warm_profile(org: str, namespace: str, agent: str) -> None:
 
 async def _loop_key(evidence: dict[str, Any], reads: ProfileReads) -> str:
     """The key a brief names for a `coordination_loop` hint, under what the rule fires
-    on: a read key only while its live value is short, a length read for that key."""
+    on and only while a live row of the namespace holds it: a read key only while its
+    live value is short too. One length read for that key."""
     key = coordination_key(evidence, await reads.hot_keys())
-    if not key or fired_on_writes(evidence):
-        return key
-    return key if coordination_sized(await reads.live_value_chars(key)) else ""
+    if not key:
+        return ""
+    chars = await reads.live_value_chars(key)
+    if chars is None:
+        return ""
+    return key if fired_on_writes(evidence) or coordination_sized(chars) else ""
 
 
 async def named_keys(profile: MentorProfile) -> dict[str, dict[str, str]]:
     """What `mentor.brief` adds to the evidence of the two hints that are about one key
-    or one key prefix, by hint code: read from the ledger for this brief, never kept."""
+    or one key prefix, by hint code: read from the ledger for this brief, never kept, and
+    named only while a live row holds the key, or a numbered key under the prefix."""
     reads = _profile_reads(profile.org, profile.namespace, profile.agent, profile.window_seconds)
     named: dict[str, dict[str, str]] = {}
     loop = profile.hint("coordination_loop")
@@ -509,8 +728,13 @@ async def named_keys(profile: MentorProfile) -> dict[str, dict[str, str]]:
         named["coordination_loop"] = {"key": key}
     if profile.hint("records_for_identities") is not None:
         top = await reads.top_id_prefix()
-        if top["top_prefix"] and top["top_prefix_sets"] >= RECORDS_MIN_SAME_PREFIX:
-            named["records_for_identities"] = {"top_prefix": top["top_prefix"]}
+        prefix = top["top_prefix"]
+        if (
+            prefix
+            and top["top_prefix_sets"] >= RECORDS_MIN_SAME_PREFIX
+            and await reads.prefix_is_live(prefix)
+        ):
+            named["records_for_identities"] = {"top_prefix": prefix}
     return named
 
 
@@ -534,20 +758,25 @@ def named_for_caller(text: str) -> str:
     return namer(text) if namer else text
 
 
-def render_pack_section(
+def unmuted_hints(profile: MentorProfile) -> list[Hint]:
+    """The profile's hints that delivery may still send: not muted (`MUTE_AFTER_SESSIONS`)."""
+    muted = profile.facts.get("muted_codes") or ()
+    return [h for h in profile.hints if h.code not in muted]
+
+
+def pack_section(
     profile: MentorProfile | None, *, cap: int = PACK_CHARS, max_hints: int = PACK_MAX_HINTS
-) -> str:
-    """The `mentor` block of context.pack: up to `max_hints` hints, hard
-    capped; "" when nothing fires. The tail names mentor.brief."""
-    if profile is None or not profile.hints:
-        return ""
+) -> tuple[str, list[str]]:
+    """The `mentor` block of context.pack and the codes of the hints it holds: up to
+    `max_hints` hints that are not muted, hard capped; "" and no code when nothing fires.
+    The tail names mentor.brief."""
+    hints = (unmuted_hints(profile) if profile is not None else [])[:max_hints]
+    if not hints:
+        return "", []
     # Over MCP the section is rendered whole, so each op is marked once; a hint's
     # core-listing note is dropped, since the namer marks the op.
     namer = hint_namer.get()
-    items = [
-        f"{h.code}: {without_listing_note(h.text) if namer else h.text}"
-        for h in profile.hints[:max_hints]
-    ]
+    items = [f"{h.code}: {without_listing_note(h.text) if namer else h.text}" for h in hints]
     # Each hint already names its op; the tail points at the evidence behind them.
     tail = "mentor.brief has the evidence"
     while True:
@@ -557,16 +786,17 @@ def render_pack_section(
         if len(body) <= cap or len(items) <= 1:
             break
         items.pop()
-    return body[:cap]
+    return body[:cap], [h.code for h in hints[: len(items)]]
 
 
-def top_hint_line(org: str, namespace: str, agent: str) -> str:
-    """One line for the MCP handshake when the profile is already cached
+def top_hint_line(org: str, namespace: str, agent: str, *, auth: AuthInfo | None) -> str:
+    """One line for the MCP handshake when the profile `auth` is told is already cached
     (never a read on `initialize`); "" otherwise."""
-    p = cached_profile(org, namespace, agent)
-    if p is None or not p.hints:
+    p = cached_profile(org, namespace, agent, auth=auth)
+    hints = unmuted_hints(p) if p is not None else []
+    if not hints:
         return ""
-    h = p.hints[0]
+    h = hints[0]
     # the hint text comes last, so its note still ends the line
     return f"**Loom mentor:** `mentor.brief` has the evidence for `{h.code}`: {h.text}"
 
@@ -585,6 +815,18 @@ def _max_per_session() -> int:
     return int(settings.mentor_max_hints_per_session)
 
 
+def _narrowed_may_follow(code: str, completes: Callable[[str], bool] | None) -> bool:
+    """Whether a call narrowed to one user or session is told the per-call hint `code`:
+    its advice is not namespace-wide, and every op it points at is served to a token
+    narrowed to one user or session and is one the caller's own scope completes on
+    (`completes`, asked only for an op the list serves). A code the table does not name
+    and a caller handed no `completes` are told nothing."""
+    ops = CALL_HINT_OPS.get(code)
+    if ops is None or completes is None or code in NAMESPACE_WIDE_ADVICE:
+        return False
+    return all(honours_read_scope(op) and completes(op) for op in ops)
+
+
 def call_hint(
     op_name: str,
     arguments: dict[str, Any],
@@ -595,17 +837,23 @@ def call_hint(
     namespace: str,
     agent: str,
     user_id: str = "-",
+    scope_completes: Callable[[str], bool] | None = None,
 ) -> tuple[str, str] | None:
     """(code, text) for this successful call, or None. One hint per call,
     each code at most once per session, at most `mentor_max_hints_per_session`
-    per session, a session's state held in the org and namespace of the call
-    and for the user it is filed under (`user_id`, "-" for a call that names
-    none); a profile hint at most once per agent per profile TTL, and only on
-    a call about the agent's work. A call narrowed to one user or session
-    (`request_narrowed`) is handed no profile: no profile hint, no profile fact
-    for a per-call rule, and no profile read is started for it. Cheap: the
-    call's own arguments and result, plus the cached profile — never a read.
-    Never raises."""
+    per session, a session's state held in the org and namespace of the call,
+    for the actor of the subject the call acts as and for the user it is filed
+    under (`user_id`, "-" for a call that names none); a profile hint at most once per agent per
+    profile TTL, and only on a call about the agent's work. A call narrowed to
+    one user or session (`request_narrowed`) is handed no profile: no profile
+    hint, no profile fact for a per-call rule, and no profile read is started
+    for it. Such a call is told a per-call hint only when every op it points at
+    is served to a token narrowed to one user or session, the caller's own scope
+    completes on each of them (`scope_completes`, the gate's answer for an op,
+    which the transports hand over; with none it is told no hint) and its advice
+    is not namespace-wide (`_narrowed_may_follow`); otherwise the next rule that
+    fires takes its turn. Cheap: the call's own arguments and result, plus the
+    calling token's cached profile — never a read. Never raises."""
     try:
         if not public_diagnostics():
             return None
@@ -617,7 +865,9 @@ def call_hint(
         # shown and never reach the agent.
         if startup_recall():
             return None
-        st = _session(org, namespace, user_id, session_key or f"{org}/{namespace}/{agent}")
+        st = _session(
+            org, namespace, writer_actor(), user_id, session_key or f"{org}/{namespace}/{agent}"
+        )
         res = (
             result.model_dump()
             if hasattr(result, "model_dump")
@@ -625,19 +875,26 @@ def call_hint(
         )
         # A profile counts every user's calls under the agent: a narrowed call reads none.
         narrowed = request_narrowed()
-        kept = None if narrowed else _kept(org, namespace, agent)
+        auth = current_auth()
+        kept = None if narrowed else _kept(org, namespace, agent, auth)
         profile = kept.profile if kept is not None else None
         said = kept.shown if kept is not None else set()
         if profile is None and not narrowed:
-            warm_profile(org, namespace, agent)
+            warm_profile(org, namespace, agent, auth=auth)
         facts = profile.facts if profile is not None else {}
         candidate: tuple[str, str] | None = None
         for rule in CALL_RULES:
             candidate = rule(op_name, arguments, res, facts, st)
+            if (
+                candidate is not None
+                and narrowed
+                and not _narrowed_may_follow(candidate[0], scope_completes)
+            ):
+                candidate = None
             if candidate is not None:
                 break
         if candidate is None and profile is not None and op_name.startswith(_CARRIES_PROFILE_HINTS):
-            for h in profile.hints:
+            for h in unmuted_hints(profile):
                 if h.code in st["shown"] or h.code in said:
                     continue
                 if not op_name.startswith(_HINT_CARRIERS.get(h.code, _CARRIES_PROFILE_HINTS)):
@@ -670,14 +927,16 @@ def session_key_for(mcp_session_id: str, arguments: dict[str, Any]) -> str:
 
 __all__ = [
     "call_hint",
+    "adoption_counts",
     "cached_profile",
     "mentor_profile",
     "hint_namer",
     "named_for_caller",
     "named_keys",
-    "render_pack_section",
+    "pack_section",
     "reset_cache",
     "session_key_for",
     "top_hint_line",
+    "unmuted_hints",
     "warm_profile",
 ]

@@ -2,8 +2,8 @@
 review (`document_rules.judge`) runs before the write embeds, from the row it read, and
 again under its source's claim, from the head read there. `knowledge.add` and
 `knowledge.upsert` answer 423 `mirrored_from_repository` and store nothing;
-`knowledge.bulk_add` refuses only that entry. An ingest job's review is in
-`test_knowledge_ingest.py`."""
+`knowledge.bulk_add` refuses only that entry. A `knowledge.bulk_delete` the review refuses
+writes no governance record. An ingest job's review is in `test_knowledge_ingest.py`."""
 
 from __future__ import annotations
 
@@ -14,13 +14,16 @@ import pytest
 
 from server.code.domain.index.repo_documents import KIND_TAG
 from server.core.errors import DocumentLockedError
+from server.core.store import governance_outbox
 from server.knowledge.api.models_knowledge import (
     KnowledgeAddInput,
     KnowledgeBulkAddInput,
+    KnowledgeBulkDeleteInput,
     KnowledgeUpsertInput,
 )
 from server.knowledge.app import document_gate
 from server.knowledge.app import writes as kh
+from server.settings import settings
 from tests.unit.test_knowledge_write_claims import _Claimed
 
 MIRRORED = "repo-doc:r1:docs/billing.md"  # the repository's own document
@@ -172,3 +175,32 @@ def test_a_bulk_entry_whose_head_the_mirror_took_is_refused_under_the_claims(
     assert [w.source_uri for w in out.written] == ["b"]
     assert store.documents[PLAIN].content == "mirror text"
     assert "writer text" not in store.live_text(PLAIN)
+
+
+def test_a_bulk_delete_the_review_refuses_writes_no_governance_record(
+    store: _Claimed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a bulk delete records its removal before the review refused it whole:
+    replaying the record would delete the documents the call kept."""
+    monkeypatch.setattr(settings, "document_object_store", "s3")  # a journal store
+    recorded: list[str] = []
+
+    async def insert_ch(rows: list[dict[str, Any]], **_: Any) -> None:
+        recorded.extend(r["kind"] for r in rows)
+
+    async def refuse(*_a: Any, **_k: Any) -> None:
+        raise DocumentLockedError("protected", reason="document_protected")
+
+    async def allow(*_a: Any, **_k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(governance_outbox, "insert_ch", insert_ch)
+    monkeypatch.setattr(kh.document_rules, "judge_all", refuse)
+    body = KnowledgeBulkDeleteInput(org="o", namespace="n", source_uris=[PLAIN, "absent"])
+    with pytest.raises(DocumentLockedError):
+        asyncio.run(kh.handle_knowledge_bulk_delete(body))
+    assert recorded == [] and store.documents[PLAIN].superseded_at is None
+    monkeypatch.setattr(kh.document_rules, "judge_all", allow)
+    asyncio.run(kh.handle_knowledge_bulk_delete(body))
+    assert recorded == ["knowledge.bulk_delete"]
+    assert store.documents[PLAIN].superseded_at is not None

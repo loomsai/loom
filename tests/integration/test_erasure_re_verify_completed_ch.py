@@ -125,6 +125,8 @@ async def _completed_saga(
         actor="itest",
         requested_at=requested_at,
         attempts=1,
+        reference="",
+        detail="",
     )
     row["purge"] = not stamped
     await checkpoint(

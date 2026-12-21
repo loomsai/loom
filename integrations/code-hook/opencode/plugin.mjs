@@ -2,7 +2,8 @@
 // it in its own process, and before each tool call its `execute.before` hook
 // hands the call to lib/adapters/opencode.mjs and lib/code-policy.mjs, as the
 // entry (hooks/loom-code-shunt.mjs) does for every other client. A refusal is
-// the error it throws, which OpenCode gives the model as the call's result;
+// the error it throws, which OpenCode gives the model as the call's result,
+// its text written with what is not drawn as its escape (lib/host-text.mjs);
 // anything else, a failure or a hang included, lets the call run.
 //
 // As in the entry, a call of a session off the record is neither judged nor
@@ -49,13 +50,15 @@ export default {
   async setup(ctx) {
     let policy;
     let offView;
+    let hostText;
     try {
-      [policy, { offView }] = await Promise.all([
+      [policy, { offView }, { hostText }] = await Promise.all([
         import("../lib/code-policy.mjs"),
         import("../lib/session-switches.mjs"),
+        import("../lib/host-text.mjs"),
       ]);
     } catch {
-      return; // no policy, no hook: every call runs
+      return; // no policy or no writer of its refusal, no hook: every call runs
     }
     policy.markHostProcess();
     const dispose = policy.startInlineFlush();
@@ -79,7 +82,7 @@ export default {
       const judged = previous.then(() => (Date.now() < judgeCtx.deadline ? policy.judge(call, judgeCtx) : null));
       previous = judged.catch(() => {});
       const out = reply((await byDeadline(judged, deadline)) ?? policy.ALLOW);
-      if (out.throw) throw new Error(out.throw);
+      if (out.throw) throw new Error(hostText(out.throw));
     });
     return dispose;
   },

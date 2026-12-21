@@ -29,13 +29,11 @@ from typing import Any
 CODEC_SETTING = "enable_quantized_codec"
 # Lets a general codec follow Quantized in one CODEC(...) (`entity_vectors`' LZ4).
 CHAIN_SETTING = "allow_suspicious_codecs"
-# Gated the codec on 26.7; only the provider rebuild still accepts it.
-EXPERIMENTAL_CODEC_SETTING = "allow_experimental_codecs"
 
 # Read before a coded statement is sent: a setting goes only where this user may turn it on.
 CODEC_SETTINGS_SQL = (
     "SELECT name, value, readonly, min, max, disallowed_values FROM system.settings "
-    f"WHERE name IN ('{CODEC_SETTING}', '{CHAIN_SETTING}', '{EXPERIMENTAL_CODEC_SETTING}')"
+    f"WHERE name IN ('{CODEC_SETTING}', '{CHAIN_SETTING}')"
 )
 _COLUMNS = ("name", "value", "readonly", "min", "max", "disallowed_values")
 _ON = ("1", "true")

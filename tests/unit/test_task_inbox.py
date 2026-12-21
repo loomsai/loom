@@ -25,6 +25,7 @@ from server.tasks.api import models_task as wire
 from server.tasks.api import ops_task
 from server.tasks.app import common, inboxes, reads, sweep, transitions, trust
 from server.tasks.store import repo as repo
+from server.tasks.store import rows
 from server.tasks.store.repo import ClaimResult, KeeperLeases, resolve_policy
 from tests.unit import clickhouse_local
 from tests.unit.claims_fake import memory_claims
@@ -115,7 +116,6 @@ class FakeRepo:
     """The repository surface the handlers use, over dicts. Version rows
     replace by key like ReplacingMergeTree FINAL would."""
 
-    TASK_FIELDS = repo.TASK_FIELDS
     next_version = staticmethod(repo.next_version)
 
     async def server_version(self, floor=0):
@@ -123,7 +123,7 @@ class FakeRepo:
 
     resolve_policy = staticmethod(repo.resolve_policy)
     create_key_digest = staticmethod(repo.create_key_digest)
-    is_uuid = staticmethod(repo.is_uuid)
+    forget_inbox_row = staticmethod(repo.forget_inbox_row)
 
     def __init__(self) -> None:
         self.inboxes: dict[tuple[str, str], dict[str, Any]] = {}
@@ -296,7 +296,7 @@ class FakeRepo:
                 continue
             if namespace and r["namespace"] != namespace:
                 continue
-            for_me = int(_addressed_to(r) in ("", *me))
+            for_me = int(r["status"] != "blocked" or _addressed_to(r) in ("", *me))
             key = (r["inbox"], r["status"], r.get("blocked_on") or "", for_me)
             out[key] = out.get(key, 0) + 1
         return [
@@ -458,16 +458,16 @@ def test_resolve_policy_prefers_the_most_specific_row() -> None:
 
 
 def test_projection_keeps_identity_columns_and_drops_unknown_names() -> None:
-    cols = repo._projection(["title", "drop table", "nope"], repo.TASK_COLS, repo.TASK_FIELDS)
+    cols = repo._projection(["title", "drop table", "nope"], rows.TASK_COLS, rows.TASK_FIELDS)
     assert cols == "title, org, inbox, task_id, status, version"
-    assert repo._projection(None, repo.TASK_COLS, repo.TASK_FIELDS) == repo.TASK_COLS
+    assert repo._projection(None, rows.TASK_COLS, rows.TASK_FIELDS) == rows.TASK_COLS
 
 
 def test_list_projection_reads_the_question_columns() -> None:
     """A list may name the computed question columns; a version insert never writes them."""
-    cols = repo._projection(["q_addressed_to", "title"], repo.TASK_COLS, repo.TASK_READ_FIELDS)
+    cols = repo._projection(["q_addressed_to", "title"], rows.TASK_COLS, repo.TASK_READ_FIELDS)
     assert cols.startswith("q_addressed_to, title")
-    assert "q_addressed_to" not in repo.TASK_FIELDS and "q_addressed_to" not in repo.TASK_COLS
+    assert "q_addressed_to" not in rows.TASK_FIELDS and "q_addressed_to" not in rows.TASK_COLS
 
 
 # ------------------------------------------------------------ create + trust
@@ -1426,8 +1426,8 @@ async def test_lease_backend_is_keeper() -> None:
 
 
 def test_a_made_up_task_id_reads_as_not_found_not_as_a_parse_error() -> None:
-    assert repo.is_uuid("3862f1e8-b0aa-485f-aa34-1dabf2668fc8")
-    assert not repo.is_uuid("x") and not repo.is_uuid("") and not repo.is_uuid(None)
+    assert rows.is_uuid("3862f1e8-b0aa-485f-aa34-1dabf2668fc8")
+    assert not rows.is_uuid("x") and not rows.is_uuid("") and not rows.is_uuid(None)
 
 
 @pytest.mark.asyncio

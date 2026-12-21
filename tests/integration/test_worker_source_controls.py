@@ -14,7 +14,6 @@ import contextlib
 import hashlib
 import time
 import uuid
-import weakref
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -23,7 +22,14 @@ from uuid import UUID
 import httpx
 import pytest
 
-from tests.integration._resources import unique_org
+from tests.integration._resources import (
+    GRANT_COLUMNS,
+    grant_rows,
+    in_postgres,
+    seed_namespaces,
+    unique_org,
+)
+from tests.integration._resources import connected as _connected
 from tests.integration._source_states import stored_detail
 from tests.integration._sources import NAME as NATIVE
 from tests.integration._sources import seed_source
@@ -80,24 +86,28 @@ def _registration(org: str, name: str = "handbook", **fields: Any) -> Any:
 
 def _store(row: Any) -> None:
     """Write `row` through the one writer of an active worker registration."""
+    from server.knowledge.store import sources
 
-    async def write() -> None:
-        from server.core.ch import get_client
-        from server.knowledge.store import sources
-
-        ch = get_client()
-        await ch.connect()
-        try:
-            await sources.insert_worker_registration(row)
-        finally:
-            await ch.disconnect()
-
-    asyncio.run(write())
+    asyncio.run(_connected(lambda: sources.insert_worker_registration(row)))
 
 
 def _version(ch_client: Any, org: str, namespace: str, name: str) -> int:
     """The version of the source's registry row, which every write of it raises. A count
     of the stored rows would not do: a merge folds older versions away."""
+    from server.core import pg
+
+    if pg.enabled():
+        return int(
+            in_postgres(
+                lambda conn: conn.fetchval(
+                    "SELECT version FROM loom.knowledge_sources"
+                    " WHERE org = $1 AND namespace = $2 AND name = $3",
+                    org,
+                    namespace,
+                    name,
+                )
+            )
+        )
     rows = ch_client.query(
         "SELECT version FROM loom.knowledge_sources FINAL "
         "WHERE org = {org:String} AND namespace = {ns:String} AND name = {name:String}",
@@ -121,16 +131,14 @@ def _assigned(
 
 def _assigned_in(base: str, mint_test_token: Any, ch_client: Any, org: str) -> tuple[str, str, str]:
     """`_assigned`, in the org given."""
-    ch_client.insert(
-        "loom.namespaces",
-        [[org, HOME, WORKER, ["machine:fleet"]]],
-        column_names=["org", "namespace", "owner_email", "tags"],
+    from server.core.ch import get_client
+
+    seed_namespaces(
+        ch_client,
+        [{"org": org, "namespace": HOME, "owner_email": WORKER, "tags": ["machine:fleet"]}],
     )
-    ch_client.insert(
-        "loom.namespace_grants",
-        [[org, HOME, WORKER, "admin", WORKER, 1]],
-        column_names=["org", "namespace", "subject", "role", "granted_by", "version"],
-    )
+    grant = dict(zip(GRANT_COLUMNS, (org, HOME, WORKER, "admin", WORKER, 1), strict=True))
+    asyncio.run(_connected(lambda: grant_rows(get_client(), [grant])))
     host = mint_test_token(org=org, namespaces=[HOME], roles=["admin"], subject=HOST)
     made = _post(
         base,
@@ -707,36 +715,10 @@ def channel(monkeypatch: pytest.MonkeyPatch) -> _Channel:
 
 def _owner_writes(ch_client: Any, org: str) -> None:
     """The owner's writer grant in the namespace, which every turn reads."""
-    ch_client.insert(
-        "loom.namespace_grants",
-        [[org, TEAM, OWNER, "writer", "ada", 1]],
-        column_names=["org", "namespace", "subject", "role", "granted_by", "version"],
-    )
-
-
-async def _connected(work: Any) -> Any:
-    """`work()` with this process's ClickHouse client connected, as a worker's is, on the
-    loop `asyncio.run` gives it. Under the Postgres authority the work opens this
-    process's Postgres pool on that loop (the sources lease's lock, the document heads),
-    and the pool is closed before the loop ends. It is kept in a registry of its own:
-    `pg.close_pool()` refuses while another loop holds a pool, and a test that ran
-    before may have left one on the loop the tests share."""
-    from server.core import pg
     from server.core.ch import get_client
 
-    ch = get_client()
-    with pytest.MonkeyPatch.context() as own:
-        if pg.enabled():
-            for registry in ("_pools", "_opening", "_closing"):
-                own.setattr(pg, registry, weakref.WeakKeyDictionary())
-        await ch.connect()
-        try:
-            return await work()
-        finally:
-            await ch.disconnect()
-            if pg.enabled():
-                await pg.close_pool()
-                assert not pg._pools and not pg._closing, "the pool outlives its loop"
+    grant = dict(zip(GRANT_COLUMNS, (org, TEAM, OWNER, "writer", "ada", 1), strict=True))
+    asyncio.run(_connected(lambda: grant_rows(get_client(), [grant])))
 
 
 async def _pass(org: str) -> Any:
@@ -1735,11 +1717,11 @@ def test_a_crash_between_the_registration_and_its_first_turn(
     retire = source_sync.retire
     retired: list[str] = []
 
-    async def crashing(src: Any, uri: str) -> bool:
+    async def crashing(src: Any, uri: str, **kw: Any) -> bool:
         if retired:
             raise RuntimeError("the process stopped inside the sweep")
         retired.append(uri)
-        return await retire(src, uri)
+        return await retire(src, uri, **kw)
 
     async def swept() -> Any:
         held, _, _ = await _held(org)

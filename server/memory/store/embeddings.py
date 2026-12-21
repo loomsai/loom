@@ -1204,19 +1204,68 @@ async def live_vectors(
     ch: _CHClient | None = None,
 ) -> dict[KeyInNamespace, list[float]]:
     """The live vector of `model` of each (agent, user_id, session_id, memory_key), read
-    with sequential consistency: what a semantic admission measures a gap's rows by. A key
-    keeps a live row per model; another model's is in another space. `sequential` off reads
-    without it, for a caller that tolerates a replica's lag."""
+    with sequential consistency. A key keeps a live row per model; another model's is in
+    another space. `sequential` off reads without it, for a caller that tolerates a
+    replica's lag."""
+    rows = await _live_vector_rows(org, namespace, idents, model, sequential=sequential, ch=ch)
+    return {key_in_namespace(r): list(r["embedding"]) for r in rows}
+
+
+async def published_vectors(
+    org: str,
+    namespace: str,
+    revisions: Sequence[Mapping[str, Any]],
+    *,
+    model: str,
+    ch: _CHClient | None = None,
+) -> list[list[float] | None]:
+    """The live vector of `model` of each revision's key (`live_vectors`) when it is one of
+    the revision's text, by content hash: what a semantic admission measures a gap's
+    published rows by. An empty vector when ClickHouse holds none of that text: the key has
+    no live row (deleted since, or never held, as for a key a restore brings back), or its
+    live row is a stub, or another text's, such as the one a restore replaced until the
+    restore's send writes its stub (a restore commits no search document). A check reading
+    ClickHouse finds no peer there either. None when the key has a live vector and a hash,
+    the revision's or the vector's, is a placeholder, which proves neither a shared text nor
+    another (`_mirrored`)."""
+    idents = sorted({key_in_namespace(r) for r in revisions})
+    rows = await _live_vector_rows(org, namespace, idents, model, sequential=True, ch=ch)
+    live = {key_in_namespace(r): r for r in rows}
+    out: list[list[float] | None] = []
+    for r in revisions:
+        row = live.get(key_in_namespace(r))
+        if row is None or not row["embedding_dim"]:
+            out.append([])  # no vector of any text, whatever the hashes
+            continue
+        sha = hash_text(r.get("content_sha256"))
+        held = hash_text(row["content_sha256"])
+        if not (is_content_hash(sha) and is_content_hash(held)):
+            out.append(None)
+        elif held != sha:
+            out.append([])
+        else:
+            out.append(list(row["embedding"]))
+    return out
+
+
+async def _live_vector_rows(
+    org: str,
+    namespace: str,
+    idents: list[KeyInNamespace],
+    model: str,
+    *,
+    sequential: bool,
+    ch: _CHClient | None,
+) -> list[Any]:
     from server.memory.store.sql import _SEQUENTIAL
 
     if not idents:
-        return {}
-    ch = ch or _default_client()
+        return []
     # Sort-key columns, in PREWHERE as EMB_KEY_PREWHERE's are.
-    rows: list[Any] = await query_all_sliced(
-        ch,
+    return await query_all_sliced(
+        ch or _default_client(),
         f"""
-        SELECT agent, user_id, session_id, memory_key, embedding
+        SELECT agent, user_id, session_id, memory_key, content_sha256, embedding_dim, embedding
         FROM loom.memory_embeddings FINAL
         PREWHERE org = {{org:String}} AND namespace = {{ns:String}}
           AND embedding_model = {{model:String}}
@@ -1227,7 +1276,6 @@ async def live_vectors(
         {"org": org, "ns": namespace, "ids": idents, "model": model},
         "ids",
     )
-    return {key_in_namespace(r): list(r["embedding"]) for r in rows}
 
 
 async def namespace_vector_rows(org: str, namespace: str, *, ch: _CHClient | None = None) -> int:

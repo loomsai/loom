@@ -35,8 +35,10 @@ def asked(monkeypatch: pytest.MonkeyPatch) -> Any:
         seen.inputs.append(input.model_copy(deep=True))
         return knowledge_search.SearchRequest(input.model_copy(deep=True), ("docs",), ())
 
-    async def prepare(org: str, namespaces: Any) -> source_access.ReadPlan:
-        return source_access.ReadPlan(org)
+    async def prepare(
+        org: str, namespaces: Any, *, keeps_stale: bool = False
+    ) -> source_access.ReadPlan:
+        return source_access.ReadPlan(org, keeps_stale=keeps_stale)
 
     async def gather(_state: Any, *_prepared: Any) -> tuple[None, None]:
         return None, None

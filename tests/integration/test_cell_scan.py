@@ -156,7 +156,7 @@ async def test_the_postgres_scan_skips_through_the_org_index(own_pg: Any) -> Non
     )
     await own_pg.execute("ANALYZE loom.tenancy")
     plan = json.loads(
-        await own_pg.fetchval("EXPLAIN (FORMAT JSON) " + cell_scan.pg_skip_scan_sql("loom.tenancy"))
+        await own_pg.fetchval("EXPLAIN (FORMAT JSON) " + pg.skip_scan_sql("loom.tenancy"))
     )
     nodes = []
 

@@ -10,7 +10,6 @@ upload once its last part lands."""
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -342,6 +341,10 @@ def _work_dir() -> Path:
 def _scratch() -> tuple[Path, int]:
     """A new scratch directory, and the open lock that keeps every sweep from it. The lock
     file is named `_HELD` once locked, so no sweep finds it unlocked."""
+    if os.name == "nt":
+        raise TransferRefused("instance transfers require POSIX scratch directory locks")
+    import fcntl
+
     tmp = Path(tempfile.mkdtemp(prefix=_SCRATCH, dir=_work_dir()))
     held = os.open(tmp / "lock", os.O_CREAT | os.O_WRONLY, 0o600)
     try:
@@ -368,6 +371,10 @@ def _sweep() -> None:
     was: a run's bundle copy outlives a container restart in either directory. One with no
     lock yet goes once older than any run, as a crash between its creation and its lock
     leaves it so. A work dir it cannot list raises, which `Path.glob` would not."""
+    if os.name == "nt":
+        return  # No POSIX ownership checks, and _scratch refuses to create a directory.
+    import fcntl
+
     cutoff = time.time() - settings.instance_transfer_max_pass_seconds - 3600
     with os.scandir(_work_dir()) as entries:
         for entry in entries:

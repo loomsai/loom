@@ -144,7 +144,9 @@ async def _run(
     with derived_once():
         # A workers pod in Postgres mode reports the trunks its shard owns: it holds their
         # mirrors, which the history leg reads.
-        owned = await shards.owned(trunks(), key=lambda t: shards.mirror_key(t[0]))
+        owned = await shards.owned(
+            trunks(), key=lambda t: shards.mirror_key(t[0]), namespace=lambda t: t[0].namespace
+        )
         for cfg, sibs in org_registry.taken(owned, refused, lambda t: t[0].org):
             try:
                 if await awaits_first_index(cfg, code_repo):

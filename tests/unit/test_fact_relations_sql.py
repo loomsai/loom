@@ -316,3 +316,50 @@ def test_a_windowed_related_tests_its_strongest_neighbours_and_says_when_it_is_s
             "WHERE held > 0 OR (short AND rn = 1)"
             " ORDER BY co_occur DESC, neighbor LIMIT {lim:UInt32}"
         )
+
+
+PLAIN_LIMIT = "ORDER BY src, pair_co_occur DESC, dst LIMIT {top_k_per_hop:UInt32} BY src"
+CLOSURE_LIMIT = "ORDER BY pair_co_occur DESC, src, dst LIMIT 1 BY dst LIMIT {cap:UInt32}"
+
+
+@pytest.mark.parametrize("supported, past", [(False, False), (True, False), (True, True)])
+def test_a_closure_hop_is_one_half_of_the_walk_and_lists_each_new_node_once(
+    supported: bool, past: bool
+) -> None:
+    # Fails when a closure reads the other direction, keeps a per-parent top-K that cuts
+    # the closure short, returns one node per relation or parent, or when its text
+    # differs from the plain hop in anything but the half it reads and its limit.
+    plain = _hop(supported=supported, past=past)
+    out_half = re.search(r"FROM \( (SELECT subject AS src.*?) UNION ALL", plain)
+    in_half = re.search(r"UNION ALL (SELECT object AS src.*?) \) GROUP BY", plain)
+    assert out_half and in_half and plain.count(PLAIN_LIMIT) == 1
+    expected = {
+        "out": plain.replace(f" UNION ALL {in_half[1]}", ""),
+        "in": plain.replace(f"{out_half[1]} UNION ALL ", ""),
+    }
+    for closure in ("out", "in"):
+        sql = _hop(supported=supported, past=past, closure=closure)
+        assert sql == expected[closure].replace(PLAIN_LIMIT, CLOSURE_LIMIT)
+        assert "UNION ALL" not in sql and "top_k_per_hop" not in sql
+        assert sql.endswith(CLOSURE_LIMIT)
+    assert "subject IN {frontier:Array(String)}" in out_half[1]
+    assert "object IN {frontier:Array(String)}" in in_half[1]
+
+
+@pytest.mark.parametrize(
+    "typed, rank_by, windowed",
+    [(False, "co_occur", False), (True, "specificity", False), (True, "co_occur", True)],
+)
+def test_a_closure_hop_is_typed_ranked_by_co_occurrence_and_not_windowed(
+    typed: bool, rank_by: str, windowed: bool
+) -> None:
+    with pytest.raises(ValueError, match="closure hop"):
+        _traverse_hop_sql(
+            typed=typed,
+            relation_predicate="",
+            validity_predicate="",
+            rank_by=rank_by,
+            supported=True,
+            windowed=windowed,
+            closure="out",
+        )

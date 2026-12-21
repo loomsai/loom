@@ -557,6 +557,71 @@ async def test_an_mcp_body_the_pool_cannot_hold_is_an_http_refusal(
     assert r.status_code == 413 and r.json()["detail"]["code"] == "PAYLOAD_TOO_LARGE"
 
 
+async def test_a_batch_op_is_shed_at_its_share_of_the_pool_while_a_read_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The class comes from the path, before the body is read: with half the pool in
+    flight a bulk write gets 429 naming its class, and a search still runs."""
+    monkeypatch.setattr(settings, "admission_share_batch", 0.5)
+    gate = _Gate()
+    app = _app(gate)
+
+    @app.post("/v1/knowledge.bulk_add")
+    @app.post("/v1/memory.search")
+    async def op() -> dict[str, Any]:
+        return {}
+
+    async with _client(app) as c:
+        busy = [asyncio.create_task(c.get("/wait")) for _ in range(2)]
+        await _until(lambda: gate.entered == 2)
+        r = await c.post("/v1/knowledge.bulk_add", json={})
+        assert r.status_code == 429 and 1 <= int(r.headers["Retry-After"]) <= 3
+        detail = r.json()["detail"]
+        assert detail["code"] == "SERVER_BUSY" and detail["reason"] == "requests"
+        assert detail["criticality"] == "batch"
+        assert (await c.post("/v1/memory.search", json={})).status_code == 200
+        gate.open.set()
+        await asyncio.gather(*busy)
+        assert (await c.post("/v1/knowledge.bulk_add", json={})).status_code == 200
+
+
+@pytest.mark.usefixtures("_anonymous")
+async def test_an_mcp_entry_is_shed_by_the_class_of_the_op_it_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`loom_op` naming a bulk write is refused inside the batch at the batch share, while
+    a read and an `initialize` beside it answer."""
+    monkeypatch.setattr(settings, "admission_share_batch", 0.5)
+    gate = _Gate()
+    app = _mcp_app(gate, monkeypatch)
+
+    @app.get("/wait")
+    async def wait() -> dict[str, Any]:
+        await gate.wait()
+        return {}
+
+    bulk = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "loom_op", "arguments": {"op": "knowledge.bulk_add"}},
+    }
+    init = {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}
+    async with _client(app) as c:
+        busy = [asyncio.create_task(c.get("/wait")) for _ in range(2)]
+        await _until(lambda: gate.entered == 2)
+        r = await c.post("/mcp", json=[bulk, _call(2, "loom_memory_search"), init])
+        gate.open.set()
+        await asyncio.gather(*busy)
+    assert r.status_code == 200
+    refused, read, frame = r.json()
+    assert refused["id"] == 1 and refused["result"]["isError"] is True
+    body = refused["result"]["structuredContent"]
+    assert body["code"] == "SERVER_BUSY" and body["criticality"] == "batch"
+    assert read == {"jsonrpc": "2.0", "id": 2, "result": {"slot": "requests"}}
+    assert frame["id"] == 3 and frame["result"] == {"slot": "requests"}
+
+
 async def test_a_nested_request_takes_no_slot_and_reserves_no_bytes() -> None:
     """An assistant's tool call runs through the in-process transport inside the answer:
     with the request pool full it is still served, and holds nothing of its own."""

@@ -22,7 +22,7 @@ vi.mock("../api/structure", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/structure")>()),
   listRecordSchemas: vi.fn(),
   getProfileSchema: vi.fn(async () => ({ found: false, json_schema: {}, updated_by: "", updated_at: null })),
-  listOntology: vi.fn(async () => []),
+  listOntology: vi.fn(async () => ({ entries: [], delivery: null })),
   listCategories: vi.fn(async () => []),
 }));
 import { listRecordSchemas } from "../api/structure";

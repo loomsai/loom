@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.store import code_links as store
 from server.settings import settings
 from tests.unit import clickhouse_local
@@ -182,9 +183,10 @@ async def test_reads_are_scoped_as_their_callers_rely_on() -> None:
     assert await store.policy_due("o", "c", "v", limit=50, ch=ch) == ["m"]
     assert ch.sql[-1][1]["lim"] == 50
     assert await store.code_namespaces(ch=ch) == [("o", "c")]
-    assert await store.served_heads("o", [], ch=ch) == []
-    await store.served_heads("o", [("n", "k"), ("n", "k")], ch=ch)
-    assert ch.sql[-1][1]["keys"] == [("n", "k")]
+    assert await store.served_heads("o", [], scope=WHOLE_NAMESPACE, ch=ch) == []
+    ident = ("n", "a", "-", "-", "k")
+    await store.served_heads("o", [ident, ident], scope=WHOLE_NAMESPACE, ch=ch)
+    assert ch.sql[-1][1]["idents"] == [ident]
     assert await store.queue_horizon(ch=ch) == 7
     assert await store.queue_tail(ch=ch) == (1, 2, "o", "n", "a", "-", "-", "k")
     assert await store.for_identities([], ch=ch) == []

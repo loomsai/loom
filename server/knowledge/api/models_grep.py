@@ -3,15 +3,17 @@ matches a pattern, a page at a time."""
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
 from server.knowledge.api.models_knowledge import NamedNamespaces
 from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 
-class KnowledgeGrepInput(BaseModel):
+class KnowledgeGrepInput(ReplyChars):
     """Every line of the namespace's documents that matches a pattern, in path and line order."""
 
     org: str
@@ -55,9 +57,9 @@ class GrepLine(BaseModel):
     text: str
     # The lines just before it, in order, at most `context`; a line this answer already
     # returned is not repeated.
-    context_before: list[str] = Field(default_factory=list)
+    context_before: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # The lines just after it, at most `context`, stopping before the next matching line.
-    context_after: list[str] = Field(default_factory=list)
+    context_after: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Why the original hid the passage the line lies in (`hidden_slide`, `hidden_sheet`;
     # any reason with include_hidden); '' for none.
     hidden: str = ""

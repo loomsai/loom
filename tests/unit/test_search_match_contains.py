@@ -31,6 +31,13 @@ from server.knowledge.app.search import (
     lexical_search,
     recent_page,
 )
+from server.knowledge.domain.docset import (
+    HOLDS_NEEDLE,
+    WHOLE_MATCH,
+    DocSetFilter,
+    docset_sql,
+    whole_identifier_bounds,
+)
 from server.knowledge.domain.search_match import MATCH_ALL_MAX_TOKENS, inner_tokens
 from server.knowledge.store import lexical, source_candidates
 from server.settings import settings
@@ -69,13 +76,16 @@ def _local(*chunks: str) -> LocalCH:
     )
 
 
-def _q(**overrides: Any) -> HybridSearchQuery:
+def _q(
+    *, contains: str | None = None, contains_whole: bool = False, **overrides: Any
+) -> HybridSearchQuery:
     base: dict[str, Any] = {
         "org": "o",
         "namespaces": ("ns",),
         "embedding_model": MODEL,
         "query_vec": [0.1] * 3072,
         "top_k": 20,
+        "docset": DocSetFilter(contains=contains, contains_whole=contains_whole),
     }
     return HybridSearchQuery(**{**base, **overrides})
 
@@ -251,7 +261,7 @@ def test_contains_is_a_parameter_never_spliced() -> None:
     asyncio.run(recent_page(_q(contains=HOSTILE, recent=True), ch=ch))
     assert len(ch.calls) == 4
     for sql, params, _settings in ch.calls:
-        assert lexical.HOLDS_NEEDLE in sql
+        assert HOLDS_NEEDLE in sql
         assert params["needle"] == HOSTILE
         assert "100%" not in sql and "it's" not in sql and "done" not in sql
 
@@ -286,10 +296,10 @@ def test_the_guard_names_only_whole_inner_tokens() -> None:
     assert inner_tokens("a-café-b") == []
     assert inner_tokens("a-café au-lait-b") == ["au", "lait"]
 
-    where, params = lexical.holds("max-insert-threads", inner_tokens("max-insert-threads"))
-    assert where == ["hasAllTokens(content_lc, {inner:Array(String)})", lexical.HOLDS_NEEDLE]
+    where, params = docset_sql(DocSetFilter(contains="max-insert-threads"))
+    assert where == ["hasAllTokens(content_lc, {inner:Array(String)})", HOLDS_NEEDLE]
     assert params == {"needle": "max-insert-threads", "inner": ["insert"]}
-    assert lexical.holds("error-42", []) == ([lexical.HOLDS_NEEDLE], {"needle": "error-42"})
+    assert docset_sql(DocSetFilter(contains="error-42")) == ([HOLDS_NEEDLE], {"needle": "error-42"})
 
 
 @needs_clickhouse
@@ -322,7 +332,7 @@ async def test_both_are_hard_filters_on_every_leg(monkeypatch: pytest.MonkeyPatc
         keys=["deploys"],
     )
     terms, bound = lexical.every_token(["harbour", "pilot"])
-    needle, bound_needle = lexical.holds("max-insert-threads", ["insert"])
+    needle, bound_needle = docset_sql(DocSetFilter(contains="max-insert-threads"))
     ch = _Recorder()
     await hybrid_search(q, ch=ch)
     await keys_search(q, ch=ch)
@@ -379,19 +389,25 @@ async def test_both_are_hard_filters_on_every_leg(monkeypatch: pytest.MonkeyPatc
     assert {"match", "contains"} <= set(ks._STORED_CHUNK_FILTERS)
 
 
-async def test_a_statement_without_a_text_term_carries_no_setting() -> None:
-    """A search that sets neither filter sends its statements as before: fails when the
-    text-index setting rides a statement that names no text-index function."""
+async def test_without_a_filter_only_the_lexical_ranking_names_a_text_index() -> None:
+    """A search that sets neither filter: the vector and exact-key statements name no
+    text-index function and carry no setting, and the lexical ranking carries its token
+    guard with direct read off. Fails when the setting rides a statement that names no
+    text-index function, or the guard's statement reads the index directly."""
     ch = _Recorder()
     q = _q(tokens=["harbour"], idfs=[1.0], avgdl=8.0, keys=["deploys"])
     await hybrid_search(q, ch=ch)
     await keys_search(q, ch=ch)
     await lexical_leg.rank(q, ch=ch)
-    assert len(ch.calls) == 3
-    for sql, params, sent in ch.calls:
-        assert sent is None
+    *plain, (ranking, ranked, sent) = ch.calls
+    assert len(plain) == 2
+    for sql, params, plain_sent in plain:
+        assert plain_sent is None
         assert "Tokens(" not in sql and "position(" not in sql
         assert "needle" not in params and "inner" not in params
+    assert sent == DIRECT_READ_OFF and ranked["itoks"] == ["harbour"]
+    assert "hasAllTokens(" not in ranking and "position(" not in ranking
+    assert "needle" not in ranked and "inner" not in ranked
 
 
 def test_a_literal_of_one_hyphen_is_a_filter_like_any_other(
@@ -430,7 +446,7 @@ async def test_contains_alone_with_recent_needs_no_token(monkeypatch: pytest.Mon
     reads = _chunk_reads(ch)
     assert len(reads) == 2
     for read in reads:
-        assert f"PREWHERE {lexical.HOLDS_NEEDLE}" in read.sql
+        assert f"PREWHERE {HOLDS_NEEDLE}" in read.sql
         assert "hasAnyTokens" not in read.sql and "toks" not in read.params
         assert read.params["needle"] == "error-42-abc" and read.params["inner"] == ["42"]
         assert "query_plan_direct_read_from_text_index = 0" in read.sql
@@ -438,6 +454,29 @@ async def test_contains_alone_with_recent_needs_no_token(monkeypatch: pytest.Mon
         await ks.handle_knowledge_search(_input(query="? !", **recent))
     assert "contains" in refused.value.message
     assert len(_chunk_reads(ch)) == 2
+
+
+async def test_a_whole_literal_alone_with_recent_filters_by_its_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A search ordered by date with a literal matched as a whole identifier and no word
+    keeps the literal's position term first in PREWHERE and adds the bounded match to
+    its WHERE, with the bounds bound as parameters. Fails when the request's flag does
+    not reach the statement, or the match is read before the position term."""
+    ch = _handler(monkeypatch)
+    recent = {"search_mode": "lexical", "order": "recent", "namespaces": ["n"]}
+    out = await ks.handle_knowledge_search(
+        _input(query="", contains="error-42-abc", contains_whole=True, **recent)
+    )
+    assert out.results == [] and out.next_cursor is None
+    (read,) = _chunk_reads(ch)
+    prewhere, where = read.sql.split("PREWHERE", 1)[1].split("WHERE", 1)
+    assert HOLDS_NEEDLE in prewhere and WHOLE_MATCH not in prewhere
+    assert WHOLE_MATCH in where
+    assert read.params["needle"] == "error-42-abc" and read.params["inner"] == ["42"]
+    assert (read.params["whole_l"], read.params["whole_r"]) == whole_identifier_bounds(
+        "error-42-abc"
+    )
 
 
 @needs_clickhouse

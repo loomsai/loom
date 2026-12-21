@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from server import __version__
-from server.transport.arg_check import shown_name
+from server.core.listed_names import shown_name
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
 SERVER_INFO = {"name": "loom", "version": __version__}
@@ -92,9 +92,10 @@ def cache_hints(ttl_ms: int, scope: str) -> dict[str, Any]:
 # Writes are attributed to the actual client (Cursor, Claude Code, and others), not a
 # blanket default. The `initialize` handshake's `params.clientInfo.name` is
 # the only self-identification the protocol gives us; we slugify it into an
-# agent id. The transport is stateless, so we cache the name against the
-# `Mcp-Session-Id` header to correlate `initialize` with later `tools/call`
-# POSTs. A cache miss falls back to the default agent — never a regression.
+# agent id. The transport is stateless, so we keep the name for the caller's
+# session (the token's org, subject and pinned end user and the `Mcp-Session-Id`
+# header together) to correlate `initialize` with later `tools/call` POSTs. A miss
+# reads the agent a server-assigned id names, else the default agent.
 
 _DEFAULT_MCP_AGENT = "claude-desktop"
 

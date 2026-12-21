@@ -1,8 +1,8 @@
 """An MCP `decision.record` that names no run carries the run the `X-Loom-Run-Id` header
 claims, when that run is an active run of the caller in the connection's default
 namespace; any other claim, any other op and a named run keep what the session stamp
-left. The check runs once the call is admitted and a positive answer is kept per MCP
-session and token. Handlers and the run read are stubbed; no ClickHouse."""
+left. The check runs once the call is admitted and a positive answer is kept for the
+caller's MCP session. Handlers and the run read are stubbed; no ClickHouse."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ DECISION = {
     "reasoning": "one process reads it",
     "outcome": "a process-local TTL cache",
 }
-MAYA = SimpleNamespace(subject="sa:maya")
+MAYA = SimpleNamespace(subject="sa:maya", org="acme")
 
 
 class _Checks:
@@ -125,7 +125,7 @@ def test_an_unstamped_call_still_takes_the_claim(
     checks = _checks(monkeypatch, True)
     session = "s"
     if unstamped == "begin-failed":
-        run_id = mcp_runs.session_label(session, DEFAULTS, mcp_runs.Caller().subject)
+        run_id = mcp_runs.session_label(session, DEFAULTS, mcp_runs.Caller().subject, "")
         mcp_runs._BEGIN_FAILED_AT.put(run_id, time.monotonic())
     else:
         session = ""
@@ -176,13 +176,20 @@ def test_other_ops_are_not_claimed(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_positive_answer_is_cached_per_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One check per MCP session and token: another session, or another token sending
-    the same session id, is checked on its own."""
+    """One check per caller's MCP session: another session, or a token of another subject
+    or of another org claim sending the same session id, is checked on its own."""
     checks = _checks(monkeypatch, True)
     for _ in range(2):
         assert _call("decision.record", DECISION).input_obj.run_id == CLAIM
     assert len(checks.asked) == 1
     _call("decision.record", DECISION, session="s2")
     assert len(checks.asked) == 2
-    _call("decision.record", DECISION, auth=SimpleNamespace(subject="sa:omar"))
+    _call("decision.record", DECISION, auth=SimpleNamespace(subject="sa:omar", org="acme"))
     assert len(checks.asked) == 3
+    # The same subject under a token of every org, acting in the same org and namespace.
+    every_org = SimpleNamespace(subject="sa:maya", org="*")
+    for _ in range(2):
+        assert _call("decision.record", DECISION, auth=every_org).input_obj.run_id == CLAIM
+    assert len(checks.asked) == 4
+    _call("decision.record", DECISION)
+    assert len(checks.asked) == 4

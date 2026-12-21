@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import os
 import re
 import time
 from collections.abc import AsyncIterator
 
 from server.code.app.index.repo_modes import lock_file_mode, prepare_lock_file
+from server.core.file_lock import lock_exclusive
 
 # A clone's temp tree beside its mirror: `<mirror>.partial-<pid>-<monotonic ns>`.
 _PARTIAL = re.compile(r"\A(.+)\.partial-\d+-\d+")  # fullmatch only
@@ -37,7 +37,7 @@ def try_lock(path: str) -> int | None:
     except OSError:
         return None
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_exclusive(fd)
     except OSError:
         os.close(fd)
         return None
@@ -54,7 +54,7 @@ async def lock_file(path: str) -> int:
     try:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_exclusive(fd)
                 return fd
             except BlockingIOError:
                 await asyncio.sleep(0.5)

@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "../../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Org, OrgClaimed } from "../../api/orgs";
+import type { Org, OrgClaimed, QuotaList, QuotaStanding } from "../../api/orgs";
 import { useStore } from "../../lib/state";
 
 const api = vi.hoisted(() => ({
@@ -10,6 +10,8 @@ const api = vi.hoisted(() => ({
   createOrg: vi.fn(),
   updateOrg: vi.fn(),
   deleteOrg: vi.fn(),
+  listQuotas: vi.fn(),
+  setQuota: vi.fn(),
 }));
 vi.mock("../../api/orgs", async (orig) => ({ ...(await orig<typeof import("../../api/orgs")>()), ...api }));
 // The confirm dialog renders in the app shell, not here: every confirmation says yes.
@@ -21,7 +23,13 @@ vi.mock("../../components/Toast", async (orig) => ({
   toastErrorLine: vi.fn(),
 }));
 
+vi.mock("../../lib/navigation", async (orig) => ({
+  ...(await orig<typeof import("../../lib/navigation")>()),
+  replacePage: vi.fn(),
+}));
+
 import { confirmAction } from "../../components/ConfirmDialog";
+import { replacePage } from "../../lib/navigation";
 import { toast, toastErrorLine } from "../../components/Toast";
 import { ApiError } from "../../lib/errors";
 import { axeViolations } from "../../test/axe";
@@ -69,9 +77,16 @@ const menuOf = async (name: string) => {
   return (await screen.findAllByRole("menuitem")).map((i) => i.textContent);
 };
 
+// A server that does not serve the limits read (an older build) shows no limits.
+const NOT_SERVED = new ApiError({ status: 404, code: "NOT_FOUND", message: "Not Found" });
+
 beforeEach(() => {
   api.listOrgs.mockResolvedValue({ orgs: ROWS, next_cursor: "" });
-  useStore.setState({ whoami: { authenticated: true, org: "root", roles: ["platform_admin"] } as never });
+  api.listQuotas.mockRejectedValue(NOT_SERVED);
+  useStore.setState({
+    whoami: { authenticated: true, org: "root", roles: ["platform_admin"] } as never,
+    identity: null,
+  });
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -160,6 +175,33 @@ describe("Orgs", () => {
     expect(screen.getByText(/signs up for one/)).toBeInTheDocument();
   });
 
+  // With no router an org serves as its tokens' claim: one holding data may have no row.
+  it("lists the orgs in use with no directory row and registers one", async () => {
+    api.listOrgs.mockResolvedValueOnce({ orgs: [], next_cursor: "", unregistered: ["acme", "oth"] });
+    render(<Orgs />);
+    expect(await screen.findByText("2 orgs hold data with no directory row")).toBeInTheDocument();
+    expect(screen.getByText(/whoever redeems it becomes its org admin/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Register oth" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create org" });
+    const name = within(dialog).getByLabelText(/^Name/);
+    expect(name).toHaveValue("oth");
+    expect(within(dialog).getByText(/oth already holds data/)).toBeInTheDocument();
+    // A name nobody uses is created with no warning; one in use, typed, warns too.
+    fireEvent.change(name, { target: { value: "new-org" } });
+    expect(within(dialog).queryByText(/already holds data/)).toBeNull();
+    fireEvent.change(name, { target: { value: "acme" } });
+    expect(within(dialog).getByText(/acme already holds data/)).toBeInTheDocument();
+  });
+
+  it("keeps the orgs in use past Load more", async () => {
+    api.listOrgs.mockResolvedValueOnce({ orgs: [ROWS[0]], next_cursor: "acme", unregistered: ["oth"] });
+    render(<Orgs />);
+    api.listOrgs.mockResolvedValueOnce({ orgs: [ROWS[1]], next_cursor: "" });
+    await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await screen.findByText("beta");
+    expect(screen.getByRole("button", { name: "Register oth" })).toBeInTheDocument();
+  });
+
   it("says no org matches the filters, and Clear filters drops both", async () => {
     render(<Orgs />);
     await screen.findByRole("table", { name: "Orgs" });
@@ -214,13 +256,38 @@ describe("Orgs", () => {
       owner_claim: "",
     }));
     render(<Orgs />);
-    expect(await menuOf("acme")).toEqual(["Edit display name", "Issue owner claim", "Suspend"]);
+    expect(await menuOf("acme")).toEqual(["Open in dashboard", "Edit display name", "Issue owner claim", "Suspend"]);
     await userEvent.click(screen.getByRole("menuitem", { name: "Suspend" }));
     await waitFor(() => expect(api.updateOrg).toHaveBeenCalledWith(ROWS[0], { state: "suspended" }));
     expect(vi.mocked(confirmAction).mock.calls[0]?.[0].message).toMatch(/Nothing is deleted/);
     expect(await menuOf("beta")).toEqual(["Edit display name", "Issue owner claim", "Reactivate", "Delete"]);
     await userEvent.click(screen.getByRole("menuitem", { name: "Reactivate" }));
     await waitFor(() => expect(api.updateOrg).toHaveBeenLastCalledWith(ROWS[1], { state: "active" }));
+  });
+
+  it("opens an active org in the dashboard for this tab, and the token's own org again", async () => {
+    useStore.setState({ identity: { org: "acme", namespace: "", agent: "loom-ui" } });
+    render(<Orgs />);
+    // Not the org the dashboard shows, and not an org that does not serve.
+    expect(await menuOf("acme")).not.toContain("Open in dashboard");
+    await userEvent.keyboard("{Escape}");
+    expect(await menuOf("beta")).not.toContain("Open in dashboard");
+    await userEvent.keyboard("{Escape}");
+    cleanup();
+    useStore.setState({ identity: { org: "root", namespace: "", agent: "loom-ui" } });
+    render(<Orgs />);
+    await menuOf("acme");
+    await userEvent.click(screen.getByRole("menuitem", { name: "Open in dashboard" }));
+    expect(sessionStorage.getItem("loom_opened_org_v1")).toBe("acme");
+    expect(replacePage).toHaveBeenCalledWith("/admin/users");
+    // From another org, the token's own org (`root`) is opened by forgetting the pick.
+    cleanup();
+    api.listOrgs.mockResolvedValue({ orgs: [...ROWS, org({ name: "root" })], next_cursor: "" });
+    useStore.setState({ identity: { org: "acme", namespace: "", agent: "loom-ui" } });
+    render(<Orgs />);
+    await menuOf("root");
+    await userEvent.click(screen.getByRole("menuitem", { name: "Open in dashboard" }));
+    expect(sessionStorage.getItem("loom_opened_org_v1")).toBeNull();
   });
 
   it("does not offer the suspension of the org the token acts in", async () => {
@@ -408,5 +475,163 @@ describe("Orgs", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Display name of acme" })).toBeNull());
     expect(toast).toHaveBeenCalledWith("Saved the display name of acme", "ok");
     expect(api.updateOrg).toHaveBeenCalledTimes(1);
+  });
+});
+
+const standing = (
+  unit: QuotaStanding["unit"],
+  usage: number | null,
+  limit: number,
+  over: Partial<QuotaStanding> = {},
+) =>
+  ({
+    unit,
+    own: null,
+    default: limit,
+    limit,
+    usage,
+    usage_unread: false,
+    ratio: usage === null || limit === 0 ? null : usage / limit,
+    enforced: true,
+    ...over,
+  }) satisfies QuotaStanding;
+
+const quotas = (orgs: Record<string, QuotaStanding[]>, authority: QuotaList["authority"] = "postgres"): QuotaList => ({
+  orgs: Object.entries(orgs).map(([o, units]) => ({ org: o, units })),
+  authority,
+  near_ratio: 0.8,
+});
+
+const units = (documents: number, own: number | null = null) => [
+  standing("memories", null, 0),
+  standing("documents", documents, 1000, { own }),
+  standing("code_repos", 2, 20),
+];
+
+describe("Orgs limits", () => {
+  it("shows each org's limits with their usage, the near and at-limit states in words", async () => {
+    api.listQuotas.mockResolvedValue(quotas({ acme: units(820), beta: units(1000), gamma: units(790) }));
+    const { container } = render(<Orgs />);
+    const table = await screen.findByRole("table", { name: "Orgs" });
+    expect(await within(table).findByRole("columnheader", { name: "Limits" })).toBeInTheDocument();
+    expect(api.listQuotas).toHaveBeenCalledWith(["acme", "beta", "gamma", "delta"], expect.anything());
+    const row = (name: string) => within(within(table).getByText(name).closest("tr")!);
+    expect(row("acme").getByText("820 / 1,000 (82%) near limit")).toBeInTheDocument();
+    expect(row("beta").getByText("1,000 / 1,000 (100%) at limit")).toBeInTheDocument();
+    expect(row("gamma").getByText("790 / 1,000 (79%)")).toBeInTheDocument();
+    expect(row("gamma").queryByText(/near limit|at limit/)).toBeNull();
+    expect(row("acme").getByText("no limit")).toBeInTheDocument();
+    expect(row("acme").getByText("2 / 20 (10%)")).toBeInTheDocument();
+    // delta was not answered: its limits cell, like its empty display name, is a dash.
+    expect(row("delta").getAllByText("—")).toHaveLength(2);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("says when an org is not counted yet, and when its count could not be read", async () => {
+    api.listQuotas.mockResolvedValue(
+      quotas({
+        acme: [standing("documents", null, 1000)],
+        beta: [standing("documents", null, 1000, { usage_unread: true })],
+      }),
+    );
+    render(<Orgs />);
+    const table = await screen.findByRole("table", { name: "Orgs" });
+    const row = (name: string) => within(within(table).getByText(name).closest("tr")!);
+    expect(await row("acme").findByText("usage not counted yet, limit 1,000")).toBeInTheDocument();
+    expect(row("beta").getByText("usage unavailable, limit 1,000")).toBeInTheDocument();
+  });
+
+  it("keeps the orgs Load more read when the first page's limits answer last", async () => {
+    api.listOrgs.mockResolvedValueOnce({ orgs: [ROWS[0]], next_cursor: "acme" });
+    let firstPage: (answer: QuotaList) => void = () => {};
+    api.listQuotas.mockImplementationOnce(() => new Promise<QuotaList>((resolve) => (firstPage = resolve)));
+    render(<Orgs />);
+    api.listOrgs.mockResolvedValueOnce({ orgs: [ROWS[1]], next_cursor: "" });
+    api.listQuotas.mockResolvedValueOnce(quotas({ beta: units(10) }));
+    await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("10 / 1,000 (1%)")).toBeInTheDocument();
+    firstPage(quotas({ acme: units(820) }));
+    expect(await screen.findByText("820 / 1,000 (82%) near limit")).toBeInTheDocument();
+    expect(screen.getByText("10 / 1,000 (1%)")).toBeInTheDocument();
+  });
+
+  it("sets an org's own limit from its menu and redraws the row", async () => {
+    api.listQuotas.mockResolvedValue(quotas({ acme: units(820) }));
+    api.setQuota.mockResolvedValue({ ok: true });
+    render(<Orgs />);
+    await screen.findByText("820 / 1,000 (82%) near limit");
+    expect(await menuOf("acme")).toEqual([
+      "Open in dashboard",
+      "Edit display name",
+      "Issue owner claim",
+      "Set limit…",
+      "Suspend",
+    ]);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Set limit…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Limit of acme" });
+    await pick("Unit", "documents");
+    const field = within(dialog).getByLabelText("Limit");
+    fireEvent.change(field, { target: { value: "0" } });
+    expect(within(dialog).getByText("Enter a whole number from 1 up.")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    // No own limit to clear yet.
+    expect(within(dialog).queryByRole("button", { name: "Clear" })).toBeNull();
+    fireEvent.change(field, { target: { value: "2000" } });
+    api.listQuotas.mockResolvedValue(quotas({ acme: units(820, 2000) }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.setQuota).toHaveBeenCalledWith("acme", "documents", 2000));
+    await waitFor(() => expect(api.listQuotas).toHaveBeenLastCalledWith(["acme"], undefined));
+    expect(screen.queryByRole("dialog", { name: "Limit of acme" })).toBeNull();
+    expect(toast).toHaveBeenCalledWith("Set the documents limit of acme", "ok");
+  });
+
+  it("clears an org's own limit so the default applies again", async () => {
+    const own = [standing("documents", 820, 2000, { own: 2000, default: 1000 }), standing("code_repos", 2, 20)];
+    api.listQuotas.mockResolvedValue(quotas({ acme: own }));
+    api.setQuota.mockResolvedValue({ ok: true });
+    render(<Orgs />);
+    await screen.findByText("820 / 2,000 (41%)");
+    await menuOf("acme");
+    await userEvent.click(screen.getByRole("menuitem", { name: "Set limit…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Limit of acme" });
+    expect(within(dialog).getByLabelText("Limit")).toHaveValue(2000);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(api.setQuota).toHaveBeenCalledWith("acme", "documents", null));
+  });
+
+  it("offers only the repository limit on a ClickHouse-only deployment and says why", async () => {
+    const chOnly = [
+      standing("memories", null, 0, { enforced: false }),
+      standing("documents", null, 0, { enforced: false }),
+      standing("code_repos", 2, 20),
+    ];
+    api.listQuotas.mockResolvedValue(quotas({ acme: chOnly }, "clickhouse"));
+    render(<Orgs />);
+    expect(
+      await screen.findByText(
+        "Org memory and document limits need the Postgres memory authority; none holds on this deployment.",
+      ),
+    ).toBeInTheDocument();
+    const table = screen.getByRole("table", { name: "Orgs" });
+    expect(within(table).queryByText("Memories")).toBeNull();
+    expect(within(table).getByText("2 / 20 (10%)")).toBeInTheDocument();
+    await menuOf("acme");
+    await userEvent.click(screen.getByRole("menuitem", { name: "Set limit…" }));
+    await screen.findByRole("dialog", { name: "Limit of acme" });
+    await userEvent.click(screen.getByRole("button", { name: "Unit" }));
+    const offered = [...document.querySelectorAll<HTMLElement>("[cui-select-item]")].map((i) => i.dataset.value);
+    expect(offered).toEqual(["code_repos"]);
+  });
+
+  it.each([
+    ["refuses the read", new ApiError({ status: 403, code: "AUTH_INSUFFICIENT", message: "no" })],
+    ["does not serve it", NOT_SERVED],
+  ])("draws no limits and no control when the server %s", async (_, refusal) => {
+    api.listQuotas.mockRejectedValue(refusal);
+    render(<Orgs />);
+    const table = await screen.findByRole("table", { name: "Orgs" });
+    await waitFor(() => expect(api.listQuotas).toHaveBeenCalled());
+    expect(within(table).queryByRole("columnheader", { name: "Limits" })).toBeNull();
+    expect(await menuOf("acme")).not.toContain("Set limit…");
   });
 });

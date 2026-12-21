@@ -228,7 +228,15 @@ by its version, and the drawer shows who wrote each, when, its source and the pe
 stood for, then the difference of the two texts, or why a side has none.
 
 A tombstone is a version too, so a delete shows in history. `memory.restore` can
-reverse an automatic tombstone within 14 days when no permanent refusal exists.
+reverse an automatic tombstone within 14 days when no permanent refusal exists. The row
+comes back with the status it had before the delete, read from the version below a
+tombstone that recorded `tombstoned` (`memory.dedup_resolve`, a blacklist sweep, a
+`conflicts.resolve` `contract`). A duplicate whose canonical is no longer served, and a
+`conflicted` row that no peer still in conflict lists back, come back `active`. A live row
+whose status is still `tombstoned` has no delete time, so a `memory.restore` call brings
+it back at any age, at its status before the delete. If it was a duplicate whose
+`duplicate_of` is now empty, it comes back `active`. The dashboard lists such a row as
+live and offers no Restore for it.
 
 `memory.history` lists a revision, a delete aside, only where a read of that version
 would serve it or answer with its marker, and returns its text only where that read
@@ -396,7 +404,15 @@ on every row from the token and the operation. The `source_class` values are in
   turns is in the caller's [session reach](../../architecture/security.md#session-reach),
   and when the namespace directory or the thread could not be read, which `degraded` names
   as `thread_unread`);
-- the authored links (`memory.link`) touching the row.
+- the authored links (`memory.link`) touching the row;
+- for a key a copy wrote (`memory.copy_to`, `memory.cross_promote`, a copy rule's run),
+  `copied_from_namespace` and `copied_from_memory_id`, the lineage the copy stores, and
+  `copied_from_key`, the source's key while it is live there. Later writes to the key keep
+  the lineage, so the three describe the key's history, and the label describes the live
+  version's own trace. All three are "" for a caller who does not read the source
+  namespace, and when the read of the source fails, which `degraded` names as
+  `copied_unread`. A `memory:<namespace>/<key>` trace is labelled from its text, as an
+  `app` trace is: "From <namespace> · <key>".
 
 The first rule that matches the trace names the kind. The `source` of a listed
 [proposal](writing.md#proposals) names its `kind` by the same rules.
@@ -409,6 +425,7 @@ The first rule that matches the trace names the kind. The `source` of a listed
 | `run:<run>`                                               | `run`          |
 | `contrast:<session><<session>`                            | `contrast`     |
 | `curated_doc://<address>#<heading>`                       | `document`     |
+| `memory:<namespace>/<key>` (not `memory://`)              | `memory`       |
 | `extract:...`, `pipeline:set_from_messages`               | `extracted`    |
 | `observe...`                                              | `observed`     |
 | `consolidate...`, `memory.consolidate`, `profile.fold...` | `consolidated` |
@@ -424,8 +441,8 @@ published carries the trace `correction:<correction_id>:<item>`, the reviewer as
 grade `cited` with the references to the cited revisions. A `memory.update` that keeps
 the text keeps the trace; a `memory.set` or `memory.pin` of the row, a revision that
 holds another text, a copy of the row and a restored row drop it. The server alone writes a `source_trace` that
-starts with `memory.delete_version:`, `copy_rule:` or `correction:`: a caller's write
-that carries one is refused with 422.
+starts with `memory.delete_version:`, `copy_rule:`, `correction:` or `memory.set_aside:`:
+a caller's write that carries one is refused with 422.
 
 The [knowledge factory walkthrough](../../use-cases/knowledge-factory.md#revise-the-lesson-and-verify-its-history)
 shows how to revise a saved lesson after its source changes and check the new
@@ -538,8 +555,8 @@ with who verified each and when
 For a decision, the attestation is not the whole story. Every confirmation of a decision
 is a review record in `loom.decision_reviews`, and the records are what is true:
 `verified_by`, `verified_at` and `verified_sha256` are their projection. Every read of a
-decision (`memory.get`, `memory.get_by_id`, search, recall, a list, `decision.chain`)
-serves `confirmation`, folded from its records:
+decision (`memory.get`, `memory.get_by_id`, search, recall, a list, `memory.chain`'s
+`seed_decision`) serves `confirmation`, folded from its records:
 
 | `confirmation` field | Meaning                                                                                                                                                           |
 | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -676,12 +693,16 @@ or `roles_unread` in `degraded`.
 
 A review runs under the decision's review lease and decides on the head it reads there:
 two reviews of one decision are ordered, and a review whose decision changed while it
-waited answers 409. A repeat writes no record and finishes any write an earlier attempt
-left undone. A mark always beats a later write by the decision extractor; any other write
-after a review's record (a person's edit, another path's reject) wins over it. The audit
-row (`decision.review`) names the decision, the action, the hashes, the record, whether
-the caller took part, and for a withdraw whether it reopened the decision as an admin;
-never the reason, the note or a field's text.
+waited answers 409. A correction whose decision was deleted, before or during its write,
+answers the 404 of a decision that is not there (`no decision with that id`); one whose
+writer has no live record with the decision still there answers 404 `the decision has no
+live record to correct; read it again`; one whose decision changed otherwise answers the
+same 409. Both 404s carry the `memory_id`. A repeat writes no record and finishes any
+write an earlier attempt left undone. A mark always beats a later write by the decision
+extractor; any other write after a review's record (a person's edit, another path's
+reject) wins over it. The audit row (`decision.review`) names the decision, the action,
+the hashes, the record, whether the caller took part, and for a withdraw whether it
+reopened the decision as an admin; never the reason, the note or a field's text.
 
 | Surface        | Confirm, correct, mark wrong or withdraw                                                                                                                                |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -713,7 +734,7 @@ personal detail that leaked into an earlier version.
 
 | Where                                                                 | What happens                                                                                                                                                                                                               |
 | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `loom.memory`, `loom.memory_versions`                                 | `value` becomes `"[REDACTED]"`; `value_json`, `evidence`, `rejection_reason`, `entities` and `concepts` are cleared.                                                                                                       |
+| `loom.memory`, `loom.memory_versions`                                 | `value` becomes `"[REDACTED]"`; `value_json`, `evidence`, `rejection_reason`, `entities` and `concepts` are cleared, and a set-aside note (its `set-aside-note:` tag) is dropped while every other tag stays.              |
 | `loom.memory_embeddings`, `loom.memory_chunks`                        | Rows whose excerpt or chunk hash is not the live head's are deleted; the live head's rows stay.                                                                                                                            |
 | The user's profile versions built from the memory                     | Every version whose trace names the memory is scrubbed the same way, the live head included, with its key's derived rows.                                                                                                  |
 | `loom.shared`, a copy promoted from the key                           | Every version whose `value` is the redacted text becomes `"[REDACTED]"`, and its search rows are deleted. A live copy stays promoted until an admin demotes it.                                                            |
@@ -725,7 +746,11 @@ the version: `memory.record.history` of that record returns nothing, and
 redacted version row stays as the marker. A record that states the redacted text is
 deleted whichever version of the key it was written with, the live head's aside. The
 key's other records keep every field; a conflict row that named the deleted record goes
-with it.
+with it, and so does a decision proposal built on it (`loom.decision_proposals`), which
+holds the record with the changes its source stated. A decision's lineage edges stay:
+their quotes are the source document's words, which the decision cascade empties once
+the document is removed for privacy, and so does an erasure of the document's writer or
+namespace.
 
 A record under a schema named `requirement`, `hypothesis`, `experiment` or `decision` is
 that kind's record here, whether Loom or a caller registered the schema
@@ -744,10 +769,15 @@ scrubs the named version again, and each copy or profile version it reaches that
 redacted and still stores a reason. `memory.history` returns no reason for a redacted
 version, whatever is stored.
 
+A set-aside note (`memory.set_aside`) is free text a person wrote about the row, so a
+scrubbed version loses it and keeps its other set-aside tags. The live head keeps its
+note, as it keeps its text: to take a note out of what is served, set the row aside again
+with another note, or restore it.
+
 - When a decision's row was revised without a new record (`memory.update_by_id`), the
   key's active record is the one written with the older version. Redacting that version
-  deletes it, and the decision reads as a row without a record (`decision.chain` shows no
-  decision for it, `decision.outcome` answers 404) until it is recorded again.
+  deletes it, and the decision reads as a row without a record (`memory.chain` serves no
+  `seed_decision` for it, `decision.outcome` answers 404) until it is recorded again.
 - A record a caller wrote with `memory.record.write` under its own schema, or under the
   `decision` schema with a `memory_id`, is the caller's content, not a copy of a memory
   version: a redaction does not reach it. A record written under the `decision` schema

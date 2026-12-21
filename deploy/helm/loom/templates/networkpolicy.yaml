@@ -6,6 +6,65 @@
 {{- if not (or (kindIs "invalid" $except) (kindIs "slice" $except)) }}
 {{- fail "networkPolicy.egressExcept must be a list of CIDRs" }}
 {{- end }}
+{{- $listed := include "loom.listedComponents" . | fromJsonArray }}
+{{- /* A listed component's policies render before the release policy: Helm applies the
+objects of one kind in render order, so an upgrade creates them before the release
+policy drops the any-address rule, and `-egress-any` narrows only once the newly
+listed component's own policy exists. NetworkPolicies add up: a listed component's
+pods take the release policy and their own. `NotIn` selects every release pod whose
+component is not listed, the helm test pod (which has no component label) included. */}}
+{{- range $component := $listed }}
+{{- $lists := index $.Values.networkPolicy.components $component }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "loom.suffixed" (dict "root" $ "suffix" (printf "egress-%s" $component)) }}
+  labels:
+    {{- include "loom.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "loom.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $component }}
+  policyTypes: [Egress]
+  egress:
+    {{- range $lists.httpsCidrs }}
+    {{- $port := include "loom.egressPort" . }}
+    - to:
+        - ipBlock:
+            cidr: {{ include "loom.egressCidr" (dict "cidr" .cidr "except" $.Values.networkPolicy.egressExcept) | quote }}
+      ports:
+        - { port: {{ $port }}, protocol: TCP }
+    {{- end }}
+    {{- range $lists.httpsPods }}
+    {{- $port := include "loom.egressPort" . }}
+    - to:
+        - {{ include "loom.egressPodPeer" . | nindent 10 | trim }}
+      ports:
+        - { port: {{ $port }}, protocol: TCP }
+    {{- end }}
+---
+{{- end }}
+{{- if $listed }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "loom.suffixed" (dict "root" . "suffix" "egress-any") }}
+  labels:
+    {{- include "loom.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "loom.selectorLabels" . | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values: {{ toJson $listed }}
+  policyTypes: [Egress]
+  egress:
+    {{- include "loom.anyAddressEgress" . | nindent 4 }}
+---
+{{- end }}
 {{- /* Off: every pod and every address but `egressExcept`; pods are named apart
 because engines differ on whether an ipBlock matches pod IPs. A missing
 `guardMetadata` counts as on: `helm upgrade --reuse-values` keeps the old values. */}}
@@ -35,16 +94,7 @@ spec:
               {{- include "loom.selectorLabels" $ | nindent 14 }}
       {{- end }}
   egress:
-    - to:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-        # NodeLocal DNSCache's default address.
-        - ipBlock: { cidr: 169.254.20.10/32 }
-      ports:
-        - { port: 53, protocol: UDP }
-        - { port: 53, protocol: TCP }
+    {{- include "loom.dnsEgress" . | nindent 4 }}
     # helm test reaches the web pods.
     - to:
         - podSelector:
@@ -61,6 +111,14 @@ spec:
       ports:
         - port: 8790
     {{- end }}
+    {{- if include "loom.transcriberEnabled" . }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "loom.transcriberSelectorLabels" . | nindent 14 }}
+      ports:
+        - port: 8790
+    {{- end }}
     {{- if .Values.devClickhouse.enabled }}
     - to:
         - podSelector:
@@ -69,17 +127,9 @@ spec:
       ports:
         - port: 8123
     {{- end }}
-    - to:
-        {{- include "loom.anywhereBut" . | nindent 8 }}
-      ports:
-        - port: 443
-        {{- if and (not .Values.devClickhouse.enabled) (ne (int .Values.clickhouse.port) 443) }}
-        - port: {{ .Values.clickhouse.port }}
-        {{- end }}
-        {{- $pg := include "loom.postgres" . | fromYaml }}
-        {{- if $pg.host }}
-        - port: {{ int $pg.port }}
-        {{- end }}
+    {{- if not $listed }}
+    {{- include "loom.anyAddressEgress" . | nindent 4 }}
+    {{- end }}
     # The EKS Pod Identity agent, which hands out this service account's credentials.
     - to:
         - ipBlock: { cidr: 169.254.170.23/32 }

@@ -106,11 +106,40 @@ def strip_titles(schema: Any, *, _in_properties: bool = False) -> Any:
     return schema
 
 
+# A continuation as an MCP result names it (`next_render.render_nexts`): `{tool,
+# arguments}`, or `{op, arguments}` as the previous build serves it while both serve
+# (docs/architecture/rolling-upgrades.md). The release after this one removes `op`.
+_RENDERED_NEXT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "tool": {"type": "string"},
+        "op": {"type": "string"},
+        "arguments": {"type": "object"},
+    },
+    "additionalProperties": False,
+}
+
+
+def _leaf_served_shape(node: dict[str, Any]) -> dict[str, Any] | None:
+    """Declare what an MCP result serves where its output model says otherwise, so a
+    client that checks `structuredContent` against `outputSchema` accepts it: a
+    continuation (`NextCall`) as rendered for the connection, and a lifecycle without the
+    `current` status the lean pass leaves out of a document hit
+    (`lean_results.lean_evidence`). The models are output-only."""
+    title = node.get("title")
+    if title == "NextCall":
+        return copy.deepcopy(_RENDERED_NEXT)
+    if title == "GuidanceLifecycle" and "status" in node.get("required", ()):
+        return {**node, "required": [k for k in node["required"] if k != "status"]}
+    return None
+
+
 # Match disjoint node types, so application order isn't load-bearing.
 _SCHEMA_LEAF_RULES: tuple[Callable[[dict[str, Any]], dict[str, Any] | None], ...] = (
     _leaf_strip_datetime,
     _leaf_widen_integer,
     _leaf_redact_episodic,
+    _leaf_served_shape,
 )
 
 

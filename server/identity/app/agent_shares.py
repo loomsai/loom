@@ -27,6 +27,7 @@ from server.core.errors import (
     PreconditionFailedError,
     ValidationError,
 )
+from server.core.listed_names import quoted_name
 from server.identity.api.models_grants import (
     GrantsCreateInput,
     GrantsRevokeInput,
@@ -84,7 +85,8 @@ async def handle_grants_share_agent(input: GrantsShareAgentInput) -> GrantsShare
     if await may_be_restricted(input.org, input.namespace):
         # A restricted read needs a grant its admin gave, never a writer's.
         raise AuthInsufficientError(
-            f"{input.namespace} is restricted: only its admin grants it, with grants.create"
+            f"{quoted_name(input.namespace)} is restricted: only its admin grants it, with "
+            "grants.create"
         )
     # Counted as the grantee's token counts them (`agents.with_grants`).
     m = await machines.get(trust)

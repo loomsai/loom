@@ -58,6 +58,14 @@ and from the trailer. Which clients begin a run at all is in the runs page's
 | `loom.code_backport_gaps`     | the nightly set-wide backport report                                                                               | the `code_backport_gaps` worker                                                                                                                                                                                                  |
 | `loom.code_run_links`         | the commits runs made and the pull requests they resolved to, one row a commit                                     | `run.progress` and `run.complete`; the `code_pr_history` worker resolves pending commits to merged PRs and records the runs a PR's `Loom-Run:` trailer names ([commits and pull requests](../runs.md#commits-and-pull-requests)) |
 
+A PR's linked issues are the issues its description closes in the entry's repository: a
+closing keyword (close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved),
+then `#123`, or `owner/name#123` or `https://github.com/owner/name/issues/123` when
+`owner/name` is the entry's `repo`, ignoring case. An entry whose `repo` is
+`host/owner/name` links `#123` alone. A reference with no keyword before it, or inside a
+fenced block, a code span or an HTML comment, links nothing; one in an indented code block
+or in a fence inside a blockquote still links.
+
 The worker uses `LOOM_CODE_GITHUB_TOKEN` or the entry's `github_token`, else GitHub's
 anonymous rate limit. A release-branch namespace holds the PRs merged into that branch,
 so "what changed on 2.4" reads the 2.4 namespace. A Forgejo entry's first sync starts
@@ -894,8 +902,9 @@ At the `standard` and `full` tiers the brief also has a `rationale` section: the
 decisions and constraints (rows typed `decision`, or tagged `decision` or `constraint`,
 active or conflicted as the pre-edit block shows them) in the repository's trunk code
 namespace whose `files` or code links touch the PR's files. It is read on every call, from
-the trunk namespace only when the caller may read it, and never stored with the brief, so
-a decision recorded or changed after the merge shows up on the next read. It reads the
+the trunk namespace only when the caller may read it and the request is not narrowed to
+one user or session, and never stored with the brief, so a decision recorded or changed
+after the merge shows up on the next read. It reads the
 first `LOOM_CODE_REVIEW_BRIEF_RATIONALE_PATHS` (10) changed files, source files first, of
 those the brief stores, and keeps at most `LOOM_CODE_REVIEW_BRIEF_RATIONALE_ROWS` (8)
 rows, those with something to check first. It serves whole rows, `check` rows first and
@@ -929,12 +938,13 @@ The section's verdict is `check` when any row says so, then `unknown`, then `cle
 changed path and every matching row was checked; otherwise it says `unknown`, and the
 causes say what was left: no repository is configured for the namespace (`no_repo`), the
 brief stores no changed path (`no_paths`), the caller may not read the trunk namespace
-(`trunk_not_readable`), a stored changed-path list that may be cut (`paths_maybe_cut`: the
-brief stores the first 50 changed files plus the files of the diff's hunks, up to 200, so
-a list of 50 or more may hold fewer than the PR changed), changed paths of that list not
-read (`paths_not_read`), a path whose read reached its 50 rows (`paths_at_row_ceiling`), a
-path whose code-links read failed (`links_not_read`), or rows the row cap left out that
-had something to check (`rows_not_read`).
+(`trunk_not_readable`), the request is narrowed to one user or session, so no row is read
+(`read_scope_narrowed`), a stored changed-path list that may be cut (`paths_maybe_cut`:
+the brief stores the first 50 changed files plus the files of the diff's hunks, up to 200,
+so a list of 50 or more may hold fewer than the PR changed), changed paths of that list
+not read (`paths_not_read`), a path whose read reached its 50 rows
+(`paths_at_row_ceiling`), a path whose code-links read failed (`links_not_read`), or rows
+the row cap left out that had something to check (`rows_not_read`).
 
 `code.conventions` states the repository's recurring maintainer checks as facts over one
 PR's diff (`pr_number`, `head_sha`, `files` or `diff`), never as opinions; `rules` narrows
@@ -1029,7 +1039,7 @@ once, on its first step.
 | `conventions_failed`       | the `code.conventions` call raised: no step has conventions                                                                                                                                                                                                       |
 | `conventions_unknown:<n>`  | `n` of the seven rules answered `unknown`, as every rule does without the PR's files and diff (a merged PR the PR ledger does not hold, no git mirror on this host, a head the mirror lacks) or after a failed read: no step shows a break such a rule would show |
 | `conventions_left_out:<n>` | `n` evidence rows that show a break on no step: on a file with no step (its change is in no function, such as a list of settings, or the token budget trimmed its rows), or past the three a step carries                                                         |
-| `decisions_unread`         | the rationale read failed, the caller may not read the trunk code namespace, or no repository is configured for the namespace: no step has decisions                                                                                                              |
+| `decisions_unread`         | the rationale read failed, the caller may not read the trunk code namespace, the request is narrowed to one user or session, or no repository is configured for the namespace: no step has decisions                                                              |
 | `decisions_paths_left:<n>` | the rationale read did not read `n` files that have a step: past its path cap, or not among the `paths` rows the brief stores. Their steps have no decisions, whether or not one governs the file                                                                 |
 | `not_ordered:<n>`          | `n` touched definitions the section names in `not_read` and not as rows, so not as steps                                                                                                                                                                          |
 | `step_refs_cut:<n>`        | the token budget left no room for `n` of the steps' decisions and conventions, which went from the last steps first                                                                                                                                               |
@@ -1079,11 +1089,19 @@ other run is left out of the list and of every count.
 
 A token narrowed below the namespace (`own_user`, `own_session`) gets `runs: []` on every
 history row and brief, and no `run_rows`, with no read of the links: a run's goal and
-decisions are not filtered by user. A namespace with no repository configured lists none
-either. A failed read, and a read before the server has loaded the repository registry,
-serves the rows and the brief without runs and names `runs_unread` in `degraded`; a
-failed read of the checks or the decisions leaves that part out of each run and names
-`code_runs: checks_unread` or `code_runs: decisions_unread`.
+decisions are not filtered by user. Its brief's `rationale` reads no memory row either,
+since the statements that read decision and constraint rows for it bind no user or
+session: `rows` is empty and the section's verdict is `unknown`, with the cause
+`read_scope_narrowed` where the namespace has a repository and the brief stores a changed
+path (`no_repo` or `no_paths` otherwise). So such a brief's `verdict` is never
+`covered_no_gaps` or `nothing_to_check`: where it would otherwise be one of the two it is
+`unsettled`, with `rationale:unknown` in `verdict_causes`; `gaps` for another reason and
+`no_source_change` are unchanged. A namespace with no repository configured lists no run
+either. A failed read, and a read
+before the server has loaded the repository registry, serves the rows and the brief
+without runs and names `runs_unread` in `degraded`; a failed read of the checks or the
+decisions leaves that part out of each run and names `code_runs: checks_unread` or
+`code_runs: decisions_unread`.
 
 ### Scoring the regression record against confirmed bugs
 
@@ -1221,11 +1239,24 @@ commit in the checkout. When the indexed head does not contain that commit yet, 
 after a pull, the command reads the lines at the indexed head, where the checkout's line
 numbers may name other lines: it says so on standard error, and `--json` adds
 `at_commit_refused` (the commit and the refusal) to the answer. Any other refusal exits 2.
-Outside a checkout, with `--namespace` and no `--repo`, or with a `--repo` that names
-another repository than the checkout's origin, `--repo` or `--namespace` names the
-repository and the path is sent as given. A remote URL in `--repo` is sent as its
-host/owner/name, and one that names no repository exits 2 unsent: its user info can be a
-credential. `loom catch-up` and `loom runs --repo` read `--repo` the same way.
+Outside a checkout, with `--namespace` and no `--repo`, or with a `--repo` the command
+does not read as the checkout, `--repo` or `--namespace` names the repository and the
+path is sent as given. A remote URL in `--repo` is sent as its host
+and path, the host/owner/name and any part of the path after it, and one that names no
+`host/owner/name` exits 2 unsent: its user info can be a credential. So does any value
+with an `@`, a `?` or a `#`, written or percent-encoded, or a `\` that names no
+`host/owner/name`, and a path on the
+machine (`/srv/git/acme/api.git`, `C:\Users\ci\acme\api`)
+([how Loom reads a repository reference](repositories.md#how-loom-reads-a-repository-reference)).
+The line names the forms that work: `repo:<id>`, a code namespace (as `--repo` or
+`--namespace`), an `owner/name` or `host/owner/name` with no `@`, `?` or `#`, or a URL
+of a host, an owner and a name with none of them after the host.
+`loom catch-up` reads `--repo` and `--namespace` the same way. `loom runs --repo` reads
+`--repo` the same way, and takes a code namespace there alone: its `--namespace` names
+the namespaces whose runs are listed. Every `loom docs` command reads a `--repo` and
+the checkout's origin by the same rule, and `loom pr decisions`, whose `--repo` takes a
+`host/owner/name` or a URL that names one, cannot name a repository whose entry names
+no `host/owner/name`; the same section says what each command does.
 When the runs could not be read (`links_unread`), the command still prints the pull
 requests and names the missing part on standard error. In Python,
 `await agent.code.why("src/billing/rounding.py", 40, 60)`.
@@ -1254,7 +1285,7 @@ as presence linked to it, its decisions and a summary of those runs' checks.
 | `receipt`        | after your position here                                                                                                                           |
 | `date`           | the date, the date and time, or after the pull request a `next_since` token names                                                                  |
 | `commit`         | after the commit's time on the repository's git mirror; a commit the mirror does not hold, or a host with no mirror, is refused (422): pass a date |
-| `default`        | the last 30 days: you kept no position here in the last 190 days, or read receipts are off                                                         |
+| `default`        | the last 30 days: you kept no position here inside the receipt retention (190 days by default), or read receipts are off                           |
 
 The list holds the pull requests merged into the namespace's branch, inside the indexed
 head ([the bound](#history-stays-inside-the-indexed-head)), after the start and up to
@@ -1286,7 +1317,8 @@ Each pull request carries:
 
 A read moves no position. With `remember: true` the newest pull request listed becomes
 your position for the scope: one read receipt of kind `code_catch_up` under your token's
-subject, kept 190 days and erased with your other receipts
+subject, kept `retention_read_receipts_days` (190 days by default) and erased with your
+other receipts
 ([catch-up cursors](../../architecture/read-receipts.md#catch-up-cursors)). A position is
 kept per person, code namespace and scope, so `src/` and `src/billing/` have one each, and
 it never moves back: the newest pull request a position names wins. An agent sets

@@ -295,7 +295,8 @@ async def test_a_hidden_name_the_query_names_is_one_line_of_each_text_surface(
     found = await agent.call("search.query", query=query, namespace_scope="this")
     [entry] = found["memory"]["identity"]
     assert entry["asked"] == "todo" and entry["hidden"] is True
-    text = search_answer(found, {"query": query}, ns, "")["content"][0]["text"]
+    answer = search_answer(found, {"query": query}, ns)
+    text = answer["content"][0]["text"]
     assert line in text.splitlines()
     assert text.count("marked not an entity") == 1
 

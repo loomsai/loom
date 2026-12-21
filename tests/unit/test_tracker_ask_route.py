@@ -7,17 +7,13 @@ the route is reached from the gh-items fallback when no number is named."""
 from __future__ import annotations
 
 from datetime import datetime
-from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
 import server.tracker.app.ask_route as r
-import server.tracker.app.binding as binding
 from server.settings import settings
-from server.tracker.domain.errors import TrackerUnavailable
-
-ORG, CODE_NS, QA = "clickhouse", "code-clickhouse", "tracker-clickhouse"
+from tests.unit.tracker_ask_world import QA, RouteSource, ask_input
+from tests.unit.tracker_ask_world import wired as wired  # the fixture
 
 
 def test_classify_the_three_shapes_and_nothing_else() -> None:
@@ -30,67 +26,10 @@ def test_classify_the_three_shapes_and_nothing_else() -> None:
     assert r.classify("26.3 changed the default of max_threads") == ("", "")  # no release word
 
 
-class _Source:
-    def __init__(self, *, flaky=None, release=None, risk=None, issues=None, down=False) -> None:
-        self.flaky, self.release, self.risk, self.issues, self.down = (
-            flaky,
-            release,
-            risk,
-            issues,
-            down,
-        )
-
-    async def flaky_issues_matching(self, org, ns, name, *, limit=10):
-        if self.down:
-            raise TrackerUnavailable("OPEN")
-        return list(self.flaky or [])
-
-    async def release_items(self, org, ns, version):
-        return list(self.release or [])
-
-    async def component_risk_latest(self, org, ns, comps):
-        return dict(self.risk or {})
-
-    async def open_issues_by_component(self, org, ns, component, *, limit=10):
-        return list(self.issues or [])
-
-
-@pytest.fixture
-def wired(monkeypatch):
-    monkeypatch.setattr(settings, "memory_ask_code_namespace", CODE_NS, raising=False)
-    monkeypatch.setattr(settings, "memory_ask_code_org", ORG, raising=False)
-
-    async def _authorized(org, code_ns, *, hides_answer=True):
-        return QA if code_ns == CODE_NS else ""
-
-    monkeypatch.setattr(binding, "authorized_tracker_namespace", _authorized)
-    holder: dict[str, Any] = {}
-    import server.tracker.store.source as qs
-
-    monkeypatch.setattr(qs, "TrackerSource", lambda org, ns: holder["src"])
-
-    def _use(src: _Source) -> _Source:
-        holder["src"] = src
-        return src
-
-    return _use
-
-
-def _inp(**kw: Any) -> Any:
-    base: dict[str, Any] = {
-        "org": ORG,
-        "namespace": "demo",
-        "code_namespace": "",
-        "code_org": "",
-    }
-    base.update(kw)
-    return SimpleNamespace(**base)
-
-
 @pytest.mark.asyncio
 async def test_flaky_question_answers_from_the_record(wired) -> None:
     wired(
-        _Source(
+        RouteSource(
             flaky=[
                 {
                     "number": 9,
@@ -109,7 +48,7 @@ async def test_flaky_question_answers_from_the_record(wired) -> None:
             ]
         )
     )
-    out = await r.qa_route_answer("is 02345_keeper_session flaky?", _inp(), settings, [], "m")
+    out = await r.qa_route_answer("is 02345_keeper_session flaky?", ask_input(), settings, [], "m")
     assert out is not None and out.source == "record" and not out.abstain
     assert out.answer.startswith("02345_keeper_session: known flaky — 1 open flaky-test issue of 2")
     assert "#9 (open, opened 2026-09-03)" in out.answer and "closed 2026-06-09" in out.answer
@@ -119,7 +58,7 @@ async def test_flaky_question_answers_from_the_record(wired) -> None:
 @pytest.mark.asyncio
 async def test_release_and_component_shapes(wired) -> None:
     wired(
-        _Source(
+        RouteSource(
             release=[
                 {
                     "item_kind": "blocker",
@@ -163,13 +102,15 @@ async def test_release_and_component_shapes(wired) -> None:
             ],
         )
     )
-    out = await r.qa_route_answer("is 26.3 ready to ship? blockers?", _inp(), settings, [], "m")
+    out = await r.qa_route_answer(
+        "is 26.3 ready to ship? blockers?", ask_input(), settings, [], "m"
+    )
     assert out is not None and out.answer.startswith(
         "Release 26.3: 1 active blocker of 2 tracked items."
     )
     assert "ClickHouse/ClickHouse#5: blocker, open (fix version 26.3.2)" in out.answer
     assert "2 critical items shipped without a test" in out.answer
-    out = await r.qa_route_answer("how risky is Keeper", _inp(), settings, [], "m")
+    out = await r.qa_route_answer("how risky is Keeper", ask_input(), settings, [], "m")
     assert (
         out is not None
         and "Keeper (risk snapshot 2026-09-15): 40 bugs in two years, 3 open" in out.answer
@@ -182,25 +123,63 @@ async def test_release_and_component_shapes(wired) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_component_or_release_without_a_current_snapshot_says_what_was_counted(
+    wired,
+) -> None:
+    """The snapshot pipeline stopped: the reads have no current row, only what they
+    counted. The answer says so beside what else it knows, and with nothing else known
+    the route stays silent."""
+    risk = {"Keeper": {"counted": {"latest_per": "component", "window_days": 7}}}
+    health = {
+        "item_kind": "health",
+        "item_ref": "health",
+        "counted": {"latest_per": "release_version", "window_days": 365},
+    }
+    blocker = {"item_kind": "blocker", "item_ref": "acme/widgets#5", "status": "Blockers"}
+    issue = {"number": 7, "title": "Keeper crash", "severity_level": "critical"}
+    wired(RouteSource(release=[blocker, health], risk=risk, issues=[issue]))
+    out = await r.qa_route_answer(
+        "is 26.3 ready to ship? blockers?", ask_input(), settings, [], "m"
+    )
+    assert out is not None and out.answer.endswith(
+        "No health snapshot (counted: latest per release_version in 365 days)."
+    )
+    out = await r.qa_route_answer("how risky is Keeper", ask_input(), settings, [], "m")
+    assert out is not None and out.answer.startswith(
+        "Keeper: no risk snapshot (counted: latest per component in 7 days)."
+    )
+    wired(RouteSource(release=[health], risk=risk))
+    assert await r.qa_route_answer("is 26.3 ready to ship?", ask_input(), settings, [], "m") is None
+    assert await r.qa_route_answer("how risky is Keeper", ask_input(), settings, [], "m") is None
+
+
+@pytest.mark.asyncio
 async def test_absence_unbound_unavailable_and_off_are_none(wired, monkeypatch) -> None:
-    wired(_Source(flaky=[]))
+    wired(RouteSource(flaky=[]))
     assert (
-        await r.qa_route_answer("is 02345_keeper_session flaky?", _inp(), settings, [], "m") is None
+        await r.qa_route_answer("is 02345_keeper_session flaky?", ask_input(), settings, [], "m")
+        is None
     )
-    wired(_Source(down=True))
+    wired(RouteSource(down=True))
     assert (
-        await r.qa_route_answer("is 02345_keeper_session flaky?", _inp(), settings, [], "m") is None
+        await r.qa_route_answer("is 02345_keeper_session flaky?", ask_input(), settings, [], "m")
+        is None
     )
-    wired(_Source(flaky=[{"number": 1, "title": "t", "state": "open", "opened_at": None}]))
+    wired(RouteSource(flaky=[{"number": 1, "title": "t", "state": "open", "opened_at": None}]))
     assert (
         await r.qa_route_answer(
-            "is 02345_keeper_session flaky?", _inp(code_namespace="code-other"), settings, [], "m"
+            "is 02345_keeper_session flaky?",
+            ask_input(code_namespace="code-other"),
+            settings,
+            [],
+            "m",
         )
         is None
     )
     monkeypatch.setattr(settings, "memory_ask_code_namespace", "", raising=False)
     assert (
-        await r.qa_route_answer("is 02345_keeper_session flaky?", _inp(), settings, [], "m") is None
+        await r.qa_route_answer("is 02345_keeper_session flaky?", ask_input(), settings, [], "m")
+        is None
     )
 
 
@@ -216,6 +195,6 @@ async def test_gh_items_fallback_reaches_the_route_when_no_number_is_named(monke
 
     monkeypatch.setattr(r, "qa_route_answer", _route)
     out = await records._gh_items_fallback_answer(
-        "is 02345_keeper_session flaky?", _inp(), settings, [], "m", None
+        "is 02345_keeper_session flaky?", ask_input(), settings, [], "m", None
     )
     assert out == "routed" and seen == ["is 02345_keeper_session flaky?"]

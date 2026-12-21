@@ -1,4 +1,4 @@
-"""The rows the task inbox statements read and write.
+"""The rows the task inbox statements read and write, and a task row's columns.
 
 TypedDicts, not classes: a row read here is copied forward into the next
 version row column for column (the ReplacingMergeTree rule), so it stays the
@@ -9,10 +9,37 @@ the driver reads them as ``uuid.UUID``, the handlers write them as ``str``.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 from uuid import UUID
 
 from server.tasks.domain.states import Disclosure, PolicyMode, RunStatus, TaskStatus
+
+# A `loom.tasks` row's columns, which the ClickHouse and the Postgres store both read.
+TASK_COLS = (
+    "org, inbox, namespace, task_id, kind, priority, disclosure, status, reason, "
+    "blocked_on, not_before, resume_at, deadline, defer_count, title, brief, "
+    "from_agent, from_subject, origin, parent_task_id, idempotency_key, owner, "
+    "attempt, fence, lease_until, outcome, last_actor, created_at, updated_at, "
+    "version, is_deleted"
+)
+
+TASK_FIELDS: tuple[str, ...] = tuple(c.strip() for c in TASK_COLS.split(","))
+
+
+def is_uuid(value: Any) -> bool:
+    """A task id the statements can bind as a UUID; anything else is "no such task",
+    never a parse error out of the database (a well-formed body with a made-up id must
+    read as not found, never as a 5xx)."""
+    return bool(canonical_task_id(value))
+
+
+def canonical_task_id(value: Any) -> str:
+    """A task id as `toString(task_id)` answers it (lower case, hyphenated); '' for one
+    that is no UUID."""
+    try:
+        return str(UUID(str(value)))
+    except (ValueError, TypeError, AttributeError):
+        return ""
 
 
 class InboxRow(TypedDict):

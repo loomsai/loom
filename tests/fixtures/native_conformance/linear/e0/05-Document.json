@@ -1,0 +1,14 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/graphql",
+    "body": "{\"query\":\"\\nquery Document($id: String!) {\\n  document(id: $id) { id content updatedAt url }\\n}\\n\",\"variables\":{\"id\":\"5f1c2a3b-4d5e-4f60-8a1b-000000000004\"}}"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"data\":{\"document\":{\"id\":\"5f1c2a3b-4d5e-4f60-8a1b-000000000004\",\"content\":\"# Hiring plan\\n\\nThe team's notes on hiring plan.\",\"updatedAt\":\"2026-03-04T09:00:00.000Z\",\"url\":\"https://tracker.example.com/acme/document/5f1c2a3b-4d5e-4f60-8a1b-000000000004\"}}}"
+  }
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -90,6 +91,8 @@ class Session(FakeConn):
             }
         if sql == "SELECT deployment_id FROM loom.authority":
             return "dep"
+        if sql == "SELECT clock_timestamp()":  # step 4's watch start
+            return datetime.now(UTC)
         if sql == "SELECT mode FROM loom.tenancy_mode":
             return store.mode
         if sql == "SELECT is_first, cell FROM loom.cell_first":

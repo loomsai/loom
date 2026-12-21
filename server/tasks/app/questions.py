@@ -22,7 +22,7 @@ from typing import Any, Final, cast
 from server.auth import authz
 from server.auth.fail_closed import note_answered_unverified
 from server.code.app.call_identity import own_actor_spellings
-from server.core import leases
+from server.core import leases, pg
 from server.core.ch import get_client
 from server.core.datetimes import iso_utc_ms, parse_iso_dt, utc_now
 from server.core.errors import (
@@ -37,7 +37,8 @@ from server.core.errors import (
     RunNotYoursError,
     ValidationError,
 )
-from server.core.naming import SENTINEL
+from server.core.naming import SENTINEL, WILDCARD_REFUSED
+from server.core.pg_lease import PublicationPending
 from server.identity.app.request_scope import request_narrowed
 from server.memory.api.models_decision import (
     DecisionPrecedentsInput,
@@ -73,9 +74,10 @@ from server.tasks.api.models_question import (
 )
 from server.tasks.app import wakeups as task_wakeups
 from server.tasks.app.common import (
-    TERMINAL,
+    TaskMoved,
     _actor,
     _caller_subject,
+    _create_pg,
     _drop_lease,
     _err,
     _hidden_by_scope,
@@ -88,6 +90,8 @@ from server.tasks.app.common import (
     _next_row,
     _readable,
     _record,
+    _refuse_wildcard_owner,
+    _wake,
 )
 from server.tasks.app.run_resolve import ResolvedRun, resolve_run, run_person
 from server.tasks.app.transitions import _one_create_per_key
@@ -118,10 +122,11 @@ from server.tasks.domain.questions import (
     settles,
 )
 from server.tasks.domain.run_text import clean
+from server.tasks.domain.states import TERMINAL
 from server.tasks.store import questions as store
 from server.tasks.store import repo as repo
 from server.tasks.store import runs as runs_store
-from server.tasks.store.rows import InboxRow, TaskRow
+from server.tasks.store.rows import InboxRow, TaskRow, is_uuid
 
 # The answer for a question the caller cannot read, whatever the reason.
 NO_QUESTION: Final = "No question you can read has this id"
@@ -187,7 +192,9 @@ def _cleaned(input: QuestionAskInput) -> _Texts:
 def _validate(input: QuestionAskInput, texts: _Texts) -> None:
     """The ask's cross-field rules, each a 422 naming its field. The question is judged as
     it is stored (`texts`), and must hold a letter or digit, which the decision an answer
-    records is keyed on."""
+    records is keyed on. A new question, and the default inbox, never start under `*`."""
+    if input.namespace == "*":
+        raise ValidationError(WILDCARD_REFUSED)
     if not texts.question:
         raise ValidationError("question: say what you are asking", field="question")
     if fields_without_key_text(CATEGORY, texts.question):
@@ -369,9 +376,11 @@ async def _passes_early(input: QuestionAskInput, owner: str, joined: str) -> tup
 
 
 async def _accepts_question(inbox: InboxRow, subject: str, agent: str) -> None:
-    """Refuse a poster the inbox does not take a question from."""
+    """Refuse a poster the inbox does not take a question from, and a question that would
+    land under `*`."""
     name = str(inbox["inbox"])
     await _require_poster(inbox, subject, agent)
+    _refuse_wildcard_owner(inbox)
     mode, _ = await _decide_mode(inbox, subject=subject, agent=agent, kind=QUESTION_KIND, brief={})
     # A question waits for a person of the owner namespace in every mode but `deny`: it is
     # never claimed by an agent, so review and auto both post it blocked on a human.
@@ -565,6 +574,10 @@ def _question_row(
     }
 
 
+# The created event's patch: the kind, and nothing of the question's text.
+_CREATED = {"kind": QUESTION_KIND, "blocked_on": "human"}
+
+
 @dataclass(frozen=True, slots=True)
 class _Inserted:
     """A question's insert. `replayed`: a racing create of the same key won, `row` is its
@@ -577,7 +590,8 @@ class _Inserted:
     actor: str
 
     async def log_created(self, agent: str) -> None:
-        # The event names the kind and nothing of the question's text.
+        if pg.enabled():
+            return  # the row's own commit holds its created event
         await _log_transition(
             self.start,
             self.row,
@@ -585,25 +599,48 @@ class _Inserted:
             event="created",
             actor=self.actor,
             agent=agent,
-            patch={"kind": QUESTION_KIND, "blocked_on": "human"},
+            patch=_CREATED,
         )
 
 
 async def _insert(task: TaskRow, agent: str) -> _Inserted:
     start = cast(TaskRow, {**task, "status": ""})
     actor = _actor(f"process:{agent}")
+    if pg.enabled():
+        return await _insert_pg(task, agent, start, actor)
     row, seq = await _next_row(start, actor=actor, status="blocked")
     stored = await repo.insert_created_task(row)
     replayed = str(stored["task_id"]) != str(row["task_id"])
     return _Inserted(stored if replayed else row, replayed, start, seq, actor)
 
 
+async def _insert_pg(task: TaskRow, agent: str, start: TaskRow, actor: str) -> _Inserted:
+    """The insert under the Postgres authority: the row and its created event's outbox row
+    in one commit, or the question a create of the same key stored first."""
+    row = await _create_pg(task, actor=actor, agent=agent, patch=_CREATED)
+    if row is not None:
+        _wake(row)
+        return _Inserted(row, False, start, int(row["version"]), actor)
+    org, inbox = str(task["org"]), str(task["inbox"])
+    stored = await repo.fetch_task_by_idempotency_key(
+        org, inbox, str(task["from_subject"]), str(task["idempotency_key"])
+    )
+    if stored is None:
+        # The question under the key went between the insert and the read.
+        raise PreconditionFailedError("the question under this key changed; ask again")
+    return _Inserted(stored, True, start, 0, actor)
+
+
 async def _post_open(task: TaskRow, agent: str) -> TaskRow:
     new = await _insert(task, agent)
     if new.replayed:
         return new.row
-    backend = await repo.lease_backend()
-    await backend.ensure_row(str(new.row["task_id"]), str(new.row["org"]), str(new.row["inbox"]), 0)
+    if not pg.enabled():
+        # Under the Postgres authority the lease is the row's own columns.
+        backend = await repo.lease_backend()
+        await backend.ensure_row(
+            str(new.row["task_id"]), str(new.row["org"]), str(new.row["inbox"]), 0
+        )
     await new.log_created(agent)
     return new.row
 
@@ -624,17 +661,29 @@ async def _post_settled(task: TaskRow, agent: str, settled: PrecedentFacts) -> T
         "similarity": settled.similarity,
         "answered_via": settled.answered_via,
     }
-    done, _ = await _record(
-        new.row,
-        event="done",
-        actor=new.actor,
-        agent=agent,
-        patch={"settled_by_precedent": True, "outcome_keys": list(SETTLED_OUTCOME_KEYS)},
-        status="done",
-        blocked_on="",
-        outcome=json.dumps(outcome, sort_keys=True),
-    )
+    try:
+        done, _ = await _record(
+            new.row,
+            event="done",
+            actor=new.actor,
+            agent=agent,
+            patch={"settled_by_precedent": True, "outcome_keys": list(SETTLED_OUTCOME_KEYS)},
+            status="done",
+            blocked_on="",
+            outcome=json.dumps(outcome, sort_keys=True),
+        )
+    except TaskMoved:
+        return await _moved(new.row)
     return done
+
+
+async def _moved(task: TaskRow) -> TaskRow:
+    """The question as the write that landed before this one's guarded write left it, under
+    the Postgres authority (`TaskMoved`): a cancel, or an erasure that deleted it."""
+    moved = await repo.fetch_task(str(task["org"]), str(task["task_id"]))
+    if moved is None:
+        raise NotFoundError(NO_QUESTION)
+    return moved
 
 
 async def _poll(input: QuestionAskInput) -> QuestionAskOutput:
@@ -642,7 +691,7 @@ async def _poll(input: QuestionAskInput) -> QuestionAskOutput:
     the body namespace's default question inbox; org-wide only when that misses. The inbox
     is where to look, never a grant: the row found answers only to its poster or a reader
     of its owner namespace."""
-    if not repo.is_uuid(input.question_id):
+    if not is_uuid(input.question_id):
         raise NotFoundError(NO_QUESTION)
     hinted = input.to.startswith(QUESTION_INBOX_PREFIX)
     hint = input.to if hinted else default_inbox(input.namespace)
@@ -862,52 +911,68 @@ async def handle_question_answer(input: QuestionAnswerInput) -> QuestionAnswerOu
         via = answer_via()
         by = _actor(f"process:{input.agent}")
         # The decision lands before the question closes: an answer is durable before it
-        # is acknowledged.
-        decided = await handle_decision_record(
-            DecisionRecordInput(
-                org=input.org,
-                namespace=str(task["namespace"]),
-                agent=input.agent,
-                run_id=brief.run_id,
-                category=CATEGORY,
-                scenario=brief.question,
-                outcome=label,
-                alternatives=alternatives(brief, choice),
-                reasoning=_reasoning(note, brief, choice),
-                decision_maker=by,
-                files=list(brief.links.get("files") or []) or None,
-                stage="decided",
-            ),
-            provenance=DecisionProvenance(
-                answered_via=via,
-                addressed_to=brief.addressed_to,
-                question_id=task_id,
-                decision_maker=by,
-            ),
-        )
+        # is acknowledged. One whose row's publication is pending under Postgres is
+        # committed with its record: the question closes on it, then answers the pending.
+        pending: PublicationPending | None = None
+        try:
+            decided = await handle_decision_record(
+                DecisionRecordInput(
+                    org=input.org,
+                    namespace=str(task["namespace"]),
+                    agent=input.agent,
+                    run_id=brief.run_id,
+                    category=CATEGORY,
+                    scenario=brief.question,
+                    outcome=label,
+                    alternatives=alternatives(brief, choice),
+                    reasoning=_reasoning(note, brief, choice),
+                    decision_maker=by,
+                    files=list(brief.links.get("files") or []) or None,
+                    stage="decided",
+                ),
+                provenance=DecisionProvenance(
+                    answered_via=via,
+                    addressed_to=brief.addressed_to,
+                    question_id=task_id,
+                    decision_maker=by,
+                ),
+            )
+            key, record_id = decided.memory_key, decided.record_id
+        except PublicationPending as e:  # it names the decision's key and record
+            pending, key, record_id = e, e.extra["memory_key"], e.extra["record_id"]
         stored = {
             "choice": choice,
-            "decision_key": decided.memory_key,
+            "decision_key": key,
             "decision_namespace": str(task["namespace"]),
-            "decision_record_id": decided.record_id,
+            "decision_record_id": record_id,
             "answered_via": via,
             "answered_at": utc_now().isoformat(),
             "noted": bool(note),
         }
         await _drop_lease(task)
-        await _record(
-            task,
-            event="done",
-            actor=ANSWER_ACTOR,
-            agent=input.agent,
-            patch={"outcome_keys": list(ANSWER_OUTCOME_KEYS)},
-            status="done",
-            blocked_on="",
-            owner="",
-            lease_until=None,
-            outcome=json.dumps(stored, sort_keys=True, default=str),
-        )
+        try:
+            await _record(
+                task,
+                event="done",
+                actor=ANSWER_ACTOR,
+                agent=input.agent,
+                patch={"outcome_keys": list(ANSWER_OUTCOME_KEYS)},
+                status="done",
+                blocked_on="",
+                owner="",
+                lease_until=None,
+                outcome=json.dumps(stored, sort_keys=True, default=str),
+            )
+        except TaskMoved:
+            # The decision stays, as when the two race under ClickHouse-only, and the
+            # question answers as the other write left it.
+            _refuse_closed(await _moved(task))
+            raise PreconditionFailedError(
+                "the question changed while the answer was recorded; read it again"
+            ) from None
     record_question_event("answered", via)
+    if pending is not None:
+        raise pending
     return QuestionAnswerOutput(
         question_id=task_id,
         status="answered",
@@ -919,9 +984,9 @@ async def handle_question_answer(input: QuestionAnswerInput) -> QuestionAnswerOu
             answered_by=by,
             answered_via=via,
             answered_at=parse_iso_dt(stored["answered_at"]),
-            decision_key=decided.memory_key,
+            decision_key=key,
             decision_namespace=str(task["namespace"]),
-            decision_record_id=decided.record_id,
+            decision_record_id=record_id,
         ),
         next="The asking agent's next poll returns this answer.",
         ignored_args=["text"] if text_unused else [],

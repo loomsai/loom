@@ -8,6 +8,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from server.core.event_source import not_egress_sql
 from server.insights.domain.analysis import ANALYST_USER
 from server.insights.domain.deploy_delta import (
     DeployDelta,
@@ -26,9 +27,10 @@ from server.insights.domain.deploy_delta import (
 # …and never a bench: a paired replay run against the live colour is the
 # operator measuring, not the deployment's callers, and it can inflate a
 # swap's P95 several-fold. Bench tokens carry traffic_class='bench'.
+# …and never an outbound host refusal row, which records a host, not an operation.
 DEPLOYMENT_FILTER = (
     "(instance_label LIKE 'deploy%' OR (instance_label = '' AND build_commit != ''))"
-    " AND traffic_class != 'bench'"
+    f" AND traffic_class != 'bench' AND {not_egress_sql()}"
 )
 
 _WINDOW = (

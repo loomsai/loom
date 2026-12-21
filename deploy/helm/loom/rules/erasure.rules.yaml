@@ -1,7 +1,8 @@
 # The lease holder's compaction pass reports the seconds past
 # erasure_compaction_interval_hours since the start of its last pass in which no table's
-# mask failed. A pass every interval sends every masked table its mask, so in both modes a
-# masked row outlives the interval only by the time its table's mask runs.
+# mask failed, or since its first look until a pass has gone through its tables. A pass
+# every interval sends every masked table its mask, so in both modes a masked row outlives
+# the interval only by the time its table's mask runs.
 groups:
   - name: loom-erasure
     rules:

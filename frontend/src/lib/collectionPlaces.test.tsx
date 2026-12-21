@@ -192,9 +192,9 @@ describe("collectionPlace", () => {
   ];
 
   it("gives the steps above a collection, top first, stopping at one the caller cannot read", () => {
-    expect(collectionPlace("col-p", rows)).toEqual(["Library"]);
-    expect(collectionPlace("col-d", rows)).toEqual(["Library", "Papers"]);
-    expect(collectionPlace("col-deep", rows)).toEqual(["Library", "…", "Far"]);
+    expect(collectionPlace("col-p", rows)).toEqual(["Documents"]);
+    expect(collectionPlace("col-d", rows)).toEqual(["Documents", "Papers"]);
+    expect(collectionPlace("col-deep", rows)).toEqual(["Documents", "…", "Far"]);
   });
 
   it("claims no place for a collection whose row is not known", () => {

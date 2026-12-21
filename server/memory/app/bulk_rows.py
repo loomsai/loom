@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from server.core.datetimes import parse_iso_dt, to_naive_utc
 from server.core.hashing import sha256_value as _content_sha256
 from server.core.pg_lease import PublicationPending
+from server.embedding.documents import fit_inputs
 from server.memory.api.models_bulk import (
     BLACKLISTED,
     CHECKS_REQUIRED,
@@ -29,12 +30,12 @@ from server.memory.api.models_bulk import (
     MemoryBulkSetInput,
     _BulkSetResult,
 )
-from server.memory.api.models_common import ChecksHeld
+from server.memory.api.models_common import ChecksHeld, set_next_hint
 from server.memory.app.bulk_verdicts import NOT_LANDING, BulkVerdictPlan, verdict_target
 from server.memory.app.projections import entity_list
 from server.memory.app.provenance import capture_origin, revision_capture_origin, writer_actor
 from server.memory.app.sensitivity_level import decoded_text, resolve_level
-from server.memory.app.set_commit import count_attribute_tags, set_next
+from server.memory.app.set_commit import count_attribute_tags
 from server.memory.domain import fact_scope
 from server.memory.domain import lock as _lock
 from server.memory.domain import provenance as _prov
@@ -195,6 +196,9 @@ class _BulkWriteState:
     # (earlier row, later row) of each templated pair inside the batch left unretired
     # because the earlier row outranks the later one: flagged for review after the insert.
     outranked: list[tuple[dict[str, Any], dict[str, Any]]] = field(default_factory=list)
+    # The ids of the batch's rows a refused retirement flagged `conflicted`, once the flag
+    # landed: their keys join the response's `conflicted` list.
+    flagged: set[str] = field(default_factory=set)
     # What the batch carries across its passes (`bulk_set` passes one in).
     retry: BatchRetry = field(default_factory=BatchRetry)
     # Identity dedup: entry key -> the keeper key that holds its bytes, and the keepers' ids
@@ -716,7 +720,7 @@ def _settle_repeat(step: _Step, src: _Step, held: _Held, rewritten: set[str]) ->
         res.version, res.memory_id = src.result.version, src.result.memory_id
         res.conflict_verdict = "clear"
         res.peers = []
-        res.next = set_next("clear", [])
+        res.next = set_next_hint("clear", [])
         return StepOutcome.LAND
     return StepOutcome.COPY
 
@@ -792,8 +796,9 @@ def _copy_verdict(state: _BulkWriteState, plan: BulkVerdictPlan, step: _Step) ->
 
 
 def _carried_tags(state: _BulkWriteState, entry: Any) -> list[str]:
-    """The entry's tags over its key's live head: the head's kind status and set-aside tags
-    are the server's, so an entry's tags replace only the others (`carry_state`)."""
+    """The entry's tags over its key's live head: the head's reserved tags (kind status,
+    set-aside and decision people) are the server's, so an entry's tags replace only the
+    others (`carry_state`)."""
     live = state.existing_rows.get(entry.memory_key)
     return carry_state(entry.tags or (), live.tags if live is not None else ())
 
@@ -1099,7 +1104,9 @@ async def _bulk_embed_rows(
         retired_texts = [text for _, text in retired]
         clock.mark("prepare")
         batch_vectors = await embedder.embed_many(
-            value_texts + key_texts + entity_texts + retired_texts
+            await fit_inputs(
+                embedder, value_texts + key_texts + entity_texts + retired_texts, path="memory"
+            )
         )
         clock.mark("embed")
         value_vectors = [list(v) for v in batch_vectors[: len(value_texts)]]

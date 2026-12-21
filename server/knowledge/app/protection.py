@@ -41,6 +41,15 @@ def columns_of(doc: DocumentRow) -> dict[str, Any]:
     return {c: getattr(doc, c) for c in UNPROTECTED}
 
 
+def kept(doc: DocumentRow, there: DocumentRow | None) -> dict[str, Any]:
+    """The protection of `there`, the newest row at the address `doc` is written to,
+    when `doc` has none: a protection stays at its address, a deleted document's too,
+    until its setter or an admin removes it."""
+    if doc.protected_by or there is None or not there.protected_by:
+        return {}
+    return columns_of(there)
+
+
 async def protection_fields(
     input: KnowledgeUpdateMetadataInput,
     doc: DocumentRow,

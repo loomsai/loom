@@ -9,7 +9,8 @@ from typing import Any
 
 from server.core.repo_base import _CHClient
 from server.tracker.domain.columns import COLUMNS_READ
-from server.tracker.domain.contract import concrete_type, uuid5_sql
+from server.tracker.domain.contract import concrete_type
+from server.tracker.domain.item_ids import FAMILY_OF_TABLE, item_id_sql
 
 IDENTITY = {
     "org": "String",
@@ -67,7 +68,8 @@ DOCUMENT_COLUMNS = {
     "visibility_checked_at": "DateTime('UTC')",
     "deleted": "UInt8",
 }
-# The two ignore lists of the record: one row per label or login, retired by `deleted`.
+# The ignore lists of the record: one row per label, login or comment login, retired by
+# `deleted`.
 FILTER_COLUMNS = {**IDENTITY, "kind": "String", "value": "String", "deleted": "UInt8"}
 TABLES = (
     "feed_owner",
@@ -126,12 +128,16 @@ def item_columns(table: str) -> dict[str, str]:
 
 
 def item_view(table: str) -> str:
+    """The definer view of an item table. Its `id` follows the item's stable upstream id,
+    else its `source_id`, so a visibility change or a move keeps it; a row stored before
+    the record held `upstream_id` reads `''` there until its next fetch."""
     if table not in {"github_issues", "github_prs"}:
         raise ValueError("unknown feed view")
     raw = "feed_issues" if table == "github_issues" else "feed_prs"
-    kind = "github_issue" if table == "github_issues" else "github_pr"
     private = "greatest(r.is_private, i.is_private, ifNull(c.is_private, 0))"
-    ident = uuid5_sql(f"concat('{kind}', if(({private}) != 0, '_private', ''), ':', i.source_id)")
+    ident = item_id_sql(
+        FAMILY_OF_TABLE[table], "if(i.upstream_id != '', i.upstream_id, i.source_id)"
+    )
     columns = []
     for column in COLUMNS_READ[table]:
         expression = f"i.`{column}`"
@@ -144,7 +150,8 @@ def item_view(table: str) -> str:
         elif column == "updated_at":
             expression = "greatest(i.version, ifNull(c.published_at, i.version))"
         columns.append(f"{expression} AS `{column}`")
-    return f"""CREATE VIEW IF NOT EXISTS {table} DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
+    # replaced, so an older record's view takes the current id
+    return f"""CREATE OR REPLACE VIEW {table} DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
 SELECT {", ".join(columns)}
 FROM {raw} AS i FINAL
 INNER JOIN feed_repositories AS r FINAL ON i.org = r.org AND i.repository = r.repository
@@ -189,6 +196,9 @@ def statements() -> list[str]:
         create_table("feed_providers", PROVIDER_COLUMNS, "org, repository"),
         create_table("feed_documents", DOCUMENT_COLUMNS, "org, repository, number"),
         create_table("feed_filters", FILTER_COLUMNS, "org, kind, value"),
+        # an older record's item tables gain the column before the views read it
+        "ALTER TABLE feed_issues ADD COLUMN IF NOT EXISTS `upstream_id` String DEFAULT ''",
+        "ALTER TABLE feed_prs ADD COLUMN IF NOT EXISTS `upstream_id` String DEFAULT ''",
         item_view("github_issues"),
         item_view("github_prs"),
         """CREATE VIEW IF NOT EXISTS edges DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
@@ -516,12 +526,13 @@ async def document_count(ch: _CHClient, org: str, repo: str) -> int:
     return int(row["documents"]) if row else 0
 
 
-# not a setting: the values the two ignore lists hold together; one read takes them all.
+# not a setting: the values the ignore lists hold together; one read takes them all.
 MAX_FILTERS = 1000
 
 
 async def filters(ch: _CHClient, org: str) -> list[dict[str, Any]]:
-    """The `kind` and `value` of every label and login on the ignore lists."""
+    """The `kind` and `value` of every label, login and comment login on the ignore
+    lists."""
     # PREWHERE names a sort key column only, which every version of a row shares, so it
     # is exact before the merge; `deleted` is read from the merged row.
     return await ch.query_all(
@@ -576,3 +587,23 @@ async def hidden_counts(
         )
         by_login = {str(row["value"]): int(row["issues"]) for row in rows}
     return by_label, by_login
+
+
+async def hidden_comment_counts(ch: _CHClient, org: str, logins: Sequence[str]) -> dict[str, int]:
+    """For each of `logins`, how many stored issue comments it wrote: the comments the
+    comment list hides. A pull request's conversation comments are in no document and are
+    not counted. The read names no body."""
+    if not logins:
+        return {}
+    # PREWHERE names sort key columns only, which every version of a row shares, so it is
+    # exact before the merge; `author` is read from the merged row, which a retraction
+    # empties.
+    rows = await ch.query_all(
+        "SELECT author AS value, count() AS comments FROM feed_comments FINAL "
+        "PREWHERE org = {org:String} AND review = 0 "
+        "WHERE author IN {values:Array(String)} AND (repository, item_number) IN "
+        "(SELECT repository, number FROM feed_issues WHERE org = {org:String}) "
+        "GROUP BY value LIMIT {limit:UInt64} SETTINGS select_sequential_consistency = 1",
+        {"org": org, "values": list(logins), "limit": len(logins)},
+    )
+    return {str(row["value"]): int(row["comments"]) for row in rows}

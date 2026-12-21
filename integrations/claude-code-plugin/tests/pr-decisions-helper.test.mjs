@@ -677,6 +677,45 @@ test("the could-not-run rows exit 2: another repository, gh missing, an older se
   ]);
   const [, , err] = await helper(dir, ["42", "--repo", "https://sam:tok@github.com/acme"]);
   assert.ok(!err.join("").includes("tok"));
+  // A --repo that names no repository and holds `://`, an `@`, a `?` or a `#`,
+  // written or percent-encoded, or a `\`, or is a path on the machine, of any length,
+  // is not printed: the line names what --repo takes, and nothing is asked of gh or
+  // the server.
+  for (const unnamed of [
+    "ci:made-up@git.example/api",
+    "ci:made/up/more@git.example/acme/api",
+    "https://git.example/acme/api.git?name=made-up",
+    "git.example/acme/api#made-up",
+    "https://ci:made-up@git.example/api",
+    "acme/api@v2",
+    "ssh://ci:made-up%40git.example/acme/api.git",
+    "ci%40git.example:acme/api.git",
+    "git.example/acme/api%3Fmade-up",
+    "git.example/acme/api%23made-up",
+    // An escape split by a character that renders as nothing is the escape as read.
+    "ci:made-up%4\u200b0git.example/acme/api",
+    "/srv/git/acme/api.git",
+    "C:\\Users\\ci\\acme\\api",
+    "git.example/acme/api\\1234",
+    "~/git/acme/api",
+    "ci@/srv/git/acme/api.git",
+    `/srv/git/${"team/".repeat(256)}acme/api.git`,
+  ]) {
+    const gh = stubGh();
+    const post = stubPost(answer());
+    assert.deepEqual(await helper(dir, ["42", "--repo", unnamed], { gh, post }), [2, [], [L.helper_repo_not_named]]);
+    assert.deepEqual([gh.calls.length, post.sent.length], [0, 0], unnamed);
+  }
+  assert.doesNotMatch(L.helper_repo_not_named, /\{/);
+  // A --repo that names a host/owner/name is named by it in every line, as
+  // `loom pr decisions` names it: here one whose name is no word the helper takes.
+  const named = { gh: stubGh(), post: stubPost(answer()) };
+  assert.deepEqual(await helper(dir, ["42", "--repo", "ci:made-up@git.example/acme/a+b"], named), [
+    2,
+    [],
+    [fill(L.not_readable, { repo: "git.example/acme/a+b" })],
+  ]);
+  assert.deepEqual([named.gh.calls.length, named.post.sent.length], [0, 0]);
   // Outside a checkout, or on a detached HEAD, a PR is named.
   const outside = tmpDir(t);
   assert.deepEqual(await helper(outside, ["--repo", REPO]), [

@@ -173,6 +173,7 @@ def _drive_brokered_login(base: str) -> dict:
     q = urllib.parse.parse_qs(urllib.parse.urlparse(r3.headers["location"]).query)
     assert r3.headers["location"].startswith(_MCP_REDIRECT)
     assert q["state"] == ["mcp-xyz"]
+    assert q["iss"] == [md["issuer"]]  # the issuer discovery named (RFC 9207)
     code = q["code"][0]
     # token (loom code + PKCE → loom JWT)
     return httpx.post(

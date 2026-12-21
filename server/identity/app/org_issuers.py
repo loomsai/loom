@@ -5,13 +5,17 @@ The ops answer 409 on a ClickHouse-only deployment, which has no table: its end-
 issuers are the deployment's (`LOOM_JWT_END_USER_ISSUERS_JSON`). The set refuses an issuer
 the deployment already accepts tokens of (Loom's own, a federated or a platform end-user
 issuer), so one `iss` never names two key sets, a `jwks_url` that is not https at a public
-host, and a new issuer past `MAX_PER_ORG`. A change keeps every field it leaves out.
+host, and a new issuer past `MAX_PER_ORG`. A change keeps every field it leaves out. A set
+naming required claim conditions waits until every live process enforces them.
 """
 
 from __future__ import annotations
 
-from server.auth import org_issuers
+from typing import Any
+
+from server.auth import machines, org_issuers
 from server.core import pg
+from server.core.ch import get_client
 from server.core.errors import NotFoundError, PreconditionFailedError
 from server.identity.api.models_org_issuers import (
     OrgIssuer,
@@ -21,7 +25,8 @@ from server.identity.api.models_org_issuers import (
     OrgIssuersOutput,
     OrgIssuersSetInput,
 )
-from server.identity.app.org_admin import one_org
+from server.identity.app.org_admin import one_org, own_authority
+from server.observability.audit import input_subject
 from server.settings import settings
 
 
@@ -40,6 +45,7 @@ async def _output(org: str) -> OrgIssuersOutput:
                 audiences=list(i.audiences),
                 enabled=i.enabled,
                 version=i.version,
+                required_claims=None if i.required_claims is None else dict(i.required_claims),
             )
             for i in await org_issuers.rows(org)
         ],
@@ -61,10 +67,26 @@ async def _refuse(issuer: str, jwks_url: str | None) -> None:
         raise PreconditionFailedError(f"the jwks_url is refused: {refusal}")
 
 
+async def _require_enforced() -> None:
+    """503 `rollout_incomplete` until every live process runs a build that enforces an
+    issuer's required claims: an older one would accept a token they refuse."""
+    await machines.require_fleet(get_client(), org_issuers.ISSUER_CONDITIONS_MIGRATION)
+
+
+def set_audit_subject(input: OrgIssuersSetInput, _response: Any) -> dict[str, Any]:
+    """What org.issuers.set's audit row records: the input as every op's is shaped, with
+    the names of its required claims and never their values."""
+    names = None if input.required_claims is None else sorted(input.required_claims)
+    return {**input_subject(input), "required_claims": names}
+
+
 async def handle_set(input: OrgIssuersSetInput) -> OrgIssuersOutput:
     one_org(input.org)
+    own_authority(input.org)
     _require_postgres()
     await _refuse(input.issuer, input.jwks_url)
+    if input.required_claims:  # {} clears them, which an older build reads the same way
+        await _require_enforced()
     audiences = None if input.audiences is None else sorted(set(input.audiences))
     try:
         written = await org_issuers.write(
@@ -73,6 +95,7 @@ async def handle_set(input: OrgIssuersSetInput) -> OrgIssuersOutput:
             jwks_url=input.jwks_url,
             audiences=audiences,
             enabled=input.enabled,
+            required_claims=input.required_claims,
         )
     except org_issuers.TooMany:
         raise PreconditionFailedError(
@@ -94,6 +117,7 @@ async def handle_get(input: OrgIssuersGetInput) -> OrgIssuersOutput:
 
 async def handle_delete(input: OrgIssuersDeleteInput) -> OrgIssuersDeleteOutput:
     one_org(input.org)
+    own_authority(input.org)
     _require_postgres()
     return OrgIssuersDeleteOutput(
         deleted=await org_issuers.delete(input.org, input.issuer),

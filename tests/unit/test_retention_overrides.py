@@ -41,6 +41,7 @@ class _FakeSettings:
     retention_chunks_days: int = 0
     retention_documents_days: int = 0
     retention_memory_usage_events_days: int = 0
+    retention_read_receipts_days: int = 0
 
     tiering_audit_log_warm_days: int = 0
     tiering_agent_events_warm_days: int = 0
@@ -562,12 +563,13 @@ async def test_a_cleared_window_removes_the_ttl_on_real_tables(tmp_path: Path) -
         namespace_overrides=[{"org": "o", "namespace": "ns1", "retention_days": 30}],
         leader=True,
     )
-    # A namespace's retention reaches neither the audit log nor the usage events.
-    retained = [t for t in tables if t not in ("audit_log", "memory_usage_events")]
+    # A namespace's retention reaches neither the audit log, the usage events nor the
+    # receipt stores.
+    global_only = ("audit_log", "memory_usage_events", "read_receipts", "read_receipts_private")
+    retained = [t for t in tables if t not in global_only]
     assert set_ttl == len(retained)
     assert all(" TTL " in _engine_full(tmp_path, t) for t in retained)
-    assert " TTL " not in _engine_full(tmp_path, "audit_log")
-    assert " TTL " not in _engine_full(tmp_path, "memory_usage_events")
+    assert not [t for t in global_only if " TTL " in _engine_full(tmp_path, t)]
 
     removed = await retention_overrides.apply(
         _FakeSettings(), ch=ch, namespace_overrides=[], leader=True
@@ -684,16 +686,21 @@ def test_reconcile_worker_is_registered_by_default(monkeypatch: pytest.MonkeyPat
 
 def test_every_managed_table_reads_its_own_retention_and_tiering_settings() -> None:
     """Each setting pair reaches exactly its managed physical tables; both event
-    streams share the agent-events retention and tiering settings, a key's version
-    history follows the memory window and the memory vector index the search documents'
-    window, neither with a warm tier."""
+    streams share the agent-events retention and tiering settings, both receipt stores
+    the receipts' window, a key's version history follows the memory window and the
+    memory vector index the search documents' window, neither with a warm tier. By
+    default only the receipts expire."""
     from server.settings import Settings
 
-    assert retention_overrides.compute_alters(Settings()) == []
+    assert [t.table for t, _, _ in retention_overrides.compute_alters(Settings())] == [
+        "loom.read_receipts",
+        "loom.read_receipts_private",
+    ]
     shared = {
         "agent_events_private": "agent_events",
         "memory_versions": "memory",
         "memory_vectors": "memory_embeddings",
+        "read_receipts_private": "read_receipts",
     }
     for target in retention_overrides.TARGETS:
         leaf = target.table.removeprefix("loom.")
@@ -705,6 +712,7 @@ def test_every_managed_table_reads_its_own_retention_and_tiering_settings() -> N
             "agent_events": ["loom.agent_events", "loom.agent_events_private"],
             "memory": ["loom.memory", "loom.memory_versions"],
             "memory_embeddings": ["loom.memory_embeddings", "loom.memory_vectors"],
+            "read_receipts": ["loom.read_receipts", "loom.read_receipts_private"],
         }.get(source, [target.table])
         assert [t.table for t, _, _ in plan] == expected
         assert all(p["retention_global"] == 30 for _, _, p in plan)
@@ -857,6 +865,43 @@ def test_the_usage_events_take_one_global_clause(
         _FakeSettings(), namespace_overrides=_NAMESPACE_DAYS
     )
     assert "loom.memory_usage_events" not in {target.table for target, _, _ in alters}
+
+
+@pytest.mark.parametrize("postgres", [False, True])
+def test_both_receipt_stores_take_the_one_global_window(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    """Both stores expire after `retention_read_receipts_days`, and no namespace's or
+    org's retention reaches them: a receipt outlives its namespace's rows, as the record
+    of what a read served."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    for overrides in ([], _NAMESPACE_DAYS):
+        alters = retention_overrides.compute_alters(
+            _FakeSettings(retention_read_receipts_days=190),
+            namespace_overrides=overrides,
+            org_defaults={"o": 30},
+        )
+        planned = {target.table: (sql, params) for target, sql, params in alters}
+        for table in ("loom.read_receipts", "loom.read_receipts_private"):
+            assert planned[table] == (
+                f"ALTER TABLE {table} MODIFY TTL ts + INTERVAL 190 DAY DELETE",
+                {"retention_global": 190, "tiering_global": 0, "overrides": 0},
+            )
+
+
+def test_the_receipt_window_is_never_forever_or_shorter_than_a_served_to_window() -> None:
+    """Fails when the setting accepts fewer days than a copy rule's `served_to` looks back
+    over: such a rule would count only the readers whose receipts are still kept, and a
+    memory that met the condition would read as not matching."""
+    from server.memory.domain.copy_rules import MAX_SERVED_DAYS
+    from server.settings.catalog import StorageSettings
+
+    field = StorageSettings.model_fields["retention_read_receipts_days"]
+    assert field.default == 190
+    bounds = {type(m).__name__: m for m in field.metadata}
+    assert bounds["Ge"].ge == MAX_SERVED_DAYS and bounds["Le"].le == 3650
 
 
 @pytest.mark.asyncio

@@ -4,10 +4,11 @@ may be set, and what the status of an index says.
 The set of methods is closed: `brute_force`, the default and what a namespace with no
 `method` row reads as, and `hnsw`. `brute_force` is never refused. `hnsw` is refused
 with one sentence when the deployment cannot serve an index of the namespace; the
-sentence names the caller's own namespace and its own figures only.
+sentence names the caller's own namespace and its own figures only, and of the memory
+budget only the setting the index would pass.
 
 Fail closed: a fact that could not be read (the fleet, a ClickHouse replica's version,
-the org's indexed namespaces, the index cache) refuses `hnsw`.
+the vector index memory budget) refuses `hnsw`.
 
 Pure: no I/O.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 from typing import Final, Literal, NamedTuple
 
 from server.core.vectors.index import domain as vi
+from server.settings import VECTOR_BUILDS_SETTING, VECTOR_ORG_BUILDS_SETTING
 
 Method = Literal["brute_force", "hnsw"]
 State = Literal["off", "building", "ready", "failed"]
@@ -30,19 +32,18 @@ Reason = Literal[
     "erasure",
     "fleet_upgrading",
     "recall_check_failed",
-    "cache_too_small",
+    "queued",
+    "held",
     "disabled",
 ]
-
-# Loom's own ClickHouse floor (preflight.MIN_VERSION): a replica below it may have
-# joined since the server started.
-CLICKHOUSE_FLOOR: Final = (26, 4)
 
 REASON_ERASURE: Final = "erasure"
 REASON_FLEET: Final = "fleet_upgrading"
 REASON_DISABLED: Final = "disabled"
 
-DISABLED: Final = "The HNSW index is turned off for this deployment."
+DISABLED: Final = (
+    "Vector indexes are turned off for this deployment: vector_index_memory_budget_bytes is 0."
+)
 FLEET: Final = "Every server must run this release before an index can be built."
 VERSION_UNREAD: Final = "The version of every ClickHouse replica could not be read."
 RESERVED: Final = (
@@ -53,10 +54,15 @@ RETENTION: Final = (
     "A chunk retention applies to this namespace. The index table has no expiry, so a "
     "vector would outlive its chunk."
 )
-STATE_UNREAD: Final = "The organization's indexed namespaces could not be read."
-CACHE_UNREAD: Final = "The size of ClickHouse's vector index cache could not be read."
+BUDGET_UNREAD: Final = "The vector index memory budget could not be read."
+BUDGET_REFUSAL: Final = (
+    "This index needs about {size} of vector index memory, more than {setting} leaves free "
+    "for it. Ask a platform admin to raise {setting}, or free memory by setting another "
+    "namespace to brute_force."
+)
 
-# One sentence for each reason a search that sets only its query does not read the index.
+# One sentence for each reason a search that sets only its query does not read the index;
+# `{limit}` is the setting that queues or holds the build.
 DETAIL: Final[dict[str, str]] = {
     vi.SKIP_BUILDING: "The index is being built. Searches use brute force until it is ready.",
     vi.SKIP_MERGING: (
@@ -88,12 +94,39 @@ DETAIL: Final[dict[str, str]] = {
         "The index failed the recall check on this namespace's own chunks. Set the "
         "method to hnsw again to build it again."
     ),
-    vi.CACHE_TOO_SMALL: (
-        "The index does not fit ClickHouse's vector index cache. The index worker "
-        "checks again on each pass."
+    vi.QUEUED: (
+        "The build waits for a free slot under {limit}. It starts on its own, oldest first."
+    ),
+    vi.HELD: (
+        "The build is held: its loaded bytes would pass {limit}. Searches use brute force "
+        "until memory is freed or the limit is raised."
     ),
     REASON_DISABLED: DISABLED,
 }
+
+
+# A held build whose row names no setting: one the release before this one wrote as
+# failed for the index cache.
+HELD_UNNAMED: Final = (
+    "The build is held: its loaded bytes would pass the vector index memory budget. "
+    "Searches use brute force until memory is freed or the budget is raised."
+)
+# A held build whose graphs fit again, behind a bound on the builds in flight.
+HELD_FOR_SLOT: Final = (
+    "The build's graphs fit the vector index memory budget, and its recall check waits "
+    "for a free slot under {limit}. Searches use brute force until it is ready."
+)
+_SLOT_SETTINGS: Final = frozenset({VECTOR_BUILDS_SETTING, VECTOR_ORG_BUILDS_SETTING})
+
+
+def detail(reason: str, limit: str = "") -> str:
+    """The sentence of `reason`, naming `limit` where it says what queues or holds the
+    build; '' for no reason."""
+    if reason == vi.HELD and not limit:
+        return HELD_UNNAMED
+    if reason == vi.HELD and limit in _SLOT_SETTINGS:
+        return HELD_FOR_SLOT.format(limit=limit)
+    return DETAIL.get(reason, "").format(limit=limit)
 
 
 class Facts(NamedTuple):
@@ -103,25 +136,26 @@ class Facts(NamedTuple):
     # An access mirror's or a code store's name: a mirror's searches are filtered for
     # each reader, and a filtered search does not use the index.
     namespace_is_reserved: bool
-    # `knowledge_vector_index_max_namespaces_per_org` and `knowledge_vector_index_min_chunks`.
-    max_namespaces: int
+    # Every index is turned off for the deployment: the memory budget is 0.
+    switched_off: bool
+    # `knowledge_vector_index_min_chunks`.
     min_chunks: int
     # Every live process reports the state table's migration.
     fleet_ready: bool
-    # The oldest version among ClickHouse's replicas, and its release: the version's
-    # first two numbers.
+    # The oldest version among ClickHouse's replicas, and the refusal Loom's floor gives
+    # it ('' when admitted): a replica below the floor may have joined since the server
+    # started.
     clickhouse_version: str | None
-    clickhouse_release: tuple[int, ...]
+    clickhouse_refusal: str
     chunks_live: int
     # A chunk retention applies to the namespace: the deployment's or its own.
     retention: bool
-    # The org's other namespaces whose method is `hnsw`.
-    indexed_elsewhere: int | None
-    # The graph this namespace's index would load, the graphs the deployment's other
-    # ready indexes load, and ClickHouse's vector index cache.
+    # The loaded bytes this namespace's index would take.
     memory_bytes: int
-    other_graph_bytes: int | None
-    cache_bytes: int | None
+    # The setting that index's graph would pass in the memory budget: the budget or the
+    # org's share, '' when it fits (the builds in flight are no refusal), None when the
+    # budget could not be read.
+    budget_refusal: str | None
 
 
 def size(count: int) -> str:
@@ -136,21 +170,17 @@ def size(count: int) -> str:
 
 def refusal(facts: Facts) -> str:
     """Why `hnsw` may not be set for the namespace now, as one sentence; '' when it
-    may. The first reason that holds, in this order: the option is off, the fleet, the
-    ClickHouse release, a reserved name, the namespace's size, a retention, the org's
-    cap, the index cache."""
-    if facts.max_namespaces == 0:
+    may. The first reason that holds, in this order: indexes are off, the fleet, the
+    ClickHouse release, a reserved name, the namespace's size, a retention, the memory
+    budget."""
+    if facts.switched_off:
         return DISABLED
     if not facts.fleet_ready:
         return FLEET
     if facts.clickhouse_version is None:
         return VERSION_UNREAD
-    if facts.clickhouse_release < CLICKHOUSE_FLOOR:
-        floor = ".".join(map(str, CLICKHOUSE_FLOOR))
-        return (
-            f"ClickHouse {facts.clickhouse_version} is older than {floor}, the oldest "
-            "release Loom runs on."
-        )
+    if facts.clickhouse_refusal:
+        return facts.clickhouse_refusal
     if facts.namespace_is_reserved:
         return RESERVED
     if facts.chunks_live < facts.min_chunks:
@@ -160,28 +190,18 @@ def refusal(facts: Facts) -> str:
         )
     if facts.retention:
         return RETENTION
-    if facts.indexed_elsewhere is None:
-        return STATE_UNREAD
-    if facts.indexed_elsewhere >= facts.max_namespaces:
-        held = facts.indexed_elsewhere
-        return (
-            f"This organization already has {held:,} "
-            f"{'namespace' if held == 1 else 'namespaces'} with an HNSW index, the most "
-            "it may have."
-        )
-    if facts.other_graph_bytes is None or not facts.cache_bytes:
-        return CACHE_UNREAD
-    if facts.other_graph_bytes + facts.memory_bytes > vi.INDEX_CACHE_SHARE * facts.cache_bytes:
-        return (
-            f"This index needs about {size(facts.memory_bytes)} of ClickHouse index "
-            "cache, more than is free."
-        )
+    if facts.budget_refusal is None:
+        return BUDGET_UNREAD
+    if facts.budget_refusal:
+        return BUDGET_REFUSAL.format(size=size(facts.memory_bytes), setting=facts.budget_refusal)
     return ""
 
 
 def _failed(index: vi.IndexState) -> bool:
-    """Whether the build row says the build of the newest reset failed."""
-    return index.build == vi.FAILED and index.detail.get("reset") == index.reset
+    """Whether the build row says the build of the newest reset failed its own check."""
+    return (
+        index.build == vi.FAILED and index.detail.get("reset") == index.reset and not index.held()
+    )
 
 
 def state(index: vi.IndexState, *, model: str, width: int, disabled: bool = False) -> str:
@@ -189,8 +209,8 @@ def state(index: vi.IndexState, *, model: str, width: int, disabled: bool = Fals
     `width`: `off` for a method that is not `hnsw` or an index turned off for the
     deployment; `failed` when the build row says so of the newest reset; `ready` when
     it says so of the newest reset, that model and that width, the index a search
-    reads; else `building`. A failed build stays `failed` whatever it names: only a
-    set to `hnsw` starts it again."""
+    reads; else `building`, a queued or held build among them. A failed build stays
+    `failed` whatever it names: only a set to `hnsw` starts it again."""
     if disabled or index.method != vi.HNSW:
         return vi.OFF
     if _failed(index):
@@ -214,11 +234,15 @@ def not_serving(
         return ""
     if index.reset_pending:
         return REASON_ERASURE
+    if index.held() and index.detail.get("reset") == index.reset:
+        # A held row of an older reset is begun again by the next pass.
+        return vi.HELD
+    if index.build == vi.QUEUED:
+        # A queued row names no reset: it waits for a slot whichever reset is newest.
+        return vi.QUEUED
     if _failed(index):
         reason = str(index.detail.get("reason") or "")
-        return (
-            reason if reason in (vi.RECALL_CHECK_FAILED, vi.CACHE_TOO_SMALL) else vi.SKIP_BUILDING
-        )
+        return reason if reason == vi.RECALL_CHECK_FAILED else vi.SKIP_BUILDING
     if not fleet_ready or (
         index.build == vi.READY and below_age_ms is not None and index.build_age_ms >= below_age_ms
     ):

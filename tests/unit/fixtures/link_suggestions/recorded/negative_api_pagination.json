@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "7ff0a9ca8fd70adca9d1b5eaf5c0c2f6add336dc3908f9572d0ff0884e1d5c6a",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "api_pagination",
+      "value": "The list endpoints page with an opaque cursor of at most 100 items.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "req:api-latency",
+      "value": "List endpoints answer within 300 ms.",
+      "kind": "requirement",
+      "status": ""
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

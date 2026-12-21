@@ -84,7 +84,9 @@ deployment, never the writer; while `telemetry_unavailable` is a warning,
 The dashboard's namespace audit panel shows the same audit. `context.pack` carries a
 `namespace_health` block when the namespace is unhealthy (one critical finding, or two
 warnings among `exact_key_store`, `double_encoded_values`, `unembedded_rows` and
-`coordination_as_memory`), so an agent sees it at session start.
+`coordination_as_memory`), so an agent sees it at session start. A pack narrowed to one
+user or session carries no block, as the audit counts every user's rows and calls (a token
+narrowed to one user or session is refused `namespace.audit`).
 
 ## 2. Plan
 

@@ -69,7 +69,7 @@ from server.memory.app.query import (
     handle_memory_list_op,
     handle_memory_statuses,
 )
-from server.memory.app.read_receipts import records_receipts
+from server.memory.app.read_receipts import memory_list_items, records_receipts
 from server.memory.app.restore import handle_memory_restore
 from server.memory.app.update import handle_memory_update, handle_memory_update_by_id
 from server.memory.app.verify import handle_memory_verify
@@ -170,7 +170,7 @@ memory_list = Operation(
     name="memory.list",
     input_model=MemoryListInput,
     output_model=MemoryListOutput,
-    handler=handle_memory_list_op,
+    handler=records_receipts(memory_list_items)(handle_memory_list_op),
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,

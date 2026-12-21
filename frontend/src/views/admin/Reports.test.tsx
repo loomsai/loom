@@ -278,6 +278,53 @@ describe("the Reports tab", () => {
     expect(chip("Filed by me")).toHaveAttribute("aria-pressed", "false");
   });
 
+  // Fails when `filed=me` in the address, as a sent removal request's toast links, leaves
+  // Filed by me off for an administrator, stays in the address, or changes what a
+  // reporter-only caller lists.
+  it("turns Filed by me on from the address once, for an administrator", async () => {
+    window.history.replaceState(null, "", `${TAB}&filed=me`);
+    seed("admin");
+    render(<ReportsPanel />);
+    await table();
+    expect(vi.mocked(listReports).mock.calls[0][1]).toMatchObject({ filedByMe: true });
+    expect(chip("Filed by me")).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(query("filed")).toBeNull());
+    cleanup();
+    vi.mocked(listReports).mockClear();
+    window.history.replaceState(null, "", `${TAB}&filed=me`);
+    seed("writer");
+    render(<ReportsPanel />);
+    await table();
+    expect(vi.mocked(listReports).mock.calls[0][1]).toMatchObject({ filedByMe: false });
+  });
+
+  // Fails when a removal request's row says nothing of what it asks, or its requester does
+  // not read what was done, or reads a hold.
+  it("shows the requester what was done about their removal request", async () => {
+    seed("writer");
+    vi.mocked(listReports).mockResolvedValue({
+      reports: [
+        row("rep-r", {
+          kind: "remove",
+          state: "taken",
+          target_kind: "document",
+          target_key: "zoom://acme/weekly",
+          updated_at: "2026-12-03T10:00:00Z",
+          remove_what: "my_words",
+          resolution_action: { kind: "speaker_erasure", ref: "3f1c" },
+        }),
+      ],
+    });
+    render(<ReportsPanel />);
+    const [tr] = within(await table())
+      .getAllByRole("row")
+      .slice(1);
+    expect(item(tr)).toBe("remove my words · zoom://acme/weekly");
+    expect(within(tr).getByText("Your words are being removed (started Dec 3, 2026).")).toBeVisible();
+    expect(tr.textContent).not.toMatch(/hold/i);
+    expect(screen.getByRole("button", { name: "Removal request" })).toBeInTheDocument();
+  });
+
   // Fails when a server that ignored the filter leaves the chip on, shows no notice, or has
   // its unfiltered rows drawn under the chip.
   it.each<[string, "assignedToMe" | "filedByMe", string]>([

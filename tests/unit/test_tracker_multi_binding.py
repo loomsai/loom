@@ -43,7 +43,8 @@ def wired(monkeypatch):
         "server.tracker.domain.namespaces.tracker_namespace", lambda org, n: NAMESPACES.get(n)
     )
     monkeypatch.setattr(
-        "server.tracker.domain.namespaces.configured_namespaces", lambda: dict(NAMESPACES)
+        "server.tracker.domain.namespaces.org_namespaces",
+        lambda org: dict(NAMESPACES) if org == ORG else {},
     )
     readable: set[str] = {CODE}
 

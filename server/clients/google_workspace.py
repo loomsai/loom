@@ -3,6 +3,8 @@
 The caller supplies finite I/O bounds. Crawl registration, registrant standing,
 complete expansion and publication are outside this transport boundary.
 No request retries or follows redirects; provider errors retain no body or URL.
+A directory request draws from the upstream budget of its entry point's scope and
+reports its answer (`server.clients.upstream_draw`); a token exchange draws nothing.
 """
 
 from __future__ import annotations
@@ -19,13 +21,15 @@ from urllib.parse import quote
 
 import httpx
 
-from server.clients import gdrive
+from server.clients import gdrive, upstream_draw
 from server.clients._http import get_client
 from server.clients._vendor import (
     CredentialRefused,
+    RateLimited,
     TooLarge,
     Unreachable,
     VendorError,
+    draw,
     raise_for_status,
 )
 from server.core.capped_body import read_capped
@@ -144,6 +148,10 @@ async def _request(
 ) -> dict[str, Any]:
     _positive(max_bytes)
     remaining = _remaining(deadline)
+    # The token endpoint is the identity provider's, no source's upstream: it draws nothing.
+    drawn = url != _TOKEN_URL
+    if drawn:
+        await draw("delegated read")
     try:
         async with asyncio.timeout_at(deadline):
             async with get_client().stream(
@@ -155,15 +163,17 @@ async def _request(
                 timeout=remaining,
                 follow_redirects=False,
             ) as response:
-                status = response.status_code
-                if status != 200:
-                    if status == 403 and url.startswith(_DIRECTORY + "/"):
-                        await _directory_forbidden(response, max_bytes, deadline)
-                    if status == 400 and url == _TOKEN_URL:
-                        raise CredentialRefused("delegated read refused", status=status)
-                    raise_for_status(httpx.Response(status), "delegated read")
-                    raise VendorError("delegated read: unexpected status", status=status)
-                raw = await read_capped(response, max_bytes)
+                failure: VendorError | None = None
+                try:
+                    raw = await _answer(response, url, max_bytes, deadline)
+                except VendorError as e:
+                    failure = e
+                if drawn:
+                    limited = isinstance(failure, RateLimited)
+                    status = 429 if limited else response.status_code
+                    await upstream_draw.observed(status, response.headers)
+                if failure is not None:
+                    raise failure
     except httpx.RequestError:
         raise Unreachable("delegated read unavailable") from None
     _remaining(deadline)
@@ -177,6 +187,21 @@ async def _request(
         raise VendorError("invalid delegated response")
     _remaining(deadline)
     return value
+
+
+async def _answer(
+    response: httpx.Response, url: str, max_bytes: int, deadline: float
+) -> bytes | None:
+    """A 200's body up to `max_bytes` (None past it); the error any other status is."""
+    status = response.status_code
+    if status != 200:
+        if status == 403 and url.startswith(_DIRECTORY + "/"):
+            await _directory_forbidden(response, max_bytes, deadline)
+        if status == 400 and url == _TOKEN_URL:
+            raise CredentialRefused("delegated read refused", status=status)
+        raise_for_status(httpx.Response(status), "delegated read")
+        raise VendorError("delegated read: unexpected status", status=status)
+    return await read_capped(response, max_bytes)
 
 
 async def delegated_token(

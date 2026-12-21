@@ -23,7 +23,8 @@ those (`child.confine`). With `LOOM_EXTRACTOR_PRIVATE_DIR` (a supervisor sets it
 its data directory when the extractor runs as the user, with no container
 around it) a child reads only what Python loads it from and the system's own
 files and nothing in that directory: Landlock on Linux, which the service then
-requires; on macOS the profile holds a child to those reads with or without it.
+requires. On macOS the profile holds a child to those reads with or without it.
+Windows starts each parser in a job and an AppContainer with no capabilities.
 """
 
 from __future__ import annotations
@@ -39,18 +40,24 @@ import os
 import re
 import signal
 import struct
+import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from loom_extractor import child
 from loom_extractor.source import BINARY_PARSED, PARSED_FORMATS
+from loom_extractor.stt.config import SttConfig
+
+if TYPE_CHECKING:
+    from loom_extractor.stt.profiles import Declared
 
 CONTRACT_VERSION = 1
 NAME = "loom-reference"
@@ -100,6 +107,11 @@ class Config:
     ocr_max_images: int = 30
     # A directory a child may not read (`child.confine`): the user's own data.
     private_dir: str = ""
+    windows_runtime: Path | None = None
+    # The transcriber's settings (`LOOM_EXTRACTOR_STT=on`); None runs the document parsers.
+    # In that mode `memory_mb` is the decode child's address space and `concurrency` the
+    # jobs at once; `max_bytes`, `timeout_s` and the OCR settings are not read.
+    stt: SttConfig | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Config:
@@ -123,6 +135,7 @@ class Config:
             ocr_languages=env.get("LOOM_EXTRACTOR_OCR_LANGUAGES", d.ocr_languages),
             ocr_max_images=number(env, "LOOM_EXTRACTOR_OCR_MAX_IMAGES", d.ocr_max_images, int),
             private_dir=env.get("LOOM_EXTRACTOR_PRIVATE_DIR", d.private_dir),
+            stt=SttConfig.from_env(env),
         )
         if config.private_dir and not os.path.isabs(config.private_dir):
             raise SystemExit("LOOM_EXTRACTOR_PRIVATE_DIR must be an absolute path")
@@ -141,11 +154,30 @@ class Config:
         return config
 
 
-def _error(status: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
+def error_response(
+    status: int, code: str, message: str, headers: Mapping[str, str] | None = None
+) -> JSONResponse:
+    body = {"error": {"code": code, "message": message}}
+    return JSONResponse(body, status_code=status, headers=headers)
 
 
-class _Refused(Exception):
+def authorizer(token: str) -> Callable[[Request], bool]:
+    """Whether a request carries `Authorization: Bearer <token>`, compared in constant time."""
+    bearer = f"Bearer {token}".encode()
+
+    def authorized(request: Request) -> bool:
+        return hmac.compare_digest(request.headers.get("authorization", "").encode(), bearer)
+
+    return authorized
+
+
+def declares_over(request: Request, cap: int) -> bool:
+    """Whether the request's Content-Length declares a body of over `cap` bytes."""
+    declared = request.headers.get("content-length", "")
+    return declared.isascii() and declared.isdigit() and int(declared) > cap
+
+
+class Refused(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
@@ -180,7 +212,7 @@ _NATIVE_ENV = {
 }
 
 
-async def _drain(stream: asyncio.StreamReader) -> None:
+async def drain(stream: asyncio.StreamReader) -> None:
     # A parser can put source bytes in stderr; consume them without retaining or logging them.
     while await stream.read(_READ_CHUNK):
         pass
@@ -216,8 +248,47 @@ async def _watch_memory(pid: int, limit: int, stop: Callable[[], None]) -> None:
         await asyncio.sleep(_MEMORY_POLL_S)
 
 
+def child_env() -> dict[str, str]:
+    """A Linux or macOS child's whole environment: what Python needs to find this
+    package, and the native libraries' settings (`_NATIVE_ENV`)."""
+    return {"PYTHONPATH": _PACKAGE_ROOT, "PATH": os.defpath, "LC_ALL": "C.UTF-8", **_NATIVE_ENV}
+
+
+def child_command(module: str, limits: Mapping[str, object]) -> tuple[list[str], dict[str, str]]:
+    """The argv and environment of a Linux or macOS child that runs `module`: no
+    directory of its own on `sys.path` (`-P`), only its limits on its command line,
+    and no environment beyond `child_env`."""
+    return [sys.executable, "-B", "-s", "-P", "-m", module, json.dumps(limits)], child_env()
+
+
+def stop_child(proc: asyncio.subprocess.Process) -> None:
+    """Kill a child started in its own session, with its process group (on Windows the
+    helper, whose job closes with it)."""
+    with contextlib.suppress(ProcessLookupError):
+        if sys.platform == "win32":
+            proc.kill()
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+
+
+async def reap_child(proc: asyncio.subprocess.Process) -> None:
+    """A child still running when its call ends (a timeout, a cancel) is stopped, and
+    what it left in its pipes read so they close and `wait` returns, within a bound."""
+    if proc.returncode is not None:
+        return
+    stop_child(proc)
+    assert proc.stdout is not None and proc.stderr is not None
+    try:
+        async with asyncio.timeout(_REAP_S):
+            await asyncio.gather(proc.stdout.read(), proc.stderr.read())
+            await proc.wait()
+    except TimeoutError:
+        # The child is killed. Logging this request would reveal its existence.
+        pass
+
+
 async def run_child(config: Config, data: bytes, request: dict[str, object]) -> bytes:
-    """The artifact JSON of one extraction, or _Refused. The child runs in `/`
+    """The artifact JSON of one extraction, or Refused. The child runs in `/`
     with no environment beyond what Python needs to find this package and the
     native libraries' settings (`_NATIVE_ENV`), no directory of its own on
     `sys.path` (`-P`), and only its limits on its command line; the request
@@ -232,23 +303,30 @@ async def run_child(config: Config, data: bytes, request: dict[str, object]) -> 
         },
         "private_dir": config.private_dir,
     }
+    if sys.platform == "win32":
+        if config.windows_runtime is None:
+            raise RuntimeError("the Windows parser isolation check has not run")
+        from loom_extractor.windows_runtime import command, environment
+
+        argv = command(config.windows_runtime, json.dumps(limits))
+        env = {**environment(config.windows_runtime), **_NATIVE_ENV}
+        cwd = str(config.windows_runtime)
+    else:
+        argv, env = child_command(_CHILD_MODULE, limits)
+        cwd = "/"
     proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-B",
-        "-s",
-        "-P",
-        "-m",
-        _CHILD_MODULE,
-        json.dumps(limits),
+        *argv,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        cwd="/",
-        env={"PYTHONPATH": _PACKAGE_ROOT, "PATH": os.defpath, "LC_ALL": "C.UTF-8", **_NATIVE_ENV},
+        cwd=cwd,
+        env=env,
         start_new_session=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     stdin, stdout, stderr = proc.stdin, proc.stdout, proc.stderr
     assert stdin is not None and stdout is not None and stderr is not None
+    stop = functools.partial(stop_child, proc)
 
     async def feed() -> None:
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
@@ -257,13 +335,9 @@ async def run_child(config: Config, data: bytes, request: dict[str, object]) -> 
             await stdin.drain()
             stdin.close()
 
-    def stop() -> None:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-
     async def run() -> tuple[bytes | None, int]:
         _, out, _ = await asyncio.gather(
-            feed(), _read_capped(stdout, config.max_artifact_bytes, stop), _drain(stderr)
+            feed(), _read_capped(stdout, config.max_artifact_bytes, stop), drain(stderr)
         )
         return out, await proc.wait()
 
@@ -275,32 +349,24 @@ async def run_child(config: Config, data: bytes, request: dict[str, object]) -> 
     try:
         out, code = await asyncio.wait_for(run(), config.timeout_s)
     except TimeoutError as e:
-        raise _Refused("timeout", f"the extraction took over {config.timeout_s:g} s") from e
+        raise Refused("timeout", f"the extraction took over {config.timeout_s:g} s") from e
     finally:
         if memory is not None and not memory.done():
             memory.cancel()
-        # On a timeout or a cancel the child is still running: it is stopped, and what
-        # it left in the pipes read so they close and `wait` returns, within a bound.
-        if proc.returncode is None:
-            stop()
-            try:
-                async with asyncio.timeout(_REAP_S):
-                    await asyncio.gather(stdout.read(), stderr.read())
-                    await proc.wait()
-            except TimeoutError:
-                # The child is killed. Logging this request would reveal its existence.
-                pass
+        await reap_child(proc)  # on a timeout or a cancel the child is still running
     if memory is not None and memory.done() and not memory.cancelled():
-        raise _Refused("resource_limit", "the extraction ran out of its memory limit")
+        raise Refused("resource_limit", "the extraction ran out of its memory limit")
     if out is None:
-        raise _Refused("resource_limit", f"the artifact is over {config.max_artifact_bytes} bytes")
+        raise Refused("resource_limit", f"the artifact is over {config.max_artifact_bytes} bytes")
     if code == 0:
         return out
+    if code == child.EXIT_RESOURCE_LIMIT:
+        raise Refused("resource_limit", "the parser crashed or reached its CPU or memory limit")
     if code == child.EXIT_REFUSED:
         refused = json.loads(out)["error"]
-        raise _Refused(refused["code"], refused["message"])
+        raise Refused(refused["code"], refused["message"])
     if code < 0:  # a signal: the CPU limit's SIGXCPU, or the kernel's at the memory limit
-        raise _Refused("resource_limit", f"the extraction was stopped by signal {-code}")
+        raise Refused("resource_limit", f"the extraction was stopped by signal {-code}")
     # Not the parser (a parser's exception is the child's own `corrupt`): a fault
     # before it ran, such as a refused prctl or a missing import, worth a retry.
     raise RuntimeError("the extraction failed")
@@ -313,19 +379,46 @@ async def _disconnected(request: Request) -> None:
         pass
 
 
-def create_app(config: Config) -> Starlette:
-    slots = asyncio.Semaphore(config.concurrency)
-    bearer = f"Bearer {config.token}".encode()
+async def unless_disconnected[T](request: Request, work: Awaitable[T]) -> T:
+    """`work`'s result, run beside a watch on the connection once the body is read; on
+    a disconnect first, `work` is cancelled, which stops what it started, before
+    ClientDisconnect is raised, so nothing of it runs on once the slot is given back."""
+    job = asyncio.ensure_future(work)
+    gone = asyncio.ensure_future(_disconnected(request))
+    try:
+        await asyncio.wait({job, gone}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # The caller left, or this handler was cancelled.
+        gone.cancel()
+        if not job.done():
+            job.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await job
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError  # the handler's own cancel goes on
+    if job.cancelled():
+        raise ClientDisconnect
+    return job.result()
 
-    def authorized(request: Request) -> bool:
-        return hmac.compare_digest(request.headers.get("authorization", "").encode(), bearer)
+
+def create_app(config: Config, declared: Declared | None = None) -> Starlette:
+    """The service's routes: the document parsers', or with `config.stt` the
+    transcriber's (`stt.app`), serving what its start `declared`."""
+    if config.stt is not None:
+        from loom_extractor.stt import app
+
+        assert declared is not None, "the transcriber serves what its start declared"
+        return app.create(config, declared)
+    slots = asyncio.Semaphore(config.concurrency)
+    authorized = authorizer(config.token)
 
     async def healthz(request: Request) -> Response:
         return JSONResponse({"status": "ok"})
 
     async def capabilities(request: Request) -> Response:
         if not authorized(request):
-            return _error(401, "unauthorized", "a valid bearer token is required")
+            return error_response(401, "unauthorized", "a valid bearer token is required")
         return JSONResponse(
             {
                 "contract_version": CONTRACT_VERSION,
@@ -341,17 +434,18 @@ def create_app(config: Config) -> Starlette:
 
     async def _extract_request(request: Request) -> Response:
         if not authorized(request):
-            return _error(401, "unauthorized", "a valid bearer token is required")
+            return error_response(401, "unauthorized", "a valid bearer token is required")
         params = dict(request.query_params)
         fmt, name = params.pop("format", ""), params.pop("name", "")
         if fmt not in _FORMAT_OPTIONS:
-            return _error(422, "format_unavailable", f"this extractor does not parse {fmt!r}")
+            return error_response(
+                422, "format_unavailable", f"this extractor does not parse {fmt!r}"
+            )
         unknown = sorted(set(params) - set(_FORMAT_OPTIONS[fmt]))
         if unknown:
-            return _error(422, "invalid_option", f"{fmt} takes no option {unknown[0]!r}")
-        declared = request.headers.get("content-length", "")
-        if declared.isdigit() and int(declared) > config.max_bytes:
-            return _error(422, "too_large", f"the source is over {config.max_bytes} bytes")
+            return error_response(422, "invalid_option", f"{fmt} takes no option {unknown[0]!r}")
+        if declares_over(request, config.max_bytes):
+            return error_response(422, "too_large", f"the source is over {config.max_bytes} bytes")
         # The body is read under the slot, so `concurrency` bounds the originals held
         # in memory as well as the children.
         async with slots:
@@ -359,37 +453,25 @@ def create_app(config: Config) -> Starlette:
             async for chunk in request.stream():
                 body += chunk
                 if len(body) > config.max_bytes:
-                    return _error(422, "too_large", f"the source is over {config.max_bytes} bytes")
-            extraction = asyncio.ensure_future(
-                run_child(config, bytes(body), {"format": fmt, "name": name, "options": params})
+                    return error_response(
+                        422, "too_large", f"the source is over {config.max_bytes} bytes"
+                    )
+            extraction = run_child(
+                config, bytes(body), {"format": fmt, "name": name, "options": params}
             )
-            gone = asyncio.ensure_future(_disconnected(request))
             try:
-                await asyncio.wait({extraction, gone}, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                # The caller left, or this handler was cancelled: the child is stopped
-                # before the slot is given back, so no second child runs beside it.
-                gone.cancel()
-                if not extraction.done():
-                    extraction.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await extraction
-                    task = asyncio.current_task()
-                    if task is not None and task.cancelling():
-                        raise asyncio.CancelledError  # the handler's own cancel goes on
-            if extraction.cancelled():
-                return _error(499, "client_gone", "the caller disconnected")
-            try:
-                out = extraction.result()
-            except _Refused as e:
-                return _error(422, e.code, str(e))
+                out = await unless_disconnected(request, extraction)
+            except ClientDisconnect:
+                return error_response(499, "client_gone", "the caller disconnected")
+            except Refused as e:
+                return error_response(422, e.code, str(e))
         return Response(out, media_type="application/json")
 
     async def extract(request: Request) -> Response:
         try:
             return await _extract_request(request)
         except Exception:  # noqa: BLE001 — request faults must not reach server traceback logs
-            return _error(500, "extractor_error", "the extraction failed")
+            return error_response(500, "extractor_error", "the extraction failed")
 
     return Starlette(
         routes=[

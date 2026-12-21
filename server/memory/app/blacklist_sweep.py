@@ -10,11 +10,11 @@ pattern so the ledger says what a Refuse removed, and a `memory.tombstoned` even
 row for the namespace's webhooks. A token narrowed to one user never
 reaches a sweep (no blacklist op is in NARROW_SAFE_OPS).
 
-Matching is the SQL twin of `server.memory.app.blacklist_guard.find_match`: `position(value,
-pattern) > 0` for a substring pattern (case-sensitive, like the in-process
-check) and `match(value, pattern)` for a regex. Both run RE2, and the write path
-compiles with `.` matching a newline as ClickHouse does, so a sweep tombstones the
-rows a write of the same value would be refused for.
+Matching is the SQL twin of `server.memory.app.blacklist_guard.find_match`:
+`positionCaseInsensitiveUTF8(value, pattern) > 0` for a substring pattern (in any case, like
+the in-process check) and `match(value, pattern)` for a regex, as written. Both regex
+matchers run RE2, and the write path compiles with `.` matching a newline as ClickHouse
+does, so a sweep tombstones the rows a write of the same value would be refused for.
 
 Under the Postgres authority ClickHouse may trail it. The sweep first waits until
 ClickHouse holds the memory rows committed in the pattern's scope (503
@@ -35,7 +35,7 @@ from datetime import datetime
 from operator import itemgetter
 from typing import Any
 
-from server.core import pg
+from server.core import governance_journal, pg
 from server.core.caller_regex import compile_caller_regex
 from server.core.ch import sequential_reads
 from server.core.datetimes import naive_utc_now
@@ -43,6 +43,7 @@ from server.core.error_summary import error_summary
 from server.core.errors import LoomServerError, ValidationError, caller_text
 from server.core.logging_config import log_value
 from server.memory.app import webhooks
+from server.memory.app.provenance import writer_actor
 from server.memory.domain.expire_reasons import SWEEP_REASON_PREFIX
 from server.memory.store.rows import MemoryRow, stored_value_text
 from server.settings import settings
@@ -69,19 +70,21 @@ def sweep_where(pattern_type: str, scope: str, namespace: str) -> tuple[str, dic
     if pattern_type == "regex":
         parts.append("match(value, {pat:String})")
     else:
-        parts.append("position(value, {pat:String}) > 0")
+        parts.append("positionCaseInsensitiveUTF8(value, {pat:String}) > 0")
     return " AND ".join(parts), params
 
 
 def _matcher(pattern: str, pattern_type: str) -> Callable[[str], bool]:
-    """The sweep's ClickHouse predicate on a value's stored text: a substring, or the RE2
-    pattern the write path runs (`.` matching a newline, as ClickHouse's `match` has it)."""
+    """The sweep's ClickHouse predicate on a value's stored text: a substring in any case,
+    or the RE2 pattern the write path runs (`.` matching a newline, as ClickHouse's `match`
+    has it)."""
     if pattern_type == "regex":
         from server.memory.app.blacklist_guard import compile_regex
 
         compiled = compile_regex(pattern)
         return lambda text: compiled.search(text) is not None
-    return lambda text: pattern in text
+    folded = pattern.lower()
+    return lambda text: folded in text.lower()
 
 
 def sweep_error_text(e: Exception) -> str:
@@ -201,18 +204,38 @@ async def sweep_pattern(
         unseen = sum(row not in found for row in landed)
         return SweepResult(pattern_id, len(rows) + unseen, len(landed), truncated, error)
 
+    if not found and matches is None:  # nothing to tombstone, and nothing recorded
+        return result()
+    # The record names the pattern, which the journal seals: replayed, it tombstones what
+    # the pattern matches. A long one is named by its SHA-256; its row keeps the text.
+    # Under Postgres the parked heads are judged page by page inside it, so a sweep there
+    # that matches nothing is recorded too.
+    removal = governance_journal.removal(
+        "blacklist.sweep",
+        org=org,
+        namespace=namespace,
+        body={
+            "pattern_id": pattern_id,
+            **governance_journal.text_field("pattern", pattern),
+            "pattern_type": pattern_type,
+            "scope": scope,
+        },
+        actor=writer_actor(),
+        filed_on="namespace" if scope == "namespace" else "org",
+    )
     try:
-        await tombstoner.tombstone(found)
-        after: tuple[str, int] | None = None
-        while matches is not None:  # under Postgres
-            page = await pg_memory.parked_heads(org, scoped, after=after, limit=limit)
-            # Judged here, from the text the page read; the cascade judges its own read too.
-            await tombstoner.tombstone(
-                {(h.namespace, h.memory_id) for h in page if matches(h.value_text)} - found
-            )
-            if len(page) < limit:
-                break
-            after = (page[-1].namespace, page[-1].seq)
+        async with removal:
+            await tombstoner.tombstone(found)
+            after: tuple[str, int] | None = None
+            while matches is not None:  # under Postgres
+                page = await pg_memory.parked_heads(org, scoped, after=after, limit=limit)
+                # Judged here, from the text the page read; the cascade judges its own read.
+                await tombstoner.tombstone(
+                    {(h.namespace, h.memory_id) for h in page if matches(h.value_text)} - found
+                )
+                if len(page) < limit:
+                    break
+                after = (page[-1].namespace, page[-1].seq)
     except Exception as e:  # once a row may have landed, the answer names what did
         if not tombstoner.landed and not pg.may_have_committed(e):
             raise

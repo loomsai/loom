@@ -14,6 +14,7 @@ from tests.unit.schema_ddl import columns, ddl, views
 
 # Every insert-time view in the dump. A new one is added here, and so reviewed.
 INSERT_VIEWS = {
+    "address_alias_owners_mv": "address_alias_owners",
     "chunk_context_term_freq_mv": "chunk_term_freq",
     "chunk_term_freq_mv": "chunk_term_freq",
     "chunk_terms_mv": "chunk_terms",
@@ -22,9 +23,11 @@ INSERT_VIEWS = {
     "code_symbol_names_mv": "code_symbol_names",
     "code_term_freq_mv": "code_term_freq",
     "conversation_term_freq_mv": "session_term_freq",
+    "document_facet_items_mv": "document_facet_items",
     "document_link_targets_mv": "document_link_targets",
     "entity_degree_mv": "entity_degree",
     "evidence_term_freq_mv": "session_term_freq",
+    "item_link_ends_mv": "item_link_ends",
     "memory_code_link_queue_mv": "memory_code_link_queue",
     "memory_record_versions_mv": "memory_record_versions",
     "memory_usage_totals_mv": "memory_usage_totals",

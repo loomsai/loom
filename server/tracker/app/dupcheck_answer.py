@@ -12,6 +12,7 @@ from typing import Any
 
 from server.core.datetimes import to_naive_utc
 from server.core.llm_free import reads_llm_free
+from server.llm import endpoint_posture
 from server.observability import degradations
 from server.settings import settings
 from server.tracker.api.models import (
@@ -253,7 +254,10 @@ async def judge_uncertain(src: Any, input: Any, run: dict[str, Any], out: Any, f
     from server.llm.client import get_llm_client_for_model
 
     model = str(settings.tracker_dupcheck_judge_model) or None
-    judgement = await dup_judge.judge(get_llm_client_for_model(model), title, body, cands)
+    # The candidates' text is the target tracker's, which a fan-out or a code namespace's
+    # binding makes another namespace than the request's: the call is judged by it too.
+    with endpoint_posture.carrying([(input.org, input.namespace)]):
+        judgement = await dup_judge.judge(get_llm_client_for_model(model), title, body, cands)
     return dup_judge.apply(out, judgement, unserved=unserved, top_k=int(input.top_k))
 
 

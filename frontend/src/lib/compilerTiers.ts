@@ -44,7 +44,7 @@ export function tierCards(st: Pick<CodeIndexStatus, "compiler_tiers">): TierCard
         lag: -1,
         updatedLabel: "advanced",
         workers: [],
-        note: "No scip_producer on this entry and no compiler watermark yet. The tree's manifests (go.mod, tsconfig.json, CMakeLists.txt, pyproject.toml, pom.xml) decide which compiler worker owns it.",
+        note: "No scip_producer on this entry and no compiler watermark yet. The tree's manifests (go.mod, tsconfig.json, CMakeLists.txt, pyproject.toml, pom.xml, settings.gradle(.kts), build.gradle(.kts), build.sbt) decide which compiler worker owns it.",
       },
     ];
   }

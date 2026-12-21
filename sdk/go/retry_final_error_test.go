@@ -256,3 +256,52 @@ func TestUnsentWriteRemainsRetryableWithoutCallerKey(t *testing.T) {
 		})
 	}
 }
+
+// An idempotent operation the server keeps no replay of (`replays: false`) runs again on any
+// resend, so its final error keeps the server's Retryable even with a generated key. A write
+// the server replays does not: another call would carry another key.
+func TestNoReplayOperationKeepsServerRetryable(t *testing.T) {
+	for _, op := range []string{"knowledge.source.push_status", "knowledge.source.worker_assign_preview"} {
+		if p := operationPolicies[op]; !p.resendable() || p.deduplicated() {
+			t.Fatalf("%s policy: %+v", op, p)
+		}
+	}
+	if p := operationPolicies["memory.set"]; !p.deduplicated() {
+		t.Fatalf("memory.set policy: %+v", p)
+	}
+	for _, op := range []string{"knowledge.source.push_status", "memory.set"} {
+		t.Run(op, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(503)
+				_, _ = io.WriteString(w, `{"detail":{"code":"OVERLOADED","category":"capacity","retryable":true}}`)
+			}))
+			defer srv.Close()
+			p := fastRetry()
+			c := New(Config{BaseURL: srv.URL, Org: "o", Namespace: "docs", Retry: p})
+			var err error
+			if op == "memory.set" {
+				err = finalErrorCall(c, context.Background(), op)
+			} else {
+				_, err = c.Knowledge.SourcePushStatus(context.Background(), "source")
+			}
+			var e *Error
+			if !errors.As(err, &e) || e.Status != 503 || e.Code != "OVERLOADED" {
+				t.Fatalf("final error: %+v", err)
+			}
+			if want := op != "memory.set"; e.Retryable != want {
+				t.Fatalf("Retryable=%v, want %v", e.Retryable, want)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if calls != p.MaxAttempts {
+				t.Fatalf("calls=%d want=%d", calls, p.MaxAttempts)
+			}
+		})
+	}
+}

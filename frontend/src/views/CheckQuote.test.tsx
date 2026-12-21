@@ -137,7 +137,7 @@ describe("Check a quote", () => {
 
   it.each([
     ["superseded", "The document changed after it was opened here."],
-    ["missing", "This library stores no live document at this address."],
+    ["missing", "No live document is stored at this address."],
     ["unreadable", "You can no longer read this document."],
     ["revision_not_recorded", "This document has no revision number yet"],
     ["quote_too_short", "The quote is shorter than 12 characters"],

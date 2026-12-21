@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 
-# The closing `#` run is stripped in `_without_closing_hashes` (a pattern tail
+# The closing `#` run is stripped in `without_closing_hashes` (a pattern tail
 # backtracks on long blanks); a bare `#` is an empty heading, `#hashtag` none.
 # Indented up to three spaces.
 _ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*\r?)$")
@@ -158,7 +158,7 @@ def heading_anchor(title: str) -> str:
     return text[start + 2 : -1].strip() if start >= 0 else ""
 
 
-def _without_closing_hashes(body: str) -> str:
+def without_closing_hashes(body: str) -> str:
     """An ATX heading's text: without trailing blanks or `\r`, nor a closing `#`
     run that a blank precedes (`## Closed ##`; `## Using C#` keeps its `#`)."""
     body = body.rstrip(" \t\r")
@@ -188,7 +188,7 @@ def _atx_line(line: str) -> tuple[int, str] | None:
     """(depth, text before cleanup) of an ATX heading line, the text `''` for an
     empty heading such as `# #`; None when `line` is no ATX heading."""
     m = _ATX.match(line)
-    return (len(m.group(1)), _without_closing_hashes(m.group(2) or "")) if m else None
+    return (len(m.group(1)), without_closing_hashes(m.group(2) or "")) if m else None
 
 
 def _heading_at(lines: list[str], i: int) -> tuple[int, str, str, int]:

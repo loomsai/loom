@@ -15,10 +15,11 @@ block once and the file each client reads it from; paste it, fill in its two nam
 from `code.repos` (below), and commit it with the repository.
 
 The Claude Code and Codex plugins load memory through their hooks and, where prompts get
-no code pointers, write their own shorter block, for the code index, with the `loom-setup`
-skill ([the instruction block](claude-code.md#the-instruction-block)); the block on this page is
-for every other client, and for Claude Code or Codex connected without the plugin. It names the
-tools the `coding` toolset lists, so connect the client on `?toolset=coding`:
+no code pointers, print their own shorter block, for the code index, with the
+`loom-setup` skill, and write it with `--write`
+([the instruction block](claude-code.md#the-instruction-block)); the block on this page
+is for every other client, and for Claude Code or Codex connected without the plugin. It
+names the tools the `coding` toolset lists, so connect the client on `?toolset=coding`:
 `loom install --client <name> --toolset coding` for the clients it covers, else
 `?toolset=coding` on the URL ([MCP clients](mcp-clients.md)).
 
@@ -175,8 +176,9 @@ a section of it.
 
 `loom instructions sync` copies one instruction file into the files the other coding
 agents read, so a repository keeps its rules in one place. It is a command of the Python
-SDK (`pip install clickhouse-loom`; the server's `loom` command hands it over), and it
-reads and writes files only: no server, no sign-in.
+SDK (`pip install clickhouse-loom`, which runs it as `python -m loom instructions sync`;
+the server package's `loom` command hands it over), and it reads and writes files only:
+no server, no sign-in.
 
 ```bash
 loom instructions sync --client copilot,cursor            # dry run: each file's diff
@@ -219,7 +221,7 @@ runs and `--check` read it. `--client` replaces the saved clients, and a client 
 loses its block (its Cursor file is deleted).
 
 Text outside the block keeps its bytes, line endings and byte order mark. The block goes
-below Loom's setup block and below lesson lines: setup writes its block above a generated
+below Loom's setup block and below lesson lines: setup puts its block above a generated
 one, and a sync moves its block to the end of the file when Loom's setup block or a lesson
 line comes after it.
 
@@ -432,6 +434,12 @@ shared memory waits for a person or is refused:
 The plugins' `loom-memory` skill, its standalone and served copies and the guide
 `mentor.guide` serves say how to read the proposed receipt; the `loom-mentor` skill and
 the guide name the three calls. The block has no line for either.
+
+## Install the skills only
+
+Agents that load Agent Skills can add ClickHouse Loom's skills without a plugin:
+`npx skills add clickhouse/loom`. The loom-memory skill tells the agent when to save
+a fact, and loom-code routes code questions through the index first.
 
 ## Related
 

@@ -27,6 +27,11 @@ SITES: dict[tuple[str, str], str] = {
         "a move's copy into another namespace: chunk_writes.copy_revision copies the same "
         "rows into the index first, with one INSERT ... SELECT"
     ),
+    ("server/knowledge/store/chunks.py", "copy_revisions"): (
+        "a tag rewrite's copy of many documents to their new versions in the namespace: "
+        "chunk_writes.copy_revisions copies the same rows into the index first, inside "
+        "ClickHouse"
+    ),
     ("server/knowledge/store/restore.py", "unretire"): (
         "no insert: a restore deletes the supersession rows of retired ingestions, which "
         "makes their chunks live; chunk_writes.unretire fills their index rows first"

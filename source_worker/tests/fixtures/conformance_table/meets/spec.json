@@ -1,0 +1,22 @@
+{
+  "profile": {
+    "reader": "table",
+    "origin": "https://tables.example.com:8443",
+    "database": "feed",
+    "table": "documents",
+    "user": "reader",
+    "password_file": "/run/secrets/table-password",
+    "namespaces": ["team"],
+    "items": ["space"],
+    "page_rows": 2,
+    "columns": {
+      "id": "item_id",
+      "title": "title",
+      "body": "body",
+      "link": "link",
+      "updated_at": "changed_at",
+      "container": "space_id"
+    }
+  },
+  "words": ["listing", "complete_enumeration"]
+}

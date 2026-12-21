@@ -122,7 +122,7 @@ async def test_the_erasure_read_runs_on_the_approval_transaction() -> None:
     assert not await ledger_reads.namespace_erasure_open_on(conn, "org", "team")
     query, *args = conn.fetch.await_args.args
     assert "completed_at IS NULL AND abandoned_at IS NULL" in query
-    assert "scope_type NOT IN ('user_id', 'session')" in query
+    assert "scope_type NOT IN ('user_id', 'session', 'speaker')" in query
     assert args == ["org", "team", 100]
 
 

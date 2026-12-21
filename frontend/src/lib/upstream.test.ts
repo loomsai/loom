@@ -95,8 +95,29 @@ describe("upstream words", () => {
       expect(U.confirmOf("still", change({ change: kind, changed_by: null }), 1, U.rowReach(0)).message).toContain(
         " If it is written again, they will be flagged.",
       );
-    for (const kind of ["refuted", "set_aside", "a_new_kind", "expired"]) expect(U.comparable(kind)).toBe(false);
+    for (const kind of ["refuted", "set_aside", "reinstated", "a_new_kind", "expired"])
+      expect(U.comparable(kind)).toBe(false);
     for (const kind of ["revised", "superseded", "retired"]) expect(U.comparable(kind)).toBe(true);
+  });
+
+  // Fails if a premise that holds again reads as an identifier, or its keep confirm promises
+  // the row back instead of keeping it set aside.
+  it("words a premise that holds again, and asks before keeping its memories set aside", () => {
+    const back = change({ key: "hyp:x", change: "reinstated", changed_at: "2026-12-16 10:00:00" });
+    expect(U.changePhrase({ ...back, changed_by: "human:alice" })).toBe(" was reinstated on 16 Dec by alice");
+    expect(U.confirmOf("keepAside", back, 1, U.rowReach(0))).toEqual({
+      title: "Keep set aside?",
+      message:
+        "hyp:x holds again since 16 Dec. This memory stays set aside. This settles the note on every row at this key: 1 row, 0 of them written by others. Their text is not marked verified.",
+      confirmLabel: "Keep set aside",
+    });
+    expect(U.confirmOf("keepAside", back, 3, { rows: 4, others: 1 }).message).toBe(
+      "hyp:x holds again since 16 Dec. These 3 memories stay set aside. This settles the note on every row at these keys: 4 rows, 1 of them written by others. Their text is not marked verified.",
+    );
+    expect(U.rowNames.keepSetAside("dec:y", "hyp:x")).toBe("Keep set aside: dec:y, upstream hyp:x");
+    expect(U.rowNames.restore("dec:y", "hyp:x")).toBe("Restore: dec:y, upstream hyp:x");
+    expect(U.lineNames.keepSetAside("hyp:x")).toBe("Keep set aside, upstream hyp:x");
+    expect(U.lineNames.restore("hyp:x")).toBe("Restore, upstream hyp:x");
   });
 
   it("says how much of the list shows, at least when capped", () => {
@@ -115,8 +136,46 @@ describe("upstream words", () => {
     ])[0].steps;
     expect(U.stepsNeedTime(steps)).toBe(true);
     expect(U.stepLabel(steps[0], false)).toBe("Stood behind the text of 3 Dec by alice · 1 memory");
-    expect(U.stepLabel(steps[1], true)).toBe("Stood behind the text of 3 Dec 15:30 by alice · 1 memory");
+    expect(U.stepLabel(steps[1], true)).toBe("Stood behind the text of 3 Dec 15:30 UTC by alice · 1 memory");
     expect(U.revisedSides(change())).toEqual(["the text of 3 Dec by alice", "the text of 12 Dec by bob"]);
+  });
+
+  // Fails if a reinstated row shares a step with a refuted one, whose settles differ, or if a
+  // state change's step claims its rows stood behind no live text.
+  it("steps a reinstated change apart, and labels a state change's step by its count alone", () => {
+    const noText = { version_then: null, version_then_at: null, version_then_by: null };
+    const steps = U.groupEntries([
+      entry("m1", { ...noText, change: "reinstated" }),
+      entry("m2", { ...noText, change: "refuted" }),
+      entry("m3", { ...noText, change: "set_aside" }),
+      entry("m4", noText),
+    ])[0].steps;
+    expect(steps.map((s) => [s.reinstated, s.entries.map((e) => e.ref)])).toEqual([
+      [true, ["m1"]],
+      [false, ["m2", "m3", "m4"]],
+    ]);
+    expect(U.stepsNeedTime(steps)).toBe(false);
+    expect(U.stepLabel(steps[0], false)).toBe("1 memory");
+    expect(U.stepLabel(steps[1], false)).toBe("3 memories");
+    const notLive = U.groupEntries([entry("m5", noText)])[0].steps[0];
+    expect(U.stepLabel(notLive, false)).toBe("Stood behind no live text at this key · 1 memory");
+  });
+
+  // Fails when two revisions of one day by one writer read the same: each then names its time.
+  it("tells a revision's two texts of one day apart by their times", () => {
+    const sameDay = change({
+      version_then_at: "2026-12-17 09:05:00",
+      version_then_by: "human:wes",
+      changed_at: "2026-12-17 14:32:00",
+      changed_by: "human:wes",
+    });
+    expect(U.revisedSides(sameDay)).toEqual([
+      "the text of 17 Dec 09:05 UTC by wes",
+      "the text of 17 Dec 14:32 UTC by wes",
+    ]);
+    expect(U.confirmOf("still", sameDay, 1, { rows: 1, others: 0 }).message).toContain(
+      "changed from the text of 17 Dec 09:05 UTC by wes to the text of 17 Dec 14:32 UTC by wes.",
+    );
   });
 
   it("names each action with the row's key and the upstream", () => {
@@ -159,9 +218,19 @@ describe("upstream words", () => {
   });
 
   it("reports a run and each refusal", () => {
-    expect(U.progressLine(4, 12)).toBe("4 of 12 re-affirmed");
+    expect(U.progressLine("still", 4, 12)).toBe("4 of 12 re-affirmed");
+    expect(U.progressLine("remove", 1, 2)).toBe("1 of 2 removed");
+    expect(U.progressLine("aside", 4, 12)).toBe("4 of 12 set aside");
     expect(U.resultLine("still", 12, 1)).toBe("12 re-affirmed, 1 refused");
+    expect(U.resultLine("repoint", 1, 0)).toBe("1 re-affirmed");
+    expect(U.resultLine("keep", 1, 0)).toBe("1 re-affirmed");
     expect(U.resultLine("remove", 2, 0)).toBe("2 removed");
+    expect(U.resultLine("aside", 3, 0)).toBe("3 set aside");
+    expect(U.resultLine("aside", 1_200, 2)).toBe(`${(1_200).toLocaleString()} set aside, 2 refused`);
+    expect(U.progressLine("restore", 1, 2)).toBe("1 of 2 restored");
+    expect(U.progressLine("keepAside", 1, 2)).toBe("1 of 2 kept set aside");
+    expect(U.resultLine("restore", 2, 1)).toBe("2 restored, 1 refused");
+    expect(U.resultLine("keepAside", 1, 0)).toBe("1 kept set aside");
     expect(U.refusalLine(new ApiError({ status: 404 }), "assumption/pg")).toBe(U.GONE_LINK);
     expect(
       U.refusalLine(
@@ -303,6 +372,40 @@ describe("the bulk runner", () => {
     expect(most).toBeLessThanOrEqual(4);
   });
 
+  it("sets a row aside for the upstream it rests on, one call per key and user", async () => {
+    const row = (key: string, user_id = "-") => ({
+      key,
+      memory_id: `m-${key}-${user_id}`,
+      agent: "a",
+      user_id,
+      session_id: "-",
+    });
+    expect(U.asideCall(change(), row("decisions/db"), "ns")).toEqual({
+      namespace: "ns",
+      from_key: "decisions/db",
+      to_key: "assumption/pg",
+      row: row("decisions/db"),
+      restore: false,
+    });
+    expect(U.asideCall(change(), row("decisions/db"), "ns", true)).toMatchObject({ restore: true });
+    // Two agents' team rows at one key share a call; a user's own row needs its own.
+    const users: string[] = [];
+    const calls = [
+      U.asideCall(change(), row("decisions/db"), "ns"),
+      U.asideCall(change(), { ...row("decisions/db"), agent: "b" }, "ns"),
+      U.asideCall(change(), row("decisions/db", "bob"), "ns"),
+    ];
+    await U.runSettles(
+      calls,
+      async (call) => {
+        users.push(call.row.user_id);
+        return { notes_settled: [] };
+      },
+      () => {},
+    );
+    expect(users).toEqual(["-", "bob"]);
+  });
+
   it("re-affirms with the change's own call, re-points to the successor and removes by tombstone", () => {
     expect(U.callFor("still", change(), "decisions/db", "ns")).toEqual({
       namespace: "ns",
@@ -311,6 +414,10 @@ describe("the bulk runner", () => {
       relation: "depends_on",
       reaffirm: true,
     });
+    // Keep set aside re-affirms the edge as Still holds does.
+    expect(U.callFor("keepAside", change({ change: "reinstated" }), "decisions/db", "ns")).toEqual(
+      U.callFor("still", change(), "decisions/db", "ns"),
+    );
     const replaced = change({ change: "superseded", successor });
     expect(U.callFor("repoint", replaced, "decisions/db", "ns")).toMatchObject({ successor_key: "assumption/pg2" });
     expect(U.callFor("keep", replaced, "decisions/db", "ns")).not.toHaveProperty("successor_key");

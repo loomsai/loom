@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from server.clients import _retry
 from server.core.errors import ProviderUnavailableError
 from server.llm import client as llm_client
 from server.llm import openai as oa
@@ -310,23 +311,25 @@ def _failed(code: str) -> dict[str, Any]:
 
 @pytest.mark.parametrize(
     ("code", "status", "posts"),
-    [("server_error", 500, 3), ("rate_limit_exceeded", 429, 3), ("invalid_prompt", 400, 1)],
+    [
+        ("server_error", 500, 1 + _retry.RETRY_FLOOR),
+        ("rate_limit_exceeded", 429, 1 + _retry.RETRY_FLOOR),
+        ("invalid_prompt", 400, 1),
+    ],
 )
+@pytest.mark.usefixtures("no_retry_wait")
 def test_a_failed_response_raises_the_http_error_its_code_stands_for(
-    _setup: _Client, monkeypatch: pytest.MonkeyPatch, code: str, status: int, posts: int
+    _setup: _Client, code: str, status: int, posts: int
 ) -> None:
     import httpx
 
     from server.observability import provider_health
-    from server.settings import settings
 
-    monkeypatch.setattr(settings, "llm_retry_attempts", 3)
-    monkeypatch.setattr(settings, "llm_retry_max_wait_s", 0.0)
     _setup.body = _failed(code)
     provider_health.reset()
     with pytest.raises((httpx.HTTPStatusError, ProviderUnavailableError)) as err:
         _send(_setup)
-    # A server error or a rate limit is retried, then raised as the provider being down.
+    # A server error or a rate limit is retried until the retry share refuses another.
     failure = err.value.__cause__ if posts > 1 else err.value
     assert isinstance(err.value, ProviderUnavailableError) == (posts > 1)
     assert isinstance(failure, httpx.HTTPStatusError)
@@ -336,13 +339,10 @@ def test_a_failed_response_raises_the_http_error_its_code_stands_for(
     assert provider_health.status()["providers"]["openai:responses"]["failing"] is True
 
 
-def test_a_failed_response_hands_over_to_the_fallback(
-    _setup: _Client, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("no_retry_wait")
+def test_a_failed_response_hands_over_to_the_fallback(_setup: _Client) -> None:
     from server.llm.fake import FakeLLMClient
-    from server.settings import settings
 
-    monkeypatch.setattr(settings, "llm_retry_attempts", 1)
     _setup.body = _failed("server_error")
     client = FallbackLLMClient(oa.OpenAILLMClient("gpt-x"), FakeLLMClient())
     result = asyncio.run(client.complete("Answer in JSON.", "the turn", max_tokens=200))

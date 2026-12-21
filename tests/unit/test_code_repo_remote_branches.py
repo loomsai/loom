@@ -7,6 +7,9 @@ the ones registered."""
 
 from __future__ import annotations
 
+import logging
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -381,3 +384,177 @@ async def test_add_registers_every_chosen_branch_and_skips_per_branch(monkeypatc
     )
     assert [a["branch"] for a in out2.also] == [] or len(out2.also) <= 1
     assert any("quota" in s["reason"] for s in out2.skipped)
+
+
+# ---------------------------------------------------------------- the read (git ls-remote)
+
+
+def _jobs(monkeypatch: pytest.MonkeyPatch, end: Any) -> list[tuple[list[str], dict[str, Any]]]:
+    """Every repository job a read starts, as (argv, options). Each ends as `end`: a
+    `JobResult`, or an exception the job raises."""
+    from server.code.app.index import sandbox
+
+    started: list[tuple[list[str], dict[str, Any]]] = []
+
+    async def _run(argv: Any, **options: Any) -> Any:
+        started.append((list(argv), options))
+        if isinstance(end, BaseException):
+            raise end
+        return end
+
+    monkeypatch.setattr(sandbox, "run_job", _run)
+    return started
+
+
+def _git_config(env: dict[str, str]) -> dict[str, str]:
+    """The `-c key=value` settings a job's environment carries."""
+    count = int(env["GIT_CONFIG_COUNT"])
+    return {env[f"GIT_CONFIG_KEY_{n}"]: env[f"GIT_CONFIG_VALUE_{n}"] for n in range(count)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", ["absolute", "relative", "file-url"])
+async def test_a_path_remote_is_read_as_its_clone_and_fetch_read_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, written: str
+) -> None:
+    """An operator entry's remote can be a path on the server. The read before a branch
+    of it is registered names the path as the clone and the fetch do: absolute, with
+    the upload-pack a repository another uid owns needs, mounted read-only and with no
+    network."""
+    from server.code.app.index import gitrepo, sandbox
+
+    monkeypatch.chdir(tmp_path)
+    mirror = os.path.join(os.getcwd(), "mirrors", "widgets.git")
+    remote = {
+        "absolute": mirror,
+        "relative": "mirrors/widgets.git",
+        "file-url": f"file://{mirror}",
+    }[written]
+    named = remote if written == "file-url" else mirror
+    started = _jobs(monkeypatch, sandbox.JobResult(0, b"abc123\trefs/heads/main\n", b""))
+    head = await reg.remote_has_branch(
+        "acme/widgets", "main", "ghp_unused", git_remote=remote, timeout_s=7.0
+    )
+    assert head == "abc123"
+    ((argv, options),) = started
+    upload_pack = gitrepo.upload_pack_args(named)
+    assert len(upload_pack) == 1 and upload_pack[0].startswith("--upload-pack=")
+    assert argv == ["git", "ls-remote", *upload_pack, "--heads", named, "refs/heads/main"]
+    env = options.pop("env")
+    assert options == {"timeout_s": 7.0, "keep_stdout": True, "readonly": [Path(mirror)]}
+    assert _git_config(env)["protocol.file.allow"] == "always"
+    assert "ghp_unused" not in " ".join([*argv, *env.values()])  # no token reads a path
+
+
+@pytest.mark.asyncio
+async def test_a_network_remote_is_read_through_the_egress_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A URL is named as written, with no upload-pack of its own and no mount: the job
+    reaches it through the egress proxy, under the entry's git proxy identity."""
+    from server.code.app.index import sandbox
+    from server.code.app.index.git_proxy import NetworkGit
+
+    remote = "https://git.example.com/acme/widget.git"
+    started = _jobs(monkeypatch, sandbox.JobResult(0, LS_REMOTE.encode(), b""))
+    listed = await reg.remote_branches(
+        "git.example.com/acme/widget",
+        "secret",
+        git_remote=remote,
+        proxy_identity="acme.indexer",
+        timeout_s=7.0,
+    )
+    assert listed["default_branch"] == "master" and len(listed["branches"]) == 6
+    ((argv, options),) = started
+    assert argv == ["git", "ls-remote", "--symref", remote, "HEAD", "refs/heads/*"]
+    env = options.pop("env")
+    assert options == {
+        "timeout_s": 7.0,
+        "keep_stdout": True,
+        "network": True,
+        "allow_remote_port": 443,
+        "network_git": NetworkGit(remote, "acme.indexer"),
+    }
+    config = _git_config(env)
+    assert "protocol.file.allow" not in config
+    assert "http.https://git.example.com/acme/.extraheader" in config
+    assert "secret" not in " ".join(argv)
+    # a bare name is GitHub's, read at the remote derived from it
+    started.clear()
+    await reg.remote_has_branch("acme/app", "master", "")
+    ((argv, options),) = started
+    remote = "https://github.com/acme/app.git"
+    assert argv == ["git", "ls-remote", "--heads", remote, "refs/heads/master"]
+    assert options["network_git"] == NetworkGit(remote, "") and "readonly" not in options
+
+
+# What git 2.43 prints for a path that holds no repository.
+_NO_REPOSITORY = (
+    b"fatal: '/srv/mirrors/widgets.git' does not appear to be a git repository\n"
+    b"fatal: Could not read from remote repository.\n\n"
+    b"Please make sure you have the correct access rights\nand the repository exists.\n"
+)
+
+
+_PATH_UNREAD = (
+    "could not read the repository 'acme/widgets' at its path (the server log has git's "
+    "reason); ask the operator who configured it"
+)
+
+
+@pytest.mark.asyncio
+async def test_a_path_remote_that_cannot_be_read_is_not_blamed_on_a_token(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """git's words for a path with no repository are its words for a private remote. For
+    a path the sentence names the entry and says whom to ask; it holds no path (the
+    operator's, which the caller did not name) and no advice about a token. git's words,
+    which name the path, are in the server log, where the operator reads them."""
+    from server.code.app.index import sandbox
+
+    def _logged() -> list[str]:
+        said = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        caplog.clear()
+        return said
+
+    caplog.set_level(logging.WARNING, logger="loom.code_index.repo_registry")
+    path = "/srv/mirrors/widgets.git"
+    _jobs(monkeypatch, sandbox.JobResult(128, b"", _NO_REPOSITORY))
+    with pytest.raises(ValueError) as local:
+        await reg.remote_has_branch("acme/widgets", "main", "", git_remote=path)
+    assert str(local.value) == _PATH_UNREAD
+    assert _logged() == [
+        f"git ls-remote of acme/widgets at {path} exited 128: " + _NO_REPOSITORY.decode().strip()
+    ]
+    # a remote over the network keeps its sentence, and its words are not logged: they
+    # can hold what the remote sent
+    with pytest.raises(ValueError) as network:
+        await reg.remote_has_branch("acme/widgets", "main", "")
+    assert str(network.value) == (
+        "github remote refused acme/widgets: the repository does not exist, or it is "
+        "private and the token has no access to it"
+    )
+    assert _logged() == []
+    # any other failure of a path reads the same, with its own words in the log
+    _jobs(monkeypatch, sandbox.JobResult(1, b"", b"fatal: unable to read tree\n"))
+    with pytest.raises(ValueError) as other:
+        await reg.remote_has_branch("acme/widgets", "main", "", git_remote=path)
+    assert str(other.value) == _PATH_UNREAD
+    assert _logged() == [
+        f"git ls-remote of acme/widgets at {path} exited 1: fatal: unable to read tree"
+    ]
+    # the log keeps the end of what git printed, where its `fatal:` line is
+    printed = "warning: " + "x" * 700 + "\nfatal: unable to read tree\n"
+    _jobs(monkeypatch, sandbox.JobResult(1, b"", printed.encode()))
+    with pytest.raises(ValueError):
+        await reg.remote_has_branch("acme/widgets", "main", "", git_remote=path)
+    kept = printed.strip()[-600:]
+    assert len(kept) == 600 and kept.endswith("\nfatal: unable to read tree")
+    assert _logged() == [f"git ls-remote of acme/widgets at {path} exited 1: {kept}"]
+    # a read that ran out of time reads as a remote's, and names no provider for a path:
+    # `mirrors/widgets.git` read as a remote would be a GitHub name
+    _jobs(monkeypatch, TimeoutError())
+    for remote in (path, "mirrors/widgets.git"):
+        with pytest.raises(ValueError) as slow:
+            await reg.remote_has_branch("acme/widgets", "main", "", git_remote=remote)
+        assert str(slow.value) == "git remote did not answer in time; try again"

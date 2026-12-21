@@ -63,6 +63,7 @@ PERSONAL_NS = personal_name("dev", "someone-else")
         ("IDEMPOTENT_TAKEN_OVER", 503, ("capacity", True)),
         ("ADMISSION_CONTENDED", 503, ("capacity", True)),
         ("PROJECTION_BEHIND", 503, ("capacity", True)),
+        ("MIRROR_BEHIND", 503, ("capacity", True)),
         ("PUBLICATION_PENDING", 503, ("dependency", False)),
         ("POSTGRES_UNAVAILABLE", 503, ("dependency", True)),
         ("POSTGRES_REFUSED", 500, ("internal", False)),
@@ -388,10 +389,13 @@ def test_the_mcp_screen_refusal_carries_its_class_and_next_step(
         "auth",
         False,
     )
-    from server.operations.registry import OPERATIONS_BY_NAME
 
     text = result["content"][0]["text"]
-    assert OPERATIONS_BY_NAME["namespace.list_mine"].mcp_tool_name in body["next"]
+    for message in (text, body["error"]):
+        assert message.startswith("namespace 'alhpa' is not in your accessible list.")
+    assert "namespace.list_accessible" in body["next"]
+    assert "loom_op" in body["next"]
+    assert "namespace.list_mine" in body["next"]
     # The step comes before the grant advice it tells the caller to check first.
     assert text.index("Next:") < text.index("request a grant from")
     # The class, in words, for a host that shows the model only the text.

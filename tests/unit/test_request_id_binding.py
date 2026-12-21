@@ -14,9 +14,9 @@ from starlette.responses import Response
 
 from server.core.ch import current_query_tag
 from server.core.logging_config import request_id_var
+from server.core.request_ids import bind_request
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.transport import http as http_transport
-from server.transport._common import bind_request
 
 
 def test_bind_request_sets_the_log_id_and_the_query_tag() -> None:

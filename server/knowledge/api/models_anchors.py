@@ -5,10 +5,11 @@ sections whose code changed."""
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
 from server.core.naming import NAMESPACE_MAX_LEN
 from server.knowledge.domain.anchor_grammar import AnchorKind, AutoOffBy, Channel, WarningCode
 from server.knowledge.domain.decision_links import ChangeKind
@@ -30,13 +31,13 @@ class AnchorWarningOut(BaseModel):
 
     code: WarningCode
     # The anchor as written; '' for a document-wide warning.
-    declared: str = ""
+    declared: Annotated[str, CONTENT] = ""
     # Where it was declared: `frontmatter`, `inline` or `automatic`; '' document-wide.
     channel: Channel | Literal[""] = ""
     # The section's address; '' for the document level.
-    section: str = ""
+    section: Annotated[str, CONTENT] = ""
     # A machine detail: the bad rule, the limit, the reference that named no repository.
-    detail: str = ""
+    detail: Annotated[str, CONTENT] = ""
     # What is wrong, in one sentence.
     text: str = ""
 
@@ -47,12 +48,12 @@ class AnchorOut(BaseModel):
 
     anchor_key: str
     # The section's address; '' for the document level.
-    section: str
+    section: Annotated[str, CONTENT]
     section_key: str
     channel: Channel
     kind: AnchorKind
     # The anchor as written.
-    declared: str
+    declared: Annotated[str, CONTENT]
     state: AnchorState
     # Why an `unresolved` anchor did not resolve: `repository_unknown`, `ambiguous`,
     # `not_found`, `not_indexed` or `no_repository_scope`; '' otherwise.
@@ -68,8 +69,8 @@ class AnchorOut(BaseModel):
     # other caller they are empty and `code_details` is False.
     code_details: bool = False
     repo_id: str = ""
-    path: str = ""
-    name: str = ""
+    path: Annotated[str, CONTENT] = ""
+    name: Annotated[str, CONTENT] = ""
     start_line: int = 0
     end_line: int = 0
     # The commit the anchor was taken at, and the one it was last checked at.
@@ -91,7 +92,7 @@ class AutomaticOut(BaseModel):
     excluded_by: str = ""
     # The addresses of the sections a `<!-- loom:auto-anchors off -->` marker turns off
     # ('' for the whole document, when the marker sits above the first heading).
-    off_sections: list[str] = []
+    off_sections: Annotated[list[str], CONTENT] = []
 
 
 class ProtectedPrefixOut(BaseModel):
@@ -114,8 +115,9 @@ class DocumentRulesOut(BaseModel):
     document_repo: str = ""
     # That repository's owner/name, for a caller who reads it; '' otherwise.
     document_repo_name: str = ""
-    # The repository as the administrator wrote it (a URL as host/owner/name), for every
-    # member.
+    # The name the administrator used for the repository, when the code registry holds
+    # that name for it, for every member: its id, its key (host, a port that is not the
+    # default, and path), its owner/name or one of its code namespaces. '' otherwise.
     document_repo_ref: str = ""
     # Whether the names repository-scope documents here write as code become anchors.
     document_auto_anchors: bool = True
@@ -152,12 +154,12 @@ class DraftOut(BaseModel):
     base_revision: int
     # Send as approved_sha256 to publish it, or as expected_draft_sha256 to build on it.
     content_sha256: str
-    change_note: str = ""
+    change_note: Annotated[str, CONTENT] = ""
     # open: waiting for review; outdated: a newer revision was published (or the document
     # deleted) after it was made; published; rejected.
     state: Literal["open", "outdated", "published", "rejected"]
     # The decision note, or what outdated the draft ("revision 7 was published").
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
     decided_by: str = ""
     decided_channel: str = ""
     decided_at: datetime | None = None
@@ -193,7 +195,7 @@ class LastDecisionOut(BaseModel):
     draft_id: str
     state: Literal["outdated", "published", "rejected"]
     # The decision note, or what outdated the draft.
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
     decided_by: str = ""
     decided_at: datetime | None = None
     published_revision: int = 0
@@ -204,8 +206,8 @@ class PlaceOut(BaseModel):
     definition's qualified name ('' for a file anchor), and its first and last line (0
     when not known)."""
 
-    path: str
-    name: str = ""
+    path: Annotated[str, CONTENT]
+    name: Annotated[str, CONTENT] = ""
     start_line: int = 0
     end_line: int = 0
 
@@ -238,7 +240,7 @@ class CloseOut(BaseModel):
     by: str
     by_kind: Literal["person", "agent", "worker", ""]
     by_channel: str = ""
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
     # The revision that closed it (a text change or a rebuild); 0 otherwise.
     revision: int = 0
     # For a repository document's text change: the commit and its author; '' otherwise and
@@ -306,8 +308,8 @@ class LinkWarningOut(BaseModel):
     # The frontmatter key that declared it.
     key: ReplacesKey
     # The entry as written; '' for limit_exceeded.
-    declared: str
-    detail: str = ""
+    declared: Annotated[str, CONTENT]
+    detail: Annotated[str, CONTENT] = ""
     # The sentence to show.
     message: str
 
@@ -398,16 +400,16 @@ class DecisionPartOut(BaseModel):
     change_kind: ChangeKind | Literal[""] = ""
     # When the decision changed (UTC).
     changed_at: datetime | None = None
-    scenario: str = ""
+    scenario: Annotated[str, CONTENT] = ""
     # Its outcome now (revised), or the recorded result (outcome_recorded), cut at 100
     # characters; and whether it worked (null: not said).
-    outcome: str = ""
+    outcome: Annotated[str, CONTENT] = ""
     worked: bool | None = None
     # The decision that superseded it, as <namespace>/decision:<hex>; '' when none or
     # unreadable. successor_scenario is "a decision you cannot read" for an unreadable one.
     successor: str = ""
     successor_readable: bool = False
-    successor_scenario: str = ""
+    successor_scenario: Annotated[str, CONTENT] = ""
     # The version this document was written or confirmed against, and the version now:
     # a confirm sends version_now as seen_decision.version.
     version_seen: int = 0
@@ -437,8 +439,8 @@ class RestsOnOut(BaseModel):
     # The entry as the frontmatter writes it when a warning names it, else its address as
     # a note prints it (bare in the document's namespace); '' when unreadable or unread,
     # and for limit_exceeded.
-    declared: str = ""
-    scenario: str = ""
+    declared: Annotated[str, CONTENT] = ""
+    scenario: Annotated[str, CONTENT] = ""
     # decided or proposed (shown as Undecided); '' unless readable.
     stage: Stage | Literal[""] = ""
     # changed: how and when (UTC) it changed; kept, not_linked: how it left.
@@ -447,7 +449,7 @@ class RestsOnOut(BaseModel):
     # The decision that superseded it, as <namespace>/decision:<hex> ('' when none or
     # unreadable), and its scenario ("a decision you cannot read" for an unreadable one).
     successor: str = ""
-    successor_scenario: str = ""
+    successor_scenario: Annotated[str, CONTENT] = ""
     # kept: who confirmed the document after the decision left (an actor), and when (UTC).
     kept_by: str = ""
     kept_at: datetime | None = None
@@ -467,7 +469,7 @@ class PartOut(BaseModel):
     kind: Literal["symbol", "file", "glob", "derived_from", "decision"]
     # How the anchor was declared and the declaration as the text writes it.
     channel: Literal["frontmatter", "inline", "automatic", ""] = ""
-    declared: str = ""
+    declared: Annotated[str, CONTENT] = ""
     # For a frontmatter anchor, the key that declared it (paths, globs, applyTo,
     # fileMatchPattern, covers); '' otherwise.
     declared_in: str = ""
@@ -513,8 +515,8 @@ class MarkOut(BaseModel):
     # The section's address (its heading, or the heading path joined with " > ", with [n]
     # for a repeated sibling); '' for the document level. `section_path` is the heading
     # path.
-    section: str
-    section_path: list[str] = Field(default_factory=list)
+    section: Annotated[str, CONTENT]
+    section_path: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # The worst state of its open parts; once closed, of the parts its last close closed.
     state: PartState
     # Whether it ranks hits on the section lower, and whether it sorts after the other
@@ -538,7 +540,7 @@ class MarkOut(BaseModel):
     section_sha256: str = ""
     parts: list[PartOut] = Field(default_factory=list)
     # What changed, where to fix the text and what to check, worded for you.
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
     # How a list counts it: possibly_stale (it ranks the section lower: a signature or
     # demoted body change, a missing or unresolved anchor), code_changed_body (a body
     # change the repository labels instead of demoting), code_moved (code moved, names to
@@ -560,7 +562,7 @@ class CheckStateOut(BaseModel):
     """One repository's check: whether Loom has checked its documents' anchors against
     its indexed code."""
 
-    # The repository's id (10 hex); the reference as sent when it is unknown.
+    # The repository's id (10 hex); the reference as read when it is unknown.
     repo: str
     # `checked` (marks follow the code up to `checked_commit`), `behind` (the check trails
     # the indexed code by more than 30 minutes), `failing` (the last checks failed),
@@ -618,11 +620,11 @@ class MarkRef(BaseModel):
 
     mark_id: str
     # The section's address; "" for the document level.
-    section: str
+    section: Annotated[str, CONTENT]
     cause: Literal["code", "source", "decision"]
     # The anchors this write settled (marks_cleared) or that stay open (marks_open), as
     # declared.
-    parts: list[str] = Field(default_factory=list)
+    parts: Annotated[list[str], CONTENT] = Field(default_factory=list)
 
 
 class OpenDraftOut(BaseModel):
@@ -637,8 +639,8 @@ class OpenDraftOut(BaseModel):
     # The section addresses of the open marks publishing it clears, as the document's
     # marks name them (`section`; "" for the document level): leave those sections to the
     # draft.
-    clears_marks: list[str] = Field(default_factory=list)
-    change_note: str = ""
+    clears_marks: Annotated[list[str], CONTENT] = Field(default_factory=list)
+    change_note: Annotated[str, CONTENT] = ""
     # The revision the draft builds on.
     base_revision: int = 0
     # The draft's size in bytes minus the live revision's.
@@ -691,7 +693,7 @@ class ConfirmResultOut(BaseModel):
     """What one confirm entry did, in the order sent."""
 
     index: int
-    section: str
+    section: Annotated[str, CONTENT]
     mark_id: str = ""
     # cleared: the mark closed; conflict: the code changed again since seen_commit;
     # skipped: the mark would have closed, but another entry's conflict stopped the call,

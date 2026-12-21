@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -252,6 +253,21 @@ def test_per_process_fallback_keeps_the_worker_division(settings_override) -> No
     assert r.allowed and r.limit == DEFAULT_LIMITS["memory"].capacity
     assert r.reset_s == pytest.approx(4 / DEFAULT_LIMITS["memory"].rate)
     assert lim.backend_status()["reason"] == "off by LOOM_RATELIMIT_SHARED"
+
+
+def test_missing_shared_backend_reports_the_fallback_on_first_use(
+    settings_override, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings_override(ratelimit_shared="on", web_workers=1)
+    monkeypatch.setitem(sys.modules, "server.core.ratelimit_shared", None)
+    limiter = Limiter(clock=FakeClock())
+    first = limiter.backend_status()
+    assert first["backend"] == "per-process"
+    assert "unavailable" in str(first["reason"])
+    limiter.set_namespace_limit("ns", "memory", Limit(capacity=1, rate=1))
+    assert limiter.check("ns", "memory.search").allowed
+    assert not limiter.check("ns", "memory.search").allowed
+    assert limiter.backend_status()["reason"] == first["reason"]
 
 
 def test_unavailable_path_falls_back_and_says_so(settings_override, tmp_path: Path) -> None:

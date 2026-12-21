@@ -14,8 +14,15 @@ Each cache has a `name`, unique in the code. `process_cache_entries` (a setting,
 when the cache is built) may replace its `maxsize`, unless the cap is a setting of its
 own, passed as a callable that reads it. `evicted` counts the entries the bound dropped
 while a request could still have been served from them: unexpired, and put or read
-within the entry's `fresh_s`. `loom.cache.evictions` reports that count per name, so a
-rising one names the cache whose cap its working set outgrew.
+within the entry's `fresh_s`. A bound the cache's owner keeps under the cap (a holder's
+share of it) drops with `evict`, which counts the same. `loom.cache.evictions` reports
+that count per name, so a rising one names the cache whose cap its working set outgrew.
+
+A read that fills an entry on a miss may hand `put` the cache's `generation`, taken
+before the read: a `pop`, `pop_where` or `clear` while the read ran may have dropped what
+it saw, so the put keeps nothing. The count is the cache's, not the key's: a drop voids the
+puts under way for every key, each of which then reads once more, so a cache passes it when
+its drops are rare beside its reads.
 
 Every cache registers itself; `clear_all()` empties them all, which is how the
 unit suite starts each test from cold caches.
@@ -52,9 +59,11 @@ CACHE_NAMES = frozenset(
         "auth.attempts_over",
         "auth.device_polls",
         "auth.ended",
+        "auth.fleet_at",
         "auth.grants",
         "auth.inheriting_tokens",
         "auth.issuer_keys",
+        "auth.member_values",
         "auth.oidc_discovery",
         "auth.org_connections",
         "auth.org_issuers",
@@ -67,9 +76,9 @@ CACHE_NAMES = frozenset(
         "auth.tenancy_not_held",
         "budget.failed_at",
         "budget.namespace",
-        "budget.warning.done",
         "code.agent_use",
         "code.as_of",
+        "code.as_of_unread_logged",
         "code.barrels",
         "code.blame",
         "code.blame_wide",
@@ -144,6 +153,10 @@ CACHE_NAMES = frozenset(
         "code.unsandboxed_logged",
         "code.why_horizon",
         "code.workspace",
+        "egress.allowlist",
+        "egress.fleet",
+        "egress.recent",
+        "egress.refusals",
         "embedding.vectors",
         "identity.autoregistered",
         "identity.history_rules",
@@ -155,10 +168,17 @@ CACHE_NAMES = frozenset(
         "identity.traffic_class",
         "identity.user_corrections",
         "identity.visibility",
+        "identity.vocabulary",
+        "identity.vocabulary_failed",
+        "identity.vocabulary_generations",
+        "identity.vocabulary_manifest",
+        "identity.vocabulary_present",
+        "inbox_notice.done",
         "insights.agents_connected",
         "insights.incident_locks",
         "insights.incident_reads",
         "insights.mentor_profiles",
+        "insights.mentor_reads",
         "insights.mentor_sessions",
         "knowledge.anchor_check_states",
         "knowledge.anchor_write_stamps",
@@ -166,14 +186,32 @@ CACHE_NAMES = frozenset(
         "knowledge.bm25_df",
         "knowledge.bm25_sessions",
         "knowledge.body_marks",
+        "knowledge.catalog_tags",
         "knowledge.copy_stamps",
-        "knowledge.decision_links_fleet",
+        "knowledge.copy_stamps_changed",
+        "knowledge.coverage_sources",
+        "knowledge.coverage_sources_over_bound",
         "knowledge.index_skips",
+        "knowledge.owner_screen_policy",
         "knowledge.query_history_breakers",
         "knowledge.repo_docs",
+        "knowledge.screen_fleet",
+        "knowledge.slack_member_directories",
+        "knowledge.slack_member_identities",
         "knowledge.slack_people",
+        "knowledge.unread_rate_budgets",
+        "knowledge.worker_screen_policy",
+        "live.breakers",
+        "live.fresh_sync_asked",
+        "live.registration_heads",
+        "live.registration_pins",
+        "live.registration_rows",
+        "live.results",
+        "live.spec_reads",
         "llm.gateway_held",
         "llm.identity",
+        "llm.posture_logged",
+        "llm.posture_seen",
         "memory.admission_vectors",
         "memory.blacklist_hit_flushes",
         "memory.bm25_corpus",
@@ -186,6 +224,7 @@ CACHE_NAMES = frozenset(
         "memory.instruction_refs_org",
         "memory.instruction_refs_present",
         "memory.key_axis_shares",
+        "memory.keyed_update_fleet",
         "memory.list_counts",
         "memory.namespace_calibrations",
         "memory.namespace_health",
@@ -199,7 +238,6 @@ CACHE_NAMES = frozenset(
         "memory.review_drops",
         "memory.scan_counts",
         "memory.scope_ended_runs",
-        "memory.scope_fleet",
         "memory.scope_merged",
         "memory.spelling_failures",
         "memory.summary_entities",
@@ -212,6 +250,7 @@ CACHE_NAMES = frozenset(
         "storage.frontend_misses",
         "storage.retention_backfills",
         "storage.warm_volume_tables",
+        "tasks.inbox_rows",
         "tracker.contract_reports",
         "tracker.dupcheck_fits",
         "tracker.dupcheck_recent",
@@ -226,6 +265,7 @@ CACHE_NAMES = frozenset(
         "transport.mcp_instructed",
         "transport.mcp_runs",
         "transport.mcp_startup_recalls",
+        "upstream.reported_limits",
     }
 )
 # The caches whose `maxsize` is a callable reading a setting of their own, so a
@@ -239,6 +279,7 @@ OWN_SETTING_CAPS = frozenset(
         "code.corpus_df",
         "embedding.vectors",
         "knowledge.query_history_breakers",
+        "live.results",
         "memory.admission_vectors",
         "memory.scan_counts",
     }
@@ -295,7 +336,11 @@ class TtlCache[K, V]:
     `fresh_s`: how long after its last put or read a dropped entry counts as an
     eviction: the entry's TTL by default, or `RECENT_USE_S` for an entry that never expires.
     `maxsize` as a callable: the cap is a setting of its own, read at each `put`, and
-    `process_cache_entries` does not apply."""
+    `process_cache_entries` does not apply.
+    `is_voided`: set by a wrapper that voids entries in bulk without visiting them
+    (`registry_snapshots.NamedEntries`). An entry it calls voided is treated as expired: a
+    read misses and drops it, it leaves first from the least recently used end, and the
+    bound does not count it."""
 
     def __init__(
         self,
@@ -316,6 +361,8 @@ class TtlCache[K, V]:
         self.maxweight = int(maxweight)
         self.weight = 0  # the sum of `weigh` over the entries held
         self.evicted = 0  # live entries the bound dropped
+        self.generation = 0  # moved by each pop, pop_where and clear: see `put`
+        self.is_voided: Callable[[K, V], bool] | None = None
         _CACHES.append(self)
 
     def _drop(self, key: K) -> _Entry[V]:
@@ -323,6 +370,19 @@ class TtlCache[K, V]:
         if self._weigh is not None:
             self.weight -= self._weigh(entry.value)
         return entry
+
+    def _gone(self, key: K, entry: _Entry[V], now: float) -> bool:
+        """Whether the entry can no longer answer: expired, or voided by its wrapper."""
+        return entry.expires <= now or (
+            self.is_voided is not None and self.is_voided(key, entry.value)
+        )
+
+    def _evict(self, key: K, now: float) -> None:
+        """Drop `key` for a bound, counted when a request could still have been served
+        from it."""
+        dropped = self._drop(key)
+        if not self._gone(key, dropped, now) and dropped.used_at + dropped.fresh_s > now:
+            self.evicted += 1
 
     @property
     def ttl_s(self) -> float:
@@ -345,7 +405,7 @@ class TtlCache[K, V]:
         if entry is None:
             return default
         now = time.monotonic()
-        if entry.expires <= now:
+        if self._gone(key, entry, now):
             self._drop(key)
             return default
         entry.used_at = now
@@ -360,12 +420,17 @@ class TtlCache[K, V]:
         ttl_s: float | None = None,
         fresh_s: float | None = None,
         started: float | None = None,
+        generation: int | None = None,
     ) -> None:
         """Store `value` for `ttl_s` seconds (the cache's TTL by default), counted from
         `started` when given: the `time.monotonic()` taken before the read the value comes
         from, so a slow read is not kept past its TTL, and one slower than it not at all.
-        Expired entries at the least recently used end leave first, then the bound drops
-        from there."""
+        Nothing is stored when `generation`, the cache's `generation` taken before that read,
+        is no longer current: a drop while the read ran may have invalidated what it saw.
+        Expired or voided entries at the least recently used end leave first, then the bound
+        drops from there."""
+        if generation is not None and generation != self.generation:
+            return
         now = time.monotonic()
         life = self.ttl_s if ttl_s is None else float(ttl_s)
         if started is not None:
@@ -380,15 +445,16 @@ class TtlCache[K, V]:
         self._items[key] = _Entry(now + life, fresh, now, value)
         if self._weigh is not None:
             self.weight += self._weigh(value)
-        while self._items and next(iter(self._items.values())).expires <= now:
-            self._drop(next(iter(self._items)))
+        while self._items:
+            head = next(iter(self._items))
+            if not self._gone(head, self._items[head], now):
+                break
+            self._drop(head)
         cap = self.maxsize
         while len(self._items) > cap or (
             self.maxweight and self.weight > self.maxweight and len(self._items) > 1
         ):
-            dropped = self._drop(next(iter(self._items)))
-            if dropped.expires > now and dropped.used_at + dropped.fresh_s > now:
-                self.evicted += 1
+            self._evict(next(iter(self._items)), now)
 
     @overload
     def pop(self, key: K) -> V | None: ...
@@ -396,17 +462,33 @@ class TtlCache[K, V]:
     def pop[D](self, key: K, default: D) -> V | D: ...
     def pop(self, key: K, default: Any = None) -> Any:
         """Drop `key`; its live value, or `default`."""
+        # Moved for an absent key too: a read that missed it may be filling it now.
+        self.generation += 1
         if key not in self._items:
             return default
         entry = self._drop(key)
-        return entry.value if entry.expires > time.monotonic() else default
+        return default if self._gone(key, entry, time.monotonic()) else entry.value
+
+    def evict(self, key: K) -> None:
+        """Drop `key` for a bound the cache's owner keeps under the cap, counted in
+        `evicted` as the cap's drops are."""
+        if key in self._items:
+            self._evict(key, time.monotonic())
 
     def pop_where(self, drop: Callable[[K, V], bool]) -> None:
         """Drop every entry for which `drop(key, value)` is true. O(size): the cap bounds it."""
+        self.generation += 1
         for key in [k for k, e in self._items.items() if drop(k, e.value)]:
             self._drop(key)
 
+    def keys_where(self, keep: Callable[[K], bool]) -> list[K]:
+        """The live keys for which `keep(key)` is true, least recently used first: the
+        order the bound drops them in. It reads nothing as used. O(size): the cap bounds it."""
+        now = time.monotonic()
+        return [k for k, e in self._items.items() if not self._gone(k, e, now) and keep(k)]
+
     def clear(self) -> None:
+        self.generation += 1
         self._items.clear()
         self.weight = 0
 

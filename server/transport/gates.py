@@ -2,8 +2,9 @@
 
 authn → early rate charge (`charge_call`) and one of the org's in-flight slots
 (`tenant_slot`; a call whose token names no org takes its slot once authorized)
-→ authz target → authz → traffic class → namespace rate tier → what an admitted
-call leaves (`admitted`) → read scope → history policy → dispatch. HTTP and MCP
+→ authz target → authz → the namespace `*` refusal (`wildcard_refusal`) → traffic
+class → namespace rate tier → what an admitted call leaves (`admitted`) → read scope →
+history policy → dispatch. HTTP and MCP
 each verify the token and render refusals in their own protocol (a status +
 detail, an `isError` tool result); the decisions in between are made here, once:
 
@@ -14,8 +15,8 @@ detail, an `isError` tool result); the decisions in between are made here, once:
 
 - `authz_target`: the (org, namespace) a call is authorized against, which
   is also what its handler reads. An empty or "-" field is absent. The org is
-  the request's, else the op's plane default (code.* / tracker.*), else the
-  verified token's own org. A namespace is never authorized without an org:
+  the request's, else the code plane's for code.*, else the verified token's own
+  org. A namespace is never authorized without an org:
   that is a refusal (IDENTITY_INCOMPLETE), not a flat-role pass.
 - `with_branch_name`: a code op's `namespace` spelled `<repository>@<branch>` becomes
   the namespace of that branch, before validation, so the gate below authorizes the
@@ -41,18 +42,39 @@ detail, an `isError` tool result); the decisions in between are made here, once:
   refused default's own refusal instead, and where the deployment sets no default, its
   code call that names no namespace is told which code namespaces it reads; a refusal
   of a caller that reads the namespace ends with the op's `refused_instead`).
+- `wildcard_refusal`: right after `authorize`, VALIDATION_FAILED for a write-shaped op
+  whose namespace is `*` (`Operation.refuses_wildcard_namespace`), so a caller the gate
+  refuses gets its 403 first.
 - `admitted`: after the namespace rate tier, the restricted-access audit row and the
   first-write registration, so a call the limiter refuses leaves neither.
+- `handled`: the dispatch, then the restricted-access audit row of the namespace the
+  handler's own check admitted the caller on, where `admitted` wrote none for it: a call
+  addressed by a row's id, and an op whose namespace only its handler checks.
+- `idempotency_check`: the stored answer of a key, read once the call is admitted, on
+  every op but a read-only one or one declared `replays=False`; a store that cannot
+  answer refuses the call (503 BACKEND_UNAVAILABLE). It is
+  served to a caller who holds each role the answer records its handler was admitted at
+  on a namespace. The answer of a call addressed by a row's id is served to a caller who
+  also holds the op's role on the namespace it records, and leaves that namespace's
+  restricted-access audit row. Any other caller's call runs as one sent with no key.
 - `policy`: the history policy gate on the authorized identity (raises
-  PolicyForbiddenError).
+  PolicyForbiddenError): the namespace the role gate checked, and none for an op that
+  skips that check, with the agent, user and session the call's ledger row is filed
+  under. It keeps the call for the handler that finds the namespace of the
+  row it acts on, or admits the caller on the namespace the call names, which asks
+  the gate for that namespace (`policy_gate.gate_row`).
 - `read_scope`: the read scope (token ceiling and pin, narrowed by the
   request), resolved once and bound for the handler's store reads.
+- `scope_completes`: whether the request's read scope would pass `read_scope` on
+  another op, which the transports hand the mentor so that a narrowed call is pointed
+  only at an op it is served. It binds nothing.
 - `traffic_class` and `rate_limit`: availability controls. Both FAIL OPEN on
   their own errors — an unclassifiable call is `interactive`, a limiter that
   raises admits the call — and each failure is counted and logged once per
   interval, so a broken limiter is visible without logging every request.
 - `handler_refusal`: after the dispatch, a code handler's own refusal of a call that
-  names no namespace is told the code namespaces its caller reads, as the gate's is.
+  names no namespace is told the code namespaces its caller reads, as the gate's is, and
+  a provider's refused key or unknown model answers PROVIDER_REFUSED.
 - `code_names_rate_limit`: the budget of that lookup, for both refusals. A call that
   names no namespace draws no bucket, so the lookup draws code.repos' from a slot of
   the caller's own. Past it, or when the limiter fails, nothing is read and the refusal
@@ -61,13 +83,16 @@ detail, an `isError` tool result); the decisions in between are made here, once:
 
 from __future__ import annotations
 
+import contextvars
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final
 
 from server.auth import agents, org_host, tenancy
+from server.clients._http_errors import ConfigurationRefused, provider_refusal
 from server.code.app.common import (
     NoCodeNamespaceError,
     gate_default_refused,
@@ -78,9 +103,21 @@ from server.code.app.common import (
     plane_org_for,
 )
 from server.core import fail_open, request_work
-from server.core.errors import IdentityIncompleteError
+from server.core.errors import (
+    BackendUnavailableError,
+    IdentityIncompleteError,
+    ProviderRefusedError,
+    ValidationError,
+)
+from server.core.listed_names import quoted_name
 from server.core.logging_config import log_value
-from server.core.naming import RESERVED_REFUSED, is_reserved_name, present
+from server.core.naming import (
+    RESERVED_REFUSED,
+    SENTINEL,
+    WILDCARD_REFUSED,
+    is_reserved_name,
+    present,
+)
 
 if TYPE_CHECKING:
     from server.auth.jwt import AuthInfo
@@ -135,8 +172,7 @@ class Target:
     rate limiter's namespace tier keys on it where the gate authorized it, so a
     call that names none never draws a plane's shared bucket. `register_namespace`:
     the namespace the call acts in, named or the plane's default, authorized or not
-    (the reserved-name refusal and the policy gate read it; a first write registers
-    `namespace`)."""
+    (a first write registers `namespace`, never this one)."""
 
     org: str | None
     namespace: str | None
@@ -146,18 +182,30 @@ class Target:
 
 def authz_target(op: Operation, *, org: Any, namespace: Any, auth: AuthInfo | None) -> Target:
     """The authorization target of a call whose request carries `org` /
-    `namespace`. Raises IdentityIncompleteError when an authenticated call
-    names a namespace with no resolvable org (auth off authorizes nothing)."""
+    `namespace`. Raises IdentityIncompleteError when a call names a namespace with no
+    resolvable org: an authenticated one, and one without a token on a server whose
+    identity provider is not `single-user` (sign-in off under another provider, or MCP in
+    open mode), where `caller_org` gives none and a `code.*` call takes only
+    `LOOM_CODE_ORG` (`plane_org_for`). Refusing it keeps rows out of an empty org."""
+    from server.settings import settings
+
     named_ns = present(namespace)
     resolved_org = resolve_org(op, org, auth)
     note_gate_default_refused(None)
     resolved_ns = named_ns or present(_plane_default(op, resolved_org))
     authz_ns = None if op.skip_namespace_authz else resolved_ns
-    if auth is not None and authz_ns is not None and resolved_org is None:
-        raise IdentityIncompleteError(
-            f"{op.name} names namespace {authz_ns!r} but no org, and the token has no "
-            "single org to take it from; put `org` in the request"
-        )
+    if authz_ns is not None and resolved_org is None:
+        if auth is not None:
+            raise IdentityIncompleteError(
+                f"{op.name} names namespace {quoted_name(authz_ns)} but no org, and the token "
+                "has no single org to take it from; put `org` in the request"
+            )
+        if settings.effective_identity_provider() != "single-user":
+            raise IdentityIncompleteError(
+                f"{op.name} names namespace {quoted_name(authz_ns)} but no org, and a call "
+                "without a token takes one only on a single-user server; put `org` in the "
+                "request"
+            )
     return Target(
         org=resolved_org,
         namespace=authz_ns,
@@ -172,7 +220,6 @@ def _plane_default(op: Operation, org: str | None) -> str:
     request: an op that skips the namespace check never needs the default, and one
     that reads it refuses (`resolve_code_identity`, `authorize`)."""
     from server.code.domain.index.repos import RegistryUnread
-    from server.core.errors import ValidationError
 
     try:
         return plane_namespace_for(op.name, org)
@@ -182,8 +229,8 @@ def _plane_default(op: Operation, org: str | None) -> str:
 
 
 def org_for_op(op_name: str, org: Any, auth: AuthInfo | None) -> str | None:
-    """The org a call to the op named `op_name` acts in: the request's, else the op's
-    plane default (code.* / tracker.*), else the verified token's own single org."""
+    """The org a call to the op named `op_name` acts in: the request's, else the code
+    plane's for code.*, else the verified token's own single org."""
     return present(org) or present(plane_org_for(op_name)) or _token_org(auth)
 
 
@@ -192,24 +239,28 @@ def resolve_org(op: Operation, org: Any, auth: AuthInfo | None) -> str | None:
     return org_for_op(op.name, org, auth)
 
 
-def with_resolved_org(op: Operation, args: dict[str, Any], auth: AuthInfo | None) -> dict[str, Any]:
+def with_resolved_org(
+    op: Operation, args: dict[str, Any], auth: AuthInfo | None, *, fill_missing: bool = False
+) -> dict[str, Any]:
     """The arguments to validate, with `org` and `namespace` as the gate reads
-    them: an org sent as a blank or "-" string is the org the call acts in, a
-    namespace sent as one is left out, and a padded org or namespace is stripped.
-    The handler, and a validator that reads the org (an inbox's webhook secret
-    names it), then see the tenant the gate authorizes, never the literal "-"
-    every token reaches or a padded name an erasure of the org would miss. The
-    gate checks no namespace for a blank one, so an op that requires one answers
-    VALIDATION_FAILED naming it; one where it is optional runs without it, except
-    a `code.*` op, which takes the code namespace (`with_target`). A copy:
-    validation, and its own refusal row, read it; every later refusal's ledger
-    row reads the arguments as admitted (over HTTP, after the single-user fill
-    and the `@me` mapping). A missing, null or non-string value is left for
-    validation."""
+    them: an org sent as a blank or "-" string, or with `fill_missing` (HTTP) left
+    out where the op requires one, is the org the call acts in, a namespace sent as
+    one is left out, and a padded org or namespace is stripped. MCP fills a missing
+    org from the caller's defaults before this (`mcp_identity.filled_org`). The
+    handler, and a validator that reads the org (an inbox's webhook secret names
+    it), then see the tenant the gate authorizes, never the literal "-" every token
+    reaches or a padded name an erasure of the org would miss. The gate checks no
+    namespace for a blank one, so an op that requires one answers VALIDATION_FAILED
+    naming it; one where it is optional runs without it, except a `code.*` op,
+    which takes the code namespace (`with_target`). A copy: validation, and its own
+    refusal row, read it; every later refusal's ledger row reads the arguments as
+    admitted (over HTTP, after the single-user fill and the `@me` mapping). A null
+    or non-string value is left for validation, as is a missing org that nothing
+    fills (a `*` token's) or that another key names (`arg_check.names_an_org`)."""
     update: dict[str, str] = {}
-    if isinstance(args.get("org"), str):
-        org = resolve_org(op, args["org"], auth)
-        if org and org != args["org"]:
+    if isinstance(args.get("org"), str) or (fill_missing and _fills_missing_org(op, args)):
+        org = resolve_org(op, args.get("org"), auth)
+        if org and org != args.get("org"):
             update["org"] = org
     blank_namespace = False
     if isinstance(args.get("namespace"), str):
@@ -220,6 +271,18 @@ def with_resolved_org(op: Operation, args: dict[str, Any], auth: AuthInfo | None
     if blank_namespace:
         return {**{k: v for k, v in args.items() if k != "namespace"}, **update}
     return {**args, **update} if update else args
+
+
+def _fills_missing_org(op: Operation, args: dict[str, Any]) -> bool:
+    """Whether a call that left out `org` takes the org it acts in, as a "-" one does: the
+    op requires an org, and no other key names one (`arg_check.names_an_org`). An optional
+    org keeps its default for `with_target`."""
+    from server.transport.arg_check import names_an_org
+
+    field = op.input_model.model_fields.get("org")
+    if "org" in args or field is None or not field.is_required():
+        return False
+    return not names_an_org(op.input_model, args)
 
 
 async def may_read(auth: AuthInfo, org: str, namespace: str) -> tuple[bool, bool]:
@@ -275,14 +338,14 @@ async def with_branch_name(
 
 
 # Ops whose namespace a no-token single-user call may leave out, mapped to the agent
-# filled when it names none ("": none, so the op reads every agent). Each value is
-# checked against the op: "http" where it is the writer, or a key read or delete
-# that falls back to any agent; "*" where MCP also reads across agents.
+# filled when it names none ("": none, so the op's own default applies). Each value is
+# checked against the op: "http" where it is the writer, or a key delete that falls
+# back to any agent; "*" where MCP also reads across agents.
 SINGLE_USER_FILLED_OPS: Final[dict[str, str]] = {
     "memory.set": "http",
     "memory.append_batch": "http",
     "memory.bulk_set": "http",
-    "memory.get": "http",
+    "memory.get": "",
     "memory.delete": "http",
     "memory.list": "*",
     "memory.history": "*",
@@ -300,20 +363,21 @@ async def with_single_user_identity(
 ) -> dict[str, Any]:
     """The body every later phase of an HTTP call reads, with the install's identity
     where the call left it out: only for a call with no token on a single-user server.
-    The org (`caller_org`) on every op but code and tracker ones; the namespace
+    The org (`caller_org`) on every op but code ones; the namespace
     (`default_namespace`, as MCP asks it) and the agent on a SINGLE_USER_FILLED_OPS
     op. A field is filled when missing, null, or a string the gates read as absent
     (`_absent`: an agent of "-" is kept)."""
     from server.auth.context import caller_org
     from server.identity.app.caller_home import default_namespace
     from server.settings import settings
-    from server.transport.arg_check import did_you_mean, unknown_args
+    from server.transport.arg_check import did_you_mean, names_an_org, unknown_args
 
     if auth is not None or settings.effective_identity_provider() != "single-user":
         return args
-    # Plane ops keep the plane's identity even when no plane org is configured:
-    # their org and namespace name the index, never the install's memory.
-    if op.name.startswith(("code.", "tracker.")):
+    # Code ops keep the code plane's identity even when no code org is configured: their
+    # org and namespace name the index, never the install's memory. A tracker op takes the
+    # install's org (a tracker namespace belongs to one org) and never its namespace.
+    if op.name.startswith("code."):
         return args
     org = caller_org(None) or ""
     fill = {"org": org}
@@ -325,10 +389,12 @@ async def with_single_user_identity(
         if op.name != "memory.history" or not names_scope:
             fill["agent"] = SINGLE_USER_FILLED_OPS[op.name]
     fields = op.input_model.model_fields
-    # A key that misspells a field this would fill (`namepsace`) means the call
-    # named one: it is not filled, so validation names it instead of the call
-    # running in the install's namespace.
+    # A key that misspells a field this would fill (`namepsace`), or names an org under
+    # another key (`organization`), means the call named one: it is not filled, so
+    # validation names it instead of the call running in the install's identity.
     meant = set(did_you_mean(op.input_model, unknown_args(op.input_model, args)).values())
+    if names_an_org(op.input_model, args):
+        meant.add("org")
     update = {
         name: value
         for name, value in fill.items()
@@ -379,6 +445,15 @@ def with_target(op: Operation, input_obj: Any, target: Target) -> Any:
     ):
         update["namespace"] = target.register_namespace
     return input_obj.model_copy(update=update) if update else input_obj
+
+
+def wildcard_refusal(op: Operation, target: Target) -> ValidationError | None:
+    """VALIDATION_FAILED for a write-shaped op whose namespace is `*`
+    (`Operation.refuses_wildcard_namespace`), None for any other call. A string check: it
+    reads nothing."""
+    if target.register_namespace == "*" and op.refuses_wildcard_namespace:
+        return ValidationError(WILDCARD_REFUSED)
+    return None
 
 
 async def authorize(
@@ -453,7 +528,7 @@ async def authorize(
             raise
         if auth.org not in ("*", target.org):
             raise PermissionError(
-                f"token of org {auth.org!r} cannot act in org {target.org!r}"
+                f"token of org {quoted_name(auth.org)} cannot act in org {quoted_name(target.org)}"
             ) from None
         raise refused from None
     except PermissionError as e:
@@ -511,12 +586,15 @@ async def _naming_readable(
 
 async def handler_refusal[E: BaseException](
     op: Operation, error: E, auth: AuthInfo | None
-) -> E | NoCodeNamespaceError:
-    """A handler's `error` as its caller is answered: itself, but for a code op's refusal
-    of a call that names no namespace (`NoCodeNamespaceError`), which names the code
-    namespaces the caller reads, as `authorize` answers a scoped token's. The handler
-    does not know them, and they are read only once it has refused, within the caller's
-    budget for the lookup."""
+) -> E | NoCodeNamespaceError | ProviderRefusedError:
+    """A handler's `error` as its caller is answered: itself, but for a provider's refused
+    key or unknown model (`ConfigurationRefused`), which answers PROVIDER_REFUSED, and a
+    code op's refusal of a call that names no namespace (`NoCodeNamespaceError`), which
+    names the code namespaces the caller reads, as `authorize` answers a scoped token's.
+    The handler does not know them, and they are read only once it has refused, within
+    the caller's budget for the lookup."""
+    if isinstance(error, ConfigurationRefused):
+        return provider_refusal(error)
     if not (op.name.startswith("code.") and isinstance(error, NoCodeNamespaceError)):
         return error
     return NoCodeNamespaceError(error.org, await _readable_code_namespaces(auth, error.org))
@@ -539,37 +617,168 @@ async def admitted(op: Operation, auth: AuthInfo | None, target: Target, *, tran
     `namespace.restricted_access` audit row when the target is restricted, then the
     first-write registration of the namespace `authorize` checked (best-effort, so an
     unauthorized or rate-limited write registers nothing; an op that skips the namespace
-    check registers nothing here, its handler authorizes what it names). Nothing with auth
-    off. Both are waits the op's budget does not price (`request_work.gate_wait`)."""
-    if auth is None:
-        return
+    check registers nothing here, its handler authorizes what it names). The registration
+    raises NewNameRefused for a new name of another alphabet than the rule's
+    (`namespace_autoregister.refuse_new_name`), which each transport answers. A call
+    without a token leaves only the registration, and only on a single-user server. Both
+    are waits the op's budget does not price (`request_work.gate_wait`)."""
     from server.identity.app.namespace_autoregister import maybe_autoregister
     from server.identity.app.restricted_access import note_restricted_access
 
     with request_work.gate_wait():
-        await note_restricted_access(
-            auth, op=op.name, org=target.org, namespace=target.namespace, transport=transport
-        )
+        if auth is not None:
+            await note_restricted_access(
+                auth, op=op.name, org=target.org, namespace=target.namespace, transport=transport
+            )
         await maybe_autoregister(op, org=target.org, namespace=target.namespace, auth=auth)
+
+
+async def handled(
+    op: Operation, auth: AuthInfo | None, target: Target | None, input_obj: Any, *, transport: str
+) -> Any:
+    """The handler's answer. Once the handler has answered or failed, the call leaves
+    what its handler's own admission leaves (`_row_admitted`). A call a history rule
+    refuses in its handler, after the handler's check (`policy_gate.gate_row`), leaves it
+    too, as a call `policy` refuses has left what `admitted` wrote."""
+    try:
+        # A check that admits the caller on a namespace is kept only while the handler
+        # runs: the stored answer of the call records what its handler asked.
+        with request_work.handler_checks_noted():
+            result = await op.handler(input_obj)
+    except Exception:  # raised again: the row is written for a call that failed too
+        await _row_admitted(op, auth, target, transport=transport)
+        raise
+    await _row_admitted(op, auth, target, transport=transport)
+    return result
+
+
+async def _row_admitted(
+    op: Operation, auth: AuthInfo | None, target: Target | None, *, transport: str
+) -> None:
+    """One `namespace.restricted_access` audit row for the namespace a handler's check
+    admitted the caller on as the one that holds the row the call acts on
+    (`request_work.row_namespace`), when it is restricted and `admitted` wrote no row for
+    it. A call answered as for an id no namespace holds kept no namespace and leaves
+    none. Nothing with auth off. A wait the op's budget does not price."""
+    held = request_work.row_namespace()
+    if auth is None or held is None:
+        return
+    if target is not None and held == (target.org, target.namespace):
+        return  # the pair the gate checked: `admitted` wrote its row
+    from server.identity.app.restricted_access import note_restricted_access
+
+    with request_work.gate_wait():
+        await note_restricted_access(
+            auth, op=op.name, org=held[0], namespace=held[1], transport=transport
+        )
+
+
+async def _stored_answer_admitted(
+    op: Operation, auth: AuthInfo | None, target: Target, hit: CacheHit, *, transport: str
+) -> bool:
+    """Whether the stored answer `hit` is served to this caller. First on the checks
+    the answer records (`_handler_checks_held`): the caller holds each role the first
+    call's handler was admitted at on a namespace. Then, the answer of an op that is not
+    addressed by a row's id (`row_scoped` false) records no row namespace and is served
+    as the role gate admitted the call: where the op names a namespace the gate checks,
+    that check ran before the read. An op addressed by a row's id (`row_scoped`): on the
+    namespace the answer records, the one its handler's check admitted the first caller
+    on as holding the row. "-" (that check admitted the caller on no namespace) is
+    served; an answer that records none is not; a name is served once the caller holds
+    the op's role on it in the org the call is admitted in, which is the handler's own
+    check (`authz.row_in_scope`), and then leaves what a handler's admission leaves
+    (`_row_admitted`) and files the call's ledger row there. The row is not looked up
+    again: where it is now, or that it is gone, changes nothing. The check is a wait the
+    op's budget does not price."""
+    if not await _handler_checks_held(target, hit):
+        return False
+    if not op.row_scoped or hit.row_namespace == SENTINEL:
+        return True
+    if not hit.row_namespace or target.org is None:
+        return False
+    from server.auth import authz
+
+    with request_work.gate_wait():
+        held = await authz.row_in_scope(
+            target.org, hit.row_namespace, op.required_role, files_row=True
+        )
+    if held:
+        await _row_admitted(op, auth, target, transport=transport)
+    return held
+
+
+async def _handler_checks_held(target: Target, hit: CacheHit) -> bool:
+    """Whether the caller holds each role the stored answer `hit` records on its
+    namespace (`CacheHit.handler_checks`), in the org the call is admitted in: the checks
+    that admitted the first call's handler, asked again as a handler asks them
+    (`authz.row_in_scope`), up to the first one that refuses. An answer that records none
+    is held by every caller. One that records a role name this build does not know, or a
+    call admitted in no org, is not. A refusal that could not be verified marks the
+    request the server's. The checks file no ledger row and leave no restricted-access
+    row; they are a wait the op's budget does not price."""
+    if not hit.handler_checks:
+        return True
+    if target.org is None:
+        return False
+    from server.auth import authz
+    from server.operations.base import Role
+
+    with request_work.gate_wait():
+        for namespace, name in hit.handler_checks.items():
+            role = Role.__members__.get(name)
+            if role is None or not await authz.row_in_scope(target.org, namespace, role):
+                return False
+    return True
 
 
 async def policy(
     op: Operation, target: Target, input_obj: Any, raw_args: dict[str, Any], *, request_id: str
 ) -> None:
     """The history policy gate, after authorization and before the handler, on the identity
-    the handler reads: the authorized org, the namespace the request names, and the
-    validated input's agent / user / session. Raises PolicyForbiddenError when an enforcing
-    rule denies; a no-op with `LOOM_POLICY_MODE=off` or no rule. Its reads are a wait the
-    op's budget does not price (`request_work.gate_wait`)."""
-    from server.identity.app.policy_gate import gate
+    the role gate authorized: the org, the namespace the role gate checked the caller's
+    role on, and the agent, user and session the call's ledger row is filed under
+    (`ledger_identity`), which a rule's leaves over the event trace read and its decision
+    row carries. A `breadth_within` leaf counts under the labels the call's exposure rows
+    carry: the validated input's agent, which is noted for the filer of those rows
+    (`request_work.note_exposed_agent`), the user the token is pinned to, else the
+    validated input's, and the validated input's session; the user and the session
+    without the white space around them (`-` when nothing is left). It reads the marked
+    calls recorded under those and under the ledger row's. Raises PolicyForbiddenError
+    when an enforcing rule denies; a no-op with no rule. Its reads are a wait the op's
+    budget does not price (`request_work.gate_wait`).
 
-    identity = {
-        "org": target.org or "-",
-        "namespace": target.register_namespace or "-",
-        **{k: str(getattr(input_obj, k, None) or "-") for k in ("agent", "user_id", "session_id")},
+    For an op that skips the role gate's namespace check that is no namespace, and no rule
+    is read here: a namespace the call names, or the plane's default, judges the call only
+    once the handler's own check has admitted the caller on it (`policy_gate.gate_row`).
+
+    The call is kept with the pair asked here and those labels: a handler that finds the
+    namespace of the row the call acts on asks the gate for that namespace with them
+    (`policy_gate.gate_row`). With `LOOM_POLICY_MODE=off` the agent is noted and nothing
+    else is computed, kept or asked."""
+    from server.identity.app import policy_gate
+
+    # In every policy mode: the agent of a row does not follow the mode.
+    agent = str(getattr(input_obj, "agent", None) or "-")
+    request_work.note_exposed_agent(agent)
+    if not policy_gate.keeps_calls():
+        return
+    from server.auth.context import current_auth
+    from server.identity.domain.read_scope import pinned_user
+    from server.transport._common import ledger_identity
+
+    user, session = (str(getattr(input_obj, k, None) or "-") for k in ("user_id", "session_id"))
+    asked = (target.org or "-", target.namespace or "-")
+    filed = ledger_identity(op.name, raw_args)
+    labels = {k: filed[k] for k in ("agent", "user_id", "session_id")}
+    identity: dict[str, Any] = {
+        "org": asked[0],
+        "namespace": asked[1],
+        **labels,
+        "exposed_as": (agent, pinned_user(current_auth()) or user, session),
     }
+    policy_gate.keep_call(op, labels, raw_args, request_id=request_id, asked=asked)
     with request_work.gate_wait():
-        await gate(op, identity, raw_args, request_id=request_id)
+        await policy_gate.gate(op, identity, raw_args, request_id=request_id)
 
 
 def read_scope(op: Operation, auth: AuthInfo | None, input_obj: Any) -> Any:
@@ -581,8 +790,8 @@ def read_scope(op: Operation, auth: AuthInfo | None, input_obj: Any) -> Any:
     Not obvious: a body user the token is not pinned to, or `*` under a narrowed scope, is
     refused for every op, writes included. A scope that does not resolve is refused here for
     a read op (`SCOPED_OPS`) and for an op that would otherwise write or count as user '-'
-    (`_would_act_as_nobody`); any other op is admitted and its first memory read raises.
-    An op that cannot keep its answer inside a narrowed scope is refused with
+    (`_would_act_as_nobody`); any other op is admitted and its first memory read raises or
+    is not made. An op that cannot keep its answer inside a narrowed scope is refused with
     AuthInsufficientError."""
     from server.core.errors import AuthInsufficientError
     from server.identity.domain.read_scope import (
@@ -616,7 +825,7 @@ def read_scope(op: Operation, auth: AuthInfo | None, input_obj: Any) -> Any:
     if isinstance(result, Exception):
         if op.name in SCOPED_OPS or _would_act_as_nobody(op):
             raise _read_scope_error(op, result)
-        # Bound above: a memory read inside this op raises the same refusal.
+        # Bound above: a memory read inside this op raises the same refusal or is not made.
         return input_obj
     return with_read_identity(input_obj, result)
 
@@ -638,7 +847,8 @@ def _would_act_as_nobody(op: Operation) -> bool:
     """An op that, admitted under a scope that did not resolve, would write or count
     as user '-': a write whose body carries a user or session, and cost.summary (its
     counts are filtered by the body's user). Code-index ops carry a user field but
-    reach no user's rows: their memory reads raise the bound refusal on their own."""
+    reach no user's rows: their memory reads raise the bound refusal on their own or are
+    not made."""
     if op.name.startswith("code."):
         return False
     fields = getattr(op.input_model, "model_fields", {})
@@ -646,20 +856,48 @@ def _would_act_as_nobody(op: Operation) -> bool:
     return carries_identity and (not op.read_only or op.name == "cost.summary")
 
 
+def scope_completes(op_name: str) -> bool:
+    """Whether a call of `op_name` by the current caller would pass `read_scope`: one that
+    names the user and session of the request's own read scope in each of the two fields
+    the op's input has. False for a name no op has and for a request whose scope does not
+    resolve. An op the gate admits under a scope that does not resolve on it answers
+    True: the question is whether the read scope step admits the call. `read_scope` binds
+    what it resolves, so it runs in a copy of the context and the request keeps its
+    scope. Reads no store."""
+    from server.auth.context import current_auth
+    from server.core.errors import AuthInsufficientError
+    from server.identity.domain.read_scope import request_read_filters
+    from server.operations.registry import OPERATIONS_BY_NAME
+
+    op = OPERATIONS_BY_NAME.get(op_name)
+    if op is None:
+        return False
+    auth = current_auth()
+    try:
+        scope = request_read_filters(auth)
+        fields = op.input_model.model_fields
+        named = SimpleNamespace(
+            read_scope=None,
+            user_id=scope.user_id if "user_id" in fields else None,
+            session_id=scope.session_id if "session_id" in fields else None,
+        )
+        contextvars.copy_context().run(read_scope, op, auth, named)
+    except (AuthInsufficientError, IdentityIncompleteError):
+        return False
+    return True
+
+
 async def traffic_class(
     op: Operation, auth: AuthInfo | None, target: Target, args: Any
 ) -> tuple[str, str]:
     """The call's traffic class and where it came from, published on the
-    request context. An anonymous call reads only the process cache, never
-    the namespace registry. Fails open to `interactive`."""
-    from server.identity.app.traffic_class_registry import classify, classify_cached
+    request context. A call without a principal is classed by its hint, never
+    by the namespace registry (`classify`). Fails open to `interactive`."""
+    from server.identity.app.traffic_class_registry import classify
     from server.observability.traffic_class import set_current_traffic_class
 
     try:
-        if auth is None:
-            cls, source = classify_cached(auth, target.org, target.namespace, args)
-        else:
-            cls, source = await classify(auth, target.org, target.namespace, args)
+        cls, source = await classify(auth, target.org, target.namespace, args)
     except Exception as e:  # noqa: BLE001 — FAILS OPEN: classification never refuses a call
         fail_open.note("traffic_class", op.name, e)
         cls, source = "interactive", "default"
@@ -749,15 +987,15 @@ def rate_limit(
 
 def session_end_rate_limit(auth: AuthInfo | None, org: str) -> CheckResult | None:
     """The limiter's answer for a `DELETE /mcp`, which names no namespace: it
-    draws run.complete's buckets from a slot of its own per subject, so one
-    token's DELETEs cannot use up another's slot; every DELETE still counts
-    against the org's shared bucket. FAILS OPEN, as `rate_limit` does."""
-    from server.core.ratelimit import get_limiter
+    draws run.complete's buckets from a slot of the caller's own (its token's org and
+    subject; one slot for the callers with no token), so no other caller's calls and
+    no namespace's name can use it up; every DELETE still counts against the org's
+    shared bucket. FAILS OPEN, as `rate_limit` does."""
+    from server.core.ratelimit import caller_slot, get_limiter
 
-    subject = auth.subject if auth is not None and auth.subject else ""
     try:
         return get_limiter().check(
-            f"mcp-session-end:{subject}",
+            caller_slot("mcp-session-end", auth),
             "run.complete",
             org=org or None,
         )
@@ -766,19 +1004,47 @@ def session_end_rate_limit(auth: AuthInfo | None, org: str) -> CheckResult | Non
         return None
 
 
+def initialize_rate_limit(auth: AuthInfo | None, org: str) -> CheckResult | None:
+    """The limiter's answer for an MCP `initialize` sent with a verified token, which
+    names no namespace: it draws context.pack's buckets (the `default` class) from a slot
+    of the caller's own (its token's org and subject) in the org it acts in (`org`), so
+    no other caller's calls and no namespace's name can use it up; every such handshake
+    still counts against that org's shared bucket. Both are the buckets of the token's
+    traffic class, as `charge_call` reads it, so a bench token's handshakes draw the
+    bench buckets. None with no verified token, the limiter not asked: that handshake
+    reads no profile and files no row, and the callers with no token share no slot.
+    FAILS OPEN, as `rate_limit` does."""
+    if auth is None:
+        return None
+    from server.core.ratelimit import caller_slot, get_limiter
+    from server.identity.app.traffic_class_registry import classify_cached
+
+    try:
+        return get_limiter().check(
+            caller_slot("mcp-initialize", auth),
+            "context.pack",
+            org=org or None,
+            traffic_class=classify_cached(auth, org, None, None)[0],
+        )
+    except Exception as e:  # noqa: BLE001 — FAILS OPEN: an error here admits the handshake
+        fail_open.note("rate_limit", "mcp.initialize", e)
+        return None
+
+
 def code_names_rate_limit(auth: AuthInfo | None, org: str) -> bool:
     """Whether the caller's readable code namespaces may be read for a refusal in `org`
     (`_readable_code_namespaces`). The refused call names no namespace, so it drew no
     bucket, and the lookup makes code.repos' reads: it draws that op's buckets from a
-    slot of its own per subject (one slot for the callers with no subject), so one
-    caller's refused calls cannot use up another's slot, and each lookup still counts
-    against the org's shared bucket. A limiter that fails is noted as `rate_limit`'s
-    other failures are and leaves the names unread: the refusal needs none."""
-    from server.core.ratelimit import get_limiter
+    slot of the caller's own (its token's org and subject; one slot for the callers
+    with no token), so no other caller's calls and no namespace's name can use it up,
+    and each lookup still counts against the org's shared bucket. A limiter that fails
+    is noted as `rate_limit`'s other failures are and leaves the names unread: the
+    refusal needs none."""
+    from server.core.ratelimit import caller_slot, get_limiter
 
-    subject = auth.subject if auth is not None and auth.subject else ""
     try:
-        return get_limiter().check(f"code-namespace-hint:{subject}", "code.repos", org=org).allowed
+        slot = caller_slot("code-namespace-hint", auth)
+        return get_limiter().check(slot, "code.repos", org=org).allowed
     except Exception as e:  # noqa: BLE001 — a limiter error leaves the names unread
         fail_open.note("rate_limit", "code.repos", e)
         return False
@@ -801,9 +1067,10 @@ def tenant_slot(auth: AuthInfo | None, target: Target | None) -> Iterator[None]:
 @dataclass(frozen=True, slots=True)
 class Replay:
     """The idempotency decision for one admitted call. `scope` and `body_hash` ride to
-    the row stored after the handler (None: no key, or the op is not idempotent, is
-    read-only or keeps no replay); `conflict` means the key was used with other arguments,
-    and `hit` is the stored answer to replay."""
+    the row stored after the handler (None: no key, or the op is read-only or keeps no
+    replay, or its stored answer is not served to this caller);
+    `conflict` means the key was used with other arguments, and `hit` is the stored
+    answer to replay."""
 
     scope: Scope | None = None
     body_hash: str | None = None
@@ -820,36 +1087,66 @@ async def idempotency_check(
     client_key: str,
     input_obj: Any,
     *,
+    transport: str,
     unset: tuple[str, ...] = (),
 ) -> Replay:
-    """For an idempotent op sent with a key, once the call is admitted: the replay cache
-    holds nothing for a read-only op (its retry just reads again) or one with
-    `replays=False` (its answer must not outlive what it names), so neither costs a lookup
-    or an in-progress claim. Otherwise the key scoped to the verified caller (an anonymous
-    call to the target's org) and the op, the validated input's hash — `unset` names
-    fields the transport filled for the caller — and what the replay cache holds for them.
-    Under the ClickHouse authority the cache fails open (a failed read is a miss); under
-    Postgres, `loom.idempotency` fails closed (503). The claim and the read are a wait the
-    op's budget does not price (`request_work.gate_wait`): whether a call sends a key is the
-    client's choice."""
+    """For an op sent with a key, once the call is admitted: the replay cache holds
+    nothing for a read-only op (its retry just reads again) or one with `replays=False`
+    (its answer must not outlive what it names), so neither costs a lookup or an
+    in-progress claim. Otherwise the key scoped to the verified caller, the end user
+    its token is pinned to included (an anonymous call to the target's org), and the op, the
+    validated input's hash — `unset` names fields the transport filled for the caller — and
+    what the replay cache holds for them. The row is filed under the org the call acted in
+    (`target.org`), and under the caller's where the call has none.
+    A store that cannot answer refuses the call under either authority (503
+    BACKEND_UNAVAILABLE, `idempotency.unanswered()`), since running it could apply its
+    write twice. Under ClickHouse a miss binds the key the revision of a row-replayed op
+    carries (`idempotency.bind_row_key`). The claim and the read are a wait the op's
+    budget does not price (`request_work.gate_wait`): whether a call sends a key is the
+    client's choice.
+
+    A stored answer is served only to a caller who holds each role the answer records its
+    handler was admitted at on a namespace, and, for an op addressed by a row's id, the
+    op's role on the namespace the answer records (`_stored_answer_admitted`). Any other
+    caller's call goes on as one sent with no key: its handler answers, as for an id no
+    namespace holds where the caller does not reach the row, and the stored answer stays
+    as it is."""
     from server.core import idempotency, pg
+    from server.identity.domain.read_scope import pinned_user
 
     idempotency.unbind()
-    if not op.idempotent or op.read_only or not op.replays or not client_key:
+    if op.read_only or not op.replays or not client_key:
         return Replay()
 
+    keyed_org = auth.org if auth is not None else (target.org or "")
     scope = idempotency.scope(
         client_key,
-        org=auth.org if auth is not None else (target.org or ""),
+        org=keyed_org,
         subject=auth.subject if auth is not None else "",
         operation=op.name,
+        pinned_user=pinned_user(auth),
+        filed_under=target.org or keyed_org,
     )
     body_hash = idempotency.request_hash(input_obj, unset=unset)
     with request_work.gate_wait():
-        if pg.enabled():
-            cached = await idempotency.check_owned(scope, op.name, body_hash)
-        else:
-            cached = await idempotency.check(scope.key, body_hash)
+        try:
+            if pg.enabled():
+                cached = await idempotency.check_owned(scope, op.name, body_hash)
+            else:
+                cached = await idempotency.check(scope.key, body_hash)
+                if cached.hit is None and not cached.conflict:
+                    idempotency.bind_row_key(op.name, scope.key, body_hash)
+        except BackendUnavailableError:  # `idempotency.unanswered()`
+            idempotency.note(op.name, "refused")
+            raise
+    if cached.hit is not None and not await _stored_answer_admitted(
+        op, auth, target, cached.hit, transport=transport
+    ):
+        return Replay()
+    if cached.hit is not None:
+        idempotency.note(op.name, "committed" if cached.hit.committed else "replayed")
+    elif cached.conflict:
+        idempotency.note(op.name, "in_progress" if cached.in_progress else "conflict")
     return Replay(
         scope=scope,
         body_hash=body_hash,
@@ -870,5 +1167,5 @@ def rate_limited_message(op: Operation, target: Target) -> str:
     """What a refusal by `rate_limit` says: the namespace whose bucket the call drew,
     else the org."""
     if target.named_namespace is None or target.namespace is None:
-        return f"org {target.org!r} exceeded {op.name} rate limit"
-    return f"namespace {target.named_namespace!r} exceeded {op.name} rate limit"
+        return f"org {quoted_name(target.org)} exceeded {op.name} rate limit"
+    return f"namespace {quoted_name(target.named_namespace)} exceeded {op.name} rate limit"

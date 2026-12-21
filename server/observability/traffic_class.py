@@ -6,16 +6,17 @@ harnesses from one wire. The harnesses can be most of the LLM spend, most
 `memory.search` latency, so every lever — rate buckets, ClickHouse per-query
 settings, LLM tier eligibility, the cost ledger — needs to tell them apart.
 
-`traffic_class ∈ {production, interactive, bench}` is resolved once per
+`traffic_class ∈ {production, interactive, bench, background}` is resolved once per
 request, in this order, and published on a request-scoped ContextVar:
 
-    1. the verified token's `traffic_class` claim (the operator's override);
-    2. the namespace's registry row (every live namespace has one): a
-       `traffic_class:<value>` tag, else `kind = 'bench'` → bench, any other registered kind
-       → production;
+    1. the verified token's `traffic_class` claim (the operator's override, or the
+       class of the answer an assistant answer token serves);
+    2. for a call with a token, the namespace's registry row (every live namespace has
+       one): a `traffic_class:<value>` tag, else `kind = 'bench'` → bench, any other
+       registered kind → production;
     3. the request's own hint — a `traffic_class` field, a
-       `traffic_class:<value>` tag, a bench-prefixed namespace (the class the
-       first-write hook would register it as), or a `consumer` that names a
+       `traffic_class:<value>` tag, a bench-prefixed namespace (the class a
+       token's first write registers it as), or a `consumer` that names a
        bench;
     4. `interactive`.
 
@@ -36,8 +37,8 @@ from server.core.traffic_context import traffic_class_var as _current
 PRODUCTION = "production"
 INTERACTIVE = "interactive"
 BENCH = "bench"
-# The class a worker pass or an operator CLI runs
-# under. Not a request class — nothing resolves to it; a process binds it.
+# The class a worker pass or an operator CLI runs under (a process binds it). A
+# request takes it only when its claim, namespace tag or hint names it.
 BACKGROUND = "background"
 TRAFFIC_CLASSES: tuple[str, ...] = (PRODUCTION, INTERACTIVE, BENCH, BACKGROUND)
 DEFAULT_CLASS = INTERACTIVE
@@ -158,8 +159,9 @@ def bind_claimed_class(auth: Any) -> None:
 
 
 def current_traffic_class() -> str:
-    """The request's class, or '' outside a request (a worker pass, a
-    process-lifetime task). Callers that need a class treat '' as
+    """The request's class; `background` in a worker pass or an operator command
+    (`bind_background`); '' in any other task outside a request, such as a
+    process-lifetime one. Callers that need a class treat '' as
     unclassified — the base bucket, no per-class settings, no tier policy."""
     return _current.get()[0]
 

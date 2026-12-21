@@ -7,9 +7,13 @@
 // repeat one usage block while a message streams), skip sidechains (subagent
 // transcripts have their own sessions), and never estimate — a turn without a
 // usage block is not a row, nor is one whose input or output count is missing,
-// negative or not a whole number; a later line may carry it.
+// negative or not a whole number; a later line may carry it. Each turn names the
+// prompt it answered when one is known, the id the hook's Loom calls of that prompt
+// declare, so the server joins the turn with them.
 
 import { hookClient } from "./hook-client.mjs";
+import { validId } from "./prompt-context.mjs";
+import { promptText } from "./session-switches.mjs";
 
 function isCount(v) {
   return Number.isSafeInteger(v) && v >= 0;
@@ -21,15 +25,34 @@ function n(v) {
   return Number.isFinite(x) && x > 0 ? Math.floor(x) : 0;
 }
 
+// The prompt id the host records on a transcript row, when it records one.
+const rowPromptId = (o) => validId(o.promptId ?? o.prompt_id);
+// The person's prompt: not a subagent's, not text the client injected (a compaction
+// summary included), not tool results.
+const isPromptRow = (o) =>
+  o?.type === "user" && !o.isSidechain && !o.isMeta && !o.isCompactSummary && promptText(o.message?.content) !== "";
+
 /**
  * Assistant turns with usage, deduped by message id, sidechains skipped,
  * in transcript order. `seen` is a Set of message ids already posted; the
- * returned `next` is the updated Set (bounded).
+ * returned `next` is the updated Set (bounded). A turn carries `prompt_id`
+ * when one is known: its row's own, else that of the prompt row before it,
+ * else, after the tail's last prompt row only, `promptId` (the Stop
+ * payload's): a turn before that row answered an earlier prompt, which an
+ * earlier Stop failed to post.
  */
-export function extractTurns(objs, seen = new Set(), { cap = 200 } = {}) {
+export function extractTurns(objs, seen = new Set(), { cap = 200, promptId = "" } = {}) {
+  const rows = objs || [];
   const turns = [];
   const next = new Set(seen);
-  for (const o of objs || []) {
+  const last = rows.findLastIndex(isPromptRow);
+  const fallback = validId(promptId);
+  let current = "";
+  for (const [i, o] of rows.entries()) {
+    if (isPromptRow(o)) {
+      current = rowPromptId(o);
+      continue;
+    }
     if (!o || o.type !== "assistant" || o.isSidechain) continue;
     const msg = o.message || {};
     const u = msg.usage;
@@ -45,6 +68,7 @@ export function extractTurns(objs, seen = new Set(), { cap = 200 } = {}) {
     const cc5m =
       cc.ephemeral_5m_input_tokens !== undefined ? n(cc.ephemeral_5m_input_tokens) : Math.max(0, ccTotal - cc1h);
     next.add(id);
+    const prompt = rowPromptId(o) || current || (i > last ? fallback : "");
     turns.push({
       message_id: id,
       model,
@@ -54,6 +78,7 @@ export function extractTurns(objs, seen = new Set(), { cap = 200 } = {}) {
       cache_creation_1h_tokens: cc1h,
       output_tokens: u.output_tokens,
       turn_at: typeof o.timestamp === "string" ? o.timestamp : "",
+      ...(prompt ? { prompt_id: prompt } : {}),
     });
     if (turns.length >= cap) break;
   }

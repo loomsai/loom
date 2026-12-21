@@ -29,7 +29,8 @@ class MemoryLockInput(_Identity):
 
     """
 
-    # The key to lock, under this exact identity (a miss answers `locked: false`).
+    # Key to lock under this identity; under agent `*`, the caller's user's served row of
+    # it, in the named session or any (a miss answers `locked: false`).
     memory_key: str
     # `read_only` refuses a changed value, a changed expiry and deletion; `no_delete`
     # lets the value change but refuses tombstone, redact, clear, consolidation and reject.
@@ -71,7 +72,8 @@ class MemoryUnlockInput(_Identity):
     before retrying.
     """
 
-    # The key to unlock, under this exact identity.
+    # Key to unlock under this identity; under agent `*`, the caller's user's served row of
+    # it, in the named session or any.
     memory_key: str
     # Actor reported when the server runs without auth; under auth the token
     # subject is reported instead.

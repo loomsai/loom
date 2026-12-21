@@ -191,8 +191,9 @@ MEMORY_WRITES = (
 # leaves no audit row of its own.
 PERSONAL_COVERS = "reports and memory rows"
 NAMESPACE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
-# What is wrong with a base URL the SDK refuses, which it does when a client is built.
-ADDRESS = "not an http or https URL with a host"
+# What is wrong with a base URL the SDK refuses, which it does when a client is built:
+# a value that is no such URL, and one that holds a `user:password@`.
+ADDRESS = "not an http or https URL with a host and no user:password@"
 # The form of an option's name: the one word of a command line a usage error prints.
 OPTION_NAME = re.compile(r"--[a-z][a-z0-9-]*")
 # Every search: this namespace only, no reranker and no model call, the whole value of
@@ -1420,8 +1421,9 @@ class Factory:
         return out
 
     async def address_misses(self) -> list[dict[str, str]]:
-        """The SDK refuses a malformed address when a client is built, whatever its key:
-        one is built for the address alone, so the miss does not wait for the tokens."""
+        """The SDK refuses a malformed address, and one that holds a `user:password@`,
+        when a client is built, whatever its key: one is built for the address alone, so
+        the miss does not wait for the tokens."""
         if self.args.base_url:
             try:
                 await Agent(base_url=self.args.base_url, api_key="-", **OPTIONS).close()
@@ -2517,11 +2519,15 @@ class Factory:
         self.check("team_note_served_once_accepted", decided.get("decided") == 1 and served)
 
     async def review_own_proposal(self) -> None:
-        """A proposal's own writer cannot accept it. The reviewer proposes a note and
-        accepts it with the hash its write answered: the server answers the call,
-        decides nothing and leaves the row proposed. The reviewer then rejects the
-        note with the same hash, which takes no second person and succeeds only for a
-        row still proposed."""
+        """A proposal's own writer never accepts it as a second reader. The reviewer
+        proposes a note and accepts it with the hash its write answered. Where the team
+        namespace's review rule is off, the default, the server decides it and answers
+        `self_accepted`: the row is live and records that no second person read it.
+        Where the rule is `independent`, the server decides nothing and leaves the row
+        proposed, and the reviewer rejects the note with the same hash, which takes no
+        second person and succeeds only for a row still proposed. The run reads no rule,
+        so the check takes either outcome: it fails when the acceptance is decided as a
+        second reader's, unmarked."""
         key, note = REVIEWER_NOTE_KEY, self.fixture["curation.json"]["reviewer_note"]
         wrote = await self.call(REVIEWER, "memory.set", memory_key=key, value=note, proposed=True)
         read = {key: wrote["content_sha256"]}
@@ -2533,19 +2539,23 @@ class Factory:
             approved_sha256=read,
         )
         results = answer.data.get("results") or []
-        kept = [(found.get("decided"), found.get("status")) for found in results]
-        undecided = answer.data.get("decided") == 0 and kept == [(False, "proposed")]
-        reason = "Its proposer cannot accept it."
-        rejected = await self.call(
-            REVIEWER,
-            "memory.proposal_decide",
-            memory_keys=[key],
-            decision="reject",
-            approved_sha256=read,
-            reason=reason,
-        )
-        passed = undecided and rejected.get("decided") == 1
-        name = "reviewer_cannot_accept_its_own_proposal"
+        kept = [
+            (found.get("decided"), found.get("status"), found.get("self_accepted") is True)
+            for found in results
+        ]
+        decided = answer.data.get("decided")
+        passed = decided == 1 and kept == [(True, "active", True)]
+        if not passed and decided == 0 and kept == [(False, "proposed", False)]:
+            rejected = await self.call(
+                REVIEWER,
+                "memory.proposal_decide",
+                memory_keys=[key],
+                decision="reject",
+                approved_sha256=read,
+                reason="Its proposer cannot accept it here.",
+            )
+            passed = rejected.get("decided") == 1
+        name = "reviewer_accepts_its_own_proposal_only_as_its_own"
         self.check(name, passed, answer.text, answer.request_id)
 
     # ---- stage 6: publication ------------------------------------------------------------

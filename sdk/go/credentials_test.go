@@ -188,11 +188,11 @@ func TestCredentialRefreshWritesRotationAndPreservesFields(t *testing.T) {
 	if _, err := client.Get(context.Background(), "key"); err != nil {
 		t.Fatal(err)
 	}
-	data, err := readCredentialFile(path)
+	data, err := readCredentialFile(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, _, err := data.entry("work")
+	entry, _, err := data.entry("work", "")
 	if err != nil || entry.AccessToken != "new-access" || entry.RefreshToken != "new-refresh" || entry.Session != "session-1" || !entry.Marked {
 		t.Fatalf("entry=%+v err=%v", entry, err)
 	}
@@ -397,7 +397,7 @@ func TestCredentialExchangeFailuresAreTerminalAndPreserveFile(t *testing.T) {
 			}
 			after, _ := os.ReadFile(path)
 			if test.forget {
-				data, err := readCredentialFile(path)
+				data, err := readCredentialFile(path, "")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -500,11 +500,11 @@ func TestCredentialCancellationDuringExchangeStillPersists(t *testing.T) {
 	if operations.Load() != 1 {
 		t.Fatalf("cancelled caller sent an operation; calls=%d", operations.Load())
 	}
-	data, err := readCredentialFile(path)
+	data, err := readCredentialFile(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, _, _ := data.entry("work")
+	entry, _, _ := data.entry("work", "")
 	if entry.RefreshToken != "new-refresh" {
 		t.Fatal("cancelled exchange lost new refresh token")
 	}

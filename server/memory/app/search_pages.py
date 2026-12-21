@@ -33,15 +33,18 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
+from contextlib import nullcontext
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from server.core import pg
+from server.core.ch import sequential_reads
 from server.core.datetimes import naive_utc_now
 from server.identity.app.request_scope import request_scope
 from server.identity.domain.read_scope import READ_SCOPE_KEY, stored_read_scope
 from server.memory.domain.code_change import UNLINKED
 from server.memory.domain.search_types import RowKey, hit_row_key
+from server.memory.store.sql import read_your_writes_enabled
 from server.observability import degradations
 from server.settings import settings
 
@@ -49,7 +52,16 @@ if TYPE_CHECKING:
     from server.memory.api.models_search import _MemorySearchHit
 
 PAGE_PREFIX = "page/"
+# The `memory.search` ranked tail. A search a reply budget cut parks its dropped hits as
+# another version (`loom_search.parked`); a reader of one version answers another as an
+# unknown handle.
 PAGE_VERSION = 2
+# A parked page as `read_page` reads it: (blob key, offset, page).
+ParkedPage = tuple[str, int, dict[str, Any]]
+# Why a page answers empty with `abstain_code` `page_expired`.
+PAGE_EXPIRED_REASON = (
+    "page handle is unknown, not yet flushed, or has expired; run the search again"
+)
 
 
 def split_tail(pool: list[Any], final: list[Any]) -> tuple[int, list[Any]]:
@@ -85,7 +97,7 @@ _DERIVED = frozenset(
 )
 
 
-def _parked(hit: Any) -> dict[str, Any]:
+def parked_row(hit: Any) -> dict[str, Any]:
     """A hit as a page stores it, with what a later page's checks read, off the wire: the
     row's identity, which tells a shared definition, its tags, which shape its body and
     kind, and under the Postgres authority what its check reads (`row_chunk`,
@@ -120,7 +132,7 @@ def _parked(hit: Any) -> dict[str, Any]:
 
 
 def unparked(row: dict[str, Any]) -> _MemorySearchHit | None:
-    """A parked row back as a hit, with what `_parked` kept off the wire and labelled
+    """A parked row back as a hit, with what `parked_row` kept off the wire and labelled
     `unlinked` as a search labels one (`code_link_reads.unlinked`); None for a row this
     build cannot read."""
     from server.memory.api.models_search import _MemorySearchHit
@@ -164,13 +176,16 @@ def encode_page(
     degraded: Sequence[str] = (),
     reviewed_only: bool = False,
     date_window: list[str | None] | None = None,
+    tag_filter: list[Any] | None = None,
 ) -> str:
     """`degraded`: the notes of the ranking and of the read that recorded the tail's
     heads, which each page names. `reviewed_only`: the search kept reviewed rows only, so
     every page of it checks its rows again; the key is written only then. `date_window`:
     the `since` and `until` the tail was kept inside (`parked_window`), written only when
-    the search named one."""
-    hits = [_parked(h) for h in tail]
+    the search named one. `tag_filter`: the hard tag filter the tail was kept by, as
+    `[tags, match, exclude]`, null without one; the key is on every page, so a page
+    without it was parked by a build that stored no filter."""
+    hits = [parked_row(h) for h in tail]
     page: dict[str, Any] = {
         "v": PAGE_VERSION,
         "query": query,
@@ -193,6 +208,7 @@ def encode_page(
         page["reviewed_only"] = True
     if date_window is not None:
         page["date_window"] = date_window
+    page["tag_filter"] = tag_filter
     return json.dumps(
         page,
         ensure_ascii=False,
@@ -235,9 +251,11 @@ async def store_page(
     run_id: str,
     content: str,
     ttl_s: int | None = None,
+    summary: str = "memory.search ranked tail",
 ) -> str:
-    """Park the encoded tail; returns the blob key. Content-addressed, so an
-    identical tail (a repeated search) is one row under the ReplacingMergeTree.
+    """Park the encoded page, kept `ttl_s` seconds (`search_page_ttl_s` by default) and
+    described by `summary`; returns the blob key. Content-addressed, so an identical page
+    (a repeated search) is one row under the ReplacingMergeTree.
 
     The insert is fire-and-forget (`async_insert=1`,
     `wait_for_async_insert=0`). The key is computed here, not by the write,
@@ -248,7 +266,7 @@ async def store_page(
     lost with a ClickHouse node answers `page_expired` and the caller re-runs
     the search."""
     if ttl_s is None:
-        ttl_s = settings.memory_search_page_ttl_s
+        ttl_s = settings.search_page_ttl_s
     key = page_blob_key(content)
     now = naive_utc_now()
     await ch.insert(
@@ -265,7 +283,7 @@ async def store_page(
                 "content": content,
                 "content_bytes": len(content.encode("utf-8")),
                 "content_type": "application/json",
-                "summary": "memory.search ranked tail",
+                "summary": summary,
                 "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 "created_at": now,
                 "expires_at": now + timedelta(seconds=int(ttl_s)),
@@ -277,7 +295,47 @@ async def store_page(
     return key
 
 
-async def load_page(ch: Any, *, org: str, namespace: str, blob_key: str) -> dict[str, Any] | None:
+async def read_parked(ch: Any, org: str, namespace: str, handle: str) -> ParkedPage | None:
+    """The `memory.search` page `handle` names (`read_page` at `PAGE_VERSION`)."""
+    return await read_page(ch, org, namespace, handle, version=PAGE_VERSION, op="memory.search")
+
+
+async def read_page(
+    ch: Any, org: str, namespace: str, handle: str, *, version: int | None, op: str
+) -> ParkedPage | None:
+    """The parked page `handle` names, read through `ch` for `op`, of `version` (None: of
+    any version, for a reader that dispatches on it); None when the handle is unknown, not yet
+    flushed or expired, of another version, or names a `memory.search` page no search
+    serves: one parked before the first page's scope was kept, which cannot prove its
+    writer scope or its first-page rows, or a `replay` page, which holds today's rows
+    filtered by a date.
+
+    The handle was minted milliseconds ago by an insert that may not have reached this
+    replica yet: the page is read with sequential consistency, as the evidence readers
+    do, or page three of a quick walk can read "expired"."""
+    parsed = parse_handle(handle)
+    if parsed is None:
+        return None
+    blob_key, offset = parsed
+    with sequential_reads() if read_your_writes_enabled() else nullcontext():
+        payload = await load_page(
+            ch, org=org, namespace=namespace, blob_key=blob_key, version=version, op=op
+        )
+    if payload is None:
+        return None
+    if payload.get("v") == PAGE_VERSION and (
+        "first_page_scope" not in payload or payload.get("replay")
+    ):
+        return None
+    return blob_key, offset, payload
+
+
+async def load_page(
+    ch: Any, *, org: str, namespace: str, blob_key: str, version: int | None, op: str
+) -> dict[str, Any] | None:
+    """The page stored under `blob_key`, of `version` (None: of any version); None when
+    there is none live, or it is unreadable (a degradation of `op`) or of another
+    version."""
     row = await ch.query_one(
         """
         SELECT content
@@ -293,8 +351,10 @@ async def load_page(ch: Any, *, org: str, namespace: str, blob_key: str) -> dict
     try:
         payload = json.loads(str(row.get("content") or ""))
     except Exception as e:  # noqa: BLE001 — an unreadable page blob is a miss
-        degradations.partial("memory.search", "page_unread", e)
+        degradations.partial(op, "page_unread", e)
         return None
-    if not isinstance(payload, dict) or int(payload.get("v") or 0) != PAGE_VERSION:
+    if not isinstance(payload, dict) or not isinstance(payload.get("v"), int):
+        return None
+    if version is not None and payload["v"] != version:
         return None
     return payload

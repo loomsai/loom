@@ -2,7 +2,8 @@
  * The org directory (`org.*`, a platform admin's, on a server with auth on): the
  * deployment's orgs, each created, changed at its row's version (its display name edited, a
  * new owner claim, a suspension or a reactivation) and deleted once suspended, with a
- * router or without one (docs/architecture/cells.md, "The org directory").
+ * router or without one (docs/architecture/cells.md, "The org directory"); and each org's
+ * limits beside its usage (`/v1/admin/tenant_quota.*`, docs/architecture/org-quotas.md).
  */
 import { post } from "../api";
 
@@ -41,6 +42,8 @@ export interface OrgClaimed extends Org {
 export interface OrgPage {
   orgs: Org[];
   next_cursor: string;
+  /** With no router: orgs in use with no directory row, on the first page with no filter. */
+  unregistered?: string[];
 }
 
 export interface OrgFilters {
@@ -71,6 +74,45 @@ export function updateOrg(org: Org, change: OrgChange): Promise<OrgClaimed> {
  *  and needs a reason. */
 export function deleteOrg(name: string, immediate: boolean, reason: string): Promise<Org> {
   return post<Org>("/v1/org.delete", { name, immediate, reason });
+}
+
+export type QuotaUnit = "memories" | "documents" | "code_repos";
+
+/** One unit's limit beside what the org holds (`server/insights/app/admin_models.py`). */
+export interface QuotaStanding {
+  unit: QuotaUnit;
+  /** The org's own limit; null while the default applies. */
+  own: number | null;
+  default: number;
+  /** The limit in force: 0 is no limit on memories or documents, and no repository index
+   *  for code_repos. */
+  limit: number;
+  /** Null while the org is not counted, or when its count was not read. */
+  usage: number | null;
+  /** The count could not be read: a null usage is unknown, not uncounted. */
+  usage_unread: boolean;
+  ratio: number | null;
+  /** False for memories and documents on a ClickHouse-only deployment, which holds no org
+   *  to them. */
+  enforced: boolean;
+}
+
+export interface QuotaList {
+  /** The orgs named that the caller may read, each with its three units. */
+  orgs: { org: string; units: QuotaStanding[] }[];
+  authority: "postgres" | "clickhouse";
+  /** The share of a limit at which an org is near it. */
+  near_ratio: number;
+}
+
+/** The limits and usage of at most 200 orgs, one page of `org.list`. */
+export function listQuotas(orgs: string[], signal?: AbortSignal): Promise<QuotaList> {
+  return post<QuotaList>("/v1/admin/tenant_quota.list", { orgs }, signal);
+}
+
+/** Set the org's own limit in `unit`, or with null clear it so the default applies. */
+export function setQuota(org: string, unit: QuotaUnit, limit: number | null): Promise<unknown> {
+  return post("/v1/admin/tenant_quota.set", limit === null ? { org, unit, clear: true } : { org, unit, limit });
 }
 
 /** The row alone: the page keeps no owner claim. */

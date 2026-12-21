@@ -8,6 +8,7 @@
 // positive blocks a legitimate command.
 
 import { basename, isAbsolute, join } from "node:path";
+import { withoutTrailingSlashes } from "./end-strip.mjs";
 
 const FLAGS_WITH_ARG = new Set([
   "-e",
@@ -187,10 +188,11 @@ export function ghIssueSearchShape(t) {
 /** `owner/name`, lowercased, from a gh `--repo` value (`owner/name`,
  *  `github.com/owner/name`, a URL, `….git`); "" when it names none. */
 export function ghRepoSlug(value) {
-  const v = String(value || "")
-    .trim()
-    .replace(/\.git$/i, "")
-    .replace(/\/+$/, "");
+  const v = withoutTrailingSlashes(
+    String(value || "")
+      .trim()
+      .replace(/\.git$/i, ""),
+  );
   const m = /(?:^|github\.com[/:])([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(v);
   return m ? `${m[1]}/${m[2]}`.toLowerCase() : "";
 }

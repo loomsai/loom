@@ -152,9 +152,9 @@ async def read_once(client: httpx.AsyncClient | None = None) -> None:
     if missing := unset():
         state, router, why, unauthorized = UNKNOWN, False, f"{', '.join(missing)} unset", False
     elif client is None:
-        import httpx
+        from server.core.hosts import egress_client
 
-        async with httpx.AsyncClient() as own:
+        async with egress_client() as own:
             state, router, why, unauthorized = await _ask(own)
     else:
         state, router, why, unauthorized = await _ask(client)
@@ -240,6 +240,8 @@ async def placement_capacity() -> dict[str, object]:
     """Fresh own-cell placement evidence for the authorized opt-in health answer."""
     import httpx
 
+    from server.core.hosts import egress_client
+
     global _capacity_reading
     unknown: dict[str, object] = {
         "status": "unknown",
@@ -256,7 +258,7 @@ async def placement_capacity() -> dict[str, object]:
     try:
         async with (
             asyncio.timeout(limit),
-            httpx.AsyncClient(timeout=limit, follow_redirects=False) as client,
+            egress_client(timeout=limit, follow_redirects=False) as client,
         ):
             async with client.stream(
                 "GET",
@@ -322,9 +324,8 @@ def start_reader() -> asyncio.Task[None]:
     _background = True
 
     async def _run() -> None:
-        import httpx
-
         from server.core.ch import set_query_tag
+        from server.core.hosts import egress_client
 
         set_query_tag("cell.router_read")
         client: httpx.AsyncClient | None = None
@@ -336,7 +337,7 @@ def start_reader() -> asyncio.Task[None]:
                 if first:
                     # A router setting unset: `read_once` asks nothing and needs no client.
                     if client is None and not unset():
-                        client = httpx.AsyncClient()
+                        client = egress_client()
                     try:
                         await read_once(client)
                     except Exception as e:  # noqa: BLE001 — a failed read must not stop the reader

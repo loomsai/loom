@@ -7,7 +7,8 @@ producer, builds one index for the whole pass (the builds run as repository jobs
 and never see the writer token), and fails the whole pass when a root's
 build fails. Build roots decide what a pass builds and re-reads: a window builds each
 Maven root that owns a changed source, once, in a directory of its own, scip-java for a
-root with Java and plain Maven for one with Scala alone; a tree no root builds has its
+root with Java and plain Maven for one with Scala alone, and each sbt root that owns one
+with sbt, skipped where sbt is not on the PATH; a tree no root builds has its
 sources retired with the nothing-built line, and an upload of it fails. In job mode, the
 in-server worker's, it builds in the checkout itself, which must be at head, with no
 worktree and no build job, and gives every JVM a heap and a temporary directory. The
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1428,13 +1430,18 @@ def test_the_build_commands_see_only_an_allowlisted_environment(tmp_path: Path) 
     assert "CREDENTIAL LEAK" not in calls
 
 
-# What a build may see: jvm_build.py's allowlist and what bash sets in every process
-# it starts.
-_BUILD_ENV_NAMES = {"PATH", "HOME", "JAVA_HOME", "MAVEN_OPTS", "LANG", "TMPDIR"} | {
-    name
-    for proxy in ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
-    for name in (proxy, proxy.upper())
-}
+# What a build may see: jvm_build.py's allowlist, the pass's Gradle home and coursier
+# cache it names (GRADLE_USER_HOME never an inherited one), and what bash sets in every
+# process it starts.
+_BUILD_ENV_NAMES = (
+    {"PATH", "HOME", "JAVA_HOME", "MAVEN_OPTS", "LANG", "TMPDIR"}
+    | {"GRADLE_USER_HOME", "COURSIER_CACHE"}
+    | {
+        name
+        for proxy in ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
+        for name in (proxy, proxy.upper())
+    }
+)
 _SHELL_NAMES = {"PWD", "OLDPWD", "SHLVL", "_"}
 
 
@@ -2230,9 +2237,9 @@ def _tree(tmp_path: Path, name: str, files: dict[str, str]) -> tuple[Path, str]:
 
 
 def test_a_refused_root_is_in_no_note(tmp_path: Path) -> None:
-    """An entry indexing `app/` only, beside a Gradle root `tools` with a source: the
-    root gets its skip line, as every skipped root does, but the entry keeps none of
-    its sources, so no note line names it and the pass reads as fully built."""
+    """An entry indexing `app/` only, beside a Gradle root `tools` with a source and no
+    wrapper: the root gets its skip line, as every skipped root does, but the entry keeps
+    none of its sources, so no note line names it and the pass reads as fully built."""
     work, head = _tree(
         tmp_path,
         "refused-root",
@@ -2246,7 +2253,10 @@ def test_a_refused_root_is_in_no_note(tmp_path: Path) -> None:
     r = {"checkout": work, "bin": _bins(tmp_path), "calls": "calls"}
     done = _script(r, FAKE_IDENT=_ident("", head, "", keep=json.dumps({"path_prefixes": ["app/"]})))
     assert done.returncode == 0, done.stderr
-    assert ">> jvm root skipped: tools (gradle: not built by this Loom version)\n" in done.stdout
+    assert (
+        ">> jvm root skipped: tools (gradle: no gradlew wrapper; Gradle is not installed for the tier)\n"
+        in done.stdout
+    )
     assert ">> jvm:" not in done.stdout
     calls = (tmp_path / "calls").read_text()
     assert calls.count("scip-java index") == 1
@@ -2255,8 +2265,8 @@ def test_a_refused_root_is_in_no_note(tmp_path: Path) -> None:
 
 def test_roots_known_before_a_tree(tmp_path: Path) -> None:
     """The roots are read from the commit: an upload whose window holds no JVM change
-    prints them (a skipped Gradle root beside a Maven one, and the left-out line naming
-    it) and adds no worktree."""
+    prints them (a Gradle root without its wrapper beside a Maven one, and the left-out
+    line naming it) and adds no worktree."""
     work, base = _tree(
         tmp_path,
         "roots-work",
@@ -2273,8 +2283,8 @@ def test_roots_known_before_a_tree(tmp_path: Path) -> None:
     done = _script(r, FAKE_IDENT=_ident(base, head, ""))
     assert done.returncode == 0, done.stderr
     assert done.stdout.startswith(
-        ">> jvm root skipped: g (gradle: not built by this Loom version)\n"
-        ">> jvm: sources left out of the build: g (gradle: not built by this Loom version)\n"
+        ">> jvm root skipped: g (gradle: no gradlew wrapper; Gradle is not installed for the tier)\n"
+        ">> jvm: sources left out of the build: g (gradle: no gradlew wrapper; Gradle is not installed for the tier)\n"
         ">> no jvm changes in "
     ), done.stdout
     assert _git(work, "worktree", "list", "--porcelain").count("worktree ") == 1
@@ -2374,7 +2384,10 @@ _RECORDING_SCIP_JAVA = _FAKE_SCIP_JAVA.replace(
 )
 # The variables a job-mode run takes from its caller and no other: the test's own
 # environment must not decide what the build sees.
-_JOB_UNSET = ("DELTA_OUT", "MAVEN_OPTS", "JVM_HEAP_MB", "JVM_M2", "JVM_OWN_HOME", "HTTPS_PROXY")
+_JOB_UNSET = (
+    *("DELTA_OUT", "MAVEN_OPTS", "JVM_HEAP_MB", "JVM_M2", "JVM_OWN_HOME", "HTTPS_PROXY"),
+    *("JVM_GRADLE_HOME", "GRADLE_USER_HOME", "GRADLE_OPTS"),
+)
 
 
 def _job_tree(tmp_path: Path, name: str = "A.java", text: str = "class A {}\n") -> tuple[Path, str]:
@@ -2849,6 +2862,23 @@ def test_scip_java_failure_is_a_build_failure(tmp_path: Path) -> None:
     ]
 
 
+def test_a_log_ending_mid_line_never_joins_the_fixed_line(tmp_path: Path) -> None:
+    """A build whose output ends without a line break (a JVM killed mid-line, a job's raw
+    output) has its tail end on one before the fixed line: a marker the build printed
+    stays a line of its log, and the record reads the fixed line's kind."""
+    forged = ">> jvm dependencies unavailable: x"
+    done = _failed(tmp_path, f"#!/usr/bin/env bash\n{_LOGS}printf '%s' '{forged}'\nexit 1\n")
+    assert done.stderr.splitlines()[-3:] == [
+        forged,
+        f">> jvm build failed: ./: {forged}",
+        _CLOSING,
+    ]
+    from server.code.domain.index import tier_health
+
+    tail = (done.stdout + done.stderr)[-compiler_tier.HARNESS_TAIL_CHARS :]
+    assert tier_health.classify(tail) == "jvm_build"
+
+
 def test_no_index_guard(tmp_path: Path) -> None:
     done = _failed(tmp_path, f"#!/usr/bin/env bash\n{_LOGS}")
     assert done.stderr.splitlines()[-2:] == [
@@ -3273,3 +3303,433 @@ def test_offline_rerun_gets_the_workers_jvm_options(tmp_path: Path) -> None:
     [(_, maven, scip)] = _opts(tmp_path)
     assert maven[0] == "-Xmx512m" and any(o.startswith("-Dmaven.repo.local=") for o in maven)
     assert scip == []
+
+
+# ---- Gradle roots -------------------------------------------------------------------------
+
+# scip-java over a Gradle build: it logs whether the wrapper can run, the Gradle user home
+# and the gradle.properties there, and indexes every Java and Kotlin source under the
+# root's directory.
+_GRADLE_SCIP_JAVA = """#!/usr/bin/env bash
+echo "scip-java $*" >>"$(dirname "$0")/../calls"
+echo "scip-java in $PWD" >>"$(dirname "$0")/../calls"
+log="$(dirname "$0")/../calls"
+[[ -x gradlew ]] && echo "gradlew runs" >>"$log"
+echo "gradle home|${GRADLE_USER_HOME:-}" >>"$log"
+if [[ -f "${GRADLE_USER_HOME:-/none}/gradle.properties" ]]; then
+  sed 's/^/props|/' "$GRADLE_USER_HOME/gradle.properties" >>"$log"
+fi
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--output" ]]; then
+    find . \\( -name '*.java' -o -name '*.kt' \\) -not -path '*/build/*' -printf '%P\\0' >"$2"
+  fi
+  shift
+done
+"""
+
+_WRAPPER_PROPERTIES = (
+    "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip\n"
+)
+
+
+def _gradle_files(d: str = ".") -> dict[str, str]:
+    """A Gradle root at `d` with its wrapper (committed without its executable bit), a
+    Kotlin and a Java source."""
+    top = "" if d == "." else d + "/"
+    return {
+        f"{top}settings.gradle.kts": 'rootProject.name = "g"\ninclude("app")\n',
+        f"{top}app/build.gradle.kts": 'plugins { kotlin("jvm") version "2.1.21"; java }\n',
+        f"{top}app/src/main/kotlin/com/acme/Item.kt": "package com.acme\nclass Item\n",
+        f"{top}app/src/main/java/com/acme/Legacy.java": "package com.acme;\nclass Legacy {}\n",
+        f"{top}gradlew": "#!/bin/sh\n",
+        f"{top}gradle/wrapper/gradle-wrapper.properties": _WRAPPER_PROPERTIES,
+    }
+
+
+def _props(tmp_path: Path) -> list[str]:
+    """The gradle.properties the build saw, line by line."""
+    return [c.removeprefix("props|") for c in _calls(tmp_path) if c.startswith("props|")]
+
+
+def _jtmp(props: list[str]) -> str:
+    [line] = [p for p in props if p.startswith("org.gradle.jvmargs=")]
+    [tmp] = [o for o in line.split() if o.startswith("-Djava.io.tmpdir=")]
+    return tmp.removeprefix("-Djava.io.tmpdir=")
+
+
+def test_a_gradle_root_runs_scip_java_over_its_wrapper(tmp_path: Path) -> None:
+    """A Gradle root beside a Maven one: scip-java runs the root's wrapper, made
+    executable, and its index merges under the root's directory, so the Kotlin and Java
+    sources keep their documents and none retires. Outside the sandbox the build sees
+    the pass's own Gradle user home, and nothing writes gradle.properties into it."""
+    work, head = _tree(tmp_path, "gradle-work", {**_gradle_files("g"), **_java_roots("svc")})
+    _bins(tmp_path, scip_java=_GRADLE_SCIP_JAVA)
+    done = _offline_pass(tmp_path, work, "--full", head)
+    assert done.returncode == 0, done.stderr
+    assert ">> jvm build: g (gradle)" in done.stdout
+    assert ">> jvm:" not in done.stdout
+    calls = (tmp_path / "calls").read_text()
+    [gradle] = [line for line in calls.splitlines() if "--build-tool=Gradle" in line]
+    args = gradle.split()
+    assert args[1:3] == ["index", "--build-tool=Gradle"]
+    tr, out = args[args.index("--targetroot") + 1], args[args.index("--output") + 1]
+    assert Path(tr).name == "tr" and Path(out).name == "idx.scip"
+    assert Path(tr).parent == Path(out).parent
+    assert "gradlew runs" in calls
+    assert "--prefix=g" in calls and "--prefix=svc" in calls
+    # every build of the pass, the Maven root's too, sees the one Gradle user home
+    [home] = {
+        c.removeprefix("gradle home|") for c in _calls(tmp_path) if c.startswith("gradle home|")
+    }
+    assert Path(home).name == "gradle" and Path(home).parent.parent == tmp_path
+    assert _props(tmp_path) == []
+    assert [c for c in _calls(tmp_path) if c.startswith("deleted ")] == []
+    changed = {c.removeprefix("changed ") for c in _calls(tmp_path) if c.startswith("changed ")}
+    assert {
+        "g/app/src/main/kotlin/com/acme/Item.kt",
+        "g/app/src/main/java/com/acme/Legacy.java",
+    } <= changed
+
+
+def test_a_failed_gradle_root_gets_its_fixed_line(tmp_path: Path) -> None:
+    work, head = _tree(tmp_path, "gradle-fail", _gradle_files("g"))
+    toolchain = (
+        "Cannot find a Java installation on your machine (Linux 6.1.0 x86_64) matching: "
+        "{languageVersion=17}. Toolchain download repositories have not been configured."
+    )
+    _bins(tmp_path, scip_java=_failing_in(_GRADLE_SCIP_JAVA, "g", output=toolchain))
+    done = _offline_pass(tmp_path, work, "--full", head)
+    assert done.returncode == 1
+    assert done.stderr.splitlines()[-2:] == [
+        f">> jvm build failed: g (the build asks for a JDK the tier does not have): {toolchain}",
+        _CLOSING,
+    ]
+
+
+def test_gradle_properties_with_the_relay(tmp_path: Path) -> None:
+    """In the job, jvm_env.sh writes the entry's Gradle user home's gradle.properties:
+    no daemon, Kotlin in process, the tier's heap with user.home and the build's
+    temporary directory, and the relay."""
+    work, head = _tree(tmp_path, "gradle-relay", _gradle_files())
+    _bins(tmp_path, scip_java=_GRADLE_SCIP_JAVA)
+    gradle = tmp_path / "entry-gradle"
+    done = _job_pass(
+        tmp_path, work, head, JVM_GRADLE_HOME=str(gradle), HTTPS_PROXY="http://127.0.0.1:3128"
+    )
+    assert done.returncode == 0, done.stderr
+    props = _props(tmp_path)
+    tmp = _jtmp(props)
+    assert tmp.endswith("/jtmp")
+    home = tmp_path / "home"
+    assert props == [
+        "org.gradle.daemon=false",
+        "kotlin.compiler.execution.strategy=in-process",
+        f"org.gradle.jvmargs=-Xmx4096m -Duser.home={home} -Djava.io.tmpdir={tmp}",
+        "systemProp.http.proxyHost=127.0.0.1",
+        "systemProp.http.proxyPort=3128",
+        "systemProp.https.proxyHost=127.0.0.1",
+        "systemProp.https.proxyPort=3128",
+    ]
+    assert f"gradle home|{gradle}" in _calls(tmp_path)
+
+
+def test_gradle_properties_without_a_proxy(tmp_path: Path) -> None:
+    """No relay, no systemProp line: a file an earlier run wrote with the relay and
+    another heap is written again."""
+    work, head = _tree(tmp_path, "gradle-direct", _gradle_files())
+    _bins(tmp_path, scip_java=_GRADLE_SCIP_JAVA)
+    gradle = tmp_path / "entry-gradle"
+    gradle.mkdir()
+    (gradle / "gradle.properties").write_text(
+        "org.gradle.jvmargs=-Xmx64g\nsystemProp.https.proxyHost=127.0.0.1\n"
+    )
+    done = _job_pass(tmp_path, work, head, JVM_GRADLE_HOME=str(gradle), JVM_HEAP_MB="2048")
+    assert done.returncode == 0, done.stderr
+    props = _props(tmp_path)
+    assert props == [
+        "org.gradle.daemon=false",
+        "kotlin.compiler.execution.strategy=in-process",
+        f"org.gradle.jvmargs=-Xmx2048m -Duser.home={tmp_path / 'home'} "
+        f"-Djava.io.tmpdir={_jtmp(props)}",
+    ]
+    assert (gradle / "gradle.properties").read_text().splitlines() == props
+
+
+def test_gradle_jvmargs_keep_the_repositorys_heap(tmp_path: Path) -> None:
+    """The root's own org.gradle.jvmargs, continued over two lines, starts the user
+    home's: its heap holds, and the tier adds none."""
+    files = {
+        **_gradle_files(),
+        "gradle.properties": "org.gradle.caching=true\norg.gradle.jvmargs=-Xmx6g \\\n  -XX:+UseParallelGC\n",
+    }
+    work, head = _tree(tmp_path, "gradle-heap", files)
+    _bins(tmp_path, scip_java=_GRADLE_SCIP_JAVA)
+    done = _job_pass(tmp_path, work, head, JVM_GRADLE_HOME=str(tmp_path / "entry-gradle"))
+    assert done.returncode == 0, done.stderr
+    props = _props(tmp_path)
+    assert props[2] == (
+        f"org.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Duser.home={tmp_path / 'home'} "
+        f"-Djava.io.tmpdir={_jtmp(props)}"
+    )
+
+
+@pytest.mark.parametrize("mode", ["upload", "job"])
+def test_gradle_user_home_is_never_inherited(tmp_path: Path, mode: str) -> None:
+    """An operator's GRADLE_USER_HOME in the harness's environment is neither used nor
+    written: the build sees the pass's own."""
+    work, head = _tree(tmp_path, "gradle-home", _gradle_files())
+    _bins(tmp_path, scip_java=_GRADLE_SCIP_JAVA)
+    operator = tmp_path / "operator"
+    if mode == "upload":
+        r = {"checkout": work, "bin": tmp_path / "bin", "calls": tmp_path / "calls"}
+        done = _script(r, FAKE_IDENT=_ident("", head, ""), GRADLE_USER_HOME=str(operator))
+    else:
+        done = _job_pass(tmp_path, work, head, GRADLE_USER_HOME=str(operator))
+    assert done.returncode == 0, done.stderr
+    [home] = [
+        c.removeprefix("gradle home|") for c in _calls(tmp_path) if c.startswith("gradle home|")
+    ]
+    assert Path(home).name == "gradle" and not Path(home).is_relative_to(operator)
+    assert not operator.exists()
+
+
+# ---- sbt roots ----------------------------------------------------------------------------
+
+# sbt over one root: logs where it runs, each argument on a line of its own and the
+# coursier cache it sees, then leaves a payload for each Scala source of the root, named
+# from the root as sbt's SemanticDB names it, under the target/ of its project (the
+# directory above its src/, the root's own for a top-level src/), and one for a
+# meta-build source under project/target/, named from project/.
+_FAKE_SBT = """#!/usr/bin/env bash
+log="$(dirname "$0")/../calls"
+echo "sbt in $PWD" >>"$log"
+printf 'sbt-arg %s\\n' "$@" >>"$log"
+echo "sbt COURSIER_CACHE=${COURSIER_CACHE:-}" >>"$log"
+[[ -n "${LOOM_API_KEY:-}" ]] && echo "TOKEN LEAK sbt" >>"$log"
+while IFS= read -r -d '' src; do
+  if [[ "$src" == project/* ]]; then
+    payload="project/target/scala-2.12/sbt-1.0/meta/META-INF/semanticdb/${src#project/}.semanticdb"
+  elif [[ "$src" == */src/* ]]; then
+    payload="${src%%/src/*}/target/scala-2.13/meta/META-INF/semanticdb/$src.semanticdb"
+  else
+    payload="target/scala-2.13/meta/META-INF/semanticdb/$src.semanticdb"
+  fi
+  mkdir -p "$(dirname "$payload")" && : >"$payload"
+done < <(find . -name '*.scala' -not -path '*/target/*' -printf '%P\\0')
+"""
+
+_SBT_MISSING = "sbt is not installed for the tier; LOOM_CODE_SCIP_JVM_BIN_DIR"
+
+
+def _with_sbt(tmp_path: Path, sbt: str = _FAKE_SBT) -> str:
+    """The stub bins with `sbt` among them; the PATH that finds it first."""
+    bins = _bins(tmp_path)
+    (bins / "sbt").write_text(sbt)
+    (bins / "sbt").chmod(0o755)
+    return f"{bins}{os.pathsep}{os.environ['PATH']}"
+
+
+def _path_without_sbt(tmp_path: Path) -> str:
+    """This process's PATH with no `sbt` on it: a directory holding one is replaced by a
+    directory of links to everything else in it, so the harness finds every other tool."""
+    dirs = []
+    for n, d in enumerate(os.environ["PATH"].split(os.pathsep)):
+        if not d or shutil.which("sbt", path=d) is None:
+            dirs.append(d)
+            continue
+        farm = tmp_path / f"path-{n}"
+        farm.mkdir()
+        for entry in Path(d).iterdir():
+            if entry.name != "sbt":
+                (farm / entry.name).symlink_to(entry)
+        dirs.append(str(farm))
+    return os.pathsep.join(dirs)
+
+
+def _sbt_args(calls: str) -> list[str]:
+    return [
+        line.removeprefix("sbt-arg ") for line in calls.splitlines() if line.startswith("sbt-arg ")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("directory", "token"),
+    [
+        ("my dir", "my%20dir"),
+        (".", "."),
+        ("a/b-c_d.e~f", "a/b-c_d.e~f"),
+        ("x,y", "x%2Cy"),
+        ("café", "caf%C3%A9"),
+    ],
+)
+def test_pkg_token(directory: str, token: str) -> None:
+    """An sbt project's directory as its SCIP package's last part: a byte outside
+    [A-Za-z0-9._~/-] percent-encoded, so no space splits the symbol's fields."""
+    script = f'source <(sed -n "/^pkg_token() {{/,/^}}/p" "{_SCRIPT}"); pkg_token "$1"'
+    done = subprocess.run(
+        ["bash", "-c", script, "pkg_token", directory], capture_output=True, text=True, check=True
+    )
+    assert done.stdout == f"{token}\n"
+
+
+def _sbt_tree(tmp_path: Path, name: str, root: str = "my dir") -> tuple[Path, str]:
+    """An sbt root at `root` with a Scala source and a meta-build source, beside a Maven
+    root `app` with a Java one."""
+    return _tree(
+        tmp_path,
+        name,
+        {
+            f"{root}/build.sbt": 'scalaVersion := "2.13.16"\n',
+            f"{root}/project/build.properties": "sbt.version=1.10.11\n",
+            f"{root}/project/Deps.scala": "object Deps\n",
+            f"{root}/src/main/scala/example/User.scala": "package example\nclass User\n",
+            **_java_roots("app"),
+        },
+    )
+
+
+def test_an_sbt_root_builds_with_semanticdb_and_converts_its_payloads(tmp_path: Path) -> None:
+    """sbt runs `Test/compile` in the root's directory with SemanticDB on, its directories
+    under JVM_SBT_DIR and the coursier cache JVM_COURSIER names in COURSIER_CACHE; each
+    payload directory under the root's target/ converts into the root's package,
+    `sbt/<dir>` percent-encoded at version 0, under the root's prefix. The meta-build's
+    payloads convert into nothing, so its source retires, and the Maven root beside it
+    builds as before."""
+    work, head = _sbt_tree(tmp_path, "sbt-work")
+    path = _with_sbt(tmp_path)
+    sbt_dir, cache = tmp_path / "sbt-dir", tmp_path / "coursier"
+    calls = _offline(
+        tmp_path,
+        work,
+        "--full",
+        head,
+        PATH=path,
+        JVM_SBT_DIR=str(sbt_dir),
+        JVM_COURSIER=str(cache),
+    )
+    [where] = [
+        line.removeprefix("sbt in ") for line in calls.splitlines() if line.startswith("sbt in ")
+    ]
+    assert where.endswith("/my dir")
+    assert _sbt_args(calls) == [
+        "-batch",
+        "-no-colors",
+        "-Dsbt.semanticdb=true",
+        "-Dsbt.server.autostart=false",
+        "-Dsbt.server.forcestart=true",
+        f"-Dsbt.boot.directory={sbt_dir}/boot",
+        f"-Dsbt.global.base={sbt_dir}/global",
+        f"-Dsbt.ivy.home={sbt_dir}/ivy2",
+        'set Global / semanticdbVersion := "4.15.2"',
+        "Test/compile",
+    ]
+    assert f"sbt COURSIER_CACHE={cache}" in calls
+    assert "TOKEN LEAK" not in calls
+    [conversion] = [
+        line
+        for line in calls.splitlines()
+        if "semanticdb_to_scip.py" in line and "--package-name=sbt/" in line
+    ]
+    assert "--package-name=sbt/my%20dir --package-version=0" in conversion
+    assert "--prefix=my dir" in conversion
+    assert "--semanticdb-dir ./target/scala-2.13/meta/META-INF/semanticdb" in conversion
+    assert "changed my dir/src/main/scala/example/User.scala" in calls
+    assert "deleted my dir/src/main/scala/example/User.scala" not in calls
+    assert "deleted my dir/project/Deps.scala" in calls  # the meta-build documents nothing
+    assert "scip-java index" in calls  # the Maven root beside it
+
+
+@pytest.mark.parametrize(
+    ("root", "package"), [(".", "sbt/"), ("my dir", "sbt/my%20dir/")], ids=["top", "subdir"]
+)
+def test_each_sbt_project_converts_under_its_own_package(
+    tmp_path: Path, root: str, package: str
+) -> None:
+    """Each project of an sbt build writes its payloads under its own target/, and each
+    converts under the package of its directory joined to the root's, `.` for the root's
+    own target/, as each Maven module converts under its own coordinate: two projects
+    that define one name keep a symbol each, and the names depend on directories alone."""
+    top = "" if root == "." else f"{root}/"
+    work, head = _tree(
+        tmp_path,
+        "sbt-projects",
+        {
+            f"{top}build.sbt": "lazy val a = project\nlazy val b = project\n",
+            f"{top}a/src/main/scala/app/Main.scala": "package app\nobject Main\n",
+            f"{top}b/src/main/scala/app/Main.scala": "package app\nobject Main\n",
+            f"{top}src/main/scala/Root.scala": "object Root\n",
+        },
+    )
+    calls = _offline(tmp_path, work, "--full", head, PATH=_with_sbt(tmp_path))
+    conversions = sorted(
+        (found[1], found[2])
+        for line in calls.splitlines()
+        if (found := re.search(r"--semanticdb-dir (\S+) --package-name=(\S+) ", line))
+    )
+    payload = "target/scala-2.13/meta/META-INF/semanticdb"
+    assert conversions == [
+        (f"./a/{payload}", f"{package}a"),
+        (f"./b/{payload}", f"{package}b"),
+        (f"./{payload}", "sbt/." if root == "." else package.rstrip("/")),
+    ]
+
+
+def test_an_sbt_root_takes_the_pass_s_directories_by_default(tmp_path: Path) -> None:
+    """Without JVM_SBT_DIR and JVM_COURSIER each is a directory of its own in the pass's
+    temporary directory, and an inherited COURSIER_CACHE, an operator's own cache, is never
+    used, so the build gets no write access to it. The repository root's package is
+    `sbt/.`, and the Java under it, a Maven root no longer, gets no document from sbt and
+    retires."""
+    work, head = _sbt_tree(tmp_path, "sbt-defaults", root=".")
+    path = _with_sbt(tmp_path)
+    operator = tmp_path / "operator"
+    calls = _offline(tmp_path, work, "--full", head, PATH=path, COURSIER_CACHE=str(operator))
+    args = _sbt_args(calls)
+    [boot] = [a.removeprefix("-Dsbt.boot.directory=") for a in args if "boot.directory" in a]
+    assert boot.endswith("/sbt/boot")
+    [cache] = [
+        line.split("=", 1)[1] for line in calls.splitlines() if "sbt COURSIER_CACHE=" in line
+    ]
+    assert Path(cache).name == "coursier" and Path(cache).parent == Path(boot).parent.parent
+    assert not operator.exists()
+    [conversion] = [line for line in calls.splitlines() if "--package-name=sbt/" in line]
+    assert "--package-name=sbt/. --package-version=0" in conversion
+    assert conversion.endswith(" --prefix=")
+    assert "deleted app/src/main/java/App.java" in calls.splitlines()
+
+
+def test_without_sbt_an_sbt_root_is_skipped_and_a_maven_root_builds(tmp_path: Path) -> None:
+    """With no sbt on the job's PATH the harness passes `--missing sbt`: the sbt root is
+    skipped with the operator's remedy and named in the note, sbt never runs, and the
+    Maven root builds."""
+    work, head = _sbt_tree(tmp_path, "sbt-missing")
+    _bins(tmp_path)
+    done = _offline_pass(tmp_path, work, "--full", head, PATH=_path_without_sbt(tmp_path))
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    assert f">> jvm root skipped: my dir (sbt: {_SBT_MISSING})" in lines
+    assert f">> jvm: sources left out of the build: my dir (sbt: {_SBT_MISSING})" in lines
+    calls = (tmp_path / "calls").read_text()
+    assert "sbt in " not in calls and "sbt-arg" not in calls
+    assert "scip-java index" in calls
+    assert "deleted my dir/src/main/scala/example/User.scala" in calls
+
+
+def test_a_failed_sbt_build_fails_the_pass_with_its_why(tmp_path: Path) -> None:
+    """sbt's unresolved line for the plugin the tier asks for is the tenant's build
+    failure, with the why the fix reads; nothing is converted."""
+    failing = _FAKE_SBT.replace(
+        'echo "sbt in $PWD" >>"$log"\n',
+        'echo "sbt in $PWD" >>"$log"\n'
+        'echo "[error] sbt.librarymanagement.ResolveException: unresolved dependency: '
+        'org.scalameta#semanticdb-scalac_2.13.99;4.15.2: not found"; exit 1\n',
+        1,
+    )
+    work, head = _sbt_tree(tmp_path, "sbt-fails")
+    done = _offline_pass(tmp_path, work, "--full", head, PATH=_with_sbt(tmp_path, failing))
+    assert done.returncode == 1
+    assert (
+        ">> jvm build failed: my dir (semanticdb-scalac has no release for this Scala version): "
+        in done.stderr
+    )
+    assert "--package-name=sbt/" not in (tmp_path / "calls").read_text()

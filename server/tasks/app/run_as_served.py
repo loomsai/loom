@@ -28,7 +28,6 @@ from server.core.ch import query_tag
 from server.core.datetimes import as_aware_utc, utc_now
 from server.core.hashing import served_row_value
 from server.core.past_time import (
-    Coverage,
     Gap,
     Instants,
     Kind,
@@ -38,6 +37,7 @@ from server.core.past_time import (
     kind_coverage,
     record_bound_ns,
 )
+from server.core.read_envelope import Coverage
 from server.memory.domain.expire_reasons import ANONYMIZED_REASON
 from server.memory.domain.read_receipts import DOCUMENT, MEMORY, SKILL
 from server.tasks.api.models_run import (

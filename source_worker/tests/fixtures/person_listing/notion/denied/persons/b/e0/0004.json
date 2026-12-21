@@ -1,0 +1,41 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/blocks/cc42e873-7a7a-5e22-9c58-b9bf5bd758e8/children",
+    "query": {
+      "page_size": "100"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [
+        {
+          "object": "block",
+          "id": "d7bc80ff-f79b-56bf-bea8-42da742a44a6",
+          "type": "paragraph",
+          "has_children": false,
+          "in_trash": false,
+          "paragraph": {
+            "rich_text": [
+              {
+                "type": "text",
+                "text": {
+                  "content": "Notes on exposed.",
+                  "link": null
+                },
+                "plain_text": "Notes on exposed.",
+                "href": null
+              }
+            ],
+            "color": "default"
+          }
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "3d53c9a6-e9d2-5965-ab27-eea7a0856e6b"
+    }
+  }
+}

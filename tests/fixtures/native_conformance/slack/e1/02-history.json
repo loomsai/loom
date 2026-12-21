@@ -1,0 +1,19 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/conversations.history",
+    "query": {
+      "channel": "C0ACME0001",
+      "oldest": "1767225600.000000",
+      "limit": "999",
+      "cursor": "dHM62"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"ok\":true,\"messages\":[{\"type\":\"message\",\"user\":\"U0ACME0001\",\"text\":\"Lunch is at noon today.\",\"ts\":\"1767603000.000100\"},{\"type\":\"message\",\"user\":\"U0ACME0001\",\"text\":\"Release checklist for the handbook site\",\"ts\":\"1767600000.000100\",\"thread_ts\":\"1767600000.000100\",\"reply_count\":2,\"reply_users_count\":1,\"latest_reply\":\"1767601200.000100\",\"reply_users\":[\"U0ACME0002\"],\"is_locked\":false,\"subscribed\":false}],\"has_more\":false,\"pin_count\":0,\"response_metadata\":{\"next_cursor\":\"\"}}"
+  }
+}

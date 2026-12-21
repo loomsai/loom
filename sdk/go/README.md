@@ -20,9 +20,10 @@ The [Go SDK guide](https://loom.clickhouse.com/docs/reference/go-sdk) covers
 configuration, team access, and error handling.
 
 Requests use up to three ordinary attempts by default, with separate
-15-second budgets for backoff and HTTP 429 waiting. Replayable writes reuse
-their idempotency key across attempts. An append whose outcome is unknown
-is not automatically resent. See the guide for retry options and deadlines.
+15-second budgets for backoff and HTTP 429 waiting. Idempotent operations that
+are not read-only reuse their idempotency key across attempts. An append whose
+outcome is unknown is not automatically resent. See the guide for retry
+options and deadlines.
 
 ## Example
 
@@ -56,7 +57,7 @@ func main() {
 ```
 
 `Set`, `Get`, `Search` and `Delete` on the client take the common inputs:
-`SetOptions{MemoryType, Tags}` and `SearchOptions{TopK, MemoryType, Tags}`.
+`SetOptions{MemoryType, Tags}` and `SearchOptions{TopK, MemoryType, Tags, Agent}`.
 `Search` returns the hits and `Degraded`, one note for each fallback the answer
 was served from. Every other input is on the
 [grouped method](#grouped-operations), the past-time inputs (`known_as_of`,
@@ -116,6 +117,8 @@ request is sent. See
 | Several required fields      | `client.Knowledge.Add(ctx, loom.KnowledgeAddInput{SourceURI: uri, Content: text})` |
 
 Set `Org`, `Namespace`, and `Agent` in `loom.Config` to supply caller identity.
+A read whose `agent` defaults to every agent's rows (`Search`, `client.Memory.Search`,
+`client.Memory.Ask`) is sent `"*"` there, not `Agent`, unless the call names one.
 Management methods such as `client.Collection.Delete(ctx, "col-runbooks")`
 require an explicit target namespace. `client.Memory.Update` searches
 across agents in the namespace unless you set `MemoryUpdateInput.Agent`.
@@ -141,6 +144,34 @@ go run ./examples/runbook
 ```
 
 ## Label calls with a run
+
+Use `StartRun` to open a run, use its labelled client, and report what the
+run relied on when it finishes:
+
+```go
+run, err := client.StartRun(ctx, "triage a support request")
+if err != nil {
+	return err
+}
+if _, err := run.Client().Search(ctx, "deploy window", nil); err != nil {
+	_, finishErr := run.Finish(ctx, "failed")
+	return errors.Join(err, finishErr)
+}
+run.Delivered("deploy-policy") // Only after showing this memory to the model.
+run.Used("deploy-policy")      // Only after relying on it.
+_, err = run.Finish(ctx, "completed", loom.WithInput(loom.RunCompleteInput{
+	FinalResponse: loom.Ptr("Use the published deploy window."),
+}))
+return err
+```
+
+Search does not mark its hits as used. Call `UsedVersion` when the exact
+revision matters. If you call `Delivered`, only used keys also delivered
+can earn credit; `Delivered()` with no keys records that none were shown.
+Report references before calling `Finish`. Finish is explicit and accepts
+`completed`, `failed` or `cancelled`. An error leaves the references on
+the handle, but a lost response does not prove the server left the run
+open. Check `Run.Get` before deciding whether to retry an uncertain close.
 
 `client.WithRun(runID)` returns a client that sends the `X-Loom-Run-Id` header
 on every call it makes, each attempt of a retried call included, so Loom lists
@@ -175,5 +206,5 @@ cd sdk/go && go test ./...
 ```
 
 The tests do not need a running Loom server. The session protection vector test
-reads `sdk/testdata/` of this repository and is skipped where the module is used
-without it.
+and the sign-in command test read `sdk/testdata/` of this repository and are
+skipped where the module is used without it.

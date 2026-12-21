@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
 
 from server.auth.context import current_auth_var
+from server.auth.reader_identity import ReaderIdentity
 from server.core import request_work
 from server.knowledge.app import connected_accounts as accounts
+from server.knowledge.app import coverage_tally
 from server.knowledge.app import source_access as app
 from server.knowledge.domain.access_list import AccessList, to_json
 from server.operations.base import Role, grant_rank
@@ -93,10 +95,10 @@ class _World(_AuthorityWorld):
             return {"role": "viewer"}
         return await super().query_one(query, params, **kw)
 
-    async def deactivated(self, email: str) -> bool:
+    async def deactivated(self, email: str, *, org: str = "") -> bool:
         if email == "reader@example.com":
             return False
-        return await super().deactivated(email)
+        return await super().deactivated(email, org=org)
 
     async def mirrors(self, org: str, namespaces: list[str], **kw: Any):
         assert org == "team" and kw == {"live_only": True}
@@ -203,3 +205,147 @@ async def test_a_replaced_registration_cannot_join_an_existing_discovery_plan(wo
         assert await plan.check([_candidate()], chunks=True) == []
         assert not plan.current(admitted)
         assert plan.discovery_sources == {(_MIRROR, _SID): "shared-space"}
+
+
+def _group_read(state: Any, monkeypatch: pytest.MonkeyPatch, *, members: list[str]) -> None:
+    """The document readable through one group, whose members were read a year ago."""
+    state.document["access_json"] = to_json(AccessList(groups=("staff@example.com",)))
+
+    async def group_members(org: str, wanted: list[tuple[str, str, str]]) -> list[dict]:
+        return [
+            {
+                "namespace": ns,
+                "source_id": sid,
+                "group": group,
+                "members": members,
+                "deleted": False,
+                "read_at": datetime(2020, 1, 1, tzinfo=UTC),
+            }
+            for ns, sid, group in wanted
+        ]
+
+    monkeypatch.setattr(app.store, "group_members", group_members)
+
+
+async def test_a_copy_refused_for_its_group_reads_age_is_counted_withheld(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reader the access list admits is told its copy was held back for a stale list;
+    fails when the age check drops the copy before the count, or counts it twice."""
+    state, _bag = world
+    _group_read(state, monkeypatch, members=["reader@example.com"])
+    with acting_as(_auth(subject="reader@example.com")), coverage_tally.collect() as tally:
+        plan = await app.prepare("team", ["shared-space"], keeps_stale=True)
+        assert await plan.check([_candidate()], chunks=True) == []
+        assert await plan.check([_candidate()], chunks=True) == []
+    assert tally.counts() == {"acl_stale": 1}
+
+
+async def test_a_copy_under_a_stale_listing_is_counted_withheld(world) -> None:
+    """A plan that keeps stale lists keeps a source whose listing is past the bound out
+    of its discovery scope, in `stale_sources`, so its copies are never searched for the
+    answer, and a reader the copy's access list admits is told of one held back for a
+    stale list (`count_stale`); fails when the source joins discovery, the copy is
+    served, the listing reads as current, or the count is missed or doubled."""
+    state, _bag = world
+    state.started = datetime.now(UTC) - timedelta(hours=2)
+    with acting_as(_auth(subject="reader@example.com")), coverage_tally.collect() as tally:
+        plan = await app.prepare("team", ["shared-space"], keeps_stale=True)
+        assert plan.discovery_sources == {}
+        assert plan.stale_sources == plan.searched_sources == {(_MIRROR, _SID): "shared-space"}
+        assert not plan.serves("shared-space", _SID)
+        assert await plan.check([_candidate()], chunks=True) == []
+        assert tally.counts() == {}
+        await plan.count_stale([_candidate()], chunks=True)
+        await plan.count_stale([_candidate()], chunks=True)
+    assert tally.counts() == {"acl_stale": 1}
+    assert not plan.failed
+
+
+async def test_a_listing_current_again_stops_its_stale_count(world) -> None:
+    """A source that completes a listing during the request leaves `stale_sources` at
+    the next count and does not join discovery: fails when it is still counted, or
+    when its copies are served by a plan that never searched them."""
+    state, _bag = world
+    state.started = datetime.now(UTC) - timedelta(hours=2)
+    with acting_as(_auth(subject="reader@example.com")), coverage_tally.collect() as tally:
+        plan = await app.prepare("team", ["shared-space"], keeps_stale=True)
+        state.started = datetime.now(UTC)
+        await plan.count_stale([_candidate()], chunks=True)
+        assert plan.stale_sources == {} and plan.discovery_sources == {}
+    assert tally.counts() == {}
+
+
+@pytest.mark.parametrize("stale", ["group read", "listing"])
+async def test_a_stale_copy_the_reader_could_not_read_is_counted_nowhere(
+    world, monkeypatch: pytest.MonkeyPatch, stale: str
+) -> None:
+    """The count discloses nothing: a copy whose access list leaves the reader out is
+    not counted, however old its group read or its listing."""
+    state, _bag = world
+    if stale == "listing":
+        state.started = datetime.now(UTC) - timedelta(hours=2)
+        state.document["access_json"] = to_json(AccessList(owner="person"))
+    else:
+        _group_read(state, monkeypatch, members=["someone@example.com"])
+    with acting_as(_auth(subject="reader@example.com")), coverage_tally.collect() as tally:
+        plan = await app.prepare("team", ["shared-space"], keeps_stale=True)
+        assert await plan.check([_candidate()], chunks=True) == []
+        await plan.count_stale([_candidate()], chunks=True)
+    assert tally.counts() == {}
+
+
+@pytest.mark.parametrize("stale", ["group read", "listing"])
+async def test_a_plan_that_keeps_no_stale_list_leaves_it_out_when_read(
+    world, monkeypatch: pytest.MonkeyPatch, stale: str
+) -> None:
+    """A read that counts nothing (knowledge.list, knowledge.get, a source read) drops a
+    listing or a group read past the bound as it reads it: the stale mirror is neither
+    searched nor checked, and nothing is counted though a tally is open. Fails when a
+    plan keeps stale lists it was not asked to."""
+    state, _bag = world
+    if stale == "listing":
+        state.started = datetime.now(UTC) - timedelta(hours=2)
+    else:
+        _group_read(state, monkeypatch, members=["reader@example.com"])
+    with acting_as(_auth(subject="reader@example.com")), coverage_tally.collect() as tally:
+        plan = await app.prepare("team", ["shared-space"])
+        assert await plan.check([_candidate()], chunks=True) == []
+        await plan.count_stale([_candidate()], chunks=True)
+        found = plan.searched_sources
+    assert tally.counts() == {} and plan.stale_sources == {}
+    assert found == ({} if stale == "listing" else {(_MIRROR, _SID): "shared-space"})
+
+
+@pytest.mark.parametrize("keeps_stale", [False, True])
+async def test_a_current_copy_is_counted_nowhere(world, keeps_stale: bool) -> None:
+    with acting_as(_auth(subject="reader@example.com")), coverage_tally.collect() as tally:
+        plan = await app.prepare("team", ["shared-space"], keeps_stale=keeps_stale)
+        assert plan.serves("shared-space", _SID)
+        assert len(await plan.check([_candidate()], chunks=True)) == 1
+    assert tally.counts() == {}
+
+
+def test_a_copy_refused_for_a_stale_group_read_alone_is_counted() -> None:
+    """`stale_counted` takes every group read as current, so a copy refused only for its
+    group's age is counted; `current` still refuses it. The listing is current, so the
+    group read's age alone decides."""
+    old, now = datetime(2025, 1, 1, tzinfo=UTC), datetime.now(UTC)
+    reader = ReaderIdentity("lee", frozenset({"lee@example.com"}), frozenset())
+    plan = app.ReadPlan("acme", listing_starts={(_MIRROR, _SID): now}, reader=reader)
+    document = {"namespace": _MIRROR, "source_uri": _URI, "tags": ["source-id:" + _SID]}
+
+    def item(groups: tuple[str, ...], *, read_at: datetime = old) -> app.Admitted:
+        return app.Admitted(
+            "team",
+            _candidate(),
+            document,
+            AccessList(groups=groups),
+            groups=(("staff@example.com", read_at),),
+            reader_emails=reader.emails,
+        )
+
+    assert plan.current(item(("staff@example.com",), read_at=now))
+    assert plan.stale_counted(item(("staff@example.com",)))
+    assert not plan.current(item(("staff@example.com",)))
+    assert not plan.stale_counted(item(("other@example.com",)))

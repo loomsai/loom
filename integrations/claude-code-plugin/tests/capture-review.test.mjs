@@ -14,6 +14,7 @@ import {
   STOP_HOLDING_LINE,
   UNSUPPORTED,
   attentionItem,
+  bothLine,
   cachedOwn,
   captureFields,
   captureReviewCheck,
@@ -33,6 +34,7 @@ import {
   reviewing,
   stopLine,
   stopReviewLine,
+  suggestionsLine,
   updateEntry,
   x2Due,
   x2Line,
@@ -820,5 +822,117 @@ test("stopReviewLine: without last_assistant_message the transcript's tail is th
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  reset();
+});
+
+// --- suggestions in the Stop offer ----------------------------------------------------------
+
+const said = (text) =>
+  `Before you finish: in your final reply, add one last line: "${text}" Do not ask anything else about it.`;
+const held = (state) => ({ own: true, supported: true, waiting: 0, expiring_3d: 0, started_at: NOW, ...state });
+
+test("suggestionsLine and bothLine match PRD copy", () => {
+  assert.equal(
+    suggestionsLine(3),
+    said('Loom has 3 suggestions from your recent sessions. Say "review Loom memories".'),
+  );
+  assert.equal(
+    suggestionsLine(1),
+    said('Loom has 1 suggestion from your recent sessions. Say "review Loom memories".'),
+  );
+  assert.equal(
+    bothLine(2, 3),
+    said('Loom has 2 memories and 3 suggestions waiting for your review. Say "review Loom memories".'),
+  );
+});
+
+test("stopLine: suggestions alone offer", () => {
+  const pick = stopLine({
+    state: held({}),
+    entry: ownEntry,
+    on: true,
+    sessionId: "s",
+    suggestions: 3,
+    suggestReadAt: NOW,
+  });
+  assert.deepEqual(pick, { line: suggestionsLine(3), patch: {} });
+  // Review off, nothing held: suggestions are still offered.
+  const off = stopLine({
+    state: held({}),
+    entry: ownEntry,
+    on: false,
+    sessionId: "s",
+    suggestions: 2,
+    suggestReadAt: NOW,
+  });
+  assert.equal(off.line, suggestionsLine(2));
+  assert.equal(stopLine({ state: held({}), entry: ownEntry, on: true, sessionId: "s", suggestions: 0 }), null);
+});
+
+test("stopLine: one combined line with held", () => {
+  for (const waiting of [1, 4]) {
+    const pick = stopLine({
+      state: held({ waiting }),
+      entry: ownEntry,
+      on: true,
+      sessionId: "s",
+      suggestions: 3,
+      suggestReadAt: NOW,
+      now: NOW + 1,
+    });
+    assert.equal(pick.line, bothLine(waiting, 3));
+    assert.deepEqual([pick.patch.offer_at, pick.patch.offer_session, pick.patch.offers], [NOW, "s", [NOW + 1]]);
+  }
+});
+
+test("stopLine: a list after the count is stale", () => {
+  const entry = { ...ownEntry, listed_at: NOW + 10, suggestions_listed_at: NOW + 10 };
+  const state = held({ waiting: 4 });
+  assert.equal(stopLine({ state, entry, on: true, sessionId: "s", suggestions: 3, suggestReadAt: NOW }), null);
+  // A count read after the list is fresh; the held count, read at the start, is not.
+  const fresh = stopLine({ state, entry, on: true, sessionId: "s", suggestions: 3, suggestReadAt: NOW + 20 });
+  assert.deepEqual(fresh, { line: suggestionsLine(3), patch: {} });
+  // A list whose suggestions read failed showed none of them: the count still stands.
+  const unread = { ...ownEntry, listed_at: NOW + 10 };
+  const offered = stopLine({ state, entry: unread, on: true, sessionId: "s", suggestions: 3, suggestReadAt: NOW });
+  assert.deepEqual(offered, { line: suggestionsLine(3), patch: {} });
+});
+
+test("stopLine: team namespace offers suggestions", () => {
+  for (const state of [held({ own: false }), held({ own: null, supported: false })]) {
+    const pick = stopLine({ state, entry: {}, on: true, sessionId: "s", suggestions: 5, suggestReadAt: NOW });
+    assert.deepEqual(pick, { line: suggestionsLine(5), patch: {} });
+  }
+});
+
+test("stopReviewLine: no git for a session with neither", () => {
+  const s = stopSession({ own: false, turns: 20 });
+  const stop = (suggestions) =>
+    stopReviewLine({
+      payload: { session_id: s.sid, last_assistant_message: "Done." },
+      keyOf: () => assert.fail("no scope is resolved"),
+      healthLine: false,
+      questionFree: () => true,
+      claimQuestion: () => assert.fail("no claim"),
+      suggestions,
+      suggestReadAt: NOW,
+      env: ON,
+    });
+  assert.equal(stop(0), "");
+  fs.rmSync(s.sp, { force: true });
+  // With suggestions it resolves the scope and offers them in a namespace that is not own.
+  const team = stopSession({ own: false, turns: 20 }, {});
+  const line = stopReviewLine({
+    payload: { session_id: team.sid, cwd: fs.realpathSync(process.env.HOME), last_assistant_message: "Done." },
+    keyOf: () => KEY,
+    healthLine: false,
+    questionFree: () => true,
+    claimQuestion: () => {},
+    suggestions: 3,
+    suggestReadAt: NOW,
+    env: ON,
+  });
+  assert.equal(line, suggestionsLine(3));
+  fs.rmSync(team.sp, { force: true });
   reset();
 });

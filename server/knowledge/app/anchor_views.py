@@ -59,6 +59,7 @@ from server.knowledge.domain.sections import (
 from server.knowledge.store import document_anchors, document_parses
 from server.knowledge.store.document_parses import PageParses, ParseRow
 from server.knowledge.store.documents import DocumentRow
+from server.settings import settings
 
 # the warnings whose detail is a commit of the scope's repositories
 _CODE_STATE_DETAILS = frozenset({"glob_matches_nothing", "symbol_unresolved"})
@@ -170,7 +171,7 @@ def link_warning_out(w: LinkWarning) -> LinkWarningOut:
         key=cast(ReplacesKey, w.key),
         declared=w.declared,
         detail=w.detail,
-        message=mark_notes.link_warning_text(w),
+        message=mark_notes.link_warning_text(w, replaces_max=settings.knowledge_replaces_max),
     )
 
 

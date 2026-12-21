@@ -63,3 +63,13 @@ def test_the_wheel_ships_the_code_hook_bundle() -> None:
         "code-hook.json",
     ):
         assert (bundle / need).is_file(), need
+
+
+def test_the_wheel_leaves_out_the_transcriber_clip_and_no_module() -> None:
+    """The server wheel carries the reference extractor without the transcriber's
+    bundled clip, which it cannot run, and every module beside it."""
+    skipped = _hook_literal("EXTRACTOR_SKIPPED")
+    package = paths.REPO_ROOT / "extractor" / "loom_extractor"
+    left_out = [d for d in package.rglob("*") if d.is_dir() and d.name in skipped]
+    assert left_out == [package / "stt" / "fixtures"]
+    assert not list(left_out[0].rglob("*.py"))

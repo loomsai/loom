@@ -6,8 +6,20 @@ import type { Identity, RequestOpts } from "../api";
 
 type Scope = Pick<Identity, "org" | "namespace">;
 
-export type ReportKind = "missing" | "incorrect" | "outdated";
+export type ReportKind = "missing" | "incorrect" | "outdated" | "remove";
 export type ReportState = "open" | "taken" | "needs_evidence" | "resolved" | "dismissed";
+/** What a removal request asks to remove: the meeting or thread itself, or the requester's
+ *  words in it. */
+export type RemoveWhat = "item" | "my_words";
+
+/** What an admin did about a removal request. `ref` is the rule id (`r_<n>`) of
+ *  `rule_added` and, optionally, of `deleted_for_good`, and the erasure id of
+ *  `speaker_erasure`; `reason` is a decline's. */
+export interface ResolutionAction {
+  kind: "excluded" | "deleted_for_good" | "rule_added" | "speaker_erasure" | "declined";
+  ref?: string;
+  reason?: string;
+}
 
 /** One report as the queue lists it: no words and no target state. The reported version is
  *  declared as its decimal text alone: a memory version is above 2^53, which JSON parsing
@@ -27,6 +39,10 @@ export interface ReportRow {
   assignee?: string;
   created_at: string;
   updated_at: string;
+  /** For a removal request; "" otherwise. A server one release behind sends neither. */
+  remove_what?: RemoveWhat | "";
+  /** For a removal request: what was done, or why it was declined; none while nothing was. */
+  resolution_action?: ResolutionAction | null;
 }
 
 /** One hit of the search a report names. */
@@ -86,6 +102,12 @@ export interface ReportDetail extends ReportRow {
   /** The search a report with no target names; none when its reporter named none, and
    *  from a server one release behind. */
   search?: SearchReference | null;
+  /** To the namespace's admins, for a removal request: the reporter's verified email; ""
+   *  when they have none. */
+  requester_email?: string;
+  /** To the namespace's admins, for a removal request about a decision: the meeting or
+   *  thread it cites; "" when it cites none. */
+  cited_document?: string;
 }
 
 export interface ReportList {
@@ -301,6 +323,25 @@ export async function submitReport(
   return post("/v1/knowledge.reports.submit", { org: id.org, namespace: id.namespace, ...report }, undefined, opts);
 }
 
+/** What a removal request names: a transcript's or thread's address (or a Slack or Drive
+ *  link to it), or a discussion decision's memory id. */
+export type RemovalTarget = { source_uri: string } | { memory_id: string };
+
+/** The most characters the server takes as a removal request's note, and as a decline's
+ *  reason. */
+export const NOTE_MAX = 2000;
+export const DECLINE_REASON_MAX = 500;
+
+/** POST /v1/knowledge.reports.request_removal (viewer): ask the namespace's admins to
+ *  remove a meeting or thread, or the caller's words in it. An item the caller cannot read
+ *  answers 404; asking again answers the same request, and a declined one opens again. */
+export async function requestRemoval(
+  id: Scope,
+  body: { target: RemovalTarget; remove_what: RemoveWhat; note?: string },
+): Promise<{ report_id: string; state: ReportState }> {
+  return post("/v1/knowledge.reports.request_removal", { org: id.org, namespace: id.namespace, ...body });
+}
+
 /** The states of a report that asks for nothing more: the same words filed again answer
  *  with that report and file nothing. */
 export const CLOSED_STATES: readonly string[] = ["resolved", "dismissed"];
@@ -328,10 +369,14 @@ export type ReportResolution =
   | { resolution_kind: "memory"; resolution_key: string; resolution_agent: string };
 
 /** One change to a report: an action with its reason, report ids to link, or a resolve,
- *  with the maintainer's note as its reason when one is given. */
+ *  with the maintainer's note as its reason when one is given. A removal request is
+ *  resolved with what was done, and declined with `dismiss` and a `declined` action whose
+ *  reason its requester reads. */
 export type ReportChange =
   | { action?: ReportAction; reason?: string; related?: string[] }
-  | ({ action: "resolve"; reason?: string } & ReportResolution);
+  | ({ action: "resolve"; reason?: string } & ReportResolution)
+  | { action: "resolve"; resolution_action: ResolutionAction }
+  | { action: "dismiss"; resolution_action: { kind: "declined"; reason: string } };
 
 /** What a write to a report answers: its state and version after the write. */
 export interface ReportWritten {

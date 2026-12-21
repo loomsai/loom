@@ -11,6 +11,7 @@ from server.auth.context import set_current_auth
 from server.core.errors import ValidationError
 from server.memory.app.provenance import writer_actor
 from server.memory.domain import provenance as prov
+from server.memory.domain.delete_marks import amend_trace, move_trace, set_aside_trace
 
 
 def test_writer_actor_kind_comes_from_the_token() -> None:
@@ -217,8 +218,25 @@ def test_trace_conventions_imply_a_class() -> None:
     assert prov.class_from_trace("observe.record") == "observed"
     assert prov.class_from_trace("consolidate.dense") == "derived"
     assert prov.class_from_trace("okf:root/path.md") == "imported"
+    assert prov.class_from_trace("memory:team-a/deploy-window") == "imported"
+    # An app's address is no memory source, and keeps the class of its op.
+    for app in ("memory://x/y", "memory:/x", "memory:"):
+        assert prov.class_from_trace(app) == ""
+        assert prov.classify_trace(app).kind != "memory"
+    assert prov.classify_trace("memory://x/y").kind == "app"
     assert prov.class_from_trace("clickgap://finding/detected") == ""
     assert prov.class_from_trace("") == ""
+
+
+def test_a_set_aside_or_moved_trace_implies_its_writers_class() -> None:
+    """memory.move writes a set-aside decision's destination with memory.set_aside's prefix
+    and maybe a move marker; the class is the one the writer's trace implies."""
+    moved = move_trace("conversation:t1", "11111111-1111-1111-1111-111111111111", "old")
+    assert prov.class_from_trace(set_aside_trace("conversation:t1")) == "extracted"
+    assert prov.class_from_trace(set_aside_trace(moved)) == "extracted"
+    assert prov.class_from_trace(set_aside_trace("observe.record")) == "observed"
+    assert prov.class_from_trace(amend_trace("observe.record")) == "observed"
+    assert prov.class_from_trace(set_aside_trace("clickgap://finding")) == ""
 
 
 def test_server_default_applies_when_trace_says_nothing() -> None:
@@ -284,6 +302,9 @@ _CANDIDATE = "0b7e4a52-6a39-4d0c-9c1e-3f1f5a8d2e11"
         ("memory.consolidate", "consolidated", ()),
         ("profile.fold:preferences", "consolidated", ()),
         ("myapp://finding/detected", "app", ()),
+        # The namespace ends at the first `/`; the key keeps the rest.
+        ("memory:team-a/deploy/window", "memory", ("team-a/deploy/window",)),
+        ("memory:team-a/https://x", "memory", ("team-a/https://x",)),
         ("  conversation:t-1  ", "conversation", ("t-1",)),
     ],
 )
@@ -333,6 +354,9 @@ def test_no_trace_is_not_recorded() -> None:
         ("curated_doc://#Deploys", "document"),
         ("conversation:" + "t" * 513, "conversation"),
         ("contrast:s-bad<" + "s" * 513, "contrast"),
+        ("memory:team-a", "memory"),
+        ("memory:team-a/", "memory"),
+        ("memory:team-a/" + "k" * 512, "memory"),
     ],
 )
 def test_a_trace_that_names_nothing_has_no_reference(trace: str, kind: str) -> None:

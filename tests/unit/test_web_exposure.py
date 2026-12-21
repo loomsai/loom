@@ -815,7 +815,8 @@ def test_loom_serve_reload_watches_only_the_server_package(
 
 
 def test_the_host_allowlist_and_the_bind_check_share_one_loopback_definition() -> None:
-    from server.auth.public_url import host_header_allowed, is_loopback_host
+    from server.auth.public_url import host_header_allowed
+    from server.core.hosts import is_loopback_host
 
     for host in ("localhost", "127.0.0.1", "127.0.0.2", "[::1]"):
         assert is_loopback_host(host)

@@ -173,6 +173,15 @@ def memory_limit(
     )
 
 
+def process_share(memory: float | None = None, *, chdb: bool, workers: int) -> float:
+    """Bytes of `memory` (`memory_limit()` by default) one web process may count as its
+    own: half of it on chDB, whose engine shares the process, else an equal share among
+    the container's `workers` processes. Infinite when the limit cannot be read."""
+    if memory is None:
+        memory = memory_limit()
+    return memory / 2 if chdb else memory / max(1, workers)
+
+
 def default_workers(
     *,
     cpus: int | None = None,

@@ -250,9 +250,9 @@ def test_bulk_and_history_statements_never_select_value_under_final() -> None:
     start = text.index("async def list_history(")
     body = text[start : text.index("\nasync def ", start + 1)]
     listing = body.split("if not rows")[0]
-    assert re.search(r"cols = \"\"\"memory_id, version, confidence", listing), (
-        "listing has no value column"
-    )
+    assert "cols = _HISTORY_COLS" in listing, listing
+    assert history._HISTORY_COLS.startswith("memory_id, version, confidence")
+    assert not re.search(r"\bvalue(_json)?\b", history._HISTORY_COLS), "listing has a value column"
     assert "FINAL" not in body
 
 
@@ -307,7 +307,7 @@ def _selected(sql: str) -> set[str]:
 @pytest.mark.asyncio
 async def test_bulk_get_answers_what_memory_get_answers_for_the_same_row() -> None:
     # A column the plain fetch leaves out reads as its default: an empty `sensitivity`
-    # let export-okf publish high rows. Every column the answer reads is off its default.
+    # let `loom export` publish high rows. Every column the answer reads is off its default.
     from server.memory.app.get_output import row_output
 
     row = {

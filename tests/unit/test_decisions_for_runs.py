@@ -57,7 +57,8 @@ def heads(monkeypatch: pytest.MonkeyPatch) -> list[list[tuple[str, ...]]]:
         reads.append(keys)
         return {}
 
-    monkeypatch.setattr("server.memory.app.decision.memory_rows_by_identity_keys", _heads)
+    # `writer_heads` reads them for `decisions_for_runs`.
+    monkeypatch.setattr("server.memory.app.kind_records.memory_rows_by_identity_keys", _heads)
     return reads
 
 
@@ -109,6 +110,17 @@ def test_no_runs_read_nothing(ch: RecordingCH) -> None:
     assert ch.calls == []
 
 
+def test_a_key_whose_record_another_run_wrote_since_is_not_credited(
+    monkeypatch: pytest.MonkeyPatch, heads: list[list[tuple[str, ...]]]
+) -> None:
+    """r1's record at the key still reads as current, but the key's record is now r2's:
+    r1 lists no decision of the key."""
+    store = _run_keys(RecordingCH(), [("r1", "d1", datetime(2026, 9, 11, 12, 1))])
+    store.on("AS proposed", [{**_record("d1", "r2", 4), "rid": "rec-of-r2"}])
+    store.install(monkeypatch, "server.memory.app.decision")
+    assert asyncio.run(decisions_for_runs("o", "n", ["r1"])) == {}
+
+
 def test_a_runs_decisions_are_dated_and_ordered_by_when_they_were_made(
     monkeypatch: pytest.MonkeyPatch, heads: list[list[tuple[str, ...]]]
 ) -> None:
@@ -153,12 +165,17 @@ def test_keys_by_run_groups_current_and_departed() -> None:
     """A run keeps a key while one of its records there is current, made when its newest
     current record was; a key revised under another run has departed from the first."""
     current = records._keys_by_run(FIELDS, STATE_ROWS, current=True, per_run=50)
-    assert current == [("r2", "k2"), ("r1", "k1"), ("r1", "k3")]
+    # Each key with the run's current records there.
+    assert current == [
+        ("r2", "k2", frozenset({"c"})),
+        ("r1", "k1", frozenset({"a2"})),
+        ("r1", "k3", frozenset({"d"})),
+    ]
     departed = records._keys_by_run(FIELDS, STATE_ROWS, current=False, per_run=50)
-    assert departed == [("r1", "k2")]
+    assert departed == [("r1", "k2", frozenset({"b"}))]
     # The newest made a run is kept.
     newest = records._keys_by_run(FIELDS, STATE_ROWS, current=True, per_run=1)
-    assert newest == [("r2", "k2"), ("r1", "k1")]
+    assert [(run, key) for run, key, _ in newest] == [("r2", "k2"), ("r1", "k1")]
 
 
 def test_run_keys_read_the_field_rows_then_their_states_once() -> None:
@@ -175,6 +192,40 @@ def test_run_keys_read_the_field_rows_then_their_states_once() -> None:
     empty = RecordingCH()
     assert asyncio.run(records.run_decision_keys("o", "n", [], per_run=5, ch=empty)) == ([], [])
     assert empty.calls == []
+
+
+def test_under_postgres_a_record_is_current_while_a_head_holds_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The heads name the current records, and the departed keys come from ClickHouse's
+    versions of the records no head holds, read with no FINAL."""
+    held = {"a2": "k1", "c": "k2", "d": "k3"}
+    asked: list[list[str]] = []
+
+    async def current_records(
+        org: str, namespace: str, schema_name: str, ids: list[str]
+    ) -> list[dict[str, Any]]:
+        asked.append(list(ids))
+        made = {s["rec"]: s["made"] for s in STATE_ROWS}
+        return [{"rec": i, "memory_key": held[i], "made": made[i]} for i in ids if i in held]
+
+    monkeypatch.setattr(records.pg, "enabled", lambda: True)
+    monkeypatch.setattr(records.pg_records, "current_records", current_records)
+    gone = [{**s, "current": 0} for s in STATE_ROWS if s["rec"] in ("a", "b")]
+    ch = RecordingCH().on(FIELD_ROWS, FIELDS).on("false AS current", gone)
+    current, departed = asyncio.run(
+        records.run_decision_keys("o", "n", ["r1", "r2"], per_run=5, ch=ch)
+    )
+    assert current == [("r2", "k2"), ("r1", "k1"), ("r1", "k3")] and departed == [("r1", "k2")]
+    assert asked == [["a", "a2", "b", "c", "d"]]
+    (versions,) = ch.statements("false AS current")
+    assert versions.params["ids"] == ["a", "b"] and "FINAL" not in versions.sql
+    assert ch.statements("loom.memory_records FINAL") == []
+    # The current keys alone read no version from ClickHouse.
+    plain = RecordingCH().on(FIELD_ROWS, FIELDS)
+    found = asyncio.run(records.run_decision_records("o", "n", ["r1", "r2"], per_run=5, ch=plain))
+    assert [(run, key) for run, key, _ in found] == current
+    assert plain.statements("false AS current") == []
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")

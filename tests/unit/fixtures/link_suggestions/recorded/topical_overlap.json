@@ -1,0 +1,36 @@
+{
+  "about": "Two rows on the same topic with no stated relation.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "1e6d61437c1cfc5e4a912ff3462b50836afaca75a25b82a5c5d9733e5e3335d8",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "trace_ring_buffer",
+      "value": "The ring buffer in src/trace/buffer.py holds the last 4096 spans.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:trace-retention",
+      "value": "Keep trace spans for seven days in ClickHouse.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

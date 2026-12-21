@@ -114,6 +114,16 @@ class RetryTest < LoomTest
     assert_equal "dependency", error.category
   end
 
+  def test_a_provider_past_the_retry_share_is_not_resent
+    respond_json(503, unavailable("RETRY_BUDGET_EXHAUSTED", retry_after_s: 57))
+
+    error = assert_raises(Loom::RetryBudgetExhausted) { retrying.memory.set(memory_key: "k", value: "v") }
+
+    assert_equal 1, @server.requests.size
+    assert_empty @sleeps
+    assert error.retryable?
+  end
+
   def test_a_4xx_is_not_resent
     respond_json(409, { detail: { code: "PINNED_CONFLICT", message: "pinned" } })
 
@@ -199,6 +209,28 @@ class RetryTest < LoomTest
     assert_equal Loom::CODE_NETWORK, get_error.code
     assert_equal [0.25], @sleeps
     assert_equal({ "memory_id" => "m1" }, out)
+  end
+
+  def test_an_op_that_keeps_no_replay_is_keyed_and_resent_but_not_deduplicated
+    no_replay = Loom::Generated::OPS.fetch("knowledge.source.push_status")
+
+    assert_predicate no_replay, :resendable?
+    refute_predicate no_replay, :deduplicated?
+    assert_predicate Loom::Generated::OPS.fetch("memory.set"), :deduplicated?
+    refute_predicate Loom::Generated::OPS.fetch("memory.get"), :resendable?
+
+    # It is idempotent, so a timeout is resent as for any idempotent op: it runs again.
+    @server.respond(200, "{}", {}, delay: 0.6)
+    @server.respond(200, JSON.generate({ status: "active" }))
+    out = retrying(read_timeout: 0.3).knowledge.source_push_status(name: "s")
+
+    assert_equal({ "status" => "active" }, out)
+    assert_equal [0.25], @sleeps
+    keys = @server.requests.map { |r| r.headers["idempotency-key"] }
+
+    assert_equal 2, keys.size
+    refute_nil keys.first
+    assert_equal 1, keys.uniq.size
   end
 
   def test_a_per_call_policy_overrides_the_client_one

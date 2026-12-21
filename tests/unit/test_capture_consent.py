@@ -151,10 +151,37 @@ async def test_invalidate_makes_a_ui_toggle_take_effect(
 
 
 @pytest.mark.asyncio
+async def test_a_read_under_way_across_a_register_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.core.ch import sequential_reads_active
+    from server.identity.app.namespace import _forget_cached_settings
+
+    stored = [True]
+    sequential: list[bool] = []  # per read: whether it read with sequential consistency
+
+    class _Client:
+        async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any]:
+            seen = {"capture_generation_io": stored[0]}
+            if not sequential:  # a register lands after the first read saw the row
+                stored[0] = False
+                _forget_cached_settings("o", "ns")
+            sequential.append(sequential_reads_active())
+            return seen
+
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _Client())
+    _global(monkeypatch, "all")
+    assert await capture_consent.resolve("o", "ns") == "all"
+    # The next request reads the consent the register wrote, not the value read before it,
+    # and from a replica its insert has reached.
+    assert await capture_consent.resolve("o", "ns") == "off" and sequential == [True, True]
+
+
+@pytest.mark.asyncio
 async def test_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unbounded map keyed on caller-supplied namespace is a memory leak."""
     monkeypatch.setattr(capture_consent, "_load", _returning(False))
-    monkeypatch.setattr(capture_consent._cache, "_maxsize", 10)
+    monkeypatch.setattr(capture_consent._cache._cache, "_maxsize", 10)
     for i in range(40):
         await capture_consent.resolve("o", f"ns{i}")
     assert len(capture_consent._cache) <= 10
@@ -396,6 +423,7 @@ async def _judge_capture_level_seen(monkeypatch: pytest.MonkeyPatch) -> list[str
             "namespace": "personal-alice",
             "query": "what is my salary",
             "excerpts": ["salary is 100k"],
+            "carried": [],
         }
     )
     return seen

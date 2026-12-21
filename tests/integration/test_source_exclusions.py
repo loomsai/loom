@@ -164,6 +164,7 @@ def test_an_excluded_document_is_retired_and_not_stored_again(
         "retired": 1,
         "address_sha256s": [address_sha256(uri)],
         "released_sha256s": [],
+        "reason": "other",
     }
     assert audited["knowledge.delete"]["reason"] == "excluded"
     assert audited["knowledge.delete"]["address_sha256s"] == [address_sha256(uri)]

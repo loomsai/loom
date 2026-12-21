@@ -136,12 +136,21 @@ def test_suspects_lead_unless_a_known_fix_already_does() -> None:
 def test_no_window_bound_or_no_source_means_no_prefetch() -> None:
     src = SimpleNamespace()
     assert (
-        cbf.start_prefetch(src, "o", "t", versions=[], before=None, report_at=None, text="x")
+        cbf.start_prefetch(
+            src, "o", "t", versions=[], before=None, report_at=None, text="x", carried=()
+        )
         is None
     )
     assert (
         cbf.start_prefetch(
-            None, "o", "t", versions=["26.8"], before=None, report_at=datetime(2026, 9, 1), text="x"
+            None,
+            "o",
+            "t",
+            versions=["26.8"],
+            before=None,
+            report_at=datetime(2026, 9, 1),
+            text="x",
+            carried=(),
         )
         is None
     )
@@ -206,7 +215,7 @@ async def test_a_window_read_that_raised_is_named_and_fuses_nothing(window: str)
         raise TimeoutError
 
     with degradations.unit():
-        assert await cbf._read_and_embed(window, down, "") is None
+        assert await cbf._read_and_embed(window, down, "", carried=()) is None
         assert degradations.current() == [
             f"tracker: {window.replace(' ', '_')}_dropped (TimeoutError)"
         ]
@@ -215,7 +224,7 @@ async def test_a_window_read_that_raised_is_named_and_fuses_nothing(window: str)
 @pytest.mark.asyncio
 async def test_rerank_is_off_by_default_and_keeps_order_on_failure(monkeypatch) -> None:
     pool = [_cand(1), _cand(2)]
-    got, info = await cbf.rerank_stage(pool, text="report")
+    got, info = await cbf.rerank_stage(pool, text="report", carried=())
     assert got == pool and info == {}
 
     class Boom:
@@ -225,7 +234,7 @@ async def test_rerank_is_off_by_default_and_keeps_order_on_failure(monkeypatch) 
     import server.llm.client as llm
 
     monkeypatch.setattr(llm, "get_llm_client_for_model", lambda _m: Boom())
-    got, info = await cbf.rerank_stage(pool, text="report", force=True)
+    got, info = await cbf.rerank_stage(pool, text="report", force=True, carried=())
     assert got == pool and info == {"status": "failed", "trigger": "asked"}
 
 
@@ -238,6 +247,6 @@ async def test_rerank_puts_the_models_pick_first(monkeypatch) -> None:
     import server.llm.client as llm
 
     monkeypatch.setattr(llm, "get_llm_client_for_model", lambda _m: Pick())
-    got, info = await cbf.rerank_stage([_cand(1), _cand(2)], text="report", force=True)
+    got, info = await cbf.rerank_stage([_cand(1), _cand(2)], text="report", force=True, carried=())
     assert [c.pr_number for c in got] == [2, 1] and got[0].why[0] == "llm_rerank"
     assert info["reranked"] == 1

@@ -268,3 +268,4 @@
 {"op": "memory.search", "body": {"query": "sha256:36c967d936d9986d03061ff273710cdc3f913975bdd78ee421f309a14752db21/2", "top_k": 5}}
 {"op": "memory.search", "body": {"query": "sha256:4aec0f21fa43049e421733169e39af52f61e2c46c1a54d6b93ee28752e0fafbb/3", "top_k": 5}}
 {"task": "shared_fact_report", "op": "memory.set", "body": {"namespace": "skill-eval-shared-fact", "memory_key": "team/release/freeze-window", "value": "Production deploys are frozen from Thursday 16:00 UTC to Monday 08:00 UTC."}}
+{"task": "spec_rests_on_decisions", "op": "knowledge.upsert", "body": {"namespace": "skill-eval-specs", "source_uri": "specs/upload-retry", "title": "Upload retry spec", "content": "# Upload retry\n\nFollows decision:3f9a0c2e7b1d4a55 (retry delay for failed upload parts) and decision:77c2d1e09a4b6f18 (cap part-retry backoff at 20 s).\n\n- A failed part is retried after a delay that doubles from 1 s, capped at 20 s.\n"}}

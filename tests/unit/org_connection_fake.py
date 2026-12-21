@@ -42,6 +42,10 @@ def serve(monkeypatch: pytest.MonkeyPatch, *connections: org_connections.Connect
     async def rows(org: str) -> tuple[org_connections.Connection, ...]:
         return by_org.get(org, ())
 
-    monkeypatch.setattr(org_connections, "serve_refusal", lambda: "")
+    async def no_refusal(org: str) -> str:
+        return ""
+
+    monkeypatch.setattr(org_connections, "deployment_refusal", lambda: "")
+    monkeypatch.setattr(org_connections, "serve_refusal", no_refusal)
     monkeypatch.setattr(org_connections, "_enabled_orgs", enabled_orgs)
     monkeypatch.setattr(org_connections, "rows", rows)

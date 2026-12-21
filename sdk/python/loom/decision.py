@@ -7,7 +7,6 @@ d = await agent.decision.record(
     caused_by=["ci:flaky-runner"], run_id=run["run_id"],
 )
 prior = await agent.decision.precedents("rollback vs hotfix on a bad image", category="deploy")
-chain = await agent.decision.chain(d["memory_key"])
 await agent.decision.outcome(d["memory_key"], "rollback took 90s; no user impact", success=True)
 await agent.decision.review(memory_id, "confirm", if_match_sha256=content_sha256)
 waiting = await agent.decision.review_queue(origin="meeting", participant_mine=True)
@@ -44,6 +43,7 @@ class DecisionClient:
         caused_by: Sequence[str] | None = None,
         influenced_by: Sequence[str] | None = None,
         depends_on: Sequence[str] | None = None,
+        supersedes: Sequence[str] | None = None,
         tags: Sequence[str] | None = None,
         run_id: str | None = None,
         session_id: str | None = None,
@@ -56,7 +56,8 @@ class DecisionClient:
     ) -> dict[str, Any]:
         """Returns {memory_key, record_id, superseded_prior, edges_written,
         depends_on_linked, depends_on_unknown, upstream_not_live, watches_upstream,
-        notes_settled, answered_via, addressed_to, ignored_args, next}.
+        notes_settled, answered_via, addressed_to, superseded_keys, supersedes_skipped,
+        resting_documents, resting_documents_total, ignored_args, next}.
 
         `caused_by` and `influenced_by`: what prompted or shaped the decision; never
         flagged. `depends_on`: memory keys of facts that must stay true for the decision
@@ -64,6 +65,12 @@ class DecisionClient:
         changes, reads of the decision say so. Naming a key again writes its edge again,
         which settles its note for every row at the decision's key (listed in
         `notes_settled`). Check `depends_on_unknown` for typos.
+        `supersedes`: keys of up to 5 decisions in this namespace that this one
+        replaces. Those it retired are in `superseded_keys`; each other is in
+        `supersedes_skipped` with why (`unknown`, `same_key` or `not_permitted`).
+        Refused with stage "proposed". `resting_documents`: the documents you can read
+        that rest on a decision this call superseded or revised (at most 20, of
+        `resting_documents_total`); `next` names them.
         `stage`: "proposed" for an option put forward and not yet chosen or built;
         its statement reads "Proposed ..." instead of "Decided ...".
         `files`: the repo files this decision governs; `memory.for_file` serves it
@@ -91,6 +98,8 @@ class DecisionClient:
         }
         if depends_on:
             payload["depends_on"] = list(depends_on)
+        if supersedes:
+            payload["supersedes"] = list(supersedes)
         if stage != "decided":
             payload["stage"] = stage
         if run_id or current_run_id():
@@ -141,24 +150,6 @@ class DecisionClient:
             payload["namespaces"] = list(namespaces)
         return await self._agent.transport.post("/v1/decision.precedents", payload)
 
-    async def chain(
-        self,
-        memory_key: str,
-        *,
-        direction: Literal["upstream", "downstream", "both"] = "both",
-        max_hops: int = 3,
-    ) -> dict[str, Any]:
-        return await self._agent.transport.post(
-            "/v1/decision.chain",
-            {
-                "org": self._agent.org,
-                "namespace": self._agent.namespace,
-                "memory_key": memory_key,
-                "direction": direction,
-                "max_hops": max_hops,
-            },
-        )
-
     async def outcome(
         self,
         memory_key: str,
@@ -166,7 +157,8 @@ class DecisionClient:
         *,
         success: bool | None = None,
     ) -> dict[str, Any]:
-        """Returns {memory_key, updated, memories_credited}."""
+        """Returns {memory_key, updated, memories_credited, resting_documents,
+        resting_documents_total, next}."""
         payload: dict[str, Any] = {
             "org": self._agent.org,
             "namespace": self._agent.namespace,

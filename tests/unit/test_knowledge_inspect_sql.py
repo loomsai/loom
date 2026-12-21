@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters
+from server.knowledge.domain.screen import HELD_UNEMBEDDED
 from server.knowledge.store import inspect as store
 from server.memory.store.document_decisions import decisions_by_document
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
@@ -48,12 +49,13 @@ def _chunk(
     model: str = MODEL,
     dim: int = 3072,
     keys: str = "[]",
+    error: str = "",
 ) -> str:
     return (
         "INSERT INTO loom.chunks (org, namespace, source_uri, chunk_idx, content, doc_version, "
-        f"embedding_model, embedding_dim, embedding, keys) VALUES ('o', 'ns', '{uri}', {idx}, "
-        f"'{text}', {version}, '{model}', {dim}, arrayWithConstant(3072, toBFloat16(0)), "
-        f"{keys})"
+        f"embedding_model, embedding_dim, embedding, keys, embed_last_error) VALUES ('o', 'ns', "
+        f"'{uri}', {idx}, '{text}', {version}, '{model}', {dim}, "
+        f"arrayWithConstant(3072, toBFloat16(0)), {keys}, '{error}')"
     )
 
 
@@ -102,6 +104,8 @@ SETUP = [
     _chunk("docs/a.md", 2, 2, "abc", dim=0),
     _chunk("https://x.example/r/report.pdf?dl=1", 3, 0, "pdf text"),
     _chunk("https://example.com", 1, 0, "site"),
+    # A held value's placeholder: no vector on purpose, so neither embedded nor unembedded.
+    _chunk("https://example.com", 1, 1, "held", dim=0, error=HELD_UNEMBEDDED),
     _chunk("docs/old.md", 1, 0, "old model", model="embed-old"),
     _chunk("docs/twice.md", 1, 0, "one"),
     _chunk("docs/twice.md", 4, 0, "two"),
@@ -187,9 +191,9 @@ def test_retired_versions_count_each_document_version_once() -> None:
 
 def test_chunk_models_count_live_and_embedded_chunks() -> None:
     rows = _go(store.chunk_models("o", "ns", ch=_Local()))
-    assert {r["model"]: (int(r["live"]), int(r["embedded"])) for r in rows} == {
-        MODEL: (10, 8),
-        "embed-old": (1, 1),
+    assert {r["model"]: (int(r["live"]), int(r["embedded"]), int(r["held"])) for r in rows} == {
+        MODEL: (11, 8, 1),
+        "embed-old": (1, 1, 0),
     }
 
 

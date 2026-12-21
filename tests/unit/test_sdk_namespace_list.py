@@ -1,4 +1,5 @@
-"""`agent.namespaces.list` reads one page of namespace.list and hands back its cursor."""
+"""`agent.namespaces.list` reads one page of namespace.list and hands back its cursor and
+its `degraded` notes."""
 
 from __future__ import annotations
 
@@ -39,6 +40,25 @@ async def test_a_page_carries_its_cursor_and_the_next_call_sends_it() -> None:
     assert (first, first.next_cursor) == ([{"namespace": "a"}], "k1")
     assert (last, last.next_cursor) == ([{"namespace": "b"}], None)
     assert [b.get("cursor") for b in transport.bodies] == [None, "k1"]
+
+
+async def test_a_page_carries_the_notes_of_its_answer() -> None:
+    """An answer given with the restricted set unread holds no row and says so under
+    `degraded`: the page carries the note. A page whose answer holds none carries none."""
+    transport = _Pages(
+        {
+            "rows": [],
+            "next_cursor": None,
+            "truncated": False,
+            "degraded": ["identity: restricted_unread"],
+        },
+        {"rows": [{"namespace": "a"}], "next_cursor": None, "truncated": False},
+    )
+    client = _client(transport)
+    unread = await client.list()
+    whole = await client.list()
+    assert (unread, unread.degraded) == ([], ("identity: restricted_unread",))
+    assert (whole, whole.degraded) == ([{"namespace": "a"}], ())
 
 
 async def test_a_server_that_ignores_the_cursor_is_refused() -> None:

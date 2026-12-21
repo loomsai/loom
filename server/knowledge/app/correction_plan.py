@@ -43,6 +43,7 @@ from server.memory.api.models_crud import (
     MemorySetInput,
 )
 from server.memory.domain import review_policy
+from server.memory.domain.delete_marks import correction_trace
 from server.memory.domain.procedure_graph import (
     GraphValidationError,
     ProcedureGraph,
@@ -177,6 +178,24 @@ async def exact_row(
     out = await handle_memory_get(key)
     exact = out.found and all(getattr(out, part) == value for part, value in scope.items())
     return out if exact else None
+
+
+def own_write(correction_id: str, item: Mapping[str, Any], head: Any) -> bool:
+    """Whether `head`, a `MemoryGetOutput` or a `ReadableRow`, is the row this plan
+    published for `item`: it carries the item's trace and the hash of the item's value.
+    An update that keeps the row's text keeps the trace; the hash holds the match to the
+    plan's own text. A procedure is the item's when it serves the item's graph, whoever
+    revised it to that graph. The plan read and the accept's resume read both ask it, so
+    the row an interrupted accept wrote reads as no change to the reviewer and is
+    recorded as published when the accept goes on."""
+    if item["value"] is None:
+        return False
+    if item["action"] == rules.PROCEDURE:
+        return serving_digest(head) == graph_digest(proposed_graph(item))
+    trace = correction_trace(correction_id, item["item"])
+    return bool(
+        head.source_trace == trace and head.content_sha256 == served_content_sha256(item["value"])
+    )
 
 
 def serving_digest(head: MemoryGetOutput | None) -> str | None:
@@ -640,10 +659,16 @@ async def _existing(
     sensitive read apply. A row the reader cannot read and one that is gone are both
     (None, None). An `add` has no row: its second value is whether the key holds one
     now. A `procedure` is read by `memory.get`: the graph it serves with its revision,
-    digest and steps, and whether that digest is no longer the item's."""
-    from server.memory.app.handlers import handle_memory_get_by_id, readable_version
+    digest and steps, and whether that digest is no longer the item's. A target that
+    holds this plan's own write has not moved (`own_write`)."""
+    from server.memory.app.handlers import (
+        handle_memory_get_by_id,
+        readable_by_id,
+        readable_version,
+    )
 
     org, namespace, target = row["org"], row["namespace"], item["target"]
+    mine = partial(own_write, row["correction_id"], item)
     if item["action"] == rules.PROCEDURE:
         found = await exact_row(row, target, strong=False)
         serving = serving_digest(found)
@@ -652,7 +677,7 @@ async def _existing(
         held: dict[str, Any] = dict(found.value)  # type: ignore[arg-type]
         served = {"graph": held.get("graph") or {}, "revision": int(held.get("revision") or 1)}
         served |= {"digest": serving, "steps": list(held["steps"])}
-        return served, serving != target["graph_digest"]
+        return served, serving != target["graph_digest"] and not mine(found)
     if item["action"] == "add":
         key = MemoryGetInput(
             org=org,
@@ -662,13 +687,21 @@ async def _existing(
             session_id=target["session_id"],
             memory_key=target["memory_key"],
         )
-        return None, await readable_version(key, exact=True) is not None
+        now = await readable_version(key, exact=True)
+        return None, now is not None and not mine(now)
     out = await handle_memory_get_by_id(MemoryGetByIdInput(org=org, memory_id=target["memory_id"]))
     if not out.found or out.namespace != namespace:
         return None, None
     at = (int(out.version or 0), out.content_sha256)
     current = {"value": out.value, "version": at[0], "content_sha256": at[1]}
-    return current, at != (int(target["version"]), target["content_sha256"])
+    if at == (int(target["version"]), target["content_sha256"]):
+        return current, False
+    if item["value"] is None:
+        # A redacted item holds no value to match: no own write to look for.
+        return current, True
+    # get_by_id serves no provenance pointer: the row's own read carries it.
+    now = await readable_by_id(org, namespace, target["memory_id"])
+    return current, now is None or not mine(now)
 
 
 def _affects(item: Mapping[str, Any], current: Mapping[str, Any] | None) -> list[dict[str, Any]]:

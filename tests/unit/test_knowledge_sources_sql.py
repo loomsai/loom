@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from server.knowledge.store import sources as store
-from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
+from tests.unit.clickhouse_local import CLICKHOUSE, FieldBoundCH, LocalCH, ddl
 
 pytestmark = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 
@@ -113,6 +113,27 @@ async def test_collection_sources_lists_live_collection_sources_with_the_list_op
     assert await store.collection_sources("acme", hidden=[], limit=2, ch=ch) == listed[:2]
     shown = await store.collection_sources("acme", hidden=[], limit=10, ch=ch)
     assert shown == [*listed, ("col-hidden", "wiki", "gdrive")]
+
+
+@pytest.mark.asyncio
+async def test_collection_sources_leave_out_more_names_than_one_parameter_carries(
+    tmp_path: Path,
+) -> None:
+    """1,100 hidden collections, their names longer together than one parameter may be,
+    read by a client that refuses a longer parameter: one statement lists the readable
+    collection's source and neither the first hidden collection's nor the last's. Fails
+    when the list is bound whole, and when a name in a later parameter is listed."""
+    many = [f"col-{i:04d}".ljust(64, "n") for i in range(1100)]
+    ch = FieldBoundCH(
+        tmp_path,
+        ddl("knowledge_sources"),
+        _kinded("col-a", "native", source_kind="notion"),
+        _kinded(many[0], "first", kind="gdrive"),
+        _kinded(many[-1], "last", kind="gdrive"),
+    )
+    listed = await store.collection_sources("acme", hidden=many, limit=10, ch=ch)
+    assert listed == [("col-a", "native", "notion")]
+    assert ch.statements == 1
 
 
 @pytest.mark.asyncio

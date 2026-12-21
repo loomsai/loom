@@ -85,7 +85,7 @@ async def test_tools_list_returns_all_operations(control_plane_url: str) -> None
     from server.settings import settings
 
     def _tool(op_name: str) -> str:
-        return "loom_" + op_name.replace(".", "_")
+        return OPERATIONS_BY_NAME[op_name].mcp_tool_name
 
     visible_ops = set(OPERATIONS_BY_NAME) - set(_MCP_HIDDEN_OPS)
     if settings.mcp_toolset == "core":
@@ -677,3 +677,88 @@ async def test_a_report_filed_from_a_search_of_two_namespaces_shows_an_administr
     assert served["request_id"] == request_id
     assert [hit["key"] for hit in served["hits"]] == [own_key]
     assert other_key not in json.dumps(theirs)
+
+
+@pytest.mark.asyncio
+async def test_scoped_token_lists_access_instead_of_memberships(
+    control_plane_url: str,
+    mint_test_token: Any,
+) -> None:
+    from server.auth.jwt import mint_token
+
+    org = unique_org("mcp-access")
+    session = uuid.uuid4().hex
+
+    owner = mint_test_token(
+        org=org,
+        namespaces=["demo", "local"],
+        roles=["admin"],
+        subject="alice",
+        is_service_account=False,
+    )
+
+    scoped = mint_token(
+        subject="alice",
+        org=org,
+        namespaces=["demo"],
+        roles=[],
+        ns_roles={"demo": "writer"},
+        ttl_seconds=600,
+        is_service_account=False,
+    )
+
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=30) as c:
+        for namespace in ("demo", "local"):
+            response = await c.post(
+                "/v1/namespace.register",
+                headers={"Authorization": f"Bearer {owner}"},
+                json={
+                    "org": org,
+                    "namespace": namespace,
+                    "owner_email": "alice",
+                },
+            )
+            assert response.status_code == 200, response.text
+
+        mine = await _op(c, scoped, session, "namespace.list_mine", org=org)
+
+        memberships = {row["namespace"]: row["role"] for row in mine["rows"]}
+
+        assert memberships["demo"] == "admin"
+        assert memberships["local"] == "admin"
+
+        accessible = await _op(c, scoped, session, "namespace.list_accessible", org=org)
+
+        assert accessible["rows"] == [{"namespace": "demo", "role": "writer"}]
+        assert accessible.get("wildcard_role") is None
+
+        await _op(
+            c,
+            scoped,
+            session,
+            "memory.list",
+            org=org,
+            namespace="demo",
+            count_only=True,
+        )
+
+        denied = await _session_call(
+            c,
+            scoped,
+            session,
+            "loom_op",
+            {
+                "op": "memory.list",
+                "arguments": {
+                    "org": org,
+                    "namespace": "local",
+                    "count_only": True,
+                },
+            },
+        )
+
+        assert denied["isError"] is True
+
+        body = denied["structuredContent"]
+        assert body["code"] == "NAMESPACE_NOT_ACCESSIBLE"
+        assert "namespace.list_accessible" in body["next"]

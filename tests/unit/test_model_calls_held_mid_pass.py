@@ -226,7 +226,7 @@ def test_tracker_embedding_records_no_error_for_a_held_namespace(monkeypatch, er
         async def upstream_embeddings_populated(self, org: str, ns: str) -> bool:
             return False
 
-    namespaces = {"t-a": SimpleNamespace(org="acme")}
+    namespaces = [SimpleNamespace(org="acme", namespace="t-a")]
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces", lambda: namespaces
     )
@@ -248,7 +248,7 @@ def test_tracker_embedding_records_no_error_for_a_held_namespace(monkeypatch, er
 def test_tracker_links_record_no_error_for_a_held_namespace(monkeypatch, error) -> None:
     from server.tracker.workers import links as w
 
-    namespaces = {"t-a": SimpleNamespace(org="acme", restricted=False)}
+    namespaces = [SimpleNamespace(org="acme", namespace="t-a", restricted=False)]
     monkeypatch.setattr(
         "server.tracker.domain.namespaces.configured_namespaces", lambda: namespaces
     )
@@ -580,7 +580,13 @@ def test_bisect_fusion_lets_a_held_embed_and_rerank_through(monkeypatch, error) 
     with pytest.raises(type(error)):  # not "window_unavailable" with no vector leg
         asyncio.run(
             bf._read_window(
-                _Window(), "acme", "t-a", versions=[], bounds=(None, None), text="crash"
+                _Window(),
+                "acme",
+                "t-a",
+                versions=[],
+                bounds=(None, None),
+                text="crash",
+                carried=(),
             )
         )
     with pytest.raises(type(error)):  # nor the weak path's wider window: `([], {})`
@@ -597,6 +603,7 @@ def test_bisect_fusion_lets_a_held_embed_and_rerank_through(monkeypatch, error) 
                 in_window=set(),
                 text="crash",
                 paths=[],
+                carried=(),
             )
         )
     monkeypatch.setattr(
@@ -605,7 +612,7 @@ def test_bisect_fusion_lets_a_held_embed_and_rerank_through(monkeypatch, error) 
     )
     pool = [bi.Candidate(pr_number=1, title="t", author="a", merged_at="", minor_version="")]
     with pytest.raises(type(error)):  # not "failed" with the fused order kept
-        asyncio.run(bf.rerank_stage(pool, text="crash", force=True))
+        asyncio.run(bf.rerank_stage(pool, text="crash", force=True, carried=()))
 
 
 @held

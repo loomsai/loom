@@ -19,6 +19,7 @@ from server.core.datetimes import parse_iso_dt
 from server.core.errors import ValidationError
 from server.core.hashing import hash_text
 from server.identity.app.request_scope import request_scope
+from server.identity.app.restricted_access import named_namespaces
 from server.identity.domain.read_scope import ReadFilters, row_in_read_scope
 from server.knowledge.app import suite_checks
 from server.knowledge.domain import citation_pointer
@@ -328,6 +329,7 @@ async def handle_memory_proposals(input: MemoryProposalsInput) -> MemoryProposal
             label=served_label.label(stage, said_by, not_current=""),
         )
         kept.append((proposal, int(r["version"])))
+    await _name_copy_sources(input.org, [p for p, _v in kept])
     # The text is read for the rows this answer returns; a high value is readable by key
     # only, so its row is never named.
     previews = await proposals_repo.fetch_previews(
@@ -338,8 +340,13 @@ async def handle_memory_proposals(input: MemoryProposalsInput) -> MemoryProposal
         scope,
     )
     # As the text: the checks are read for the rows this answer returns.
-    contents = [(p.memory_key, stored[p.memory_id]) for p, _ in kept]
-    checks = await _checks(ch, input.org, input.namespace, contents, scope)
+    checks = await _checks(
+        ch,
+        input.org,
+        input.namespace,
+        [(p.memory_key, stored[p.memory_id]) for p, _ in kept],
+        scope,
+    )
     page: list[MemoryProposal] = []
     cited: list[list[dict[str, Any]] | None] = []
     for p, version in kept:
@@ -394,6 +401,18 @@ def _references(
     if preview is not None:
         return citation_pointer.parse(preview.grounding, preview.evidence, namespace)
     return [] if p.sensitivity == "high" else None
+
+
+async def _name_copy_sources(org: str, proposals: list[MemoryProposal]) -> None:
+    """Blank the `copied_from` of each proposal whose source the caller does not read: a
+    copy rule's source is named only to a reader of it. The rule, `<rule_id>@<revision>`,
+    names no namespace and is kept, as the rule list and the audit trail serve it."""
+    named = await named_namespaces(
+        org, (p.copied_from for p in proposals), op="memory.proposals", transport="copy_origin"
+    )
+    for p in proposals:
+        if p.copied_from not in named:
+            p.copied_from = ""
 
 
 def _copy_origin(row: Mapping[str, Any]) -> tuple[str, str]:
@@ -610,7 +629,7 @@ async def handle_memory_proposal_decide(
         reason=input.reason,
         approved_sha256=input.approved_sha256,
     )
-    # The Review queue badge counts the proposals: its cached counts are stale now.
+    # The cached review counts hold the proposals: they are stale now.
     forget_review_counts(input.org, input.namespace)
     # After the decisions are written: the counts report on an accepted row and hold
     # nothing back. One quote check for the batch, none when no accepted row cites.
@@ -630,6 +649,7 @@ async def handle_memory_proposal_decide(
                 reason=r.reason,
                 code=r.code,
                 memory_id=r.memory_id,
+                self_accepted=r.self_accepted,
                 citation_check=check,
             )
             for r, check in zip(results, counted, strict=True)

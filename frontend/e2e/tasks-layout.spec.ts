@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { dockAssistant, installApi } from "./fixtures";
+import { dockAssistant, installApi, TASK_INBOX } from "./fixtures";
 
 // A task row beside the open detail panel, at the widths where the two share the page:
 // the title keeps its room and no two parts of the row overlap.
@@ -49,3 +49,42 @@ for (const [width, docked] of [
     expect(problems).toEqual([]);
   });
 }
+
+// An inbox's counts in the 208 px rail, with tasks in every open group: the count goes under
+// the name, which keeps its whole width, and nothing leaves the rail.
+test("an inbox with tasks in all four open groups keeps its name whole in the rail", async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await installApi(page);
+  const row = (status: string, n: number, blocked_on = "") => ({
+    inbox: TASK_INBOX,
+    status,
+    blocked_on,
+    for_me: true,
+    n,
+    oldest: "2026-09-20T01:00:00",
+  });
+  await page.route("**/v1/task.counts", (route) =>
+    route.fulfill({
+      json: { counts: [row("triage", 1), row("todo", 3), row("in_progress", 2), row("blocked", 1, "human")] },
+    }),
+  );
+  await page.goto("/tasks");
+  const rail = page.getByRole("navigation", { name: "Inboxes" });
+  const inbox = rail.getByRole("button", {
+    name: new RegExp(`^${TASK_INBOX}\\s*1 in triage · 3 to do · 2 running · 1 waiting$`),
+  });
+  await expect(inbox).toBeVisible();
+  const problems = await inbox.evaluate((button) => {
+    const out: string[] = [];
+    const name = button.querySelector<HTMLElement>(".nm")!;
+    const count = button.querySelector<HTMLElement>(".cnt")!;
+    if (name.scrollWidth > name.clientWidth) out.push(`name cut to ${name.clientWidth}px of ${name.scrollWidth}px`);
+    const outer = button.getBoundingClientRect();
+    for (const part of [name, count]) {
+      const box = part.getBoundingClientRect();
+      if (box.right > outer.right + 1 || box.left < outer.left - 1) out.push(`.${part.className} leaves the inbox`);
+    }
+    return out;
+  });
+  expect(problems).toEqual([]);
+});

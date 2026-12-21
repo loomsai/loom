@@ -411,8 +411,9 @@ async def test_a_delete_under_postgres_is_settled_by_the_process_that_publishes_
     assert await _homes(org) == {"paris"}
 
     await _delete(org, "home-b")
-    await _settled()
-    assert await _homes(org) == {"london"}
+    # The server's publication lane sends the delete to ClickHouse, so the settle runs in
+    # the server, after the delete answered here.
+    assert await _until(lambda: _homes(org), lambda got: got == {"london"}) == {"london"}
     (marker,) = await _restated(ch, org)
     assert (marker["object"], marker["valid_to"], marker["invalid_at"]) == ("london", None, None)
 
@@ -452,10 +453,10 @@ async def test_a_row_that_holds_again_under_postgres_is_settled_once_it_is_publi
     await _states(org, "home-a", LONDON)
     await _states(org, "home-b", PARIS, on_expire="demote")
     await _expires(org, "home-b")
-    # A retirement that touches the relation settles it while Paris's row is expired.
+    # A retirement that touches the relation settles it while Paris's row is expired, in
+    # the server, whose publication lane sends the delete.
     await _delete(org, "home-0")
-    await _settled()
-    assert await _homes(org) == {"london"}
+    assert await _until(lambda: _homes(org), lambda got: got == {"london"}) == {"london"}
 
     publish = pg_publish.publish
 

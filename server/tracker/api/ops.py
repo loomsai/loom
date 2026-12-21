@@ -36,6 +36,8 @@ from server.tracker.api.models import (
     TrackerSourceRemoveOutput,
     TrackerSourceRotateInput,
     TrackerSourceRotateOutput,
+    TrackerSourceSetAudienceInput,
+    TrackerSourceSetAudienceOutput,
     TrackerSourceSetMappingInput,
     TrackerSourceSetMappingOutput,
     TrackerTestSignalInput,
@@ -60,6 +62,7 @@ from server.tracker.app.sources import (
     handle_tracker_source_list,
     handle_tracker_source_remove,
     handle_tracker_source_rotate,
+    handle_tracker_source_set_audience,
     handle_tracker_source_set_mapping,
     source_add_audit_subject,
     source_rotate_audit_subject,
@@ -233,7 +236,22 @@ tracker_source_set_mapping = Operation(
     audit=True,
     maturity="experimental",
 )
-# Pure — the contract module's own tables, rendered.
+# An admin of the named restricted namespace (checked in the handler), on a token whose
+# own role is writer or above, as for set_mapping. One registry write and the audience
+# check's container read under `tracker_source_check_timeout_s`.
+tracker_source_set_audience = Operation(
+    name="tracker.source.set_audience",
+    input_model=TrackerSourceSetAudienceInput,
+    output_model=TrackerSourceSetAudienceOutput,
+    handler=handle_tracker_source_set_audience,
+    idempotent=True,
+    required_role=Role.WRITER,
+    skip_namespace_authz=True,
+    audit=True,
+    maturity="experimental",
+)
+# The contract module's own tables, rendered; with `source`, the handler reads that
+# source's report for a caller who views one of its namespaces.
 tracker_contract = Operation(
     name="tracker.contract",
     input_model=TrackerContractInput,
@@ -243,7 +261,8 @@ tracker_contract = Operation(
     required_role=Role.VIEWER,
     skip_namespace_authz=True,
     # The contract is a fact of the deployment — any token
-    # that reads anywhere may read it, scoped or not
+    # that reads anywhere may read it, scoped or not; a source's readiness
+    # only through a namespace of it the caller's map reaches
     deployment_scoped=True,
     maturity="experimental",
 )
@@ -302,6 +321,7 @@ OPERATIONS: list[Operation] = [
     tracker_contract,
     tracker_source_inspect,
     tracker_source_set_mapping,
+    tracker_source_set_audience,
     tracker_source_add,
     tracker_source_check,
     tracker_source_rotate,

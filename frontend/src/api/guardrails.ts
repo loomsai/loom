@@ -1,5 +1,5 @@
-// The Guardrails page's reads and writes: a pattern's sweep, what extraction may store,
-// and whether the org's content may reach a model at all.
+// The never-save patterns' sweep (Settings › Memory), and the Guardrails page's reads and
+// writes: what extraction may store, and whether the org's content may reach a model at all.
 import { post } from "../api";
 import type { Identity, RequestOpts } from "../api";
 

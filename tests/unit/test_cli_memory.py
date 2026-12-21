@@ -1,5 +1,5 @@
-"""`loom memory` (the Python SDK's command). `loom memory consolidate` is tested in the
-last section of this file.
+"""`loom memory` (the Python SDK's command). `loom memory consolidate` and `loom memory
+copy` are tested in the last two sections of this file.
 
 `loom memory apply`: a preview that prints how many of
 the selected rows are pinned, verified or carry file rules and, with `--out`, saves the
@@ -40,6 +40,7 @@ from server.memory.api.models_admin import (
     MemoryConsolidateResult,
 )
 from server.memory.api.models_apply import MemoryApplyInput, MemoryApplyOutput
+from server.memory.api.models_lifecycle import MemoryCopyToInput, MemoryCopyToOutput
 from tests.unit.cli_commands import parsed
 from tests.unit.cli_notes import NOTED, NOTES
 from tests.unit.test_cli_curator import _wired
@@ -2088,3 +2089,126 @@ def test_the_consolidate_help_names_the_three_forms(capsys: pytest.CaptureFixtur
     assert "--out clusters.json \\ --limit 1000 --similarity-threshold 0.9" in printed
     assert "--min-age-seconds N" in printed and "--similarity-threshold X" in printed
     assert "loom call memory.consolidate" not in printed
+
+
+# --- `loom memory copy`: one memory copied into another namespace ---
+
+COPY_ID = "6f1c0c1e-5d0b-4d5e-9a57-2a1c8a3f7b11"
+
+
+class _Copies:
+    """A server that answers `memory.copy_to`, or refuses it with `refusal`, and keeps each
+    body, one the op's input model accepts."""
+
+    def __init__(self) -> None:
+        self.refusal: tuple[int, dict[str, Any]] | None = None
+        self.bodies: list[dict[str, Any]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and request.url.path == "/v1/memory.copy_to"
+        body = json.loads(request.content)
+        sent = MemoryCopyToInput.model_validate(body)
+        self.bodies.append(body)
+        if self.refusal is not None:
+            status, detail = self.refusal
+            return httpx.Response(status, json={"detail": detail})
+        answer = MemoryCopyToOutput(
+            copied=True,
+            target_memory_id=COPY_ID,
+            target_namespace=sent.to_namespace,
+            target_key=sent.target_key or sent.memory_key,
+        )
+        return httpx.Response(200, json=answer.model_dump())
+
+
+def _copy(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, str, str]:
+    """`loom memory copy deploy/runbook` from `acme/team` with `args`."""
+    code = cli.main(
+        ["memory", "copy", "deploy/runbook", "--namespace", "team", "--org", "acme", *args]
+    )
+    printed = capsys.readouterr()
+    return code, printed.out, printed.err
+
+
+def test_copy_sends_the_source_and_the_target_and_names_the_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire = _wired(monkeypatch, tmp_path, _Copies())
+    code, out, err = _copy(capsys, "--to", "ops")
+    assert (code, err) == (0, "")
+    assert out == f"Copied deploy/runbook from team to ops as deploy/runbook (memory {COPY_ID}).\n"
+    (body,) = wire.bodies
+    sent = {k: body.get(k) for k in ("from_org", "from_namespace", "memory_key", "to_namespace")}
+    assert sent == {
+        "from_org": "acme",
+        "from_namespace": "team",
+        "memory_key": "deploy/runbook",
+        "to_namespace": "ops",
+    }
+    # The source's writer is any agent unless named; the copy's key is the source's.
+    assert body["from_agent"] == "*" and "target_key" not in body and "rationale" not in body
+
+
+def test_copy_takes_a_new_key_a_reason_and_the_writer_to_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire = _wired(monkeypatch, tmp_path, _Copies())
+    given = ("--to", "ops", "--as", "ops/runbook", "--reason", "ops runs deploys", "--agent", "bot")
+    code, out, _ = _copy(capsys, *given, "--user-id", "u1", "--session-id", "s1")
+    assert code == 0 and out.endswith(f"as ops/runbook (memory {COPY_ID}).\n")
+    (body,) = wire.bodies
+    assert (body["target_key"], body["rationale"]) == ("ops/runbook", "ops runs deploys")
+    assert (body["from_agent"], body["from_user_id"], body["from_session_id"]) == (
+        "bot",
+        "u1",
+        "s1",
+    )
+
+
+@pytest.mark.parametrize("agent", [(), ("--agent", "*")], ids=["no_agent", "any_agent"])
+def test_a_copy_narrowed_by_user_and_session_under_any_agent_sends_them(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    agent: tuple[str, ...],
+) -> None:
+    """Without `--agent`, or with `--agent '*'`, the source is read under any writer, of
+    the user and the session named: the server keeps both under the `*` agent."""
+    wire = _wired(monkeypatch, tmp_path, _Copies())
+    narrowing = ("--user-id", "alice", "--session-id", "s1")
+    code, _, err = _copy(capsys, "--to", "ops", *agent, *narrowing)
+    assert (code, err) == (0, "")
+    (body,) = wire.bodies
+    assert (body["from_agent"], body["from_user_id"], body["from_session_id"]) == (
+        "*",
+        "alice",
+        "s1",
+    )
+
+
+def test_a_copy_json_prints_the_answer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _wired(monkeypatch, tmp_path, _Copies())
+    code, out, err = _copy(capsys, "--to", "ops", "--json")
+    assert (code, err) == (0, "") and json.loads(out)["target_memory_id"] == COPY_ID
+
+
+def test_a_copy_of_no_live_memory_exits_1_with_the_server_s_words(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The server refuses a source it does not hold with 404: the command prints its words
+    and exits 1, for text and `--json` alike."""
+    wire = _wired(monkeypatch, tmp_path, _Copies())
+    why = "source memory 'deploy/runbook' not found in acme/team"
+    wire.refusal = (404, {"code": "NOT_FOUND", "message": why})
+    for mode in ((), ("--json",)):
+        code, out, err = _copy(capsys, "--to", "ops", *mode)
+        assert (code, out) == (1, "")
+        assert err == f"loom memory: [NOT_FOUND] {why}\n"
+
+
+def test_copy_needs_a_target(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["memory", "copy", "deploy/runbook", "--namespace", "team"])
+    assert ei.value.code == 2 and "--to" in capsys.readouterr().err

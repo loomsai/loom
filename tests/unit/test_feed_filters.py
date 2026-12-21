@@ -8,7 +8,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -19,6 +19,7 @@ from server.tracker.store import github_feed as store
 from tests.unit.ch_fake import RecordingCH
 from tests.unit.clock_fake import ManualClock
 from tests.unit.test_feed_documents import (
+    HEAD,
     IDENTITY,
     VIEW,
     _comment,
@@ -37,9 +38,17 @@ REPO = "widgets/repo"
 EMPTY = hashlib.sha256(b"").hexdigest()
 
 
-def _document(issue, comments=(), *, labels=(), logins=()):
-    ignored = domain.Filters(frozenset(labels), frozenset(logins))
-    return domain.document_row(issue, list(comments), private=False, observed=NOW, ignored=ignored)
+def _document(issue, comments=(), *, labels=(), logins=(), comment_logins=()):
+    ignored = domain.Filters(frozenset(labels), frozenset(logins), frozenset(comment_logins))
+    return domain.document_row(
+        issue,
+        list(comments),
+        repo=REPO,
+        container_label="Repository",
+        private=False,
+        observed=NOW,
+        ignored=ignored,
+    )
 
 
 def test_an_issue_with_an_ignored_label_is_marked_deleted():
@@ -48,8 +57,13 @@ def test_an_issue_with_an_ignored_label_is_marked_deleted():
     kept = _document(issue, [reply], labels=["duplicate"])
     assert kept == _document(issue, [reply]) and kept["deleted"] == 0
     row = _document(issue, [reply], labels=["spam", "duplicate"])
-    # The row holds nothing the issue said; its address and its times stay.
-    assert (row["deleted"], row["body"], row["title"], row["labels"]) == (1, "", "", [])
+    # The row holds nothing the issue said; its address, its repository and its times stay.
+    assert (row["deleted"], row["body"], row["title"], row["labels"]) == (
+        1,
+        "",
+        "",
+        ["repository:widgets/repo"],
+    )
     assert row["content_sha256"] == EMPTY and row["comments_omitted"] == 0
     assert (row["item_id"], row["number"], row["link"]) == (
         "widgets/repo#1",
@@ -99,6 +113,26 @@ def test_a_comment_by_an_ignored_login_is_left_out_and_the_hash_changes():
     assert _document(issue, private, logins=["release-bot"])["is_private"] == 1
 
 
+def test_a_comment_login_leaves_out_its_comments_and_keeps_the_issues_it_opened():
+    by_bot = _issue(body="Automated report", user={"login": "release-bot"})
+    comments = [
+        _comment(1, NOW + timedelta(minutes=1), "automated notice", author="release-bot"),
+        _comment(2, NOW + timedelta(minutes=2), "an answer"),
+    ]
+    row = _document(by_bot, comments, comment_logins=["release-bot"])
+    assert (row["deleted"], row["title"]) == (0, "Saved")
+    assert "Author: release-bot" in row["body"] and "Automated report" in row["body"]
+    assert "automated notice" not in row["body"] and "an answer" in row["body"]
+    assert row == _document(by_bot, comments[1:])
+    # The login list still leaves out the issues the login opened, and its comments
+    # wherever they are: on another's issue, the two lists compose the same document.
+    assert _document(by_bot, comments, logins=["release-bot"])["deleted"] == 1
+    other = _issue(body="Body", user={"login": "octo"})
+    assert _document(other, comments, logins=["release-bot"]) == _document(
+        other, comments, comment_logins=["release-bot"]
+    )
+
+
 def test_a_list_change_names_values_a_stored_row_can_hold():
     changes = domain.filter_changes(
         {"label": ["spam", "spam"], "login": ["bot"]}, {"label": ["stale"], "login": []}
@@ -117,6 +151,13 @@ def test_a_list_change_names_values_a_stored_row_can_hold():
         with pytest.raises(domain.FeedInputError, match="1 to 256 characters"):
             domain.filter_changes(add, remove)
     assert domain.filter_changes({"login": ["u" * 256]}, {}) == {("login", "u" * 256): 0}
+    # A comment login is a list of its own, held to the same bounds.
+    assert domain.filter_changes({"comment_login": ["bot"]}, {"login": ["bot"]}) == {
+        ("comment_login", "bot"): 0,
+        ("login", "bot"): 1,
+    }
+    with pytest.raises(domain.FeedInputError, match="1 to 256 characters"):
+        domain.filter_changes({"comment_login": ["u" * 257]}, {})
     with pytest.raises(domain.FeedInputError, match="both added and removed"):
         domain.filter_changes({"label": ["spam"]}, {"label": ["spam"]})
 
@@ -133,14 +174,16 @@ def test_the_filter_table_is_keyed_by_kind_and_value_and_created_before_the_view
     )
     views = [i for i, s in enumerate(statements) if s.startswith("CREATE VIEW")]
     assert statements.index(table) < min(views)
-    assert "feed_filters" in store.TABLES and app.SCHEMA_VERSION == app._FILTERS_VERSION == 5
+    assert "feed_filters" in store.TABLES and app._FILTERS_VERSION == 5
+    assert app._COMMENT_FILTERS_VERSION == 6 and app.SCHEMA_VERSION == 7
 
 
 async def test_the_list_reads_filter_on_the_sort_key_and_name_no_body():
     ch = RecordingCH()
     ch.on("FROM feed_filters FINAL", [{"kind": "label", "value": "spam"}])
     ch.on("arrayIntersect", [{"value": "spam", "issues": 3}])
-    ch.on("author AS value", [{"value": "bot", "issues": 2}])
+    ch.on("author AS value, count() AS issues", [{"value": "bot", "issues": 2}])
+    ch.on("FROM feed_comments FINAL", [{"value": "bot", "comments": 4}])
     ch.on("FROM feed_repositories FINAL", [])
     assert await store.filters(ch, "team") == [{"kind": "label", "value": "spam"}]
     (listed,) = ch.statements("FROM feed_filters FINAL")
@@ -155,8 +198,19 @@ async def test_the_list_reads_filter_on_the_sort_key_and_name_no_body():
         assert "body" not in read.sql and "*" not in read.sql and "title" not in read.sql
     assert by_label.params == {"org": "team", "values": ["spam", "stale"], "limit": 2}
     assert by_login.params == {"org": "team", "values": ["bot"], "limit": 1}
+    assert await store.hidden_comment_counts(ch, "team", ["bot", "ghost"]) == {"bot": 4}
+    (by_comment,) = ch.statements("FROM feed_comments FINAL")
+    # Conversation comments on issues: the sort key in PREWHERE, the author of the merged
+    # row, and the issue numbers, which leave out a pull request's comments.
+    assert "PREWHERE org = {org:String} AND review = 0" in by_comment.sql
+    assert "(repository, item_number) IN (SELECT repository, number FROM feed_issues" in (
+        by_comment.sql
+    )
+    assert "body" not in by_comment.sql and "*" not in by_comment.sql
+    assert by_comment.params == {"org": "team", "values": ["bot", "ghost"], "limit": 2}
     # An empty list is not read.
     assert await store.hidden_counts(RecordingCH(), "team", [], []) == ({}, {})
+    assert await store.hidden_comment_counts(RecordingCH(), "team", []) == {}
     assert await store.repositories(ch, "team", "widgets/a", 2) == []
     (rows,) = ch.statements("FROM feed_repositories FINAL")
     assert "PREWHERE org = {org:String} AND repository > {after:String}" in rows.sql
@@ -193,6 +247,7 @@ def memory(monkeypatch):
         version=app.SCHEMA_VERSION,
         rows={REPO: _repository()},
         issues={},
+        comments=[],
         listed={},
         documents={},
         batches=[],
@@ -217,7 +272,8 @@ def memory(monkeypatch):
         return sorted(n for n in state.issues if n > after)[:limit]
 
     async def document_sources(ch, org, repo, numbers):
-        return [state.issues[n] for n in numbers if n in state.issues], []
+        issues = [state.issues[n] for n in numbers if n in state.issues]
+        return issues, [c for c in state.comments if c["item_number"] in numbers]
 
     async def put_documents(ch, rows, identity, repo):
         state.batches.append([row["number"] for row in rows])
@@ -254,6 +310,10 @@ def memory(monkeypatch):
             {v: n for v in logins if (n := sum(v == issue["author"] for issue in issues))},
         )
 
+    async def hidden_comment_counts(ch, org, logins):
+        authors = [comment["author"] for comment in state.comments]
+        return {v: n for v in logins if (n := authors.count(v))}
+
     monkeypatch.setattr(app, "fenced", _fence)
     monkeypatch.setattr(app, "resealed", lambda purpose, token: None)
     monkeypatch.setattr(app, "unseal", lambda purpose, token: "read-only-secret")
@@ -273,6 +333,7 @@ def memory(monkeypatch):
         put_filters=put_filters,
         put_items=put_items,
         hidden_counts=hidden_counts,
+        hidden_comment_counts=hidden_comment_counts,
         database_uuid=AsyncMock(return_value=TARGET),
         provider=AsyncMock(return_value="github"),
         clock=AsyncMock(return_value=NOW),
@@ -287,16 +348,14 @@ def memory(monkeypatch):
 
 
 async def _ignore(ch=None, **lists):
-    """`label`, `login`, `remove_label` and `remove_login`, as the command's flags."""
+    """`label`, `login`, `comment_login` and each `remove_<kind>`, as the command's
+    flags."""
     return await app.ignore(
         ch or object(),
         org="team",
         owner_uuid=OWNER,
-        add={"label": lists.get("label", []), "login": lists.get("login", [])},
-        remove={
-            "label": lists.get("remove_label", []),
-            "login": lists.get("remove_login", []),
-        },
+        add={kind: lists.get(kind, []) for kind in domain.FILTER_KINDS},
+        remove={kind: lists.get(f"remove_{kind}", []) for kind in domain.FILTER_KINDS},
     )
 
 
@@ -537,6 +596,25 @@ async def test_a_record_that_predates_the_lists_composes_every_issue(memory, mon
     assert memory.listed == {("label", "spam"): 0} and "documents" not in _cursors(memory)
 
 
+async def test_a_record_that_predates_comment_lists_refuses_a_comment_login(memory):
+    memory.version = 5
+    memory.issues = _five_issues()
+    memory.listed = {("login", "bot"): 0}
+    for lists in (dict(comment_login=["bot"]), dict(label=["spam"], remove_comment_login=["x"])):
+        with pytest.raises(
+            domain.FeedInputError, match="predates comment ignore lists; rerun init"
+        ):
+            await _ignore(**lists)
+    assert memory.listed == {("login", "bot"): 0} and "documents" not in _cursors(memory)
+    # The other lists still change.
+    assert await _ignore(label=["spam"]) == {
+        "labels": {"spam": {"documents_hidden": 2}},
+        "logins": {"bot": {"documents_hidden": 0}},
+        "comment_logins": {},
+        "schema_version": 5,
+    }
+
+
 async def test_the_ignore_command_refuses_what_it_cannot_apply(memory, monkeypatch):
     for lists in (dict(label=[""]), dict(label=["a"], remove_label=["a"])):
         with pytest.raises(domain.FeedInputError):
@@ -552,9 +630,13 @@ async def test_the_ignore_command_refuses_what_it_cannot_apply(memory, monkeypat
     assert await _ignore(label=["b"]) == {
         "labels": {"b": {"documents_hidden": 0}},
         "logins": {"c": {"documents_hidden": 0}, "d": {"documents_hidden": 0}},
-        "schema_version": 5,
+        "comment_logins": {},
+        "schema_version": 7,
     }
-    memory.version = 6
+    # The three lists share the bound.
+    with pytest.raises(domain.FeedInputError, match="hold at most 3 values"):
+        await _ignore(comment_login=["e"])
+    memory.version = app.SCHEMA_VERSION + 1
     with pytest.raises(domain.FeedInputError, match="another deployment or schema"):
         await _ignore(label=["e"])
 
@@ -580,6 +662,10 @@ def test_the_ignore_command_takes_a_source_and_repeated_list_flags():
     common = ["tracker-feed", "ignore", "--org", "team", "--writer-user", "writer"]
     args = parser.parse_args([*common, "--source", "widgets"])
     assert (args.label, args.login, args.remove_label, args.remove_login) == ([], [], [], [])
+    assert (args.comment_login, args.remove_comment_login) == ([], [])
+    flags = ["--comment-login", "bot", "--comment-login", "ci", "--remove-comment-login", "x"]
+    args = parser.parse_args([*common, "--source", "widgets", *flags])
+    assert (args.comment_login, args.remove_comment_login) == (["bot", "ci"], ["x"])
     flags = ["--label", "spam", "--login", "bot", "--label", "stale", "--remove-login", "octo"]
     args = parser.parse_args([*common, "--source", "widgets", *flags, "--remove-label", "old"])
     assert (args.label, args.login) == (["spam", "stale"], ["bot"])
@@ -588,6 +674,31 @@ def test_the_ignore_command_takes_a_source_and_repeated_list_flags():
         parser.parse_args(common)
     with pytest.raises(SystemExit):
         parser.parse_args([*common, "--source", "widgets", "--repo", "widgets/repo"])
+
+
+async def test_a_comment_login_from_the_command_reaches_the_next_feed_pass(memory, capsys):
+    parser = argparse.ArgumentParser()
+    cli.register_tracker_feed(parser.add_subparsers())
+    with pytest.raises(SystemExit):
+        parser.parse_args(["tracker-feed", "ignore", "--help"])
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "--login LOGIN Ignore issues opened by this login and its comments" in shown
+    assert "--comment-login COMMENT_LOGIN Ignore comments by this login and keep" in shown
+    memory.issues = {1: _issue(1, body="Automated report", user={"login": "bot-x"})}
+    memory.comments = [
+        _comment(1, NOW + timedelta(minutes=1), "automated notice", author="bot-x"),
+        _comment(2, NOW + timedelta(minutes=2), "an answer"),
+    ]
+    common = ["tracker-feed", "ignore", "--org", "team", "--writer-user", "writer"]
+    args = parser.parse_args([*common, "--source", "feed", "--comment-login", "bot-x"])
+    report = await cli._work(args, object(), OWNER, {REPO}, set(), None)
+    assert report["comment_logins"] == {"bot-x": {"comments_hidden": 1}}
+    assert _cursors(memory) == {"documents": 0}
+    await _sync()
+    (document,) = memory.documents.values()
+    assert document["deleted"] == 0 and "Author: bot-x" in document["body"]
+    assert "Automated report" in document["body"] and "an answer" in document["body"]
+    assert "automated notice" not in document["body"]
 
 
 # --- the statements, run on clickhouse-local -----------------------------------------
@@ -623,12 +734,14 @@ async def test_removing_a_filter_brings_the_issue_back_after_the_rebuild(local, 
     await _rebuild(local)
     first = await local.query_all(VIEW)
     assert [(row["deleted"], row["title"]) for row in first] == [(0, "Saved"), (0, "Saved")]
-    assert first[0]["body"] == "Saved\nState: open. Labels: spam.\n\nBody"
+    head = HEAD.replace("State: open", "State: open · Labels: spam")
+    assert first[0]["body"] == head.replace("Author: unknown", "Author: octo") + "\n\nBody"
 
     assert await _ignore(local, label=["spam"]) == {
         "labels": {"spam": {"documents_hidden": 1}},
         "logins": {},
-        "schema_version": 5,
+        "comment_logins": {},
+        "schema_version": 7,
     }
     # The change wrote no document: the rows wait for the rebuild its cursor asks for.
     assert await local.query_all(VIEW) == first
@@ -640,7 +753,12 @@ async def test_removing_a_filter_brings_the_issue_back_after_the_rebuild(local, 
     assert report["repositories"] == {REPO: {"documents": 1, "rebuild_cursor": None}}
     hidden = await local.query_all(VIEW)
     assert hidden[0] | {"changed_at": None} == first[0] | dict(
-        deleted=1, body="", title="", tags=["state:open"], content_sha256=EMPTY, changed_at=None
+        deleted=1,
+        body="",
+        title="",
+        tags=["repository:widgets/repo", "state:open"],
+        content_sha256=EMPTY,
+        changed_at=None,
     )
     assert hidden[0]["changed_at"] > first[0]["changed_at"]
     assert hidden[1] | {"changed_at": None} == first[1] | {"changed_at": None}
@@ -683,11 +801,60 @@ async def test_the_typed_rows_keep_the_issue(local, on_local):
     await _rebuild(local)
     documents = await local.query_all(VIEW)
     assert [row["deleted"] for row in documents] == [1, 0]
+    head = HEAD.replace("#1", "#2").replace("Author: unknown", "Author: octo")
     assert documents[1]["body"] == (
-        "Saved\nState: open.\n\nA question\n\nocto commented at 2025-01-02T00:01:00Z:\nan answer"
+        head + "\n\nA question\n\nocto commented at 2025-01-02T00:01:00Z:\nan answer"
     )
     # The tracker's rows and its view hold every issue and comment, as they were written.
     assert [await local.query_all(read) for read in typed] == before
+
+
+@needs_clickhouse
+async def test_a_comment_login_hides_its_issue_comments_and_keeps_its_issues(local, on_local):
+    by_bot = _issue(1, body="Automated report", user={"login": "release-bot"})
+    by_person = _issue(2, body="A question", user={"login": "octo"})
+    stamp = NOW.isoformat()
+    pull = domain.item_row(
+        REPO, dict(number=3, title="Change", created_at=stamp, updated_at=stamp), is_pr=True
+    )
+    await local.insert("feed_issues", [by_bot | IDENTITY, by_person | IDENTITY])
+    await local.insert("feed_prs", [pull | IDENTITY])
+    replies = [
+        _comment(1, NOW, "on the report", number=1),
+        _comment(2, NOW, "automated notice", number=2, author="release-bot"),
+        _comment(3, NOW + timedelta(minutes=1), "an answer", number=2),
+        # In no document: a pull request's conversation and its review comments.
+        _comment(4, NOW, "on the pull request", number=3, author="release-bot"),
+        _comment(5, NOW, "inline", number=3, author="release-bot") | {"review": 1},
+    ]
+    # A retracted comment keeps its key and loses its author.
+    blank = _comment(6, NOW, "said once", number=2, author="release-bot") | IDENTITY
+    stored = [row | IDENTITY | {"version": NOW} for row in (*replies, blank)]
+    await local.insert("feed_comments", stored)
+    later = NOW + timedelta(hours=1)
+    await local.insert("feed_comments", [blank | {"body": "", "author": "", "version": later}])
+    # Another organization's comment by the same login.
+    await local.insert("feed_comments", [replies[1] | IDENTITY | {"org": "another"}])
+
+    report = await _ignore(local, comment_login=["release-bot", "ghost"])
+    assert report["comment_logins"] == {
+        "ghost": {"comments_hidden": 0},
+        "release-bot": {"comments_hidden": 1},
+    }
+    assert (report["logins"], report["schema_version"]) == ({}, 7)
+    await _rebuild(local)
+    documents = await local.query_all(VIEW)
+    assert [row["deleted"] for row in documents] == [0, 0]
+    assert "Author: release-bot" in documents[0]["body"]
+    assert "Automated report" in documents[0]["body"]
+    assert "automated notice" not in documents[1]["body"]
+    assert "an answer" in documents[1]["body"]
+    # Off the list, and after the rebuild, the comment is back.
+    assert (await _ignore(local, remove_comment_login=["release-bot"]))["comment_logins"] == {
+        "ghost": {"comments_hidden": 0}
+    }
+    await _rebuild(local)
+    assert "automated notice" in (await local.query_all(VIEW))[1]["body"]
 
 
 @needs_clickhouse
@@ -801,7 +968,7 @@ def test_no_flag_prints_both_lists_with_their_counts(
 ):
     from server.cli import _ch
     from server.core import ch, pg, pg_profile
-    from server.settings import settings
+    from server.tracker.app import registry_sources
 
     record = _Record(tmp_path, *store.statements())
     record.disconnect = AsyncMock()
@@ -838,12 +1005,12 @@ def test_no_flag_prints_both_lists_with_their_counts(
 
     deployment = SimpleNamespace(connected=False, connect=AsyncMock(), disconnect=AsyncMock())
     endpoint = SimpleNamespace(host="record.example", database="record", port=8443, secure=True)
-    monkeypatch.setattr(settings, "tracker_org", "team")
+    monkeypatch.setattr(registry_sources, "refresh_db_sources", AsyncMock(return_value=[]))
     monkeypatch.setattr(ch, "get_client", lambda: deployment)
     monkeypatch.setattr(pg_profile, "check_configured", AsyncMock())
     monkeypatch.setattr(_ch, "check_orgs", AsyncMock())
     monkeypatch.setattr(pg, "close_pool", AsyncMock())
-    registered = AsyncMock(return_value=(endpoint, {REPO}, set(), "reader"))
+    registered = Mock(return_value=(endpoint, {REPO}, set(), "reader"))
     monkeypatch.setattr(cli, "_registered", registered)
     monkeypatch.setattr(cli, "_connection", AsyncMock(return_value=record))
 
@@ -853,11 +1020,12 @@ def test_no_flag_prints_both_lists_with_their_counts(
         ["tracker-feed", "ignore", "--org", "team", "--writer-user", "writer", "--source", "feed"]
     )
     assert args.func(args) == 0
-    registered.assert_awaited_once_with(args)
+    registered.assert_called_once_with(args)
     assert json.loads(capsys.readouterr().out) == {
         "labels": {"spam": {"documents_hidden": 2}, "wontfix": {"documents_hidden": 1}},
         "logins": {"ghost": {"documents_hidden": 0}, "release-bot": {"documents_hidden": 2}},
-        "schema_version": 5,
+        "comment_logins": {},
+        "schema_version": 7,
     }
     # Reading the lists wrote nothing: no list row and no cursor.
     assert asyncio.run(_versions(record)) == before

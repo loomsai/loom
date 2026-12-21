@@ -21,7 +21,8 @@ const FAILS = "Failed graded runs allowed";
 // The third count's label follows the mode: it rejects only when rejecting is automatic.
 const REJECT_AFTER = "Failed graded runs that reject";
 const MARK_AFTER = "Failed graded runs that mark ready to reject";
-const NEVER_ACCEPTS = "Loom never accepts a proposal. An admin of this namespace who did not propose it accepts it.";
+const NEVER_ACCEPTS =
+  "Loom never accepts a proposal. An admin of this namespace accepts it: one who did not propose it while independent review is on.";
 const REVIEW = "Independent review";
 
 const base: NamespaceInfo = {
@@ -33,6 +34,11 @@ const base: NamespaceInfo = {
   consolidation_enabled: false,
   conflict_threshold: null,
   daily_cost_cap_usd: 5,
+  // The fields a current server returns with no value stored; a test that leaves one out
+  // reads a server that does not serve it.
+  coverage_sweep: null,
+  user_corrections: null,
+  review_policy: "off",
   created_at: "",
   updated_at: "",
 };
@@ -240,8 +246,9 @@ describe("NamespaceSettingsDialog proposal policy", () => {
     const group = screen.getByRole("group", { name: "Proposals" });
     expect(within(group).getByText(NEVER_ACCEPTS)).toBeInTheDocument();
     expect(group).toHaveTextContent("A proposal is marked ready to accept after");
-    // No wording under which the policy, or Loom, accepts or decides.
-    const text = (group.textContent ?? "").replace(NEVER_ACCEPTS, "");
+    // No wording under which the policy, or Loom, accepts or decides: the lines that say
+    // who accepts name an admin.
+    const text = (group.textContent ?? "").replace(NEVER_ACCEPTS, "").replace(COVERS, "");
     expect(text).not.toMatch(/accepts|accepted|accepting|decide/i);
   });
 
@@ -356,11 +363,12 @@ describe("NamespaceSettingsDialog policy and sweep, by caller and kind", () => {
 });
 
 const COVERS =
-  "Shared-memory writes by service accounts (tokens made for agents, scripts and CI) and by Loom's own pipelines wait for a person. An agent signed in as a person writes as that person and is not covered.";
+  "Shared-memory writes by service accounts (tokens made for agents, scripts and CI) and by Loom's own pipelines wait for a person. An agent signed in as a person writes as that person and is not covered. While it is off, an admin also accepts their own proposals and publishes their own skill drafts, recorded as their own.";
 const CHANGES = [
   "New shared facts from service accounts and pipelines become proposals.",
   "They cannot revise a shared fact, settle a conflict between shared rows or save the namespace guide.",
   "A fact is changed through a correction that a person accepts, or by a person.",
+  "A proposal or a skill draft is accepted or published by an admin other than its author.",
 ];
 const ROLLOUT = "Not every replica enforces the policy yet. Try again when the rollout is done.";
 // The server's 503 while a rollout is under way.

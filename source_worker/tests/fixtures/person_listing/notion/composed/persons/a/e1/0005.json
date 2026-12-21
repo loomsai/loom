@@ -1,0 +1,20 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/databases/e22a680e-cf45-58f4-8100-a4ae969d034b",
+    "query": {}
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "database",
+      "id": "e22a680e-cf45-58f4-8100-a4ae969d034b",
+      "data_sources": [
+        {
+          "id": "e75876d2-3b59-5104-a162-e9bd3614918f",
+          "name": "Tasks"
+        }
+      ]
+    }
+  }
+}

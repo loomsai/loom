@@ -195,18 +195,17 @@ def test_a_replaced_hit_leads_with_its_replacer_as_its_reader_may_know_it() -> N
 
 
 def test_each_link_warning_says_why_its_entry_is_not_linked() -> None:
-    texts = [
-        mark_notes.link_warning_text(LinkWarning("replaces_unknown", "replaces", "kb/x.md")),
-        mark_notes.link_warning_text(
-            LinkWarning("replaces_unknown", "supersedes", "knowledge:t/x.md", UNVERIFIED)
-        ),
-        mark_notes.link_warning_text(LinkWarning("bad_syntax", "replaces", "../../x", "leaves")),
-        mark_notes.link_warning_text(LinkWarning("limit_exceeded", "replaces", "", "12")),
+    warnings = [
+        LinkWarning("replaces_unknown", "replaces", "kb/x.md"),
+        LinkWarning("replaces_unknown", "supersedes", "knowledge:t/x.md", UNVERIFIED),
+        LinkWarning("bad_syntax", "replaces", "../../x", "leaves"),
+        LinkWarning("limit_exceeded", "replaces", "", "12"),
     ]
+    texts = [mark_notes.link_warning_text(w, replaces_max=7) for w in warnings]
     assert texts == [
         "Stored; replaces: kb/x.md is not linked: it names no document you can write.",
         "Stored; supersedes: knowledge:t/x.md is not linked yet: the next save by a person or "
         "an agent links it.",
         "Stored; replaces: ../../x is not a document address (leaves).",
-        "Stored; only the first 10 replaces and supersedes entries are linked.",
+        "Stored; only the first 7 replaces and supersedes entries are linked.",
     ]

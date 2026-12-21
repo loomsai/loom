@@ -30,13 +30,14 @@ from server.operations.base import Role
 from tests.unit.principals import acting_as
 from tests.unit.test_connected_source_publication import _MIRROR
 from tests.unit.test_connected_source_publication import _World as _PublicationWorld
+from tests.unit.test_crawl_authority import _HELD_TO_GRANT
 from tests.unit.test_crawl_authority import _World as _CrawlWorld
 from tests.unit.test_crawl_registration import _token
 from tests.unit.test_crawl_signing_authority import key_view as key_view
 from tests.unit.test_crawl_worker_observation import _file
 from tests.unit.test_google_workspace import account as account
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.claim_cap]
+pytestmark = [pytest.mark.asyncio, pytest.mark.claim_cap, pytest.mark.usefixtures("draw_scope")]
 
 
 class _World(_CrawlWorld, _PublicationWorld):
@@ -248,8 +249,8 @@ def _reader_token() -> str:
     return _token(sid="reader-session")
 
 
-async def _register(world: _World) -> None:
-    with acting_as(verify_token(_token())):
+async def _register(world: _World, **token: Any) -> None:
+    with acting_as(verify_token(_token(**token))):
         result = await ops.handle_knowledge_source_add(_input(world))
         assert result.name == "documents" and not result.dry_run
     assert world.source is not None and world.source.crawl_customer_id == "workspace"
@@ -314,7 +315,8 @@ async def test_current_administrator_loss_during_registration_never_publishes_so
     world: _World,
 ) -> None:
     world.lose_during_proof = True
-    with acting_as(verify_token(_token())), pytest.raises((ValidationError, PermissionError)):
+    held_to_grant = verify_token(_token(**_HELD_TO_GRANT))
+    with acting_as(held_to_grant), pytest.raises((ValidationError, PermissionError)):
         await ops.handle_knowledge_source_add(_input(world))
     assert world.provider_calls and world.source is None and not world.document_writes
 
@@ -322,7 +324,7 @@ async def test_current_administrator_loss_during_registration_never_publishes_so
 async def test_actual_embedding_wait_cannot_publish_after_registrant_loses_namespace_admin(
     world: _World,
 ) -> None:
-    await _register(world)
+    await _register(world, **_HELD_TO_GRANT)
     world.lose_during_embedding = True
     with pytest.raises(PermissionError):
         await _turn(world)
@@ -433,13 +435,13 @@ async def test_registration_re_reads_grants_only_at_its_permit_and_commit(
     from server.auth import source_registration
 
     reads: list[bool] = []
-    real = source_registration.Approval.validate
+    real = source_registration.Approval._validate
 
-    async def recorded(self: Any, *, fresh: bool = True) -> None:
+    async def recorded(self: Any, fresh: bool) -> None:
         reads.append(fresh)
-        await real(self, fresh=fresh)
+        await real(self, fresh)
 
-    monkeypatch.setattr(source_registration.Approval, "validate", recorded)
+    monkeypatch.setattr(source_registration.Approval, "_validate", recorded)
     await _register(world)
     # Every Directory step keeps the org's grant caches; only the permit, the captured
     # approval and the commit under the lease re-read the grants.

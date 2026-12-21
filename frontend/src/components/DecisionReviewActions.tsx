@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
-import type { DecisionConfirmation, DecisionOrigin } from "../api";
+import type { DecisionCheckFlag, DecisionConfirmation, DecisionOrigin } from "../api";
 import { readDecision } from "../api/decisions";
 import { reviewDecision, type CorrectedFields, type ReviewAction } from "../api/decisionReview";
+import { chipLabel, flagGroups } from "../lib/checkFlags";
 import { ORIGIN_WORDS } from "../lib/decisionWords";
 import { ApiError } from "../lib/errors";
 import { navigationHref } from "../lib/state";
@@ -52,6 +53,17 @@ export interface ReviewFields {
   degraded?: string[];
   confirmation?: DecisionConfirmation;
   source_gone?: boolean;
+  check_flags?: DecisionCheckFlag[];
+}
+
+/** What Confirm asks first when words of the decision wait to be checked: "Confirming
+ *  marks 2 check flags as checked: 18 · number, Russia · name. Check them against the quote
+ *  and the recording first."; '' when none waits, and Confirm sends at once. */
+export function confirmFlagsLine(flags: DecisionCheckFlag[] | undefined): string {
+  const open = flagGroups(flags ?? []).filter((g) => !g.reviewed);
+  if (open.length === 0) return "";
+  const n = open.length === 1 ? "1 check flag" : `${open.length} check flags`;
+  return `Confirming marks ${n} as checked: ${open.map(chipLabel).join(", ")}. Check them against the quote and the recording first.`;
 }
 
 /** The link to the decision a person who can edit there opens, in its namespace: while it
@@ -95,6 +107,7 @@ export function DecisionReviewActions({
   const [busy, setBusy] = useState(false);
   const [marking, setMarking] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   if (!fields.review_actions) return null;
   const notice = reviewNotice(fields.degraded);
   if (notice) return <p className="mt-2 mb-0 text-xs text-text-muted">{notice.line}</p>;
@@ -154,9 +167,11 @@ export function DecisionReviewActions({
     if (rejected) return REOPEN;
     return fields.caller_review === "correct" ? WITHDRAW_EDIT_STAYS : LABELS.withdraw;
   };
+  const flagsLine = confirmFlagsLine(fields.check_flags);
   const open = (action: ReviewAction) => {
     if (action === "reject") setMarking(true);
     else if (action === "correct") setEditing(true);
+    else if (action === "confirm" && flagsLine) setConfirming(true);
     else void send(action);
   };
 
@@ -174,6 +189,26 @@ export function DecisionReviewActions({
   const after = (
     <>
       {copyLink && <CopyButton text={() => decisionLink(namespace, memoryKey, waits)} label={COPY_LINK} />}
+      {confirming && (
+        <Modal open onOpenChange={(v) => !v && setConfirming(false)} title="Confirm" className="max-w-[520px]">
+          <p className="m-0 text-sm">{flagsLine}</p>
+          <ModalFooter>
+            <Button type="secondary" htmlType="button" onClick={() => setConfirming(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="primary"
+              htmlType="button"
+              disabled={busy}
+              onClick={async () => {
+                if (await send("confirm")) setConfirming(false);
+              }}
+            >
+              Confirm
+            </Button>
+          </ModalFooter>
+        </Modal>
+      )}
       {marking && (
         <MarkWrongDialog
           origin={origin}

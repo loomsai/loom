@@ -15,7 +15,7 @@ those revisions compared by their runs.
 `--kind` a document's source URI or a skill's name. `--report ID` names a problem report
 in place of KEY: the listing is the one for the memory key or document the report is
 about. The window is the 30 days up to now unless `--since` and `--until` name another,
-of 190 days at most.
+no longer than the server keeps read receipts (190 days by default).
 
 After the item's kind and key, one line a revision, the most recently served first: its
 versions joined by `+`, the reads that served it, the runs that read it, those runs by

@@ -34,7 +34,9 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from server.embedding.documents import fit_inputs
 from server.identity.domain.read_scope import ReadFilters, scope_and
+from server.llm import endpoint_posture
 from server.memory.domain.temporal_sql import served_status_sql
 from server.observability import degradations
 from server.settings import settings
@@ -281,7 +283,8 @@ async def _score_unvectored(
     The re-embed is queued detached, so without this a section appended to a
     second ago would score nothing and fall back to the word rule ('likes tea'
     never matches 'what do I like to drink?'). One batched embed of those sections' own
-    text (the embed cache serves repeats), bounded; the heal still runs."""
+    text (the embed cache serves repeats), bounded, judged by each section's namespace; the
+    heal still runs."""
     todo = [i for i in by_ident if i not in sims][: settings.memory_profile_search_embed_cap]
     if not todo:
         return {}
@@ -292,7 +295,9 @@ async def _score_unvectored(
         for i in todo
     ]
     try:
-        vecs = await embedder.embed_many(texts)
+        # Each section's own namespace: an `all_mine` search reads the caller's others.
+        with endpoint_posture.carrying(ident[0] for ident in todo):
+            vecs = await embedder.embed_many(await fit_inputs(embedder, texts, path="memory"))
     except Exception as e:  # noqa: BLE001 — the word rule still answers
         degradations.partial("embedder", "profile_vector_dropped", e)
         log.debug("profile leg: on-the-fly embed failed: %s", e)

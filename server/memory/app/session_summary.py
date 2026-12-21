@@ -116,7 +116,7 @@ async def _write_session_summary(input: Any, state: Any) -> None:
         await refuse_blacklisted_summary(input.org, input.namespace, summary, facts)
         return
     try:
-        embedding = await document_vector(embedder, summary)
+        embedding = await document_vector(embedder, summary, path="memory")
     except MalformedEmbedding:
         return
     row = memory_repo.build_session_summary_row(

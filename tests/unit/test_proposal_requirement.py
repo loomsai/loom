@@ -48,9 +48,19 @@ def _accept_refusal(row: Any, reviewer: Reviewer, sent: str, checks: Any) -> str
     return code
 
 
+# What a refusal for drifted cases tells the reviewer to do, for the suite `finance`.
+_REPIN = (
+    "the pinned evidence changed or is gone. Pin the current evidence on the Regression "
+    "suites page (Pin current evidence), or run `loom suites show finance --namespace "
+    "<namespace> --out suite.json`, then `loom suites publish suite.json --namespace "
+    "<namespace> --repin --apply`; for evidence that is gone, remove its pin or its case "
+    "from suite.json first"
+)
+
+
 def _checks(state: str = "satisfied", *, required: bool = True, **counts: int) -> Any:
     """The checks of one content under the suite `finance` at revision 5."""
-    of = {"passed": 0, "failed": 0, "unavailable": 0, **counts}
+    of = {"passed": 0, "failed": 0, "unavailable": 0, "drifted": 0, **counts}
     return suite_checks.Checks(suite="finance", revision=5, state=state, required=required, **of)  # type: ignore[arg-type]
 
 
@@ -126,8 +136,8 @@ async def test_an_unreadable_checks_read_fails_the_accept(bench: _Bench) -> None
 
 
 async def test_the_accept_reads_checks_sequentially(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fails when the read of the suites or the read of their result sets runs outside
-    `sequential_reads()`: a replica behind another's failing set would accept."""
+    """Fails when the read of the suites, of their pins or of their result sets runs
+    outside `sequential_reads()`: a replica behind another's failing set would accept."""
     seen: dict[str, bool] = {}
 
     async def _selections(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
@@ -146,14 +156,19 @@ async def test_the_accept_reads_checks_sequentially(monkeypatch: pytest.MonkeyPa
         seen["results"] = sequential_reads_active()
         return []
 
+    async def _pinned(*_a: Any, **_k: Any) -> dict[str, list[str]]:
+        seen["pins"] = sequential_reads_active()
+        return {}
+
     monkeypatch.setattr(suite_checks.suite_stores.suites_repo, "selections", _selections)
+    monkeypatch.setattr(suite_checks.suite_stores.suites_repo, "pinned_cases", _pinned)
     monkeypatch.setattr(suite_checks.suite_stores.suite_results, "newest_counts", _counts)
     picked = {_KEY: SimpleNamespace(value=_TEXT), "gone": p._undecided("gone", triage.CHANGED)}
     # The listing's read is not: the spies tell the two apart.
     await suite_checks.for_keys("o", "n", [(_KEY, sha256_value(_TEXT))])
-    assert seen == {"suites": False, "results": False}
+    assert seen == {"suites": False, "pins": False, "results": False}
     out = await p._required_checks("o", "n", picked, "accept", ch=None)
-    assert seen == {"suites": True, "results": True}
+    assert seen == {"suites": True, "pins": True, "results": True}
     assert not sequential_reads_active()
     assert out == {_KEY: _checks("missing")}
 
@@ -167,11 +182,20 @@ async def test_the_accept_reads_checks_sequentially(monkeypatch: pytest.MonkeyPa
         (_checks("missing", passed=2, unavailable=1), "1 case could not run for this content"),
         (_checks("missing", unavailable=3), "3 cases could not run for this content"),
         (_checks("outdated"), "its results are for other content or an earlier revision"),
+        (_checks("missing", passed=2, drifted=1), f"1 case drifted: {_REPIN}"),
+        # drift is named first: the next refusal names what still needs results
+        (_checks("missing", passed=1, unavailable=1, drifted=2), f"2 cases drifted: {_REPIN}"),
+        # with no set at the revision, or only sets for other content or an earlier
+        # revision, too: a run before the re-pin would be spent on a revision it replaces
+        (_checks("missing", drifted=1), f"1 case drifted: {_REPIN}"),
+        (_checks("outdated", drifted=2), f"2 cases drifted: {_REPIN}"),
+        (_checks("failed", failed=1, drifted=1), "1 case failed for this content"),
     ],
 )
 def test_each_state_has_its_refusal_text(checks: Any, said: str) -> None:
     """Fails when a state that is not `satisfied` under a required suite accepts, or when
-    `missing` does not tell a set with a case that could not run from no set."""
+    `missing` does not tell a set with a case that could not run or a drifted case from
+    no set."""
     row = SimpleNamespace(
         memory_id=_id(1), actor="process:author", value=_TEXT, value_truncated=False
     )
@@ -198,7 +222,7 @@ def test_checks_refuse_last_and_only_when_required() -> None:
         assert _accept_refusal(nobody, _T, sent, checks) == triage.PROPOSER_UNKNOWN
         assert _accept_refusal(row, _T, sha256_value("old"), checks) == triage.CHANGED
     # A rejection is never held by a suite.
-    assert p._refusal(row, "reject", p.Decider(admin=True), None, held) == ("", False)
+    assert p._refusal(row, "reject", p.Decider(admin=True), None, held) == ("", "")
 
 
 @needs_clickhouse

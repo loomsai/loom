@@ -29,8 +29,9 @@ from typing import Any
 
 import httpx
 
+from loom._address import not_sendable, sendable
 from loom.credentials import _bearer, _handed_to, _origin
-from loom.errors import AuthInvalid, BackendUnavailable, LoomError, _busy
+from loom.errors import AuthInvalid, BackendUnavailable, LoomError, _busy, _set_sdk_class
 
 ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
@@ -56,7 +57,9 @@ def machine_login(server: str) -> MachineLogin | None:
 
 class MachineLogin(httpx.Auth):
     """httpx auth that sends the bot's token (an hour, or the bot's shorter maximum),
-    getting a new one before it expires and once more when the server answers 401."""
+    getting a new one before it expires and once more when the server answers 401.
+    Refused when built, with an `input` `LoomError`, for a `server` no request goes to
+    (`loom._address.sendable`): its token request and metadata read go to that address."""
 
     def __init__(
         self,
@@ -68,6 +71,10 @@ class MachineLogin(httpx.Auth):
         audience: str = "",
     ) -> None:
         self.server: str = server.rstrip("/")
+        if not sendable(self.server):
+            refused = LoomError(not_sendable("MachineLogin: server", self.server))
+            _set_sdk_class(refused, "input", False)
+            raise refused
         self.profile = client_id  # how the transport names the credential
         # (env var, value): where the key comes from; key_file is the file one.
         self._key_source = key_source or (("LOOM_CLIENT_KEY_FILE", key_file) if key_file else None)

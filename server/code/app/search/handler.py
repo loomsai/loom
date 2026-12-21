@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from server.code.api.models_search import CodeSearchInput, CodeSearchOutput
+from server.code.app import history as code_history
 from server.code.app.common import (
     answer_args,
     embedding_coverage_note,
@@ -43,7 +44,7 @@ from server.core.ch import caller_shaped
 from server.core.llm_free import reads_llm_free
 from server.core.ttl_cache import TtlCache
 from server.identity.domain.read_scope import ReadFilters
-from server.llm import customer
+from server.llm import customer, endpoint_posture
 from server.memory.domain.rerank_names import BUILTIN_PICK
 from server.observability import degradations
 from server.settings import settings
@@ -418,11 +419,17 @@ async def _finish_search(
         partial=res.partial,
         partial_reason=res.partial_reason,
     )
+    # The history items hold the bound tracker's records: a watching caller learns the
+    # tracker they were read from.
+    if code_history.holds_tracker_records(res.history):
+        endpoint_posture.note_quoted(org, res.history_tracker, records="tracker")
     # a failed history read, a failed leg, a failed pick, a literal read its bound cut, a
     # deadline-cut answer and one served from a fallback (`degraded`) are transient: never
-    # replay
+    # replay. Nor is a history read under this caller's tracker grant, records or none:
+    # the memo is keyed by the namespace and the request, not by who may read the tracker.
     if (
         memo_key is not None
+        and not res.history_as_caller
         and not (res.history or {}).get("failed")
         and not res.retrieval_work.get("pick_failed")
         and not out.partial
@@ -779,8 +786,6 @@ async def _page_by_research(
         }
     )
     out = await handle_code_search(fresh)
-    from server.code.app import history as code_history
-
     out.history = code_history.fit_section_budget(out.history, budget)
     history_tokens = int(out.history.get("tokens", 0))
     out.results, out.tokens_returned = budget_units(

@@ -9,11 +9,11 @@ import json
 
 import pytest
 
-import server.memory.app.write as _mw
 from server.memory.api.models_crud import MemorySetInput, MemorySetOutput
 from server.memory.app import write as write_mod
 from server.memory.domain.value_encoding import encoded_value_advisory
 from server.observability.event_args import project_result
+from tests.unit.memory_store import MemoryStore, wire_memory_store
 
 _REPORT = json.dumps(
     {
@@ -75,15 +75,8 @@ def test_envelope_naming_base64_without_a_decodable_payload_is_still_flagged() -
 async def test_memory_set_carries_the_advisory_and_still_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[MemorySetInput] = []
-
-    async def _inner(input: MemorySetInput, **_: object) -> MemorySetOutput:
-        seen.append(input)
-        return MemorySetOutput(
-            version=7, memory_id="m1", namespace=input.namespace, memory_key=input.memory_key
-        )
-
-    monkeypatch.setattr(_mw, "_handle_memory_set", _inner)
+    store = MemoryStore()
+    wire_memory_store(monkeypatch, store)
     inp = MemorySetInput(
         org="t",
         namespace="n",
@@ -93,7 +86,8 @@ async def test_memory_set_carries_the_advisory_and_still_writes(
         classify=False,
     )
     out = await write_mod.handle_memory_set(inp)
-    assert seen and out.version == 7, "the write path ran unchanged"
+    head = store.head(memory_key="k", agent="a")
+    assert head is not None and json.loads(head["value"]) == inp.value, "stored as given"
     assert len(out.advisories) == 1 and "base64" in out.advisories[0]
 
     plain = await write_mod.handle_memory_set(
@@ -132,14 +126,11 @@ def test_dict_envelope_passed_as_a_json_object_is_flagged() -> None:
 async def test_memory_set_with_a_boolean_value_still_answers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def _inner(input: MemorySetInput, **_: object) -> MemorySetOutput:
-        return MemorySetOutput(version=1)
-
-    monkeypatch.setattr(_mw, "_handle_memory_set", _inner)
-    for v in (True, 7, 2.5, ["x"], {"k": "v"}):
+    wire_memory_store(monkeypatch, MemoryStore())
+    for i, v in enumerate((True, 7, 2.5, ["x"], {"k": "v"})):
         out = await write_mod.handle_memory_set(
             MemorySetInput(
-                org="t", namespace="n", agent="a", memory_key="k", value=v, classify=False
+                org="t", namespace="n", agent="a", memory_key=f"k{i}", value=v, classify=False
             )
         )
         assert out.advisories == []

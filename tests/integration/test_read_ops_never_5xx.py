@@ -23,12 +23,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from tests.integration.test_cross_principal_leakage import (  # noqa: E402
-    _SKIP_OPS,
-    _post,
-    _Seed,
-    _synth_payload,
-)
+from tests.integration._payloads import _post, _synth_payload, phantom_seed  # noqa: E402
+from tests.integration.test_cross_principal_leakage import _SKIP_OPS  # noqa: E402
 
 # Role-10 ops that still write on the caller's behalf (the erasure bench
 # names the same set): a probe must not leave rows behind in CI.
@@ -41,8 +37,10 @@ _ROLE10_WRITERS = {
     "namespace.validate",
     "knowledge.synthesize",
 }
-# Ops pinned to the answer each must give here. A 409 on the code op
-# is the deployment's kill switch (code intelligence off), not a defect.
+# Ops pinned to the answer each must give here. A 409 on a code op is the deployment's kill
+# switch (code intelligence off), not a defect. With it on, code.scip_status refuses the
+# batch id the probe sends (422), and code.paths_status, asked with none, finds no
+# repository entry in the purged namespace (404).
 _FIXED = {
     "namespace.list_ontology": {200},
     "namespace.summary": {200},
@@ -50,6 +48,7 @@ _FIXED = {
     "conversation.threads": {200},
     "procedure.locate": {404},
     "code.scip_status": {422, 409},
+    "code.paths_status": {404, 409},
 }
 # Under the Lite harness, the ops that answer a documented 5xx there by design, with
 # the status and code each must answer: SQL access runs as the analyst ClickHouse
@@ -69,25 +68,12 @@ def read_shaped_ops() -> list[Any]:
     ]
 
 
-def _phantom_seed(org: str, namespace: str) -> _Seed:
-    """A tenant that stored nothing: every reference the synthesiser builds
-    points at a row that does not exist, which is what a purged namespace
-    looks like to its owner."""
-    tok = uuid.uuid4().hex[:8]
-    s = _Seed(org, namespace, namespace)
-    s.keys = [f"phantom_{tok}_0", f"phantom_{tok}_1"]
-    s.memory_ids = [str(uuid.uuid4()), str(uuid.uuid4())]
-    s.entity = f"phantom{tok}"
-    s.value_text = f"phantom {tok} text"
-    return s
-
-
 def test_every_read_shaped_op_answers_below_500_on_a_purged_namespace(
     control_plane_url: str, mint_test_token
 ) -> None:
     org = "read-ops-4495"
     ns = f"purged-{uuid.uuid4().hex[:8]}"
-    seed = _phantom_seed(org, ns)
+    seed = phantom_seed(org, ns)
     token = mint_test_token(org=org, namespaces=[ns], roles=["viewer"], subject="probe")
     five_xx: dict[str, tuple[int, str]] = {}
     statuses: dict[str, int] = {}

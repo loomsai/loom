@@ -30,8 +30,11 @@ from server.tasks.app import branch_runs, linked_runs, repo_ref
 from server.tasks.app.branch_runs import BranchRun
 from server.tasks.domain.repo_ref import NO_REPO, RepoRef
 from server.tasks.domain.run_visibility import Tier
+from tests.unit import code_registry_fake
 from tests.unit.ch_fake import RecordingCH
 
+# The resolver itself, which the `world` fixture replaces with a stand-in.
+_RESOLVE = repo_ref.resolve
 RID = "0123456789"
 NS = "coding"
 T0 = datetime(2026, 3, 2, 9, 0)
@@ -197,6 +200,18 @@ def test_unresolvable_repo_is_404(world: World) -> None:
     world.ref = NO_REPO
     with pytest.raises(NotFoundError):
         _call(repo="me/shop")
+
+
+def test_a_reference_that_names_no_repository_is_404_when_the_registry_holds_none(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the op serves a reference whose reduction holds an `@` in a part under
+    an id taken from it: the resolver itself gives it none, and with no repository of
+    that name in the registry the op answers its 404."""
+    code_registry_fake.configure(monkeypatch)
+    monkeypatch.setattr(repo_ref, "resolve", _RESOLVE)
+    with pytest.raises(NotFoundError):
+        _call(repo="ci:made/up/more@git.example/acme/api")
 
 
 def test_unreadable_repo_is_served_as_unindexed(world: World) -> None:

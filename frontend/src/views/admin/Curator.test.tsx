@@ -1017,6 +1017,19 @@ describe("CuratorPanel", () => {
     expect(bare).toHaveTextContent(
       /^Open reports: 0 incorrect, 0 outdated, 1 missing knowledge\. Open the Reports tab$/,
     );
+
+    // Removal requests are counted too: a namespace whose only open reports are removal
+    // requests says so, and its oldest one's age.
+    await showNext(reported({ reports: { ...NO_REPORTS, remove: 2, oldest_at: at(-24) } }));
+    const removals = must(
+      within(card("Needs a second look"))
+        .getByText(/^Open reports:/)
+        .closest("p"),
+      "the report line",
+    );
+    expect(removals).toHaveTextContent(
+      /^Open reports: 0 incorrect, 0 outdated, 0 missing knowledge, 2 removal requests\. The oldest was filed /,
+    );
   });
 
   it("says how many reported items are not listed", async () => {

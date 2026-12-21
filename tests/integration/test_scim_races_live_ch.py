@@ -130,7 +130,7 @@ async def _keeps_out(subject: str, *, issued_at: int | None = None) -> bool:
     """Whether a token of `subject` issued at `issued_at` (a fresh one: past any cutoff,
     which with the wait skipped may lie the skew past the revocation) is dead."""
     when = int(time.time()) + 2 + revocation.CLOCK_SKEW_S if issued_at is None else issued_at
-    return await revocation.subjects_revoked([subject], issued_at=when)
+    return await revocation.subjects_revoked([subject], issued_at=when, org="")
 
 
 async def test_a_reactivation_racing_a_deactivation_of_a_shared_subject(seeded) -> None:
@@ -186,22 +186,22 @@ class _SignIn:
         self.seeded, self.email, self.subject, self.rng = seeded, email, subject, rng
         self.accounts_read, self.made = asyncio.Event(), asyncio.Event()
 
-    async def accounts(self, email: str) -> dict[str, str]:
+    async def accounts(self, email: str, org: str = "") -> dict[str, set[str]]:
         """`scim._subjects`, for the deactivation."""
-        found = await _ACCOUNTS(email)
+        found = await _ACCOUNTS(email, org)
         self.accounts_read.set()
         await self.made.wait()
         return found
 
     async def __call__(self) -> int | None:
         """The session's `iat`; None when refused."""
-        if await scim.deactivated(self.email):
+        if await scim.deactivated(self.email, org=""):
             return None
         await self.accounts_read.wait()
         await self.seeded.account(self.email, self.subject)
         self.made.set()
         await asyncio.sleep(self.rng.random() * 0.02)
-        if await scim.deactivated(self.email):
+        if await scim.deactivated(self.email, org=""):
             return None
         return int(time.time())
 

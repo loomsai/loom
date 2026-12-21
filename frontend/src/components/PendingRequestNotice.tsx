@@ -7,7 +7,8 @@ import { toast, toastError } from "./Toast";
 import { confirmAction } from "./ConfirmDialog";
 import { IconButton } from "./IconButton";
 import { relativeTime, sentenceCase } from "../lib/format";
-import { claimStanding, roleWord, withdrawWords } from "../lib/namespace";
+import { roleWord } from "../lib/namespace";
+import { claimStanding, withdrawWords } from "../lib/namespaceUpdate";
 import { useStore } from "../lib/state";
 import { withdrawRequest } from "../lib/membership";
 

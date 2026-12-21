@@ -30,6 +30,8 @@ if str(ROOT) not in sys.path:  # run as a file
 
 from scripts.codegen.common import (  # noqa: E402
     GeneratedFile,
+    applied_fields,
+    every_agent_ops,
     past_time_ops,
     session_content_ops,
 )
@@ -416,11 +418,12 @@ def build_sources() -> tuple[str, str]:
     )
     policies = "\n".join(
         f'"{op.name}": {{idempotent: {str(op.idempotent).lower()}, '
-        f"readOnly: {str(op.read_only).lower()}}},"
+        f"readOnly: {str(op.read_only).lower()}, replays: {str(op.replays).lower()}}},"
         for op in sorted(ALL_OPERATIONS, key=lambda item: item.name)
     )
     client += (
-        "\n// Read-only operations bypass the server replay cache.\n"
+        "\n// Read-only operations, and those that declare replays false, bypass the server\n"
+        "// replay cache.\n"
         "var operationPolicies = map[string]operationPolicy{\n" + policies + "\n}\n"
     )
     session_content = "\n".join(f"{json.dumps(name)}: true," for name in session_content_ops())
@@ -438,6 +441,19 @@ def build_sources() -> tuple[str, str]:
         "\n// Operations whose answer carries the coverage block: the request fields that ask\n"
         "// for another time, and the answer field that holds the block.\n"
         "var pastTimeOperations = map[string]pastTimeOperation{\n" + asked + "\n}\n"
+    )
+    applied = "\n".join(
+        f"{json.dumps(name)}: {{"
+        + ", ".join(f"{{{json.dumps(f)}, {json.dumps(p)}}}" for f, p in fields.items())
+        + "},"
+        for name, fields in applied_fields().items()
+    )
+    client += (
+        "\n// Operations whose request fields a client checks were applied: per field, in the\n"
+        "// order the server lists them, the answer field only a server that applied it sends\n"
+        "// (empty when ignored_args alone tells). A field of each entries item is written\n"
+        "// entries[].<name>.\n"
+        "var appliedFieldOperations = map[string][]appliedField{\n" + applied + "\n}\n"
     )
     return "\n\n".join(parts) + "\n", client
 
@@ -482,18 +498,25 @@ def _client_source(
         )
 
     methods = set()
+    # The reads whose agent defaults to every agent's rows: their methods send "*" there.
+    every_agent = frozenset(every_agent_ops())
     for op, schema in inputs.items():
         group, rest = op.split(".", 1)
         service, method = group_name(group), _name(rest)
         if (service, method) in methods:
             raise ValueError(f"duplicate Go method {service}.{method} for {op}")
         methods.add((service, method))
-        parts.extend(_client_methods(emitter, op, service, method, schema))
+        parts.extend(_client_methods(emitter, op, service, method, schema, op in every_agent))
     return "\n\n".join(parts) + "\n"
 
 
 def _client_methods(
-    emitter: Emitter, op: str, service: str, method: str, schema: dict[str, Any]
+    emitter: Emitter,
+    op: str,
+    service: str,
+    method: str,
+    schema: dict[str, Any],
+    every_agent: bool,
 ) -> list[str]:
     input_type, output_type = f"{_name(op)}Input", f"{_name(op)}Output"
     properties = schema.get("properties", {})
@@ -562,7 +585,10 @@ def _client_methods(
         name = _name(field)
         typ = emitter.render(properties[field])
         default = f"s.client.identity.{name}"
-        if typ == "string":
+        if field == "agent" and every_agent:
+            # The bound agent would narrow a read of every agent's rows to its own.
+            body.append(f'if in.{name} == nil {{ in.{name} = Ptr("*") }}')
+        elif typ == "string":
             if field in required:
                 body.append(f'if in.{name} == "" {{ in.{name} = {default} }}')
             else:

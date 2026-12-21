@@ -99,7 +99,7 @@ async def registry(monkeypatch: pytest.MonkeyPatch) -> Any:
         if state.failure is not None:
             raise state.failure
 
-    async def insert(row: dict[str, Any]) -> None:
+    async def insert(row: dict[str, Any], **kw: Any) -> None:
         state.rows.append(dict(row))
 
     @asynccontextmanager

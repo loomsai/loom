@@ -1369,7 +1369,9 @@ async def test_the_status_before_a_retirement_skips_versions_above_it(ch, org) -
     retired = {**paris, "version": M.next_version(), "status": "superseded"}
     rewritten = {**paris, "version": M.next_version(), "status": "active"}
     await M.insert_memory_versions([paris, retired, rewritten], ch=ch)
-    assert await M.status_before(M._hydrate(retired), ch=ch) == "conflicted"
+    assert await M.status_before(M._hydrate(retired), skipping=("superseded",), ch=ch) == (
+        "conflicted"
+    )
 
 
 async def test_an_undo_brings_back_the_newest_earlier_status(ch, org) -> None:

@@ -1,0 +1,73 @@
+The server's settings that differ from the product's defaults at the pinned commit (its settings catalog), all of
+them. The server is started from the pinned commit with these and with no other setting.
+Switched ON, where the product's default is off or narrower:
+- LOOM_CODE_GRAPH_STATS_ENABLED=true (default false): the graph statistics of the code index are computed (PageRank
+  and degrees over the graph of the code, the map between tests and sources). The product's standalone deployment
+  example and its development compose file set it true.
+- LOOM_CODE_SEARCH_REPORT_PROSE=true (default false): a long bug report is searched by its prose, without the code
+  blocks and the form lines it pastes. It is the product's documented option for issue prompts, and it shapes the
+  pointer block that arm L's prompt hook puts into an issue prompt.
+- LOOM_MEMORY_SEARCH_DEFAULT_NAMESPACE_SCOPE=all_mine (default this): a memory search that names no scope reads every
+  namespace the caller's credential names, not the addressed one alone. A session's credential names its own memory
+  namespace and its task's code namespace, and no other.
+Switched OFF, so that no session is served what an earlier session left in the server's caches and the index stays the
+one built before the run (an ask can still store its answer whatever these settings say: the guard, below):
+- Caches: LOOM_CODE_SEARCH_MEMO_ENABLED=false (default true; the memo of served code searches),
+  LOOM_EMBEDDING_CACHE_SIZE=0 (default 10000) and LOOM_EMBEDDING_CACHE_SHARED=false (default true; the two tiers of
+  the query-embedding cache), LOOM_CODE_ASK_LLM_CACHE=false (default true), LOOM_CODE_ASK_NEGATIVE_CACHE_TTL_S=0
+  (default 3600) and LOOM_CODE_ASK_CACHE_THRESHOLD=1.0 (default 0.0, the product's own thresholds; at 1.0 only the
+  same question again is a hit) for code.ask, LOOM_MEMORY_ASK_LLM_CACHE_DEFAULT=false (default true) for memory.ask,
+  and LOOM_MEMORY_SEARCH_REINFORCEMENT_WEIGHT=0 (default 0.15; the rank term from earlier recalls).
+- Background work on the code index: LOOM_CODE_INGEST_ENABLED=false (default true; nothing polls the repositories),
+  LOOM_CODE_FETCH_STALE_AFTER_SECONDS=0 (default 3600; an index whose clone is not fetched is not called stale),
+  LOOM_CODE_SCIP_DELTA_ENABLED=false, LOOM_CODE_SCIP_TS_DELTA_ENABLED=false, LOOM_CODE_SCIP_PY_DELTA_ENABLED=false,
+  LOOM_CODE_SCIP_GO_DELTA_ENABLED=false and LOOM_CODE_SCIP_FULL_ENABLED=false (default true; no compiler-tier
+  re-index), LOOM_CODE_CROSSREF_ENABLED=false, LOOM_CODE_BACKPORT_GAPS_ENABLED=false and
+  LOOM_CODE_COVERAGE_NOTIFY_ENABLED=false (default true), LOOM_CODE_MIRROR_WARMUP=false (default true),
+  LOOM_CODE_MIRROR_FETCH_INTERVAL_S=0 (default 300) and LOOM_CODE_MIRROR_GC_INTERVAL_H=0 (default 168): no clone at
+  the server's start, no fetch loop, no collection.
+- The code trace log is off: LOOM_CODE_TRACE_LOG_ENABLED=false, where the product's default is true. Reason: with the
+  log on, the server folds what a session did with a code search's answer into a signal that boosts later code
+  searches of the same code namespace; the stage holds one code namespace a task and runs each task twice in arm L, so
+  the second repetition's session of a task would be ranked with the first's signals of that same task.
+  Consequence: the server stores no decision of the plugin's code hook and no code call, so the product's agent-use
+  report (code.agent_use) and its session timeline (code.session_timeline) are empty for the stage.
+- LOOM_MEMORY_EXTRACT_SESSION_CAPTURES=false (default true): no model reads a session's capture. No pick model is
+  named (the default), so none picks among a prompt's candidates.
+Other:
+- LOOM_EMBEDDING_MODEL=local:bge-small (default fake-ngram-3072, the product's stand-in that needs no model): the
+  stack embeds with a local model, whose directory a second setting names.
+- Six settings name another model than the sessions' at their defaults. The stage sets two of them to the sessions'
+  model: LOOM_MEMORY_EXTRACT_VERIFY_MODELS=claude-sonnet-5-5 (default claude-opus-5-5, a model of the provider whose
+  key the server holds: the check of a capture's facts) and LOOM_SESSION_BRIEF_LLM_MODEL=claude-sonnet-5-5 (default
+  gpt-6-luna: the session brief); both are on the paths of requests the plugin's hooks send, and neither is asked as
+  the hooks send them. Four stay at their defaults: the conflict resolver's judge and the
+  retrieval judge (gpt-6.1-sol), and the rerank of code.bisect_candidates and of tracker.duplicate_check (gpt-6-luna).
+  A session can reach three of them: the conflict resolver through a memory it writes (the resolver is on, and its
+  writes are marked for a judge), and the two reranks by calling their operations; the retrieval judge is off (its
+  sample rate is 0). All four are models of a provider the server holds no key for: for such a model the product
+  builds its stand-in client, which calls no provider and costs nothing, and the marked writes wait unjudged.
+- LOOM_DEPLOYMENT=1 (default false) and an instance label: they mark the server's process, which refuses to start with
+  neither.
+- LOOM_BOOT_MIGRATE=false (default true): the server runs no schema migration when it starts.
+- The provider key of the sessions' model: the server of the paid sessions is given it, as the product's server needs
+  one to run its own model (the stand-in dry run's server is given none and runs the product's stand-in model). No
+  setting names a provider or a model, so the server's model is the product's default for that key, claude-sonnet-5-5;
+  what it costs is arm L's cost (the dollars, above).
+- The token-signing secret (LOOM_JWT_SECRET): the product's default is a development secret that is checked in and
+  that a deployment refuses to start with, so the setting has no default a server can run on; the stack has its own,
+  and its value is not shown.
+- The connection: the server's own address, the address and the credentials of the stack's ClickHouse, the list of the
+  code repositories the index holds, and the label of the build.
+- Named at the start and equal to the product's default: LOOM_BACKGROUND_WORKERS=auto.
+The harness's start settings, as it gives them to the server: LOOM_CODE_SEARCH_MEMO_ENABLED=false,
+LOOM_EMBEDDING_CACHE_SIZE=0, LOOM_EMBEDDING_CACHE_SHARED=false, LOOM_MEMORY_SEARCH_REINFORCEMENT_WEIGHT=0,
+LOOM_MEMORY_SEARCH_DEFAULT_NAMESPACE_SCOPE=all_mine, LOOM_CODE_TRACE_LOG_ENABLED=false, LOOM_CODE_ASK_LLM_CACHE=false,
+LOOM_CODE_ASK_NEGATIVE_CACHE_TTL_S=0, LOOM_CODE_ASK_CACHE_THRESHOLD=1.0, LOOM_MEMORY_ASK_LLM_CACHE_DEFAULT=false,
+LOOM_CODE_FETCH_STALE_AFTER_SECONDS=0, LOOM_CODE_INGEST_ENABLED=false, LOOM_CODE_SCIP_DELTA_ENABLED=false,
+LOOM_CODE_SCIP_TS_DELTA_ENABLED=false, LOOM_CODE_SCIP_PY_DELTA_ENABLED=false, LOOM_CODE_SCIP_GO_DELTA_ENABLED=false,
+LOOM_CODE_SCIP_FULL_ENABLED=false, LOOM_CODE_CROSSREF_ENABLED=false, LOOM_CODE_BACKPORT_GAPS_ENABLED=false,
+LOOM_CODE_COVERAGE_NOTIFY_ENABLED=false, LOOM_DEPLOYMENT=1, LOOM_BACKGROUND_WORKERS=auto,
+LOOM_CODE_GRAPH_STATS_ENABLED=true, LOOM_CODE_SEARCH_REPORT_PROSE=true, LOOM_MEMORY_EXTRACT_SESSION_CAPTURES=false,
+LOOM_MEMORY_EXTRACT_VERIFY_MODELS=claude-sonnet-5-5, LOOM_SESSION_BRIEF_LLM_MODEL=claude-sonnet-5-5.
+

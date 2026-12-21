@@ -35,6 +35,8 @@ from fastapi import APIRouter, Request
 from starlette.responses import StreamingResponse
 
 from server.core import ratelimit, tenant_slots
+from server.core.listed_names import quoted_name
+from server.core.naming import sent_name_refusal
 from server.operations.base import Role
 from server.settings import settings
 from server.tasks.app import wakeups as task_wakeups
@@ -149,17 +151,20 @@ async def _resolve_key(
     after the handlers' authorization rule; an inbox watch then draws the owner
     namespace's task.updates bucket, and once admitted leaves the restricted-access row
     for it. A poster watch names no namespace: a wildcard-org token draws the org's
-    bucket here, which its early charge could not."""
+    bucket here, which its early charge could not. An org name past the bound a call may
+    send is a 422 for every caller, before any check, slot, bucket or read holds it."""
     from server.auth import tenancy
     from server.identity.app.restricted_access import note_restricted_access
     from server.tasks.app.common import _in_scope, _poster_cursor_subject
     from server.tasks.store import repo as repo
 
+    if reason := sent_name_refusal("org", org):
+        raise _err(422, "VALIDATION_FAILED", f"`org`: {reason}", field="org")
     # The poster side reads no namespace, so this is its only check.
     try:
         await tenancy.acted_for_and_held(org, auth)
     except PermissionError as e:
-        message = f"cannot watch org {org!r}: {tenancy.refused_because(e, auth)}"
+        message = f"cannot watch org {quoted_name(org)}: {tenancy.refused_because(e, auth)}"
         raise _err(403, "AUTH_INSUFFICIENT", message) from e
     token_org = ratelimit.caller_org(auth)
     if not token_org:

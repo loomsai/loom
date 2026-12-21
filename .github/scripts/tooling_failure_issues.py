@@ -18,6 +18,7 @@ REPO = "ClickHouse/loom"
 BOT = "github-actions[bot]"
 EVENTS = {"push", "schedule", "workflow_dispatch"}
 FAILURES = {"failure", "timed_out"}
+PAGE = 50
 LOOKUP_BUDGET_S = 120
 WORKFLOWS = {
     "browser-smoke.yml": ("dashboard-browsers", "Dashboard browser smoke"),
@@ -92,7 +93,12 @@ def select_workflows() -> list[str]:
 
 def recent_runs(api: Api, workflow: str) -> list[dict[str, Any]]:
     endpoint = f"actions/workflows/{workflow}/runs"
-    query = urlencode({"branch": "main", "status": "completed", "per_page": 5})
+    # A push to main that waits behind a running ci.yml run is cancelled by the next
+    # push, so the newest completed runs are mostly cancelled ones, which report
+    # nothing. One page of 50 reaches past them while fewer than 50 pushes land during
+    # the running run and the last finished one; a full page with no finished run
+    # fails the sweep instead.
+    query = urlencode({"branch": "main", "status": "completed", "per_page": PAGE})
     # Ask for each trusted event directly so PR runs cannot crowd out a scheduled run.
     matches: list[dict[str, Any]] = []
     for event in EVENTS:
@@ -102,7 +108,11 @@ def recent_runs(api: Api, workflow: str) -> list[dict[str, Any]]:
             if exc.code == 404:
                 return []
             raise
-        matches.extend(run for run in page["workflow_runs"] if trusted(run))
+        rows = page["workflow_runs"]
+        finished = [r for r in rows if trusted(r) and r.get("conclusion") != "cancelled"]
+        if len(rows) >= PAGE and not finished:
+            raise ValueError(f"no finished {event} run among the newest {PAGE}")
+        matches.extend(finished)
     # Compare original run dates so rerunning older commits does not revive stale failures.
     return sorted(matches, key=lambda run: (run["created_at"], run["id"]), reverse=True)
 

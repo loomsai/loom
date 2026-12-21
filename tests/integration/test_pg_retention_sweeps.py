@@ -90,17 +90,11 @@ async def _until_idle(worker: Any, cursor: str = "") -> tuple[dict[str, int], st
 
 
 async def _settled_deliveries(admin: Any, n: int, *, fenced: str | None = None) -> None:
-    """`n` revisions and their settled (taken-over) deliveries, leases a day old."""
-    await admin.execute(
-        "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, version, "
-        "content_sha256, actor, source_class, row, audit) SELECT 'o', 'n', g, '-', "
-        "gen_random_uuid(), 1, 'h', 'a', 'user', '{}', '{}' FROM generate_series(1, $1) g",
-        n,
-    )
+    """`n` settled (taken-over) deliveries, leases a day old."""
     await admin.execute(
         "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_token, "
-        "lease_until, fenced_until) SELECT 'o', 'n', g, 0, 2, "
-        "now() - interval '1 day' + g * interval '1 millisecond', $2::timestamptz "
+        "lease_until, fenced_until, committed_at) SELECT 'o', 'n', g, 0, 2, "
+        "now() - interval '1 day' + g * interval '1 millisecond', $2::timestamptz, now() "
         "FROM generate_series(1, $1) g",
         n,
         None if fenced is None else await admin.fetchval(f"SELECT now() + interval '{fenced}'"),
@@ -120,8 +114,14 @@ async def test_expired_rows_go_across_passes_and_live_ones_stay(
             "expired_evidence": 0,
             "swept_settled": 2_000,
             "swept_staged": 0,
+            "swept_content": 0,
             "swept_delete_checks": 0,
             "expired_delete_checks": 0,
+            "expired_offloads": 0,
+            "swept_conversation_threads_jobs": 0,
+            "swept_conversation_states_jobs": 0,
+            "swept_shared_jobs": 0,
+            "swept_record_jobs": 0,
         }
         assert await admin.fetchval("SELECT count(*) FROM loom.idempotency") == 10
         assert await admin.fetchval("SELECT count(*) FROM loom.memory_deliveries") == 0
@@ -369,6 +369,14 @@ async def test_concurrent_sweepers_delete_no_live_row_and_a_skipped_row_goes_at_
 ) -> None:
     import asyncpg
 
+    from server.knowledge.app import state_retention, thread_retention
+
+    async def no_round(*_: Any, **__: Any) -> thread_retention.Expired:
+        return thread_retention.Expired()
+
+    # The message heads' round reads ClickHouse, whose client this file never connects;
+    # there is no head here to delete.
+    monkeypatch.setattr(state_retention, "walk", no_round)
     # A connection per gathered pass: under a smaller pool cap the passes would queue and
     # one could find the table already swept by the others.
     async with _authority(monkeypatch, pg_pool_max_size=4) as (dsn, admin):

@@ -22,6 +22,7 @@ from server.memory.domain.request_repo import (
     set_request_repo,
 )
 from server.observability import degradations
+from tests.unit._search_plan import NO_DEADLINE, answered, search_plan, turns_found
 from tests.unit.ch_fake import RecordingCH
 
 REPO = "0123456789"
@@ -277,9 +278,7 @@ async def _loom_search(
         return []
 
     async def conversations(*_: Any) -> Any:
-        from server.knowledge.api.models_conversations import ConversationSearchOutput
-
-        return ConversationSearchOutput(hits=[])
+        return turns_found()
 
     async def home(org: str, ns: str, scope: Any) -> tuple[list[str], list[str]]:
         return [ns], []
@@ -296,22 +295,25 @@ async def _loom_search(
     monkeypatch.setattr(fanout, "request_scope", lambda: None)
     monkeypatch.setattr("server.auth.fanout.namespaces_to_search", home)
     monkeypatch.setattr("server.memory.app.loom_search.answer_first.precision_floor", lambda: 0.0)
-    payload = await fanout.search_sections(
-        org="o",
-        namespace="ns",
-        agent="a",
-        query="which tests to skip",
-        top_k=5,
-        tags=[],
-        kinds_first=[],
-        namespace_scope="this",
-        recipe="",
-        bodies="excerpt",
-        page="",
-        explain=False,
-        repo_namespace="",
-        tracker_plan=None,
-        **more,
+    payload, _ = await fanout.search_sections(
+        await search_plan(
+            org="o",
+            namespace="ns",
+            agent="a",
+            query="which tests to skip",
+            top_k=5,
+            tags=[],
+            kinds_first=[],
+            namespace_scope="this",
+            recipe="",
+            bodies="excerpt",
+            page="",
+            explain=False,
+            repo_namespace="",
+            tracker_plan=None,
+            **more,
+        ),
+        NO_DEADLINE,
     )
     return list(payload["memory"]["results"])
 
@@ -354,9 +356,9 @@ def test_search_query_hands_include_scoped_to_the_fanout(
 
     calls: list[dict[str, Any]] = []
 
-    async def sections(**kw: Any) -> dict[str, Any]:
-        calls.append(kw)
-        return {name: {"results": []} for name in ("memory", "knowledge", "profile")}
+    async def sections(plan: Any, deadline: Any) -> Any:
+        calls.append(plan.input.model_dump())
+        return answered({name: {"results": []} for name in ("memory", "knowledge", "profile")})
 
     async def fan(org: str, *_: object) -> Fanout:
         return Fanout(org=org, namespaces=("ns",), cap=32)

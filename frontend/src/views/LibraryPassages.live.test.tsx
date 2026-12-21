@@ -146,6 +146,16 @@ describe("LibraryPassages live sources", () => {
     expect(opts.namespaces).toEqual([]);
   });
 
+  it("names a source's place by its title in a search of one place, before and after a search", async () => {
+    sourcesIn({ docs: [source("wiki")] });
+    vi.mocked(searchKnowledge).mockResolvedValue({ results: [] });
+    const { user } = open({ placeLabel: (n) => (n === "docs" ? "Handbook" : n) });
+    await box("wiki in Handbook");
+    await find(user);
+    await waitFor(() => expect(searchKnowledge).toHaveBeenCalledTimes(1));
+    expect(await box("wiki in Handbook")).toBeInTheDocument();
+  });
+
   it("a picked source's place joins the places searched", async () => {
     sourcesIn({ docs: [source("wiki")], team: [source("drive", { kind: "gdrive" })], ops: [] });
     const { user } = open({ namespaces: ["team", "ops"], everywhere: true });

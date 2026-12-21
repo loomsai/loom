@@ -35,6 +35,7 @@ def test_ids_are_read_as_key_points_inside_the_sources_range(
         "source_revision": "r1",
         "content_sha256": "ab" * 32,
         "searchable": 1,
+        "access_checked_at": "",
     }
     ch = RecordingCH().on("FROM loom.documents", [row])
     asked = [assigned_uri(SOURCE_ID, "page-2"), held, held]

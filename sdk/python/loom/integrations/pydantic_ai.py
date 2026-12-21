@@ -1,7 +1,7 @@
 """Loom as a Pydantic AI toolset.
 
 ``loom_toolset`` returns Loom's agent verbs (``loom_remember``,
-``loom_recall``, ``loom_ask``, ``loom_offload``, ``loom_fetch``,
+``loom_recall``, ``loom_ask``, ``loom_offload``, ``loom_read_parked``,
 ``loom_note``) as a Pydantic AI ``FunctionToolset``, so a model keeps and reads
 long-term memory in Loom during a run::
 

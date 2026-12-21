@@ -103,3 +103,96 @@ def test_the_creators_id_goes_under_each_directory_claim_then_the_trees(
     # The tree's claim even with none listed: a create racing the erasure is
     # rewritten under it. No watermark: the cached tree holds no owner.
     assert held == claims
+
+
+def _records(monkeypatch: pytest.MonkeyPatch, module: Any, name: str, calls: list[str]) -> None:
+    async def _fake(*_a: Any, **_k: Any) -> int:
+        calls.append(name)
+        return 1
+
+    monkeypatch.setattr(module, name, _fake)
+
+
+def test_under_postgres_each_access_step_changes_only_its_own_store(
+    monkeypatch: pytest.MonkeyPatch, held: list[str]
+) -> None:
+    """The grant, group, registry and tree heads and the invitations are erased by the `pg_`
+    steps, under the claims the ClickHouse-only steps hold; the ClickHouse steps change only
+    the rows the heads' copies left frozen, which no writer claims, so a restore of either
+    store replays only its own half."""
+    from server.core import pg
+    from server.identity.app import grants, invites
+
+    calls: list[str] = []
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    for module, name in (
+        (grants, "revoke_subject"),
+        (grants, "forget_granter"),
+        (invites, "forget_maker"),
+        (saga_steps.principal_steps, "delete_grant_rows_of_user"),
+        (saga_steps.principal_steps, "remove_from_frozen_groups"),
+        (saga_steps.principal_steps, "retire_personal_collection_by_user"),
+        (saga_steps.principal_steps, "forget_frozen_owner"),
+        (saga_steps.pg_steps, "delete_pg_grants_by_user"),
+        (saga_steps.pg_groups, "remove_member"),
+        (saga_steps.pg_steps, "mark_pg_step"),
+        (saga_steps.pg_steps, "retire_pg_personal_collection_by_user"),
+        (saga_steps.pg_steps, "forget_pg_collection_owner_by_user"),
+    ):
+        _records(monkeypatch, module, name, calls)
+    monkeypatch.setattr(saga_steps.pg_groups, "member_groups", _listing(["eng"]))
+    monkeypatch.setattr(saga_steps.pg_steps, "pg_collections_created_by", _listing(["col-head"]))
+
+    def run(step: Any) -> tuple[list[str], list[str]]:
+        calls.clear()
+        held.clear()
+        asyncio.run(step(ORG, "bob"))
+        return list(calls), list(held)
+
+    revoke = ["revoke_subject", "forget_granter", "delete_pg_grants_by_user"]
+    assert run(saga_steps._step_revoke_pg_grants_by_user) == (revoke, [])
+    # The invitations' claims are taken inside `forget_maker`, which a stand-in replaces.
+    invitations = ["forget_maker", "mark_pg_step"]
+    assert run(saga_steps._step_forget_pg_invite_maker_by_user) == (invitations, [])
+    frozen = ["delete_grant_rows_of_user"]
+    assert run(saga_steps._step_revoke_grants_by_user) == (frozen, [])
+    groups = ["remove_member", "mark_pg_step"]
+    assert run(saga_steps._step_remove_from_pg_groups_by_user) == (groups, ["group eng"])
+    frozen = ["remove_from_frozen_groups"]
+    assert run(saga_steps._step_remove_from_groups_by_user) == (frozen, [])
+    personal = [f"account {personal_name(ORG, 'user:bob')}"]
+    retire = ["retire_pg_personal_collection_by_user"]
+    assert run(saga_steps._step_retire_pg_personal_collection_by_user) == (retire, personal)
+    assert run(saga_steps._step_retire_personal_collection_by_user) == ([], [])
+    forget = ["forget_pg_collection_owner_by_user"]
+    claims = ["account col-head", f"tree {ORG}"]
+    assert run(saga_steps._step_forget_pg_collection_owner_by_user) == (forget, claims)
+    assert run(saga_steps._step_forget_collection_owner_by_user) == (["forget_frozen_owner"], [])
+
+
+def _listing(names: list[str]) -> Any:
+    async def _fake(*_a: Any, **_k: Any) -> list[str]:
+        return names
+
+    return _fake
+
+
+def test_the_user_steps_revoke_says_it_is_an_erasures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when the step's revoke is sent as a writer's: a row an erasure rewrote would be
+    dated by the clock, and the check after a failover would count it as a later write."""
+    from server.identity.app import grants
+
+    seen: dict[str, Any] = {}
+
+    async def revoke(org: str, subject: str, *, actor: str, erasure: bool = False) -> int:
+        seen.update(revoked=subject, erasure=erasure)
+        return 2
+
+    async def forget(org: str, granter: str) -> int:
+        seen["forgotten"] = granter
+        return 1
+
+    monkeypatch.setattr(grants, "revoke_subject", revoke)
+    monkeypatch.setattr(grants, "forget_granter", forget)
+    assert asyncio.run(saga_steps._revoke_and_forget_granter(ORG, "user:bob")) == 2
+    assert seen == {"revoked": "user:bob", "erasure": True, "forgotten": "user:bob"}

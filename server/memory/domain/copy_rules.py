@@ -44,7 +44,9 @@ STOPPED_LISTED = 100
 # not a setting: a team namespace's readers are counted in tens; the bound caps the count's state
 MAX_SERVED_READERS = 20
 # The longest window a `served_to` condition looks back over, in days.
-# not a setting: read receipts are kept longer than this, so a window never outlives them
+# `retention_read_receipts_days` accepts no fewer days, so a window never outlives the
+# receipts it counts.
+# not a setting: the setting's floor follows it (tests/unit/test_retention_overrides.py)
 MAX_SERVED_DAYS = 90
 # Types whose rows are not copied one by one: a profile is one person's, and a
 # definition is published through its own review.
@@ -53,8 +55,24 @@ UNCOPIED_TYPES = frozenset({"profile", "definition"})
 # The event type of the audit row a preview or a run of a rule leaves in the
 # destination namespace.
 RUN_EVENT = "memory.copy_rule.run"
-# The fields of that row's subject that record a write into the destination, and who
-# and what made the run: every reader of the destination reads them.
+# The audit and ledger rows that name a copy's source namespace in `from_namespace`: a
+# rule's runs, its saves, and a copy made by `memory.copy_to` or `memory.cross_promote`.
+# A reader of either is told the source only when it reads it (`caller_audit_subject`).
+SOURCE_NAMING_EVENTS = frozenset(
+    {RUN_EVENT, "memory.copy_rule.set", "memory.copy_to", "memory.cross_promote"}
+)
+# The fields of such a row that name the source: its namespace, and the id of the source
+# row a cross-namespace promotion copied.
+SOURCE_FIELDS = ("from_namespace", "from_memory_id")
+# The arguments of such a call's ledger row that name the source: the request's
+# `from_namespace`, and a run answer's, which the ledger keeps as `out_from_namespace`.
+LEDGER_SOURCE_FIELDS = ("from_namespace", "out_from_namespace")
+# The ledger rows that name a source in those arguments: a copy's, and a skill fork's,
+# filed under the fork's namespace with the original's in `from_namespace`.
+LEDGER_SOURCE_EVENTS = SOURCE_NAMING_EVENTS | {"skill.fork"}
+# The fields of a run's subject that record a write into the destination, and who and
+# what made the run: every reader of the destination reads them, but the source's name,
+# which `unnamed_source` blanks for a caller who does not read the source.
 RUN_SUBJECT_KEPT = (
     "rule_id",
     "revision",
@@ -89,6 +107,13 @@ def scoped_run_subject(subject: Mapping[str, Any]) -> dict[str, Any]:
     is classed."""
     kept = {name: subject[name] for name in RUN_SUBJECT_KEPT if name in subject}
     return {**kept, "source_counts": "withheld"}
+
+
+def unnamed_source(
+    fields: Mapping[str, Any], names: tuple[str, ...] = SOURCE_FIELDS
+) -> dict[str, Any]:
+    """`fields` with each of `names` it holds blanked."""
+    return {**fields, **{name: "" for name in names if name in fields}}
 
 
 _Text = Annotated[str, Field(min_length=1, max_length=256)]
@@ -195,9 +220,11 @@ def schedule_live(row: Mapping[str, Any]) -> bool:
     )
 
 
-# What starts an unattended run: the rule's schedule, or a request for one run.
-RUN_TRIGGERS = ("schedule", "request")
-# The outcomes of an unattended run and the reason codes each one takes: the closed set
+# What starts a run nobody is present for: the rule's schedule, or a request for one run.
+UNATTENDED_TRIGGERS = ("schedule", "request")
+# What starts any run: those, or the owner, who runs the rule themselves (`manual`).
+RUN_TRIGGERS = (*UNATTENDED_TRIGGERS, "manual")
+# The outcomes of a run and the reason codes each one takes: the closed set
 # `loom.memory_copy_rule_runs` stores. `ran` evaluated the rule and proposed what its
 # bound allowed; `waiting` proposed nothing, the rule holding its bound of undecided
 # proposals; `refused` is a state the owner or an administrator changes; `failed` is
@@ -228,7 +255,7 @@ RUN_REASONS: dict[str, tuple[str, ...]] = {
         "error",
     ),
 }
-# A rule whose last unattended run failed is due again this long after that run's
+# A rule whose last run failed is due again this long after that run's
 # start, whatever its interval.
 # not a setting: one retry an hour is the pace of the shortest interval a rule takes
 RETRY_AFTER_FAILED = timedelta(hours=1)

@@ -48,11 +48,12 @@ async def _chunk(
     model: str = MODEL,
     gone: bool = False,
     hidden: bool = False,
+    headed: bool = True,
 ) -> None:
-    """One embedded chunk: `head` its first values, the rest 0."""
-    meta = json.dumps(
-        {"section_idx": section, "section_path": path or ["Guide"], "char_start": start}
-    )
+    """One embedded chunk: `head` its first values, the rest 0; `headed=False` for a chunk
+    of a document with no headings, whose metadata holds no section keys."""
+    sectioned = {"section_idx": section, "section_path": path or ["Guide"]} if headed else {}
+    meta = json.dumps({**sectioned, "char_start": start})
     await ch.execute(
         "INSERT INTO loom.chunks (org, namespace, source_uri, chunk_idx, content, tags,"
         " chunk_metadata, doc_superseded_at, embedding_model, embedding_dim, embedding,"
@@ -141,6 +142,21 @@ async def test_the_spans_are_the_long_sections_of_the_versions_compared(ch: Kept
         ("h.md", 0, 0, 600),
     ]
     assert json.loads(spans[0]["path_raw"]) == ["Guide", "Setup"]
+
+
+async def test_a_headingless_document_s_section_is_the_text_its_chunks_cover(
+    ch: KeptCH,
+) -> None:
+    """Fails when the chunks of a document with no headings count as the longest of them
+    alone: each records where it starts, so the one section is all the text they cover."""
+    for idx, start in enumerate((0, 250)):
+        await _chunk(ch, "n.md", idx, [1.0], start=start, chars=300, headed=False)
+    spans = await store.section_spans(
+        "acme", "docs", model=MODEL, versions=[("n.md", 1)], min_chars=400, limit=10, ch=ch
+    )
+    assert [(s["source_uri"], s["path_raw"], s["char_start"], s["chars"]) for s in spans] == [
+        ("n.md", "", 0, 550)
+    ]
 
 
 async def test_a_page_of_vectors_decodes_into_what_was_stored(ch: KeptCH) -> None:

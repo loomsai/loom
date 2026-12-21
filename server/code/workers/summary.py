@@ -27,7 +27,7 @@ from server.code.domain.index.card_selection import (
     split_csv,
     twin_rows,
 )
-from server.core import org_registry
+from server.core import governance_journal, org_registry
 from server.llm import customer
 from server.observability.genai import staged
 from server.settings import settings
@@ -68,7 +68,7 @@ async def _summarize(llm: Any, path: str, excerpts: str) -> str:
 
 async def run_pass() -> CodeSummaryResult:
     result = CodeSummaryResult()
-    with record_pass("code_summary") as rec:
+    with record_pass("code_summary") as rec, governance_journal.not_journalled("code.reindex"):
         await _run(result)
         rec.outcome = {
             "cards_written": result.cards_written,

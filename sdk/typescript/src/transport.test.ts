@@ -144,8 +144,10 @@ describe("Transport", () => {
     for (const code of [
       "ANALYSIS_UNAVAILABLE",
       "CODED_WIDTH_MISMATCH",
+      "EGRESS_REFUSED",
       "GATEWAY_REQUIRED",
       "MODEL_CALL_UNATTRIBUTED",
+      "MODEL_ENDPOINT_INSECURE",
       "TENANCY_REFUSED",
     ]) {
       sleeps.length = 0;
@@ -157,6 +159,24 @@ describe("Transport", () => {
       expect(calls.length).toBe(1);
       expect(sleeps.length).toBe(0);
     }
+  });
+
+  it("never resends a provider past the server's retry share: a resend adds to the load it sheds", async () => {
+    sleeps.length = 0;
+    const detail = {
+      code: "RETRY_BUDGET_EXHAUSTED",
+      message: "provider failing",
+      category: "dependency",
+      retryable: true,
+      retry_after_s: 57,
+    };
+    const { t, calls } = transport([
+      { status: 503, body: { detail } },
+      { status: 200, body: {} },
+    ]);
+    await expect(t.post("memory.set", {})).rejects.toMatchObject({ code: detail.code, retryable: true });
+    expect(calls.length).toBe(1);
+    expect(sleeps.length).toBe(0);
   });
 
   it("names the unreachable base URL and sets code NETWORK when fetch itself fails", async () => {
@@ -472,9 +492,25 @@ describe("Transport answers for another time", () => {
   });
 
   it("returns an answer that carries coverage", async () => {
-    const answer = { found: false, verdict: "no_recorded_assertion", coverage: { complete: true } };
+    const answer = {
+      found: false,
+      verdict: "no_recorded_assertion",
+      coverage: { clock: "record", complete: true },
+    };
     const { t } = transport([{ status: 200, body: answer }]);
     expect(await t.post("memory.get", { memory_key: "k", known_as_of: at })).toEqual(answer);
+  });
+
+  // Fails when a present-time block, which `search.query` answers on every request, is
+  // taken for the answer at the time the request asked.
+  it("raises when a time field is answered by a present-time block", async () => {
+    const present = { memory: { results: [] }, coverage: { complete: true, summary: "x" } };
+    const { t } = transport([{ status: 200, body: present }]);
+    const err = await t.post("search.query", { query: "q", known_as_of: at }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PastTimeNotAnswered);
+    expect((err as PastTimeNotAnswered).fields).toEqual(["known_as_of"]);
+    const { t: today } = transport([{ status: 200, body: present }]);
+    expect(await today.post("search.query", { query: "q" })).toEqual(present);
   });
 
   it.each([

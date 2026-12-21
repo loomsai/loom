@@ -16,15 +16,17 @@ const ROWS = 100;
 // The count is of the elements under `<body>`: `<head>` holds one `<link>` for each chunk
 // the page preloads, which no row costs. The Memories count varies by a node between runs
 // and the Library count by none, so each budget sits close to what this spec measures (its
-// `dom_nodes` annotation: 3,180 or 3,181 for Memories, 3,551 for Library): about one and a
-// half more nodes per row trip the Memories budget, and one more node trips the Library
-// budget. A Library row's More button is always drawn, since its menu shows without a hover.
-// The Library's Dates button is drawn in both places the page puts its controls, 15 elements
-// each; the row of 21 it opens is not in the count, since it mounts when opened.
+// `dom_nodes` annotation: 3,199 for Memories, 3,548 for Library): about one and a third
+// more nodes per row trip the Memories budget, and eleven more nodes trip the Library
+// budget. Both pages draw the rail, whose Flow entry is 16 elements (its link, hint, icon
+// and label). A Library row's More button is always drawn, since its menu shows without a
+// hover.
+// The Library's Dates button, 15 elements, is drawn once, as are its Filters and Recently
+// deleted buttons; the row of 21 Dates opens and the Filters menu are not in the count, since
+// they mount when opened. Filters is drawn whatever the rows hold.
 // The Checks toggle, 6 elements, is drawn for a person who may run the document check, as
-// this spec's token may; the check it opens mounts when opened. The Holds hidden text
-// filter, 3 elements, is drawn once whatever the rows hold.
-const NODE_BUDGET = { memories: 3334, library: 3551 };
+// this spec's token may; the check it opens mounts when opened.
+const NODE_BUDGET = { memories: 3334, library: 3558 };
 // Long tasks vary with the runner, so their budget is about four times what the pages cost
 // at 4x CPU.
 const LONG_TASK_BUDGET_MS = 2500;
@@ -163,7 +165,7 @@ test("Memories with 100 rows: DOM nodes and long tasks within budget at 4x CPU",
 
 test("Library with 100 rows: DOM nodes and long tasks within budget at 4x CPU", async ({ page }) => {
   await installApi(page, { knowledgeRows: ROWS });
-  const m = await renderBudget(page, "/library", "Library", /^Runbook \d+: lane \d recovery$/, ROWS);
+  const m = await renderBudget(page, "/documents", "Documents", /^Runbook \d+: lane \d recovery$/, ROWS);
   expect(m.shown, "every row is in the DOM").toBe(ROWS);
   expect(
     m.nodes,
@@ -333,7 +335,7 @@ test("the shell issues no scrollTo on a fresh boot", async ({ page }) => {
 // The Library page asks for the eleven fields its rows read; the 24 kB content_preview no row renders stays on the server.
 test("the Library list asks for the fields its rows read and no content preview", async ({ page }) => {
   const calls = await installApi(page, { knowledgeRows: 12 });
-  await page.goto("/library", { waitUntil: "domcontentloaded" });
+  await page.goto("/documents", { waitUntil: "domcontentloaded" });
   await expect(page.getByText("Runbook 0: lane 0 recovery")).toBeVisible();
   await expect.poll(() => calls.knowledge.length).toBeGreaterThanOrEqual(1);
   const fields = stringArray(calls.knowledge[0].fields) ?? [];
@@ -470,10 +472,10 @@ test("Runs: typing and clearing the search stay under the INP budget at 4x with 
 test("Library: typing and clearing the search stay under the INP budget at 4x with 100 documents", async ({ page }) => {
   await installApi(page, { knowledgeRows: 100 });
   const cdp = await watchInteractions(page);
-  await page.goto("/library", { waitUntil: "domcontentloaded" });
+  await page.goto("/documents", { waitUntil: "domcontentloaded" });
   await expect(page.locator("main").getByText("Runbook 99: lane 4 recovery")).toBeVisible();
   await page.waitForTimeout(2000);
-  const box = page.getByLabel("Search library");
+  const box = page.getByLabel("Search documents");
   await worstInteraction(page, "type", () => typeInto(box, "lane 4"));
   await worstInteraction(page, "clear", () => box.fill(""));
   await cdp.detach();

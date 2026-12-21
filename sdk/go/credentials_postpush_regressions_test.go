@@ -214,11 +214,11 @@ func TestCredentialCancelledExchangePreservesErrorAndTokens(t *testing.T) {
 					t.Fatal(lockErr)
 				}
 				lock.close()
-				data, readErr := readCredentialFile(path)
+				data, readErr := readCredentialFile(path, "")
 				if readErr != nil {
 					t.Fatal(readErr)
 				}
-				entry, _, entryErr := data.entry("work")
+				entry, _, entryErr := data.entry("work", "")
 				want := ""
 				if success {
 					want = "new-refresh"

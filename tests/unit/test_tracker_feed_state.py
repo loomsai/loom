@@ -156,7 +156,7 @@ async def test_a_key_linear_refuses_reports_credential(monkeypatch: pytest.Monke
     async def refuse(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise linear.CredentialRefused("tracker feed", "credential_refused", status=401)
 
-    monkeypatch.setattr(linear_feed.linear, "graphql", refuse)
+    monkeypatch.setattr(linear_feed.linear, "graphql_undrawn", refuse)
     with pytest.raises(FeedTokenRefused) as caught:
         await linear_feed._query("key", "query", {})
 
@@ -183,7 +183,7 @@ async def test_another_linear_failure_reports_provider(
     async def fail(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise failure
 
-    monkeypatch.setattr(linear_feed.linear, "graphql", fail)
+    monkeypatch.setattr(linear_feed.linear, "graphql_undrawn", fail)
     with pytest.raises(FeedProviderError) as caught:
         await linear_feed._query("key", "query", {})
 

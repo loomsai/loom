@@ -316,7 +316,7 @@ async def test_a_verified_email_is_granted_under_its_handle(world: World) -> Non
 
 @pytest.mark.asyncio
 async def test_a_handle_no_account_holds_is_refused_and_writes_nothing(world: World) -> None:
-    with pytest.raises(NotFoundError, match="no account in o signs in as 'robinn'"):
+    with pytest.raises(NotFoundError, match="no account in 'o' signs in as 'robinn'"):
         await invite("robinn")
     assert world.grants == [] and world.invites == {}
 
@@ -1222,7 +1222,7 @@ async def test_an_expired_or_cancelled_link_admits_nobody(world: World) -> None:
         ("sa:bot", "o", True, "", "a person"),
         ("bot", "o", True, "", "a person"),  # a service account's token, its subject unprefixed
         ("group:eng", "o", False, "", "a person"),
-        ("robin", "other", False, "", "sign in to o"),
+        ("robin", "other", False, "", "sign in to 'o'"),
         # A trusted caller acting for robin, whatever its own token: robin signs in himself.
         ("robin", "o", False, "gateway", "a person"),
         ("robin", "o", True, "gateway", "a person"),
@@ -1252,7 +1252,7 @@ async def test_an_org_wildcard_or_other_org_token_is_refused_at_accept(
             subject="robin", org=org, namespaces=("*",), roles=(role,), is_service_account=False
         )
     )
-    with pytest.raises(ValidationError, match="sign in to o"):
+    with pytest.raises(ValidationError, match="sign in to 'o'"):
         await accept(secret)
     assert world.invites[domain.invite_id(secret)].state == "open"
 
@@ -1420,6 +1420,94 @@ async def test_the_admitted_emails_are_sent_side_by_side(
         admins=["ann", "bea", "cy", "dee"],
     )
     assert most == 4
+
+
+@pytest.mark.asyncio
+async def test_a_removal_for_good_says_which_source_lost_how_many_and_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The source, the counts and the reason; never a title, an address or who asked. A
+    copy a legal hold keeps, or one still being deleted, is not said to be gone, and a
+    mirrored source's counts are withheld."""
+    sent: list[Any] = []
+    monkeypatch.setattr(mail, "_send", sent.append)
+    monkeypatch.setattr(settings, "mail_from", "Loom <loom@example.com>")
+    args = {"source": "decks", "namespace": "team", "reason": "privacy", "url": "https://x/library"}
+    assert await mail.send_privacy_removal("ann@example.com", counts=mail.RemovalCounts(3), **args)
+    assert sent[0]["Subject"] == "Documents removed for good in team on Loom"
+    assert sent[0].get_content() == (
+        "3 documents of the source decks in the Loom namespace team are removed for good "
+        "(privacy) and cannot be restored.\n\n"
+        "The source's documents in Loom:\nhttps://x/library\n"
+    )
+    counts = mail.RemovalCounts(5, held=1, pending=2)
+    assert await mail.send_privacy_removal("ann@example.com", counts=counts, **args)
+    assert (
+        sent[1]
+        .get_content()
+        .startswith(
+            "5 documents of the source decks in the Loom namespace team are removed for good "
+            "(privacy) and cannot be restored. 1 is under a legal hold and deleted when the hold "
+            "is released. 2 are still being deleted.\n"
+        )
+    )
+    assert await mail.send_privacy_removal("ann@example.com", counts=None, **args)
+    shown = sent[2].get_content()
+    assert shown.startswith("The documents of the source decks in the Loom namespace team are")
+    assert "legal hold" in shown and not any(c.isdigit() for c in shown.split("\n")[0])
+
+
+@pytest.mark.asyncio
+async def test_a_removal_for_good_emails_each_admin_with_an_account_email(
+    world: World, admins: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Counted against the person who removed them, under the same limits as a join
+    request, and linked to the Documents page. The removal's own budget shape still
+    prices its request: `mail` is a join request's."""
+    from server.identity.app import admin_mail
+    from server.observability.budget_shape import current_budget_shape, note_budget_shape
+
+    told: list[dict[str, Any]] = []
+
+    async def listed(ch: Any, org: str, namespace: str) -> list[str]:
+        return ["ann", "ci-bot", "bea"]
+
+    async def removal(to: str, **kw: Any) -> bool:
+        told.append({"to": to, **kw})
+        return True
+
+    monkeypatch.setattr(admin_mail, "list_namespace_admins", listed)
+    monkeypatch.setattr(mail, "send_privacy_removal", removal)
+    note_budget_shape("for_good")
+    await admin_mail.tell_source_admins(
+        "o", "team", source="decks", documents=2, held=1, reason="legal"
+    )
+    assert current_budget_shape() == "for_good"
+    assert sorted(m["to"] for m in told) == ["ann@example.com", "bea@example.com"]
+    assert told[0]["url"] == "https://loom.example/library?namespace=team&sources=open"
+    assert told[0]["counts"] == mail.RemovalCounts(2, held=1)
+    assert sorted(world.mail_asked) == [
+        ("o", "pat", "ann@example.com"),
+        ("o", "pat", "bea@example.com"),
+    ]
+    # A mirror's counts are withheld; a removal that found no copy tells nobody.
+    told.clear()
+    await admin_mail.tell_source_admins(
+        "o", "team", source="decks", documents=2, withheld=True, reason="legal"
+    )
+    assert [m["counts"] for m in told] == [None, None]
+    told.clear()
+    await admin_mail.tell_source_admins("o", "team", source="decks", documents=0, reason="legal")
+    assert told == []
+    # A read that fails tells nobody and fails nothing.
+
+    async def unread(ch: Any, org: str, namespace: str) -> list[str]:
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(admin_mail, "list_namespace_admins", unread)
+    told.clear()
+    await admin_mail.tell_source_admins("o", "team", source="decks", documents=2, reason="legal")
+    assert told == []
 
 
 @pytest.mark.asyncio
@@ -1778,6 +1866,29 @@ def test_a_from_value_that_names_no_single_address_is_refused_at_load() -> None:
     ):
         with pytest.raises(ValidationError, match="mail_from"):
             Settings(_env_file=None, mail_from=sender)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "error", [IndexError("string index out of range"), AttributeError("token_type")]
+)
+def test_a_from_value_the_header_parser_cannot_read_is_refused_at_load(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """What Python 3.12.0 to 3.12.3 do for `loom@` and for a display name that ends in a
+    `.` right before its `<`, on every interpreter: the load names the setting."""
+    from email.headerregistry import AddressHeader
+
+    from pydantic import ValidationError
+
+    from server.settings import Settings
+
+    def unreadable(value: str) -> None:
+        raise error
+
+    monkeypatch.setattr(AddressHeader, "value_parser", staticmethod(unreadable))
+    # A value every interpreter accepts, so only the stand-in's error refuses it.
+    with pytest.raises(ValidationError, match="mail_from"):
+        Settings(_env_file=None, mail_from="Loom <loom@example.com>")  # type: ignore[call-arg]
 
 
 class _SMTP:

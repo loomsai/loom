@@ -114,7 +114,7 @@ describe("the Catch up tab", () => {
     expect(screen.getByRole("heading", { name: /server\/tasks\/app\// })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: /server\/tasks\/domain\// })).toBeInTheDocument();
     expect(container).toHaveTextContent(
-      "Since Nov 13, the last 30 days (no catch-up of yours here in the last 190 days), folder server/tasks/",
+      "Since Nov 13, the last 30 days (no catch-up of yours is still saved here), folder server/tasks/",
     );
     expect(window.location.search).toBe("?repo=code-app&tab=catch-up&scope=prefix:server/tasks/");
     expect(await axeViolations(container)).toEqual([]);

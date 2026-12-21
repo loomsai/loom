@@ -18,39 +18,17 @@ from server.code.api.models_history import CodeBisectCandidatesInput, CodeBisect
 from server.code.app import bisect as h
 from server.tracker.app import binding
 from server.tracker.domain import bisect as bi
-from server.tracker.domain.errors import TrackerUnavailable
+from tests.unit.bisect_world import (
+    BODY,
+    SRC,
+    STATS,
+    BisectRepo,
+    BisectSource,
+    issue_record,
+    scan_prs,
+)
 
 ORG, NS, QA = "clickhouse", "code-clickhouse", "tracker-clickhouse"
-SRC = "src/Storages/MergeTree/MergeTreeData.cpp"
-
-BODY = """Wrong results with `ORDER BY sqrt(c0)`: `KeyCondition` drops rows.
-cc @MorganLee please look
-<!-- ch-version-info:start -->
-### Version info
-- Resolved by: #106507
-<!-- ch-version-info:end -->
-_ClickGap · Finding: `h_issue_106262`_
-<!-- clickgap-triage v1
-introduced_by_pr: 89982
-introduced_at_commit: edae50c1670d131c06cf036ac174690cc48191af
-tagged_owners:
-  - login: averymorganlee
-    kind: introducer_author
--->
-KeyCondition checkInHyperrectangle index_granularity KeyCondition allow_suspicious_indices
-edae50c1670d131c06cf036ac174690cc48191af"""
-
-STATS = {
-    "n": 22251,
-    "df": {
-        "keycondition": 200,
-        "index": 5000,
-        "granularity": 3000,
-        "allow": 4000,
-        "suspicious": 800,
-        "indices": 1500,
-    },
-}
 
 
 # ---- pure helpers -------------------------------------------------------------
@@ -159,135 +137,9 @@ def test_a_widened_scan_is_a_scope_not_a_missing_input() -> None:
 # ---- handler -------------------------------------------------------------------
 
 
-class _Repo:
-    async def symbols_by_name(self, org, ns, name, *, limit=50):
-        return [{"path": SRC}] if "loadDataParts" in name else []
-
-    async def pr_records_by_number(self, org, ns, numbers):
-        return {}
-
-
-class _Source:
-    def __init__(
-        self,
-        issue: dict[str, Any],
-        *,
-        edges=None,
-        prs=None,
-        dirs=None,
-        changes=None,
-        stats=None,
-        text: str = BODY,
-    ) -> None:
-        self.issue, self.edges, self.prs = issue, edges or [], prs or []
-        self.dirs, self.changes, self.stats, self.text = dirs or [], changes or {}, stats, text
-        self.scan: dict[str, Any] | None = None
-        self.calls: list[str] = []
-
-    def repos(self):
-        return ["ClickHouse/ClickHouse"]
-
-    async def items_by_number(self, org, ns, nums):
-        self.calls.append("items")
-        return {n: self.issue for n in nums if n == self.issue["number"]}
-
-    async def edges_from(self, org, ns, refs, rels=None, *, budget_ms=None):
-        self.calls.append("edges")
-        self.rels = rels
-        return list(self.edges)
-
-    async def issue_text(self, org, ns, number, *, chars=6000):
-        return self.text
-
-    async def token_stats(self, org, ns):
-        self.calls.append("vocab")
-        if self.stats == "down":
-            raise TrackerUnavailable("vocab timeout")
-        return dict(self.stats or {})
-
-    async def component_dirs(self, org, ns, component, *, limit=8, min_lift=1.5):
-        self.calls.append(f"dirs:{component}:{limit}:{min_lift}")
-        return [{"dir": d, "prs": 10, "lift": 3.0} for d in self.dirs]
-
-    async def pr_change(self, org, ns, number):
-        self.calls.append(f"change:{number}")
-        return self.changes.get(number)
-
-    async def merged_prs_touching(
-        self,
-        org,
-        ns,
-        paths,
-        versions,
-        *,
-        symbols=None,
-        patterns=None,
-        dirs=None,
-        scope_patterns=None,
-        pattern_weights=None,
-        limit=20,
-        before=None,
-        after=None,
-    ):
-        self.scan = {
-            "paths": list(paths),
-            "versions": list(versions),
-            "dirs": list(dirs or []),
-            "scope_patterns": list(scope_patterns or []),
-            "pattern_weights": dict(pattern_weights or {}),
-            "patterns": list(patterns or []),
-        }
-        return list(self.prs)
-
-
-def _issue(**kw: Any) -> dict[str, Any]:
-    base = {
-        "repo": "ClickHouse/ClickHouse",
-        "number": 106262,
-        "is_pr": 0,
-        "title": "Wrong results",
-        "primary_component": "SkipIndex",
-        "reproduces_on": ["master", "26.6", "26.5"],
-        "clean_on": ["26.3"],
-        "affected_versions": [],
-        "introduced_commit": "",
-        "labels": [],
-    }
-    return {**base, **kw}
-
-
-def _prs() -> list[dict[str, Any]]:
-    return [
-        {
-            "pr_number": 700,
-            "title": "Fix KeyCondition",
-            "author": "a",
-            "matched_paths": [],
-            "added_patterns": ["checkInHyperrectangle"],
-            "matched_patterns": ["checkInHyperrectangle"],
-            "merged_at": datetime(2026, 4, 1),
-            "minor_version": "26.5",
-            "has_test": 1,
-            "url": "u/700",
-        },
-        {
-            "pr_number": 701,
-            "title": "Tune granularity",
-            "author": "b",
-            "matched_paths": [],
-            "added_patterns": ["index_granularity"],
-            "matched_patterns": ["index_granularity"],
-            "merged_at": datetime(2026, 4, 2),
-            "minor_version": "26.5",
-            "has_test": 0,
-            "url": "u/701",
-        },
-    ]
-
-
 @pytest.fixture
 def wired(monkeypatch):
-    monkeypatch.setattr(h, "CodeRepo", lambda: _Repo())
+    monkeypatch.setattr(h, "CodeRepo", lambda: BisectRepo())
     monkeypatch.setattr(h, "require_code_intel", lambda: None)
     monkeypatch.setattr(h, "schedule_code_trace", lambda **kw: None)
 
@@ -305,7 +157,7 @@ def wired(monkeypatch):
 
     monkeypatch.setattr(qs, "TrackerSource", lambda org, ns: holder["src"])
 
-    def use(src: _Source) -> _Source:
+    def use(src: BisectSource) -> BisectSource:
         holder["src"] = src
         return src
 
@@ -320,7 +172,9 @@ def _inp(**kw: Any) -> CodeBisectCandidatesInput:
 
 @pytest.mark.asyncio
 async def test_frameless_issue_is_bounded_by_patterns_component_and_ranked_by_idf(wired) -> None:
-    src = wired(_Source(_issue(), prs=_prs(), dirs=["src/Storages/MergeTree/"], stats=STATS))
+    src = wired(
+        BisectSource(issue_record(), prs=scan_prs(), dirs=["src/Storages/MergeTree/"], stats=STATS)
+    )
     out = await h.handle_code_bisect_candidates(_inp())
     assert out.verdict == "candidates" and out.causes == []
     assert out.widened_by == ["component", "patterns"] and out.scope == "directory"
@@ -348,7 +202,11 @@ async def test_frameless_issue_is_bounded_by_patterns_component_and_ranked_by_id
 
 @pytest.mark.asyncio
 async def test_master_only_issue_draws_the_window_after_the_clean_release(wired) -> None:
-    src = wired(_Source(_issue(reproduces_on=["master"], clean_on=["26.5", "26.4"]), prs=_prs()))
+    src = wired(
+        BisectSource(
+            issue_record(reproduces_on=["master"], clean_on=["26.5", "26.4"]), prs=scan_prs()
+        )
+    )
     out = await h.handle_code_bisect_candidates(_inp(wideners=["patterns"]))
     assert out.window == "master_after_clean" and out.versions_searched == ["26.6", "26.7", "26.8"]
     assert out.bad_version == "" and out.good_version == "26.5"
@@ -395,7 +253,11 @@ async def test_the_records_fix_seeds_the_paths_and_a_backport_never_does(wired) 
             "files": [SRC, "tests/queries/0_stateless/1.sql", "src/Core/Settings.cpp"],
         },
     }
-    src = wired(_Source(_issue(primary_component=""), edges=edges, prs=_prs(), changes=changes))
+    src = wired(
+        BisectSource(
+            issue_record(primary_component=""), edges=edges, prs=scan_prs(), changes=changes
+        )
+    )
     out = await h.handle_code_bisect_candidates(_inp())
     assert out.fix_candidate is not None and out.fix_candidate["pr_number"] == 801
     assert out.fix_candidate["source"] == "record" and "files" not in out.fix_candidate
@@ -410,7 +272,9 @@ async def test_the_records_fix_seeds_the_paths_and_a_backport_never_does(wired) 
 
 @pytest.mark.asyncio
 async def test_no_wideners_answers_unknown_with_no_resolved_paths(wired) -> None:
-    src = wired(_Source(_issue(), prs=_prs(), dirs=["src/Storages/MergeTree/"], stats=STATS))
+    src = wired(
+        BisectSource(issue_record(), prs=scan_prs(), dirs=["src/Storages/MergeTree/"], stats=STATS)
+    )
     out = await h.handle_code_bisect_candidates(_inp(wideners=[]))
     assert out.verdict == "unknown" and out.causes == ["no_resolved_paths"]
     assert out.widened_by == [] and src.scan is None
@@ -434,20 +298,20 @@ async def test_rescan_runs_the_scan_although_the_record_names_a_culprit(wired) -
         }
     ]
     src = wired(
-        _Source(
-            _issue(introduced_commit="abc123"),
+        BisectSource(
+            issue_record(introduced_commit="abc123"),
             edges=edges,
-            prs=_prs(),
+            prs=scan_prs(),
             dirs=["src/Storages/MergeTree/"],
         )
     )
     out = await h.handle_code_bisect_candidates(_inp())
     assert out.verdict == "already_bisected" and src.scan is None and out.candidates == []
     src = wired(
-        _Source(
-            _issue(introduced_commit="abc123"),
+        BisectSource(
+            issue_record(introduced_commit="abc123"),
             edges=edges,
-            prs=_prs(),
+            prs=scan_prs(),
             dirs=["src/Storages/MergeTree/"],
             stats=STATS,
         )
@@ -461,7 +325,7 @@ async def test_rescan_runs_the_scan_although_the_record_names_a_culprit(wired) -
 
 @pytest.mark.asyncio
 async def test_a_vocabulary_outage_keeps_the_count_ranking(wired) -> None:
-    src = wired(_Source(_issue(primary_component=""), prs=_prs(), stats="down"))
+    src = wired(BisectSource(issue_record(primary_component=""), prs=scan_prs(), stats="down"))
     out = await h.handle_code_bisect_candidates(_inp(wideners=["patterns"]))
     assert out.verdict == "candidates" and out.pattern_weights == {}
     assert src.scan is not None and src.scan["pattern_weights"] == {}
@@ -472,9 +336,9 @@ async def test_a_vocabulary_outage_keeps_the_count_ranking(wired) -> None:
 @pytest.mark.asyncio
 async def test_a_framed_call_keeps_the_framed_payload_keys(wired) -> None:
     src = wired(
-        _Source(
-            _issue(),
-            prs=[{**_prs()[0], "matched_paths": [SRC], "matched_symbols": ["loadDataParts"]}],
+        BisectSource(
+            issue_record(),
+            prs=[{**scan_prs()[0], "matched_paths": [SRC], "matched_symbols": ["loadDataParts"]}],
             dirs=["src/Storages/MergeTree/"],
         )
     )
@@ -603,7 +467,7 @@ async def test_handler_drops_post_report_prs_and_runs_no_diff_on_a_frameless_poo
     wired, monkeypatch
 ) -> None:
     prs = [
-        *_prs(),
+        *scan_prs(),
         {
             "pr_number": 702,
             "title": "Fix KeyCondition for real",
@@ -618,7 +482,9 @@ async def test_handler_drops_post_report_prs_and_runs_no_diff_on_a_frameless_poo
         },
     ]
     src = wired(
-        _Source(_issue(opened_at=datetime(2026, 5, 1), primary_component=""), prs=prs, stats=STATS)
+        BisectSource(
+            issue_record(opened_at=datetime(2026, 5, 1), primary_component=""), prs=prs, stats=STATS
+        )
     )
     calls: list[Any] = []
 
@@ -640,7 +506,7 @@ async def test_handler_drops_post_report_prs_and_runs_no_diff_on_a_frameless_poo
     assert calls == [] and out.marks["status"] == "ok" and out.marks["git_calls"] == 0
     assert src.scan is not None
     # with no opening time nothing is dropped and the key is absent
-    src = wired(_Source(_issue(primary_component=""), prs=prs, stats=STATS))
+    src = wired(BisectSource(issue_record(primary_component=""), prs=prs, stats=STATS))
     out = await h.handle_code_bisect_candidates(_inp(wideners=["patterns"]))
     assert [c["pr_number"] for c in out.candidates] == [702, 700, 701]
     assert "dropped_after_report" not in out.model_dump()
@@ -665,12 +531,12 @@ async def test_a_held_embed_answers_the_refusal_not_a_ranking_without_vectors(
         async def embed(self, text: str) -> list[float]:
             raise error
 
-    class _Down(_Source):
+    class _Down(BisectSource):
         async def window_prs(self, *a: Any, **k: Any) -> list[dict[str, Any]]:
             raise RuntimeError("window read down")  # fails as the embed is held
 
     monkeypatch.setattr("server.embedding.embedder.get_embedder", lambda: _Refusing())
-    wired(_Down(_issue(), prs=_prs(), dirs=["src/Storages/MergeTree/"], stats=STATS))
+    wired(_Down(issue_record(), prs=scan_prs(), dirs=["src/Storages/MergeTree/"], stats=STATS))
     with pytest.raises(type(error)):  # 403 / 503 as memory.search answers, not a degraded rank
         await h.handle_code_bisect_candidates(_inp())
 
@@ -711,6 +577,7 @@ async def test_the_wide_window_waits_for_its_embed_when_the_read_fails_first(
         in_window=set(),
         text="report",
         paths=[],
+        carried=(),
     )
     if held:
         with pytest.raises(customer.SwitchUnread):  # the request answers the hold

@@ -104,8 +104,17 @@ async def test_a_hypothesis_row_reads_its_kind_on_every_read(ns: KindsNamespace)
     written = await ns.set("hyp:warm-cache", CLAIM, "hypothesis", pinned=True, files=[PATH])
     # The stack serves the pin with its state while the hypothesis is open, and leaves it
     # out once refuted: a refuted row is no current context, though search still finds it.
-    stack = await ns.call("memory.stack")
-    pinned = [e for e in stack["entries"] if e["section"] == "pinned"]
+    # The stack reads ClickHouse, which under Postgres holds the row once its publication
+    # lands, after the write answered.
+    pinned: list[dict[str, Any]] = []
+
+    async def _pinned() -> bool:
+        nonlocal pinned
+        stack = await ns.call("memory.stack")
+        pinned = [e for e in stack["entries"] if e["section"] == "pinned"]
+        return bool(pinned)
+
+    await eventually(_pinned, max_wait=20.0, description="the pin on the stack")
     assert [(e["memory_key"], e["kind_state"]["status"]) for e in pinned] == [
         ("hyp:warm-cache", "open")
     ]

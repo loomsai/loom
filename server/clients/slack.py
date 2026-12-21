@@ -1,12 +1,16 @@
-"""Reads the public channels a `slack` source names, through the bot token of an
-internal app.
+"""Reads the channels a `slack` source names, through the bot token of an internal app.
 
 The host is fixed (`SLACK_URL`) and a redirect is refused, never followed. A token is
 accepted only while Slack says it holds both `REQUIRED_SCOPES` and nothing outside
-`ALLOWED_SCOPES` (`auth_test`), so a stored token can never read a private channel or a
-direct message, or write. Requests of one method on one token are paced (`_PACE_S`,
-Slack's per-method tiers), and a `Retry-After` holds that method on that token back for
-every caller in this process until it ends (`_held_back`), with no request sent.
+`ALLOWED_SCOPES` (`auth_test`), so a public source's token can never read a private
+channel or a direct message, or write. A source that reads private channels checks its
+token against `PRIVATE_REQUIRED_SCOPES` and `PRIVATE_ALLOWED_SCOPES` instead: it reads
+private channels and their members' emails, and still no direct message. Every request
+draws its method from the upstream budget of the scope its entry point opened
+(`server.clients.upstream_draw`), at Slack's published tier for the method
+(`_DOCUMENTED`) unless the source declares a rate, and reports its answer:
+a rate limit pauses the method on that credential for every process, for its
+`Retry-After` or else Slack's advised minute.
 
 Errors are those of `server.clients._vendor`, carrying the method and Slack's error
 code, never a body: an answer can name channels, people and messages. Every channel id,
@@ -16,17 +20,17 @@ the sync's next pass is the retry.
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
 import json
 import math
 import re
-import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import httpx
 
+from server.clients import upstream_draw
 from server.clients._http import get_client
 from server.clients._vendor import (
     CredentialRefused,
@@ -38,32 +42,50 @@ from server.clients._vendor import (
     json_object,
 )
 from server.core.capped_body import read_capped
+from server.core.upstream_budget import Declared
 
 SLACK_URL = "https://slack.com/api"
 REQUIRED_SCOPES = frozenset({"channels:history", "channels:read"})
 # Names for people, matching people by email, and the opt-out reaction; nothing that
 # reads a private channel or a direct message, or writes.
 ALLOWED_SCOPES = REQUIRED_SCOPES | {"users:read", "users:read.email", "reactions:read"}
+# A private source reads the private channels the app is in, and their members' emails,
+# which their copies' access lists hold.
+PRIVATE_REQUIRED_SCOPES = REQUIRED_SCOPES | {
+    "groups:history",
+    "groups:read",
+    "users:read",
+    "users:read.email",
+}
+PRIVATE_ALLOWED_SCOPES = ALLOWED_SCOPES | {"groups:history", "groups:read"}
 _MAX_BODY = 16 * 1024 * 1024  # not a setting: a 999-message page is well under 4 MiB
 _MAX_RETRY_AFTER_S = 3600  # not a setting: the longest wait a sync turn honours
 _DEFAULT_RETRY_AFTER_S = 60  # not a setting: Slack's own advice without a header
-_MAX_KEYS = 64  # not a setting: entries of the pacing and hold-back maps
-# not a setting: seconds between requests of a method on one token (Tier 3: 50 a minute,
-# Tier 4: 100 a minute).
-_PACE_S = {
-    "conversations.info": 1.2,
-    "conversations.history": 1.2,
-    "conversations.replies": 1.2,
-    "users.conversations": 1.2,
-    "users.info": 0.6,
-    "users.lookupByEmail": 1.2,
-}
+# not a setting: the upstream's published method tiers, in requests a second (Tier 2: 20 a
+# minute, Tier 3: 50 a minute, Tier 4: 100 a minute), one at a time.
+_DOCUMENTED: Mapping[str, Declared] = MappingProxyType(
+    {
+        "conversations.info": Declared(50 / 60, burst=1),
+        "conversations.history": Declared(50 / 60, burst=1),
+        "conversations.members": Declared(100 / 60, burst=1),
+        "conversations.replies": Declared(50 / 60, burst=1),
+        "users.conversations": Declared(50 / 60, burst=1),
+        "users.info": Declared(100 / 60, burst=1),
+        "users.list": Declared(20 / 60, burst=1),
+        "users.lookupByEmail": Declared(50 / 60, burst=1),
+    }
+)
+# Every method this client sends, each the method class it draws its budget as.
+METHOD_CLASSES = frozenset(_DOCUMENTED) | {"auth.test"}
 # A page asks for the most Slack hands out when the caller names no limit.
 _PAGE_MAX = {"conversations.history": 999, "conversations.replies": 1000}
+_MEMBERS_PAGE = 1000  # not a setting: the most conversations.members hands out a page
+_USERS_PAGE = 1000  # not a setting: the most users.list hands out a page
 _TOKEN_RE = re.compile(r"xoxb-[A-Za-z0-9-]{10,250}")
-# A public channel's id; the same pattern as `server.knowledge.domain.sources`'s, which a
-# client may not import. A private (G…) or direct (D…) conversation never matches.
-CHANNEL_ID_RE = re.compile(r"C[A-Z0-9]{6,20}")
+# A channel's id, public or private: the same pattern as `server.knowledge.domain.sources`'s
+# PRIVATE_CHANNEL_ID_RE, which a client may not import. A direct (D…) conversation never
+# matches; which channels a source may read is the domain's rule and the token's scopes.
+CHANNEL_ID_RE = re.compile(r"[CG][A-Z0-9]{6,20}")
 _TS_RE = re.compile(r"\d{9,11}\.\d{6}")
 _USER_RE = re.compile(r"[UWB][A-Z0-9]{6,20}")
 _TEAM_RE = re.compile(r"T[A-Z0-9]{6,20}")
@@ -94,12 +116,16 @@ _PASSING = frozenset({"fatal_error", "internal_error", "service_unavailable", "r
 class TokenRefused(CredentialRefused):
     """A token Loom does not accept. `reason`: not_a_bot_token, rotating_token,
     scopes_unknown, scope_missing, scope_refused, org_install or refused; `scope` names
-    the scope of scope_missing and scope_refused."""
+    the scope of scope_missing and scope_refused, and `code` Slack's error word of a
+    refused one ('' for every other reason)."""
 
-    def __init__(self, message: str, *, reason: str, scope: str = "", status: int = 0) -> None:
+    def __init__(
+        self, message: str, *, reason: str, scope: str = "", status: int = 0, code: str = ""
+    ) -> None:
         super().__init__(message, status=status)
         self.reason = reason
         self.scope = scope
+        self.code = code
 
 
 class MissingScope(CredentialRefused):
@@ -111,8 +137,8 @@ class MissingScope(CredentialRefused):
 
 
 class Throttled(RateLimited):
-    """A 429 or `ratelimited`, or a request held back while another caller's
-    `Retry-After` on the same token and method runs."""
+    """A 429 or `ratelimited`, or a request the upstream budget refused, with the
+    seconds to wait."""
 
     def __init__(self, message: str, *, retry_after_s: int) -> None:
         super().__init__(message, status=429)
@@ -152,6 +178,8 @@ class ChannelInfo:
     is_external: bool
     is_archived: bool
     is_member: bool
+    # A group direct message, which Slack lists as a private conversation.
+    is_mpim: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,15 +198,10 @@ class SlackUser:
     email: str
     is_bot: bool
     deleted: bool
-
-
-# The clock and the sleep the pacing and the hold-back read; a test replaces both.
-_clock = time.monotonic
-_sleep = asyncio.sleep
-# When the next request of a (token digest, method) may go out, and until when a
-# `Retry-After` holds it back.
-_NEXT_AT: dict[tuple[str, str], float] = {}
-_NOT_BEFORE: dict[tuple[str, str], float] = {}
+    # Whether Slack says the member confirmed `email`.
+    email_confirmed: bool = False
+    # An app's user, which is no person.
+    is_app_user: bool = False
 
 
 def parse_credential(credential: str) -> str:
@@ -210,11 +233,14 @@ def _not_a_bot_token() -> TokenRefused:
     )
 
 
-async def auth_test(token: str) -> SlackAuth:
+async def auth_test(token: str, *, private: bool = False) -> SlackAuth:
     """The token's workspace, scopes and bot user. TokenRefused when Slack does not say
     which scopes it holds, when it lacks a required one or holds one Loom does not
-    allow, and for an app installed for a whole Enterprise org."""
-    body, headers = await _call(token, "auth.test", {}, paced=False)
+    allow, and for an app installed for a whole Enterprise org. `private` checks the
+    scopes of a source that reads private channels."""
+    required = PRIVATE_REQUIRED_SCOPES if private else REQUIRED_SCOPES
+    allowed = PRIVATE_ALLOWED_SCOPES if private else ALLOWED_SCOPES
+    body, headers = await _call(token, "auth.test", {})
     raw = headers.get("x-oauth-scopes")
     if raw is None:
         raise TokenRefused(
@@ -222,13 +248,13 @@ async def auth_test(token: str) -> SlackAuth:
             reason="scopes_unknown",
         )
     scopes = frozenset(s.strip() for s in raw.split(",") if s.strip())
-    if missing := sorted(REQUIRED_SCOPES - scopes):
+    if missing := sorted(required - scopes):
         raise TokenRefused(
             f"the token lacks {missing[0]}; add it to the app and reinstall it",
             reason="scope_missing",
             scope=missing[0],
         )
-    if extra := sorted(scopes - ALLOWED_SCOPES):
+    if extra := sorted(scopes - allowed):
         raise TokenRefused(
             f"the token holds {extra[0]}, which Loom does not allow; create a token without it",
             reason="scope_refused",
@@ -252,26 +278,47 @@ async def auth_test(token: str) -> SlackAuth:
     )
 
 
-async def channel_info(token: str, channel: str, *, paced: bool = True) -> ChannelInfo:
+async def channel_info(token: str, channel: str) -> ChannelInfo:
     """One channel's name and state. ValueError before any request for an id that is no
-    public channel's."""
+    channel's."""
     _checked(CHANNEL_ID_RE, channel, "channel")
-    body, _ = await _call(token, "conversations.info", {"channel": channel}, paced=paced)
+    body, _ = await _call(token, "conversations.info", {"channel": channel})
     raw = body.get("channel")
     if not isinstance(raw, dict):
         raise VendorError("conversations.info: unexpected answer")
     return _channel(raw, member=bool(raw.get("is_member")))
 
 
-async def app_channels(token: str, *, cursor: str = "") -> tuple[list[ChannelInfo], str]:
-    """One page of the public channels the app is in, archived ones included, and the
-    cursor of the next page ('' at the end)."""
-    params: dict[str, Any] = {"types": "public_channel", "exclude_archived": "false", "limit": 1000}
+async def app_channels(
+    token: str, *, cursor: str = "", private: bool = False
+) -> tuple[list[ChannelInfo], str]:
+    """One page of the public channels the app is in (the private ones with `private`),
+    archived ones included, and the cursor of the next page ('' at the end)."""
+    params: dict[str, Any] = {
+        "types": "private_channel" if private else "public_channel",
+        "exclude_archived": "false",
+        "limit": 1000,
+    }
     if cursor:
         params["cursor"] = cursor
-    body, _ = await _call(token, "users.conversations", params, paced=True)
+    body, _ = await _call(token, "users.conversations", params)
     found = [_channel(c, member=True) for c in body.get("channels") or [] if isinstance(c, dict)]
     return found, _next_cursor("users.conversations", body, cursor)
+
+
+async def channel_members(token: str, channel: str, *, cursor: str = "") -> tuple[list[str], str]:
+    """One page of a channel's member ids, and the cursor of the next page ('' at the
+    end). A value that is no member id is left out."""
+    _checked(CHANNEL_ID_RE, channel, "channel")
+    params: dict[str, Any] = {"channel": channel, "limit": _MEMBERS_PAGE}
+    if cursor:
+        params["cursor"] = cursor
+    body, _ = await _call(token, "conversations.members", params)
+    raw = body.get("members")
+    if not isinstance(raw, list):
+        raise VendorError("conversations.members: unexpected answer")
+    found = [m for m in raw if isinstance(m, str) and _USER_RE.fullmatch(m)]
+    return found, _next_cursor("conversations.members", body, cursor)
 
 
 async def history(
@@ -283,7 +330,6 @@ async def history(
     latest: str = "",
     inclusive: bool = False,
     limit: int = 0,
-    paced: bool = True,
 ) -> Page:
     """One page of a channel's messages from `oldest` (to `latest` when given), newest
     first; `inclusive` counts both bounds and is sent only with both. `limit` 0 asks for
@@ -296,26 +342,49 @@ async def history(
         params["latest"] = latest
         if inclusive:
             params["inclusive"] = "true"
-    return await _page(token, "conversations.history", params, cursor, limit, paced)
+    return await _page(token, "conversations.history", params, cursor, limit)
 
 
-async def replies(
-    token: str, channel: str, ts: str, *, cursor: str = "", limit: int = 0, paced: bool = True
-) -> Page:
+async def replies(token: str, channel: str, ts: str, *, cursor: str = "", limit: int = 0) -> Page:
     """One page of a thread: its parent, then its replies, oldest first."""
     _checked(CHANNEL_ID_RE, channel, "channel")
     _checked(_TS_RE, ts, "ts")
     params: dict[str, Any] = {"channel": channel, "ts": ts}
-    return await _page(token, "conversations.replies", params, cursor, limit, paced)
+    return await _page(token, "conversations.replies", params, cursor, limit)
 
 
-async def user_info(token: str, user: str, *, paced: bool = True) -> SlackUser:
+async def user_info(token: str, user: str) -> SlackUser:
     """A member's name, and email when the token holds users:read.email."""
     _checked(_USER_RE, user, "user")
-    body, _ = await _call(token, "users.info", {"user": user}, paced=paced)
+    body, _ = await _call(token, "users.info", {"user": user})
     raw = body.get("user")
     if not isinstance(raw, dict):
         raise VendorError("users.info: unexpected answer")
+    return _user(raw, user)
+
+
+async def workspace_members(token: str, *, cursor: str = "") -> tuple[list[SlackUser], str]:
+    """One page of the workspace's member directory, bots and deactivated members
+    included, and the cursor of the next page ('' at the end). An entry that names no
+    member id is left out."""
+    params: dict[str, Any] = {"limit": _USERS_PAGE}
+    if cursor:
+        params["cursor"] = cursor
+    body, _ = await _call(token, "users.list", params)
+    raw = body.get("members")
+    if not isinstance(raw, list):
+        raise VendorError("users.list: unexpected answer")
+    found = [
+        _user(m, "")
+        for m in raw
+        if isinstance(m, dict) and _USER_RE.fullmatch(str(m.get("id") or ""))
+    ]
+    return found, _next_cursor("users.list", body, cursor)
+
+
+def _user(raw: dict[str, Any], user: str) -> SlackUser:
+    """A member as `users.info` and `users.list` answer one; `user` is its id when the
+    answer names none."""
     found = raw.get("profile")
     profile: dict[str, Any] = found if isinstance(found, dict) else {}
     names = (
@@ -331,6 +400,8 @@ async def user_info(token: str, user: str, *, paced: bool = True) -> SlackUser:
         email=str(profile.get("email") or "").strip().lower(),
         is_bot=bool(raw.get("is_bot")),
         deleted=bool(raw.get("deleted")),
+        email_confirmed=raw.get("is_email_confirmed") is True,
+        is_app_user=bool(raw.get("is_app_user")),
     )
 
 
@@ -341,7 +412,7 @@ async def lookup_by_email(token: str, email: str) -> str | None:
     address = email.strip().lower()
     _checked(_EMAIL_RE, address, "email")
     try:
-        body, _ = await _call(token, "users.lookupByEmail", {"email": address}, paced=True)
+        body, _ = await _call(token, "users.lookupByEmail", {"email": address})
     except NotFound:
         return None
     raw = body.get("user")
@@ -362,16 +433,15 @@ def _channel(raw: dict[str, Any], *, member: bool) -> ChannelInfo:
         is_external=bool(raw.get("is_ext_shared") or raw.get("is_pending_ext_shared")),
         is_archived=bool(raw.get("is_archived")),
         is_member=member,
+        is_mpim=bool(raw.get("is_mpim")),
     )
 
 
-async def _page(
-    token: str, method: str, params: dict[str, Any], cursor: str, limit: int, paced: bool
-) -> Page:
+async def _page(token: str, method: str, params: dict[str, Any], cursor: str, limit: int) -> Page:
     params["limit"] = limit or _PAGE_MAX[method]
     if cursor:
         params["cursor"] = cursor
-    body, _ = await _call(token, method, params, paced=paced)
+    body, _ = await _call(token, method, params)
     messages = [m for m in body.get("messages") or [] if isinstance(m, dict)]
     return Page(messages=messages, next_cursor=_next_cursor(method, body, cursor))
 
@@ -385,43 +455,6 @@ def _next_cursor(method: str, body: dict[str, Any], cursor: str) -> str:
     return found
 
 
-def _key(token: str, method: str) -> tuple[str, str]:
-    return hashlib.sha256(token.encode()).hexdigest()[:16], method
-
-
-def _trim(times: dict[tuple[str, str], float], now: float) -> None:
-    """Bring a full map below `_MAX_KEYS` entries: the passed times go first, then the
-    oldest."""
-    for key in [k for k, at in times.items() if at <= now]:
-        del times[key]
-    while len(times) >= _MAX_KEYS:
-        del times[min(times, key=times.__getitem__)]
-
-
-def _held_back(key: tuple[str, str], method: str) -> None:
-    left = _NOT_BEFORE.get(key, 0.0) - _clock()
-    if left > 0:
-        raise Throttled(f"{method}: rate_limited", retry_after_s=math.ceil(left))
-
-
-def _hold(key: tuple[str, str], retry_after_s: int) -> None:
-    now = _clock()
-    if len(_NOT_BEFORE) >= _MAX_KEYS:
-        _trim(_NOT_BEFORE, now)
-    _NOT_BEFORE[key] = now + retry_after_s
-
-
-async def _pace(key: tuple[str, str]) -> None:
-    """Wait until this method's pace has passed since its last request on this token."""
-    now = _clock()
-    if len(_NEXT_AT) >= _MAX_KEYS:
-        _trim(_NEXT_AT, now)
-    start = max(now, _NEXT_AT.get(key, 0.0))
-    _NEXT_AT[key] = start + _PACE_S[key[1]]
-    if start > now:
-        await _sleep(start - now)
-
-
 def _retry_after(headers: httpx.Headers) -> int:
     try:
         seconds = int(headers.get("retry-after") or "")
@@ -430,20 +463,17 @@ def _retry_after(headers: httpx.Headers) -> int:
     return min(max(seconds, 1), _MAX_RETRY_AFTER_S)
 
 
-def _throttled(key: tuple[str, str], method: str, headers: httpx.Headers) -> Throttled:
-    seconds = _retry_after(headers)
-    _hold(key, seconds)
-    return Throttled(f"{method}: rate_limited", retry_after_s=seconds)
-
-
 async def _call(
-    token: str, method: str, params: dict[str, Any], *, paced: bool
+    token: str, method: str, params: dict[str, Any]
 ) -> tuple[dict[str, Any], httpx.Headers]:
-    """One GET of `method` and its `ok` answer with the answer's headers."""
-    key = _key(token, method)
-    _held_back(key, method)
-    if paced:
-        await _pace(key)
+    """One GET of `method`, drawn from the budget as its own method class, and its `ok`
+    answer with the answer's headers."""
+    documented = _DOCUMENTED.get(method)
+    try:
+        await upstream_draw.draw(method, documented=documented)
+    except upstream_draw.BudgetDenied as e:
+        wait = max(1, math.ceil(e.retry_after_s))
+        raise Throttled(f"{method}: rate_limited", retry_after_s=wait) from e
     try:
         async with get_client().stream(
             "GET",
@@ -456,8 +486,16 @@ async def _call(
             status, headers = resp.status_code, resp.headers
     except httpx.RequestError as e:
         raise Unreachable(f"{method}: {type(e).__name__}") from None
-    if status == 429:
-        raise _throttled(key, method, headers)
+    answer = json_object(body, method) if 200 <= status < 300 and body is not None else {}
+    if status == 429 or answer.get("error") == "ratelimited":
+        # Slack answers a rate limit inside a 200 body too, and advises a minute when it
+        # names no wait: the budget learns either as a 429 that pauses the method as long.
+        wait = _retry_after(headers)
+        seen = httpx.Headers(headers)
+        seen["retry-after"] = str(wait)
+        await upstream_draw.observed(429, seen, method, documented=documented)
+        raise Throttled(f"{method}: rate_limited", retry_after_s=wait)
+    await upstream_draw.observed(status, headers, method, documented=documented)
     if 300 <= status < 400:
         raise VendorError(f"{method}: redirected", status=status)
     if status in (401, 403):
@@ -466,21 +504,16 @@ async def _call(
         raise VendorError(f"{method}: http_{status}", status=status)
     if body is None:
         raise TooLarge(f"{method}: over {_MAX_BODY} bytes")
-    answer = json_object(body, method)
     if answer.get("ok") is True:
         return answer, headers
-    raise _error(key, method, answer, headers)
+    raise _error(method, answer)
 
 
-def _error(
-    key: tuple[str, str], method: str, body: dict[str, Any], headers: httpx.Headers
-) -> VendorError:
+def _error(method: str, body: dict[str, Any]) -> VendorError:
     """The error a refused answer (`ok: false`) stands for, named by Slack's code."""
     error = str(body.get("error") or "")
-    if error == "ratelimited":
-        return _throttled(key, method, headers)
     if error in _REFUSED_TOKEN:
-        return TokenRefused(f"{method}: {error}", reason="refused", status=200)
+        return TokenRefused(f"{method}: {error}", reason="refused", status=200, code=error)
     if error == "missing_scope":
         return MissingScope(f"{method}: missing_scope", needed=str(body.get("needed") or ""))
     if error == "channel_not_found":
@@ -499,6 +532,9 @@ def _error(
 __all__ = [
     "ALLOWED_SCOPES",
     "CHANNEL_ID_RE",
+    "METHOD_CLASSES",
+    "PRIVATE_ALLOWED_SCOPES",
+    "PRIVATE_REQUIRED_SCOPES",
     "REQUIRED_SCOPES",
     "SLACK_URL",
     "ChannelInfo",
@@ -520,9 +556,11 @@ __all__ = [
     "app_channels",
     "auth_test",
     "channel_info",
+    "channel_members",
     "history",
     "lookup_by_email",
     "parse_credential",
     "replies",
     "user_info",
+    "workspace_members",
 ]

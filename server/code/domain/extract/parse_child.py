@@ -19,13 +19,15 @@ import errno
 import importlib
 import math
 import os
-import resource
 import struct
 import sys
 import time
 from functools import cache
 from pathlib import Path
 from typing import Any
+
+if sys.platform != "win32":
+    import resource
 
 HEADER = struct.Struct("<IIdQ")
 DONE, STOPPED = b"d", b"s"

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "transport": "http",
+  "epochs": ["e0"],
+  "expect": {
+    "ids": ["/docs/install", "/docs/configure", "/guides/backup", "/guides/restore"]
+  }
+}

@@ -616,6 +616,11 @@ async def test_prepare_registers_a_cell_once_and_refuses_what_another_holds(own_
             ({"deployment_id": f"dep-{first}"}, "deployment id"),
             ({"host": f"{first}.example.test"}, "names cell"),
             ({"bucket_prefix": f"cells/{first}/sub"}, "shares objects"),
+            ({"bucket_prefix": f"cells/{first}-scip"}, "shares objects"),
+            (
+                {"bucket_prefix": f"cells/{first}-offloads"},
+                r"shares objects .*`-scip` and `-offloads` roots",
+            ),
             ({"bucket_prefix": "cells"}, "shares objects"),
             ({"bucket_prefix": ""}, "shares objects"),
         ):
@@ -627,6 +632,8 @@ async def test_prepare_registers_a_cell_once_and_refuses_what_another_holds(own_
             {"deployment_id": f"dep-{first}"},
             {"host": f"{first}.example.test"},
             {"bucket_prefix": f"cells/{first}/sub"},
+            {"bucket_prefix": f"cells/{first}-scip"},
+            {"bucket_prefix": f"cells/{first}-offloads"},
             {"bucket_prefix": "cells"},
             {"bucket_prefix": ""},
             {"is_first": True},

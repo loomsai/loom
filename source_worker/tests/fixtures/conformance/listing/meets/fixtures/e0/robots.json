@@ -1,0 +1,13 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/robots.txt"
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "text/plain"
+    },
+    "body": "not found"
+  }
+}

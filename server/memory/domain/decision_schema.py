@@ -1,4 +1,5 @@
-"""The built-in record schema a decision is written under: its name and its fields."""
+"""The built-in record schema a decision is written under: its name and its fields, and
+whose decisions a new decision's writer may retire."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import re
 from collections.abc import Collection
 from typing import Any, Final, Literal
 
+from server.core.naming import named
 from server.memory.domain.record_identity import KEY_HEX
 
 SCHEMA_NAME = "decision"
@@ -25,6 +27,21 @@ SOURCE_CHANGED_TAG = "source-changed"
 # The tag on a decision recorded as proposed (put forward, not yet chosen or built); its
 # statement reads "Proposed ..." instead of "Decided ...".
 PROPOSED_TAG = "decision:proposed"
+# The people tags: a decision row carries `decision:owner:<key>` and `decision:maker:<key>`
+# for each person key of its current record's owner and decision maker. Reserved tags
+# (record_kinds.RESERVED): a caller's are dropped in any case and the stored row's kept.
+OWNER_TAG: Final = "decision:owner:"
+MAKER_TAG: Final = "decision:maker:"
+PEOPLE_FAMILY: Final = (OWNER_TAG, MAKER_TAG)
+# How a people field is known: quoted from a source (stated), read from a source's own
+# field (field), sent with no support (asserted), sent by a person signed in (reviewed), or
+# the writing agent itself (self, the decision maker only).
+Basis = Literal["stated", "field", "asserted", "reviewed", "self"]
+BASES: Final[tuple[Basis, ...]] = ("stated", "field", "asserted", "reviewed", "self")
+# The migration that adds the lineage edge columns, loom.decision_proposals and, with this
+# build, the record keys and the people tags above. A writer of any of them waits for
+# every live replica to run it (tests/unit/test_decision_lineage_migration_constant.py).
+DECISION_LINEAGE_MIGRATION: Final = 298
 # The tag on a decision read back from a merged pull request's description.
 PR_SOURCE_TAG: Final = "source-kind:pr_description"
 # A decision's stage: chosen, or put forward and not yet chosen or built.
@@ -36,6 +53,15 @@ DECISION_KEY: Final = re.compile(rf"{SCHEMA_NAME}:[0-9a-f]{{{KEY_HEX}}}")
 def is_decision_key(text: str) -> bool:
     """Whether `text` is a decision key exactly, lower-case hex."""
     return DECISION_KEY.fullmatch(text) is not None
+
+
+def may_retire(user_id: str, session_id: str, writer_user_id: str, writer_session_id: str) -> bool:
+    """Whether a new decision's writer may retire a decision row of (`user_id`,
+    `session_id`) at another key: a team row, or the writer's own, of its user in no
+    session or the writer's."""
+    user, session = named(user_id), named(session_id)
+    team = user is None and session is None
+    return team or (user == named(writer_user_id) and session in (None, named(writer_session_id)))
 
 
 def is_decision(memory_type: str, tags: Collection[str]) -> bool:
@@ -122,5 +148,71 @@ SCHEMA_FIELDS: list[dict[str, Any]] = [
         "name": "question_id",
         "type": "string",
         "description": "The question task this decision answers.",
+    },
+    # The people fields: who decided and how that is known, who carries it out, and when it
+    # is due. A `*_ref` is a compact JSON string {name, keys, group}: the person keys (keyed
+    # hashes, never an address) and a group's entity address (decision_people.to_record).
+    # Only the server sets a basis.
+    {
+        "name": "decision_maker_basis",
+        "type": "string",
+        "enum_values": list(BASES),
+        "description": "How the decision maker is known: stated, field, asserted, reviewed, self.",
+    },
+    {
+        "name": "decision_maker_ref",
+        "type": "string",
+        "description": "The decision maker as JSON {name, keys, group}.",
+    },
+    {"name": "owner", "type": "string", "description": "Who carries the decision out."},
+    {
+        "name": "owner_basis",
+        "type": "string",
+        "enum_values": [b for b in BASES if b != "self"],
+        "description": "How the owner is known: stated, field, asserted or reviewed.",
+    },
+    {
+        "name": "owner_ref",
+        "type": "string",
+        "description": "The owner as JSON {name, keys, group}.",
+    },
+    {"name": "due", "type": "string", "description": "When it is due, an ISO date, as quoted."},
+    {
+        "name": "due_basis",
+        "type": "string",
+        "enum_values": [b for b in BASES if b != "self"],
+        "description": "How the due date is known: stated, field, asserted or reviewed.",
+    },
+    {"name": "due_text", "type": "string", "description": "The due date as its source words it."},
+    # Where the version comes from and what happened to it since.
+    {
+        "name": "scope",
+        "type": "string",
+        "description": "Empty for a decision of the whole namespace; else the narrower scope's id.",
+    },
+    {
+        "name": "origin_item",
+        "type": "string",
+        "description": "The address of the item a decision of a narrower scope came from.",
+    },
+    {
+        "name": "source_gone",
+        "type": "boolean",
+        "description": "A version a person stood behind whose only source was removed for privacy.",
+    },
+    {
+        "name": "rederived_from",
+        "type": "string",
+        "description": "The lineage addresses a re-derived version was restated from.",
+    },
+    {
+        "name": "scrubbed",
+        "type": "boolean",
+        "description": "An earlier version whose people fields an erasure emptied.",
+    },
+    {
+        "name": "revision",
+        "type": "integer",
+        "description": "The key's revision when this record became current.",
     },
 ]

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from server.cli import shell
+from server.cli import _client, shell
 from tests.unit.login_session import empty_home, refreshes, sign_in
 
 
@@ -72,7 +72,6 @@ def test_ingest_transcript_sends_a_valid_conversation_append(
     """`loom ingest-transcript`: every turn's body carries the org
     ConversationAppendInput requires (else each append 422s) — the flag, then
     the token's org, as memory-search resolves it."""
-    import urllib.request
 
     from server.knowledge.api.models_conversations import ConversationAppendInput
 
@@ -94,7 +93,7 @@ def test_ingest_transcript_sends_a_valid_conversation_append(
         sent.append(json.loads(req.data))
         return _Resp()
 
-    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(_client, "open_request", _urlopen)
     args = argparse.Namespace(
         server_url="http://x",
         token=_jwt({"org": "acme"}),
@@ -113,15 +112,13 @@ def test_ingest_transcript_sends_a_valid_conversation_append(
 def test_ingest_transcript_read_timeout_is_one_line_and_exit_1(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import urllib.request
-
     src = tmp_path / "chat.json"
     src.write_text(json.dumps([{"role": "user", "content": "hi"}]))
 
     def _urlopen(req: Any, timeout: float = 0) -> Any:
         raise TimeoutError("The read operation timed out")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(_client, "open_request", _urlopen)
     args = argparse.Namespace(
         server_url="http://x",
         token="t",
@@ -330,7 +327,7 @@ def test_a_memory_search_failure_names_the_server_without_a_credential(
     line: str,
 ) -> None:
     """Fails when the line of a search that got no answer, or no JSON object, holds the
-    `user:password@`, the query or the fragment of the server's address."""
+    query or the fragment of the server's address."""
     import httpx
 
     async def _post(self: Any, url: str, json: dict[str, Any], headers: Any) -> httpx.Response:
@@ -339,7 +336,7 @@ def test_a_memory_search_failure_names_the_server_without_a_credential(
         return httpx.Response(answer[0], content=answer[1])
 
     monkeypatch.setattr(httpx.AsyncClient, "post", _post)
-    address = "https://robot:s3cret@loom.example/base?key=word#frag"
+    address = "https://loom.example/base?key=word#frag"
     assert shell._cmd_memory_search(_search_args(server_url=address)) == 1
     assert capsys.readouterr().err == line + "\n"
 

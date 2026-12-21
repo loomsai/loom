@@ -26,6 +26,7 @@ from typing import Any
 
 from server.core import ch_params, election_fence, org_names, pg
 from server.core.errors import BackendUnavailableError, caller_text
+from server.core.listed_names import quoted_name
 from server.core.polled_copy import PolledCopy
 from server.core.provider_process import process_identity
 from server.settings import settings
@@ -471,7 +472,7 @@ async def _read_row(org: str) -> RegistryAnswer:
         row = await pg.fetchrow(_ROW, org)
     except Exception as e:  # re-raised as 503: an unread registry refuses, never serves
         raise BackendUnavailableError(
-            f"this cell cannot read its org registry for org {org!r}: {caller_text(e)}",
+            f"this cell cannot read its org registry for org {quoted_name(org)}: {caller_text(e)}",
             operation="org_registry",
         ) from e
     return RegistryAnswer(row["state"], bool(row["required"]))

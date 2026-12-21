@@ -26,6 +26,7 @@ from server.core.ch_writes import async_insert_settings, committed_insert_settin
 from server.core.datetimes import naive_utc_now, parse_iso_dt
 from server.core.hashing import sha256_value
 from server.core.repo_base import query_all_sliced
+from server.embedding.documents import fit_inputs
 from server.memory.api.models_bulk import MemoryBulkSetInput, _BulkSetEntry, _BulkSetResult
 from server.memory.app import conflicts as _conflicts
 from server.memory.app import graph_write_marks
@@ -1983,7 +1984,9 @@ async def write_entity_vectors(
     }
     missing = [ent for ent in unique_entities if ent not in embeddings]
     if missing:
-        embedding_list = await embedder.embed_many(missing)
+        embedding_list = await embedder.embed_many(
+            await fit_inputs(embedder, missing, path="memory")
+        )
         embeddings.update(zip(missing, embedding_list, strict=True))
 
     now_utc = naive_utc_now()

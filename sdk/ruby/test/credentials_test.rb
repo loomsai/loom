@@ -251,4 +251,98 @@ second line
     assert_includes log.string, "401; retrying once with a fresh token"
     refute_includes c.inspect, "secret"
   end
+
+  NOT_PRINTABLE_ASCII = "must be printable ASCII: it holds a line break or another character outside printable ASCII"
+  KEY_REFUSAL = "Client: api_key (the argument, the configured key, LOOM_API_KEY or ~/.loom/token) #{NOT_PRINTABLE_ASCII}"
+  # Made-up keys and tokens no header carries, each as it is once stripped.
+  UNSENDABLE = { "a line feed inside" => "sk-made\nup-key", "a tab inside" => "sk-made\tup-key",
+                 "U+00E9 inside" => "sk-madeéup-key", "a NUL inside" => "sk-made\0up-key",
+                 "a byte that is no text inside" => "sk-made\xFFup-key".b }.freeze
+  # The environment holds no NUL, and hands a byte that is no text back as text of the locale.
+  UNSENDABLE_IN_THE_ENVIRONMENT = UNSENDABLE.slice("a line feed inside", "a tab inside", "U+00E9 inside").freeze
+
+  # The refusal is the whole text, so it holds no part of the key.
+  def assert_key_refused(name, &build)
+    error = assert_raises(ArgumentError, name, &build)
+    assert_equal KEY_REFUSAL, error.message, name
+    assert_nil error.cause, name
+  end
+
+  def test_a_key_no_header_carries_builds_no_client_as_an_argument_or_a_configured_key
+    UNSENDABLE.each do |name, key|
+      assert_key_refused("#{name}, the argument") { client(api_key: key) }
+
+      Loom.configure { |c| c.api_key = key }
+      assert_key_refused("#{name}, the configured key") { client }
+      Loom.reset_configuration!
+    end
+    assert_empty @server.requests
+  end
+
+  def test_a_key_no_header_carries_builds_no_client_from_the_environment
+    UNSENDABLE_IN_THE_ENVIRONMENT.each do |name, key|
+      ENV["LOOM_API_KEY"] = key
+      assert_key_refused(name) { client }
+    end
+    assert_empty @server.requests
+  end
+
+  def test_a_token_file_whose_first_line_no_header_carries_builds_no_client
+    { "a tab inside" => "tok-EXAMPLE\t0001\nsecond line\n",
+      "a byte order mark first" => "\ufefftok-EXAMPLE-0001\n" }.each do |name, text|
+      write_token_file(text)
+      assert_key_refused(name) { client }
+    end
+    assert_empty @server.requests
+  end
+
+  def test_a_key_no_header_carries_that_is_not_the_one_chosen_builds_a_client
+    write_token_file("tok-EXAMPLE\t0001\n")
+    ENV["LOOM_API_KEY"] = "sk-made\nup-key"
+    respond_json(200, { found: false })
+
+    client(api_key: "tok-EXAMPLE-0002").get("k")
+
+    assert_equal "Bearer tok-EXAMPLE-0002", auth(sent)
+  end
+
+  def test_a_provider_s_token_no_header_carries_is_refused_before_the_call_is_sent
+    labelled = Struct.new(:label, :handed) { def token(_) = handed }
+    UNSENDABLE.each do |name, token|
+      { "the token from login:default" => labelled.new("login:default", token),
+        "the token from the token provider" => ->(_refused) { token } }.each do |from, provider|
+        log = StringIO.new
+        c = client(token_provider: provider, logger: Logger.new(log), log_level: :debug)
+
+        error = assert_raises(ArgumentError, name) { c.get("k") }
+
+        # The whole text, so it holds no part of the token; and no line is logged.
+        assert_equal "#{from} #{NOT_PRINTABLE_ASCII}", error.message, name
+        assert_nil error.cause, name
+        assert_empty log.string, name
+      end
+    end
+    assert_empty @server.requests
+  end
+
+  def test_a_fresh_token_no_header_carries_is_refused_after_a_401_and_not_sent
+    respond_json(401, UNAUTHORIZED)
+    respond_json(200, { found: false })
+
+    error = assert_raises(ArgumentError) { client(token_provider: Rotating.new("stale", "sk-made\tup-key")).get("k") }
+
+    assert_equal "the token from the token provider #{NOT_PRINTABLE_ASCII}", error.message
+    assert_nil error.cause
+    assert_equal ["Bearer stale"], @server.requests.map { |r| auth(r) }
+  end
+
+  def test_a_key_and_a_provider_s_token_are_tested_as_they_are_once_stripped
+    respond_json(200, { found: false })
+    client(api_key: " tok-EXAMPLE-0001\r\n").get("k")
+    assert_equal "Bearer tok-EXAMPLE-0001", auth(sent)
+
+    respond_json(200, { found: false })
+    client(token_provider: -> { "\ttok-EXAMPLE 0002\n" }).get("k")
+    assert_equal "Bearer tok-EXAMPLE 0002", auth(sent)
+  end
 end

@@ -208,6 +208,28 @@ def test_profile_render_reads_consistently(monkeypatch: pytest.MonkeyPatch) -> N
     assert ch.seen and all(ch.seen)
 
 
+# ---- namespace settings -------------------------------------------------------
+
+
+def test_namespace_get_reads_its_registry_row_consistently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dashboard reads a namespace's settings back right after a save, and judges a
+    confirmed opt-out removal by the list it reads."""
+    from server.identity.api.models import NamespaceGetInput
+    from server.identity.app import namespace as ns_handler
+
+    seen: list[bool] = []
+
+    async def _row(org: str, namespace: str) -> dict[str, Any] | None:
+        seen.append(sequential_reads_active())
+        return None
+
+    monkeypatch.setattr(ns_handler, "_registry_row", _row)
+    out = asyncio.run(ns_handler.handle_namespace_get(NamespaceGetInput(org="o", namespace="n")))
+    assert out.found is False and seen == [True]
+
+
 # ---- the profile leg ----------------------------------------------------------
 
 

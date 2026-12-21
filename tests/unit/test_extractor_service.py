@@ -109,7 +109,9 @@ def test_the_service_refuses_a_machine_its_socket_filter_does_not_cover(
     monkeypatch.setattr(entry.platform, "machine", lambda: "riscv64")
     entry.refuse_unfiltered_machine()
     monkeypatch.setattr(entry.sys, "platform", "win32")
-    with pytest.raises(SystemExit, match="no confinement for win32"):
+    entry.refuse_unfiltered_machine()
+    monkeypatch.setattr(entry.sys, "platform", "unsupported")
+    with pytest.raises(SystemExit, match="no confinement for unsupported"):
         entry.refuse_unfiltered_machine()
 
 
@@ -431,6 +433,12 @@ def test_the_service_and_the_test_environment_pin_its_parsers_alike() -> None:
         d for d in own["project"]["dependencies"] if not d.startswith(("starlette", "uvicorn"))
     ]
     assert parsers == server["project"]["optional-dependencies"]["extractor"]
+    # The transcriber's decoder and model runtimes: the image's `stt` extra is what
+    # the transcriber tests run on.
+    assert (
+        own["project"]["optional-dependencies"]["stt"]
+        == server["project"]["optional-dependencies"]["transcriber"]
+    )
 
 
 def test_the_image_locks_what_the_tests_ran() -> None:
@@ -647,9 +655,38 @@ def test_a_machine_with_no_socket_filter_refuses_to_extract(
     monkeypatch.setattr(child.platform, "machine", lambda: "riscv64")
     with pytest.raises(OSError, match="no socket filter for riscv64"):
         child.no_sockets()
-    monkeypatch.setattr(child.sys, "platform", "win32")
-    with pytest.raises(OSError, match="no confinement for win32"):
+    monkeypatch.setattr(child.sys, "platform", "unsupported")
+    with pytest.raises(OSError, match="no confinement for unsupported"):
         child.confine()
+
+
+@pytest.mark.parametrize(
+    ("machine", "arch", "forks", "clone"),
+    [("x86_64", 0xC000003E, (57, 58), 56), ("aarch64", 0xC00000B7, (), 220)],
+)
+def test_the_threads_only_filter_allows_a_thread_and_refuses_a_process(
+    machine: str, arch: int, forks: tuple[int, ...], clone: int
+) -> None:
+    """The transcriber's model process: it may start threads, and no process."""
+    from loom_extractor import child
+    from tests.fixtures.bpf import run_bpf
+
+    program = child.filter_program(machine, threads_only=True)
+    eperm = 0x00050000 | 1
+    for nr in forks:
+        assert run_bpf(program, arch, nr) == eperm
+    fork_flags = 0x01200011  # CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD
+    thread_flags = 0x003D0F00  # what glibc's pthread_create passes, CLONE_THREAD among them
+    assert run_bpf(program, arch, clone, fork_flags) == eperm
+    assert run_bpf(program, arch, clone, thread_flags) == 0x7FFF0000
+    assert run_bpf(program, arch, 435) == 0x00050000 | 38  # clone3: ENOSYS
+    socket = {"x86_64": 41, "aarch64": 198}[machine]
+    assert run_bpf(program, arch, socket) == eperm
+    # Without threads_only, a process may still be started (the document children's
+    # own limit, RLIMIT_NPROC, refuses it).
+    plain = child.filter_program(machine)
+    assert run_bpf(plain, arch, clone, fork_flags) == 0x7FFF0000
+    assert run_bpf(plain, arch, socket) == eperm
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the Seatbelt profile is macOS's")
@@ -984,6 +1021,82 @@ def test_a_macos_child_with_no_root_of_its_own_still_reads_only_the_system(
     assert '(allow file-read* (subpath "/System/Library")' in profile
 
 
+def test_a_macos_child_follows_the_links_python_names_its_interpreter_by(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """uv names an interpreter through a link to the installed version, and Seatbelt
+    follows a link only when it may read the link's metadata: without that, every
+    module the child imports once confined is missing. The profile reads the version's
+    directory and the metadata of each link on the way, a link to a link and a link
+    above one included, each at the path the kernel reads it from, and nothing else."""
+    import re
+
+    from loom_extractor import child
+
+    real = tmp_path / "real"
+    installed = real / "cpython-3.12.4"
+    (installed / "lib").mkdir(parents=True)
+    (real / "version").symlink_to(installed)
+    (real / "cpython-3.12").symlink_to(real / "version")
+    (tmp_path / "outer").symlink_to(real)
+    named = tmp_path / "outer" / "cpython-3.12"
+    monkeypatch.setattr(child, "_prefixes", lambda: [str(named)])
+    monkeypatch.setattr(child, "_module_paths", lambda _pythonpath: [str(named / "lib")])
+    monkeypatch.setattr(child.sys, "platform", "darwin")
+    profile = child.seatbelt_profile()
+    [metadata] = [line for line in profile.splitlines() if "file-read-metadata" in line]
+    root = tmp_path.resolve()
+    literals = set(re.findall(r'\(literal "([^"]+)"\)', metadata))
+    links = {
+        str(root / "outer"),
+        str(root / "real" / "cpython-3.12"),
+        str(root / "real" / "version"),
+    }
+    assert literals - {"/", "/etc", "/var", "/tmp"} == links
+    assert f'(subpath "{installed.resolve()}")' in profile
+    assert f'"{root}"' not in profile and f'"{root / "real"}"' not in profile
+
+
+def test_a_link_whose_target_climbs_out_of_another_link_names_that_link(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The kernel follows `sub` before `..`, so `sub/../v` reads from beside where
+    `sub` leads: the walk keeps `sub` rather than collapsing it away."""
+    from loom_extractor import child
+
+    (tmp_path / "elsewhere" / "deep").mkdir(parents=True)
+    (tmp_path / "elsewhere" / "v").mkdir()
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "sub").symlink_to(tmp_path / "elsewhere" / "deep")
+    (tmp_path / "real" / "named").symlink_to("sub/../v")
+    named = str(tmp_path / "real" / "named")
+    roots = [os.path.realpath(named)]
+    assert roots == [str((tmp_path / "elsewhere" / "v").resolve())]
+    monkeypatch.setattr(child, "_named_paths", lambda _pythonpath: [named])
+    links = set(child.root_links(roots))
+    root = tmp_path.resolve()
+    assert links - {"/etc", "/var", "/tmp"} == {
+        str(root / "real" / "named"),
+        str(root / "real" / "sub"),
+    }
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS's")
+def test_the_macos_start_check_imports_python_under_the_profile(tmp_path: Path) -> None:
+    """The service starts where a confined child imports a module it has not loaded,
+    though the frozen `os` module's source cannot be read (a stdlib shipped without
+    sources has none), and refuses where the profile closes Python's own library."""
+    import sysconfig
+
+    from loom_extractor import __main__ as entry
+
+    entry.refuse_unsandboxed(str(tmp_path))
+    entry.refuse_unsandboxed(os.path.realpath(os.__file__))
+    stdlib = os.path.realpath(sysconfig.get_paths()["stdlib"])
+    with pytest.raises(SystemExit, match="none could extract"):
+        entry.refuse_unsandboxed(stdlib)
+
+
 def test_the_macos_profile_opens_no_data_under_usr_local_or_the_system_volumes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1292,3 +1405,59 @@ def test_service_entrypoint_disables_request_access_logs(
     monkeypatch.setattr(entry.uvicorn, "run", run)
     entry.main()
     assert started["access_log"] is False
+
+
+def test_a_windows_parser_refuses_to_start_if_it_can_read_lite_data(tmp_path: Path) -> None:
+    from loom_extractor import child
+
+    with pytest.raises(OSError, match="private directory"):
+        child._probe(str(tmp_path))
+
+
+async def test_windows_extraction_requires_a_checked_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service.sys, "platform", "win32")
+    with pytest.raises(RuntimeError, match="isolation check"):
+        await service.run_child(service.Config(token=TOKEN), b"", {})
+
+
+def test_windows_probe_requires_writable_profile_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loom_extractor import child
+
+    temp = tmp_path / "Temp"
+    monkeypatch.setenv("TEMP", str(temp))
+    with pytest.raises(FileNotFoundError):
+        child._probe("")
+    temp.mkdir()
+    assert child._probe("") == 0
+    assert not list(temp.iterdir())
+
+
+async def test_a_job_limit_is_a_typed_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _child(tmp_path, monkeypatch, "sys.exit(child.EXIT_RESOURCE_LIMIT)")
+    r = await _extract()
+    assert (r.status_code, r.json()["error"]["code"]) == (422, "resource_limit")
+
+
+async def test_windows_extraction_helper_has_no_console(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    runtime = SimpleNamespace(
+        command=lambda root, limits: ["python.exe"], environment=lambda root: {}
+    )
+    monkeypatch.setitem(sys.modules, "loom_extractor.windows_runtime", runtime)
+    monkeypatch.setattr(service.sys, "platform", "win32")
+    monkeypatch.setattr(service.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    launch = AsyncMock(side_effect=OSError("end probe"))
+    monkeypatch.setattr(service.asyncio, "create_subprocess_exec", launch)
+    with pytest.raises(OSError, match="end probe"):
+        await service.run_child(service.Config(token=TOKEN, windows_runtime=tmp_path), b"", {})
+    assert launch.call_args.kwargs["creationflags"] == 0x08000000

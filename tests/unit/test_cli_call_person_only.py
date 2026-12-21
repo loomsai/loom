@@ -37,6 +37,9 @@ def test_person_only_fields_name_what_the_call_does() -> None:
     assert reason("knowledge.update_metadata", {"hidden_visible": []}) == "it sets hidden_visible"
     assert reason("namespace.register", {"protected_prefixes": []}) == "it sets protected_prefixes"
     assert reason("namespace.register", {"document_review": "off"}) == "it sets document_review"
+    assert reason("namespace.register", {"classification": "restricted"}) == (
+        "it sets classification"
+    )
     assert reason("knowledge.draft_decide", {}) == (
         "it publishes or rejects an agent's document draft"
     )

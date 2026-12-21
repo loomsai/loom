@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "32416ae05a8b74eac24bcc1803fe14303e106d56269a2a9f7c1497eb338d8d13",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "test_fixtures_dir",
+      "value": "Test fixtures live under tests/fixtures, one directory per module.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "req:test-coverage",
+      "value": "Each module keeps line coverage above 80 percent.",
+      "kind": "requirement",
+      "status": ""
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

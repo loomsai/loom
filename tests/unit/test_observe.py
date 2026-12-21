@@ -549,6 +549,7 @@ def test_self_referential_tools_match_the_default_globs():
         "mcp__loom__loom_memory_delete",
         "mcp__loom__loom_search",
         "loom_knowledge_add",
+        "loom_fetch",
         "ToolSearch",
         "AskUserQuestion",
         "todowrite",

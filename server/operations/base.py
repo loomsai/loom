@@ -9,12 +9,17 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import BaseModel
 from pydantic.config import JsonDict
 
+from server.core.admission import Criticality
+from server.operations.wildcard_namespace import ADMITTED
 from server.settings.catalog import OP_BUDGETS_P99_MS, OP_SHAPE_BUDGETS_P99_MS
+
+if TYPE_CHECKING:
+    from server.operations.reply_shape import ReplyShape
 
 
 class Role(IntEnum):
@@ -64,6 +69,26 @@ MATURITIES: tuple[Maturity, ...] = get_args(Maturity)
 # name and over HTTP / the SDKs, so a hidden field is unlisted, not removed.
 MCP_HIDDEN: JsonDict = {"x-mcp-hidden": True}
 
+# An input field that carries an upstream credential: a password, token or secret. No op
+# whose input holds one is served over MCP (tests/unit/test_mcp_credential_ops_hidden.py).
+# The marker changes neither validation nor what the HTTP schema means.
+CREDENTIAL: JsonDict = {"x-loom-credential": True}
+
+
+class _ExampleHidden:
+    def __repr__(self) -> str:
+        return "EXAMPLE_HIDDEN"
+
+
+# An input field whose value the example of a refused call does not repeat: the example
+# shows `…` there (`server.transport.arg_feedback.masked`). Written
+# `Annotated[T, EXAMPLE_HIDDEN]` and read by identity from the field's metadata, so the
+# mark changes neither validation nor the schema. An optional field writes
+# `Annotated[T | None, EXAMPLE_HIDDEN]` and a list field
+# `Annotated[list[T], EXAMPLE_HIDDEN]`: a mark inside a union or on a list's items is
+# not in the metadata.
+EXAMPLE_HIDDEN = _ExampleHidden()
+
 # The `client_timeout_s` of an op that, under the Postgres storage authority, first
 # waits until no process can still be copying what it removes into ClickHouse
 # (`pg.wait_out`): 110 s for one wait with the server's defaults, 220 s for an
@@ -92,6 +117,7 @@ class Operation:
             Declared per op; the reach census (scripts/codegen/op_reach_census.py,
             tests/unit/test_op_reach_census.py) fails an op that has no
             reach path and is not experimental.
+        contract: the op's contract number, 0 until its schema is pinned.
     """
 
     name: str
@@ -107,13 +133,16 @@ class Operation:
     # can resolve (memory.verify by id, erasure.request by scope, erasure.list
     # by caller role); the handler enforces its own rules. Role check still runs.
     skip_namespace_authz: bool = False
-    # The op reads facts about the DEPLOYMENT (its build, its op registry, its
-    # incidents) and no namespace's memory; an org-wide read it also answers
-    # (ops.incidents' request counts, and its failing sources, which name namespaces and
-    # sources) is authorized by its handler. A scoped token — whose authority is
-    # per-namespace and which the transport would otherwise refuse with
-    # IDENTITY_INCOMPLETE for want of a namespace — passes the role gate with its best
-    # per-namespace role, in its own org only.
+    # The gate has no namespace to check a scoped token (one with a role map) on, and
+    # the op's handler decides: either the op reads facts about the DEPLOYMENT or the
+    # org (its build, its op registry, its incidents, an org-wide read its handler
+    # authorizes), or only its handler can authorize the namespaces it names (a copy's
+    # two ends, a repository group's members, a collection created, a namespace
+    # registered, restored into, joined or left). A scoped token, which the gate would
+    # otherwise refuse with IDENTITY_INCOMPLETE for want of a namespace, passes the gate
+    # on its best per-namespace role, in its own org only, and the handler acts for it
+    # only on a namespace its map reaches (docs/architecture/security.md, "Operations
+    # whose handler checks the namespaces").
     deployment_scoped: bool = False
     # The op is addressed only by an org-wide id (memory_id, erasure_id,
     # pattern_id) and its handler authorizes the row's scope, before the read
@@ -138,9 +167,11 @@ class Operation:
     destructive: bool = False
     session_content: bool = False
     maturity: Maturity = "stable"
-    # The MCP tool name when it is not derived from `name`: an op MCP serves
-    # through a hand-written synthetic descriptor under a name clients already
-    # hold (`search.query` is the `loom_search` tool).
+    # The op reference and `loom call <op> --help` print it beside the maturity.
+    contract: int = 0
+    # The MCP tool name when it is not derived from `name`: a name clients already
+    # hold (`search.query` is the `loom_search` tool), or a rename, whose former name
+    # `RENAMED_TOOLS` in `server/transport/mcp_op.py` still answers.
     mcp_tool: str = ""
     # What an `audit=True` row records, from the input and the response; None records
     # the input as `audit.input_subject` shapes it (naming fields as sent, other text
@@ -160,22 +191,40 @@ class Operation:
     # run), and MCP's refusal of an op it keeps off names it too. "": the refusal says only
     # what the gate says.
     refused_instead: str = ""
+    # A function of (detail, status) applied to every coded error detail this op answers,
+    # on both transports, before `category` and `retryable` are filled in. None: the
+    # detail as raised.
+    error_detail: Callable[[dict[str, Any], int], dict[str, Any]] | None = None
     # The op's arguments and answer stay out of every diagnostic, even when the caller
     # opts into capture; its ledger row keeps only a closed outcome status
     # (`server.core.operation_privacy.PRIVATE_STATUSES`). Its answer is fenced per
     # frame, so MCP also refuses it inside a multi-entry batch and drops it unrun as a
     # notification: a payload-free op that needs neither rule must not set this.
     retains_no_payload: bool = False
-    # False: the replay cache keeps no answer of this idempotent op for a retry, which runs
-    # it again (`gates.idempotency_check`). For an answer that must not outlive what it
-    # names in `loom.idempotency`, which is filed under the caller's org: a bundle's part,
-    # a transfer of another org's rows.
+    # False: the replay cache keeps no answer of this op for a retry sent with its
+    # idempotency key, which runs it again (`gates.idempotency_check`). For an answer that
+    # must not outlive what it names in `loom.idempotency`, which is filed under the org the
+    # call acted in (a bundle's part, a transfer of another org's rows), and for one that
+    # carries a credential, a challenge, a live claim, a read under the caller's access
+    # now or a status that asks for a retry (`overloaded`). A read-only op stores no answer
+    # whatever it declares.
     replays: bool = True
     # The per-attempt timeout, in seconds, the TypeScript and Python SDKs give this op while
     # its caller set none; 0 leaves their own default (60 s). Set it to the longest the
     # handler can take where that outlasts the default: `PUBLISHER_WAIT_TIMEOUT_S` for an
     # op that waits out publishers.
     client_timeout_s: int = 0
+    # How the transport cuts the reply to its reply budget; None: a read op's reply is cut
+    # in its largest top-level list or longest top-level text, found on the reply
+    # (`server.transport.reply_budget.DEFAULT_SHAPE`), and any other op's is not cut.
+    reply_shape: ReplyShape | None = None
+    # How this op's requests are shed when the process is near its request limit
+    # (server/core/admission.py): batch past admission_share_batch of the pool,
+    # background past admission_share_background, interactive only when it is full.
+    # Bulk writes, imports and re-embeds are batch; the source worker protocol and the
+    # work an agent hands off after a session are background; every other op is
+    # interactive.
+    criticality: Criticality = "interactive"
 
     @property
     def read_only(self) -> bool:
@@ -191,6 +240,21 @@ class Operation:
         )
 
     @property
+    def writes_in_namespace(self) -> bool:
+        """Whether the op is write-shaped: the writer role or above, below an org admin's,
+        whose ops set org-wide controls whatever namespace they name. First-write
+        registration (`namespace_autoregister.should_autoregister`) and the refusal of the
+        namespace `*` read it."""
+        return Role.WRITER <= self.required_role < Role.ORG_ADMIN
+
+    @property
+    def refuses_wildcard_namespace(self) -> bool:
+        """Whether a call of the op whose namespace is `*` is refused: every write-shaped
+        op that `server.operations.wildcard_namespace.ADMITTED` does not admit, so a new
+        one is refused on `*` by default."""
+        return self.writes_in_namespace and self.name not in ADMITTED
+
+    @property
     def reach(self) -> frozenset[str]:
         """How a caller reaches this op, derived: MCP tier
         membership from ``server.operations.toolsets`` plus the committed
@@ -202,11 +266,21 @@ class Operation:
         return op_reach(self.name)
 
     @property
+    def returns_content(self) -> bool:
+        """Whether the answer holds a content field (``server.operations.content``): text
+        or rows a document, memory, record, code file or upstream wrote. Derived from the
+        output model's tags and names, never declared."""
+        from server.operations.content import returns_content
+
+        return returns_content(self)
+
+    @property
     def budget_p99_ms(self) -> int:
         """The design-target p99 latency in Loom time, from the budgets table in
         `server/settings/catalog.py`. A successful request whose Loom time (its time less
-        its waits on model providers) runs longer emits a `budget.violated` event;
-        `effective_budget_ms` applies the deployment's overrides and multiplier."""
+        its waits on model providers and live sources) runs longer emits a
+        `budget.violated` event; `effective_budget_ms` applies the deployment's overrides
+        and multiplier."""
         return OP_BUDGETS_P99_MS[self.name]
 
     @property

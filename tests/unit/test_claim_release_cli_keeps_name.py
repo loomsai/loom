@@ -14,7 +14,6 @@ import asyncio
 from typing import Any
 
 import pytest
-from fastapi import HTTPException
 from starlette.requests import Request
 
 import server.core.ch
@@ -128,11 +127,12 @@ def test_endpoint_release_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_endpoint_unclaimed_namespace_is_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.core.errors import NamespaceNotFoundError
+
     fake = _FakeCH(row=None)
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(NamespaceNotFoundError) as exc:
         _post(monkeypatch, fake)
-    assert exc.value.status_code == 404
-    assert exc.value.detail["code"] == "NAMESPACE_NOT_FOUND"
+    assert (exc.value.status_code, exc.value.code) == (404, "NAMESPACE_NOT_FOUND")
     assert fake.inserts == []
 
 

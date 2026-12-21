@@ -19,7 +19,6 @@ import { Table, type TableRowType } from "@clickhouse/click-ui/Table";
 import { Tabs } from "@clickhouse/click-ui/Tabs";
 import { autoResolveReasonText, listAuditLog, type AuditEntry } from "../../api";
 import { listKnowledgeSources } from "../../api/knowledgeSources";
-import { ErasuresPanel } from "./Erasures";
 import { ExposurePanel } from "./Exposure";
 import { setViewParam, useStore, useIdentity } from "../../lib/state";
 import { useUrlParam } from "../../lib/useUrlParam";
@@ -59,6 +58,7 @@ import {
   letsBackInOnly,
   mergeRows,
   retentionLabel,
+  rulesLabel,
   subjectRecord,
   type AuditItem,
   type SourceKinds,
@@ -212,6 +212,9 @@ export function summarize(event_type: string, subject: Record<string, unknown>, 
     }
     case "knowledge.source.set_retention":
       return `${retentionLabel(subject)} for ${s("name")}`;
+    case "knowledge.source.set_rules":
+      // Ids and kinds only: the row never holds a rule's value or note.
+      return `${rulesLabel(subject)} for ${s("name")}`;
     case "knowledge.source.exclude": {
       // Counts only: the row holds the addresses' hashes, never an address or a title.
       const docs = (k: string) => {
@@ -254,7 +257,23 @@ export function summarize(event_type: string, subject: Record<string, unknown>, 
       return `Received ${part}exact cross-file calls${ns ? ` for ${ns}` : ""}`;
     }
     case "erasure.request":
+      // A speaker erasure's subject holds the person's hashes, never an identifier.
+      if (s("scope_type") === "speaker") return "Speaker erasure";
       return `Erasure request for ${s("subject_id") || s("user_id")}`;
+    case "speaker.suppressed": {
+      const n = Number(s("turns"));
+      return `Kept ${n} turn${n === 1 ? "" : "s"} of an erased person out of a document`;
+    }
+    case "knowledge.document.rewritten":
+      return s("cause") === "retention"
+        ? "Older messages removed from a thread for retention"
+        : "Document rewritten by a speaker erasure";
+    case "erasure.suppressions_remove":
+      // `removed: false`: the entry was already removed, and the call changed nothing.
+      return subject["removed"] === false ? "Words-kept-out entry already removed" : "Words-kept-out entry removed";
+    case "knowledge.reports.request_removal":
+      // The subject names the request and what it asks, never the item's words.
+      return "Removal requested";
     case "erasure.speaker_preview": {
       // The subject holds the namespaces and counts, never an identifier.
       const n = Number(s("documents"));
@@ -283,16 +302,17 @@ export function summarize(event_type: string, subject: Record<string, unknown>, 
   }
 }
 
-/** A slack source's attested add, channels added or channels read again, as its label and
- *  summary line; null for any other row. "confirmed … were told" words the statement as
- *  one: Loom records what the person said, not that the members were told. */
+/** A slack source's attested add, channels added or channels read again, or its opt-out
+ *  reaction set or cleared, as its label and summary line; null for any other row.
+ *  "confirmed … were told" words the statement as one: Loom records what the person said,
+ *  not that the members were told. */
 export function slackAudit(
   event_type: string,
   subject: Record<string, unknown>,
   actor: string,
 ): { label: string; summary: string } | null {
-  if (subject["members_notified"] !== true) return null;
   const name = typeof subject["name"] === "string" ? subject["name"] : "";
+  if (subject["members_notified"] !== true) return optoutAudit(event_type, subject, name);
   const who = actor || "someone";
   const count = (k: string) => (Array.isArray(subject[k]) ? (subject[k] as unknown[]).length : 0);
   const channels = (n: number) => (n === 1 ? "1 channel" : `${n} channels`);
@@ -315,7 +335,27 @@ export function slackAudit(
       summary: `Read ${n === 1 ? "1 Slack channel" : `${n} Slack channels`} again in ${name}; ${who} confirmed their members were told`,
     };
   }
-  return null;
+  return optoutAudit(event_type, subject, name);
+}
+
+/** An update that set or cleared a Slack source's opt-out reaction: the subject's
+ *  `optout_reaction` is the name stored, "" when cleared, and absent from any other update. */
+function optoutAudit(
+  event_type: string,
+  subject: Record<string, unknown>,
+  name: string,
+): { label: string; summary: string } | null {
+  const emoji = subject["optout_reaction"];
+  if (event_type !== "knowledge.source.update" || typeof emoji !== "string") return null;
+  if (!emoji)
+    return {
+      label: "Opt-out reaction cleared",
+      summary: `Cleared the opt-out reaction of ${name}`,
+    };
+  return {
+    label: "Opt-out reaction set",
+    summary: `Set the opt-out reaction of ${name} to :${emoji}:`,
+  };
 }
 
 const DAY_MS = 24 * 3600_000;
@@ -366,11 +406,11 @@ function useSourceKinds(org: string, namespace: string): { kinds: SourceKinds; s
   return { kinds, sources };
 }
 
-type ActivityTab = "events" | "erasures" | "exposure";
-// One name per tab, for its trigger and the document title.
-const ACTIVITY_TABS: Record<ActivityTab, string> = { events: "Events", erasures: "Erasures", exposure: "Exposure" };
-const activityTab = (v: string | null): ActivityTab | null =>
-  v !== null && Object.hasOwn(ACTIVITY_TABS, v) ? (v as ActivityTab) : null;
+type ActivityTab = "events" | "exposure";
+// One name per tab, for its trigger and the document title. Erasures sit with the legal
+// holds they wait on, on Holds and erasures.
+const ACTIVITY_TABS: Record<ActivityTab, string> = { events: "Events", exposure: "Exposure" };
+const activityTab = (v: string): ActivityTab | null => (Object.hasOwn(ACTIVITY_TABS, v) ? (v as ActivityTab) : null);
 
 /** The period the address names: 30 or 90 days, and 7 for anything else. */
 function periodOf(raw: string | null): words.AuditPeriodDays {
@@ -386,13 +426,7 @@ interface SentFilters {
 
 export function Audit() {
   const identity = useIdentity();
-  // `?tab=erasures` opens a tab, as a legal hold's waiting erasure links to it.
-  const askedTab = useUrlParam("tab");
-  const [tab, setTab] = useState<ActivityTab>(() => activityTab(askedTab) ?? "events");
-  useEffect(() => {
-    const asked = activityTab(askedTab);
-    if (asked) setTab(asked);
-  }, [askedTab]);
+  const [tab, setTab] = useState<ActivityTab>("events");
   const whoami = useStore((s) => s.whoami);
   const [rows, setRows] = useState<AuditEntry[] | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -732,21 +766,32 @@ export function Audit() {
           </span>
         )}
       </span>
-      {canCheck && (
-        <span className="flex shrink-0">
-          <Button type="secondary" htmlType="button" iconLeft="search" onClick={() => setChecking(true)}>
-            {CHECK_DOCUMENT}
-          </Button>
-        </span>
-      )}
     </>
   );
 
   return (
     <PageContainer>
       <div className="mb-6">
-        <PageHeader title="Audit log" tab={ACTIVITY_TABS[tab]}>
-          <ScopeBadge kind="namespace" value={identity.namespace} />
+        <PageHeader
+          title="Audit log"
+          tab={ACTIVITY_TABS[tab]}
+          // An action, not a filter.
+          actions={
+            tab === "events" &&
+            canCheck && (
+              <Button type="secondary" htmlType="button" iconLeft="search" onClick={() => setChecking(true)}>
+                {CHECK_DOCUMENT}
+              </Button>
+            )
+          }
+        >
+          {/* What the tab lists: an org-wide reader's events are the org's, Exposure is the
+              namespace's for every reader. */}
+          {tab === "events" && isPlatformAdmin ? (
+            <ScopeBadge kind="org" value={identity.org} />
+          ) : (
+            <ScopeBadge kind="namespace" value={identity.namespace} />
+          )}
         </PageHeader>
         <div className="text-sm text-text-muted max-w-[72ch]">
           Who did what and when: every delete, promotion, conflict resolution, erasure and redaction.{" "}
@@ -761,13 +806,10 @@ export function Audit() {
         </div>
       </div>
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as ActivityTab)}>
+      <Tabs value={tab} onValueChange={(v) => setTab(activityTab(v) ?? "events")}>
         <Tabs.TriggersList className="mb-5" aria-label="Audit log">
           <TabTrigger value="events" icon="history">
             {ACTIVITY_TABS.events}
-          </TabTrigger>
-          <TabTrigger value="erasures" icon="trash">
-            {ACTIVITY_TABS.erasures}
           </TabTrigger>
           <TabTrigger value="exposure" icon="eye">
             {ACTIVITY_TABS.exposure}
@@ -900,9 +942,6 @@ export function Audit() {
               </BusyButton>
             </div>
           )}
-        </Tabs.Content>
-        <Tabs.Content value="erasures">
-          <ErasuresPanel />
         </Tabs.Content>
         <Tabs.Content value="exposure">
           {exposureReason ? <p className="m-0 text-sm text-text-muted">{exposureReason}</p> : <ExposurePanel />}

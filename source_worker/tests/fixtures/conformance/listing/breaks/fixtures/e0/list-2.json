@@ -1,0 +1,19 @@
+{
+  "name": "query-collection",
+  "arguments": {
+    "data": {
+      "collection_id": "scope-0001",
+      "page_size": 2,
+      "start_cursor": "cursor-list-1"
+    }
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"results\":[{\"id\":\"doc-0002\",\"title\":\"Paging policy\",\"url\":\"https://docs.example.test/doc-0002\",\"last_edited_time\":\"2026-03-02T11:30:00.000Z\"},{\"id\":\"doc-0003\",\"title\":\"Capacity review\",\"url\":\"https://docs.example.test/doc-0003\",\"last_edited_time\":\"2026-03-03T09:15:00.000Z\"}],\"has_more\":false,\"next_cursor\":null}"
+      }
+    ],
+    "isError": false
+  }
+}

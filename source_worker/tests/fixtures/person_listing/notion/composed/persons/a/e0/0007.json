@@ -1,0 +1,51 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/data_sources/e75876d2-3b59-5104-a162-e9bd3614918f/query",
+    "query": {},
+    "body": {
+      "page_size": 100
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [
+        {
+          "object": "page",
+          "id": "b3306165-c920-5945-bf25-e6df8b2948aa",
+          "created_time": "2026-03-02T09:00:00.000Z",
+          "last_edited_time": "2026-03-02T09:00:00.000Z",
+          "parent": {
+            "type": "workspace",
+            "workspace": true
+          },
+          "in_trash": false,
+          "properties": {
+            "title": {
+              "id": "title",
+              "type": "title",
+              "title": [
+                {
+                  "type": "text",
+                  "text": {
+                    "content": "A Task",
+                    "link": null
+                  },
+                  "plain_text": "A Task",
+                  "href": null
+                }
+              ]
+            }
+          },
+          "url": "https://pages.example.test/b3306165-c920-5945-bf25-e6df8b2948aa",
+          "public_url": null
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "cfa88c73-d5cd-5298-be6a-837dc2afef0c"
+    }
+  }
+}

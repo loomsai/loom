@@ -186,7 +186,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     monkeypatch.setattr(app, "get_client", lambda: object())
     monkeypatch.setattr("server.auth.machines.fleet_at", fleet_at)
     monkeypatch.setattr(app.aliases, "canonical_subject", canonical)
-    monkeypatch.setattr(app.revocation, "revoked_outright_any_case", lambda s: s in w.revoked)
+    monkeypatch.setattr(
+        app.revocation, "revoked_outright_any_case", lambda s, org="": s in w.revoked
+    )
     monkeypatch.setattr(app.scim_groups, "fetch_group", fetch_group)
     monkeypatch.setattr(app.sharing, "groups_with_members", groups_with_members)
     w.holds("glossary/sla")

@@ -15,6 +15,8 @@ import json
 import secrets
 import time
 from typing import Any
+from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import jwt
@@ -22,6 +24,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server.auth import issuer_keys, login, oauth
+from server.auth.oauth_store import UPSTREAM_PURPOSE, token_id
+from server.core.secrets_at_rest import seal
 from tests.unit.oauth_store_fake import MemoryOAuthStore, oauth_app
 
 pytestmark = pytest.mark.usefixtures("subjects_not_revoked", "auth_attempts")
@@ -32,7 +36,7 @@ def _revoke_subject(monkeypatch: pytest.MonkeyPatch, cutoff: int | None) -> None
     every token, or those issued before `cutoff`."""
     from server.auth import revocation
 
-    async def _revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def _revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         return cutoff is None or issued_at < cutoff
 
     monkeypatch.setattr(revocation, "subjects_revoked", _revoked)
@@ -80,6 +84,7 @@ def test_sign_in_metadata_without_mcp_connect(monkeypatch) -> None:
     assert "authorization_endpoint" not in md
     assert "registration_endpoint" not in md
     assert "authorization_code" not in md["grant_types_supported"]
+    assert "authorization_response_iss_parameter_supported" not in md  # no authorize endpoint
 
 
 def test_discovery_metadata_shape(monkeypatch) -> None:
@@ -89,6 +94,7 @@ def test_discovery_metadata_shape(monkeypatch) -> None:
     assert md["authorization_endpoint"].endswith("/oauth/authorize")
     assert md["token_endpoint"].endswith("/oauth/token")
     assert md["code_challenge_methods_supported"] == ["S256"]  # S256-only
+    assert md["authorization_response_iss_parameter_supported"] is True
     assert "authorization_code" in md["grant_types_supported"]
     assert "refresh_token" in md["grant_types_supported"]
     prm = oauth.protected_resource_metadata("https://loom.example", "https://loom.example/mcp")
@@ -310,7 +316,7 @@ def test_a_failed_revocation_read_leaves_the_credential_for_the_retry(
     the store is back; the exchange that succeeds uses it up."""
     from server.auth import revocation
 
-    async def _down(subjects: list[str], *, issued_at: int) -> bool:
+    async def _down(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         raise RuntimeError("replica away")
 
     c = _client()
@@ -395,6 +401,90 @@ def test_consent_page_names_where_the_code_goes() -> None:
     ).text
     assert "<b>collector.example</b>" in page
     assert "Claude&lt;b&gt;" in page  # control chars dropped, markup escaped
+
+
+def _issuer(c: TestClient) -> str:
+    return c.get("/.well-known/oauth-authorization-server").json()["issuer"]
+
+
+def _back_at_client(r: httpx.Response, redirect_uri: str) -> dict[str, list[str]]:
+    """The query a redirect sends the client back with, `redirect_uri`'s own included."""
+    assert r.status_code == 302, r.text
+    location = r.headers["location"]
+    assert location.startswith(redirect_uri)
+    return parse_qs(urlsplit(location).query)
+
+
+def test_the_code_redirect_names_its_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def alice(*_a: Any, **_k: Any) -> login.Identity:
+        return ("alice@example.com", "test-org", ["alice-ns"], ["writer"])
+
+    monkeypatch.setattr(oauth.settings, "oauth_enabled", True)
+    monkeypatch.setattr(login, "resolve_user_credentials", alice)
+    monkeypatch.setattr(login, "sso_only_refusal", AsyncMock(return_value=""))
+    monkeypatch.setattr(oauth.scim, "refuses_subject", AsyncMock(return_value=False))
+    c = _client()
+    redirect = "http://127.0.0.1:9999/cb?x=1"  # a query of its own, kept
+    reg = c.post("/oauth/register", json={"redirect_uris": [redirect], "client_name": "T"})
+    r = c.post(
+        "/oauth/authorize",
+        data={
+            "client_id": reg.json()["client_id"],
+            "redirect_uri": redirect,
+            "code_challenge": _challenge("v" * 43),
+            "code_challenge_method": "S256",
+            "state": "st",
+            "identifier": "alice@example.com",
+            "password": "pw",
+        },
+        follow_redirects=False,
+    )
+    q = _back_at_client(r, f"{redirect}&")
+    assert sorted(q) == ["code", "iss", "state", "x"]
+    assert q["iss"] == [_issuer(c)] and q["state"] == ["st"] and q["x"] == ["1"]
+
+
+def _consent_waiting(monkeypatch: pytest.MonkeyPatch, redirect_uri: str, org: str) -> str:
+    """The ticket of a consent page alice, signed in to `org` through the deployment's
+    IdP, has yet to answer, with no IdP, audit or provisioning call behind it."""
+    monkeypatch.setattr(oauth, "revoke_at", AsyncMock())
+    monkeypatch.setattr(oauth.audit, "emit", AsyncMock())
+    monkeypatch.setattr(oauth.scim, "refuses_subject", AsyncMock(return_value=False))
+    ticket = secrets.token_urlsafe(32)
+    pending = {
+        "kind": "connect",
+        "client_id": "loom-test",
+        "redirect_uri": redirect_uri,
+        "code_challenge": _challenge("v" * 43),
+        "mcp_state": "st",
+        "identity": ["alice@example.com", org, ["alice-ns"], ["writer"]],
+        "verified_email": "alice@example.com",
+        "since": int(time.time()),
+        "upstream_refresh": seal(UPSTREAM_PURPOSE, ""),
+    }
+    asyncio.run(oauth.store.save_pending(token_id(ticket), pending))
+    return ticket
+
+
+@pytest.mark.parametrize(
+    ("decision", "answer"), [("approve", "code"), ("deny", "error")], ids=["code", "error"]
+)
+def test_the_consent_answer_names_its_issuer_on_a_code_and_an_error(
+    monkeypatch: pytest.MonkeyPatch, decision: str, answer: str
+) -> None:
+    redirect = "http://127.0.0.1:9999/cb"
+    ticket = _consent_waiting(monkeypatch, redirect, "test-org")
+    c = _client()
+    r = c.post(
+        "/oauth/authorize/approve",
+        data={"ticket": ticket, "decision": decision},
+        follow_redirects=False,
+    )
+    q = _back_at_client(r, f"{redirect}?")
+    assert sorted(q) == sorted([answer, "iss", "state"])
+    assert q["iss"] == [_issuer(c)] and q["state"] == ["st"]
+    if decision == "deny":
+        assert q["error"] == ["access_denied"]
 
 
 def _refresh_token(c: TestClient, roles: list[str] | None = None, **fields: Any) -> str:
@@ -949,7 +1039,7 @@ def test_a_code_exchange_is_refused_for_a_subject_revoked_since(
 ) -> None:
     from server.auth import revocation
 
-    async def _revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def _revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         return True
 
     monkeypatch.setattr(revocation, "subjects_revoked", _revoked)
@@ -965,7 +1055,7 @@ def test_an_unreadable_revocation_store_mints_nothing_and_keeps_the_code(
 
     real = revocation.subjects_revoked
 
-    async def _down(subjects: list[str], *, issued_at: int) -> bool:
+    async def _down(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         raise RuntimeError("replica away")
 
     c = _client()
@@ -997,7 +1087,7 @@ def test_an_exchange_issues_its_tokens_at_the_time_before_its_revocation_read(
     now = {"t": float(before)}
     monkeypatch.setattr(time, "time", lambda: now["t"])
 
-    async def _slow(subjects: list[str], *, issued_at: int) -> bool:
+    async def _slow(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         now["t"] += 100  # the read takes 100 s on the fake clock
         return False
 

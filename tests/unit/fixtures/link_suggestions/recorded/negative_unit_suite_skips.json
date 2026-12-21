@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "fb1ff3892fd14fa31de279613ac0a205e95990ddacc786e24a8a3968b6833f5d",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "unit_suite_skips",
+      "value": "The unit suite skips the three tests marked needs_db when no database is up.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "req:db-tests",
+      "value": "Database tests run nightly against a real database.",
+      "kind": "requirement",
+      "status": ""
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

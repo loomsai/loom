@@ -49,6 +49,7 @@ describe("The Source row of a proposal's review", () => {
       run: "A run",
       contrast: "Two sessions compared",
       document: "An imported document",
+      memory: "A memory of another namespace",
       extracted: "Extracted from messages",
       observed: "Captured from tool activity",
       consolidated: "Consolidated from other memories",
@@ -62,6 +63,9 @@ describe("The Source row of a proposal's review", () => {
         `${words}. Nothing is kept to read.As its writer stated it (extracted)`,
       );
     }
+    expect(row(source({ kind: "memory", refs: ["team-a/deploy/window"], state: "readable" }))).toHaveTextContent(
+      /^A memory of another namespace: team-a\/deploy\/windowAs its writer/,
+    );
     const readable = row(source({ kind: "contrast", refs: ["s-bad", "s-good"], state: "readable" }));
     expect(readable).toHaveTextContent(/^Two sessions compared: s-bad, s-goodAs its writer stated it \(extracted\)$/);
     expect(row(source({ kind: "run", state: "unavailable" }))).toHaveTextContent(

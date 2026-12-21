@@ -15,6 +15,8 @@ const DECIDED_AT = "2026-09-20 11:00:00";
 const SHA = "d".repeat(64);
 /** The line a session's context lists the skill by, as the server cuts it. */
 const LINE = `- ${NAMESPACE}/deploy-notes: How this team deploys.`;
+/** The coverage of a skill list that read every namespace of the caller. */
+const SEARCHED = { legs: [{ leg: "skills", state: "searched" }], summary: "Searched skills." };
 
 interface Held {
   name: string;
@@ -91,9 +93,9 @@ async function installSkills(
     // draft is open, and no built-in one.
     if (body(route).open_draft_only) {
       const waiting = rows.filter((row) => "open_draft" in row);
-      return json(route, { skills: waiting, total: waiting.length, next_cursor: "", namespaces_skipped: [] });
+      return json(route, { skills: waiting, total: waiting.length, next_cursor: "", coverage: SEARCHED });
     }
-    return json(route, { skills: [...rows, builtin], total: rows.length + 1, next_cursor: "", namespaces_skipped: [] });
+    return json(route, { skills: [...rows, builtin], total: rows.length + 1, next_cursor: "", coverage: SEARCHED });
   });
   await page.route("**/v1/skill.check", (route) =>
     json(route, {
@@ -197,6 +199,10 @@ async function installSkills(
       published_revision: held.revision,
     });
   });
+  // The namespace requires independent review: an author publishes no revision of their own.
+  await page.route("**/v1/namespace.get", (route) =>
+    json(route, { found: true, namespace: NAMESPACE, review_policy: "independent" }),
+  );
   await page.route("**/v1/skill.delete", (route) => {
     server.deletes.push(body(route));
     const deleted = server.held ? 1 : 0;
@@ -314,17 +320,25 @@ test("a second administrator publishes the draft its author cannot, and a viewer
   const editor = author.getByRole("dialog", { name: "New skill" });
   await editor.getByLabel("SKILL.md").fill(TEXT);
   await expect(
-    editor.getByText(`A signed-in administrator of ${NAMESPACE} other than you publishes this draft.`),
+    editor.getByText(`It is served once an administrator of ${NAMESPACE}, signed in as a person, publishes it.`),
   ).toBeVisible();
   await editor.getByRole("button", { name: "Send for review" }).click();
   await expect(editor).toBeHidden();
 
-  // On the draft's page the author's Publish is unavailable, with the reason, and a press
-  // of it sends nothing.
+  // On the draft's page the author's Publish is unavailable, with the reason and the rule
+  // that gives it, and a press of it sends nothing.
   await openSkill(author);
   const own = decision(author).getByRole("button", { name: "Publish", exact: true });
   await expect(own).toHaveAttribute("aria-disabled", "true");
-  await expect(own).toHaveAccessibleDescription("You wrote this revision. Another administrator publishes it.");
+  await expect(own).toHaveAccessibleDescription(
+    `You wrote this revision, and ${NAMESPACE} requires independent review: another administrator publishes it.`,
+  );
+  await expect(
+    decision(author).getByText(
+      `${NAMESPACE} requires independent review: an administrator who saved no part of a revision publishes it. Independent review is in the namespace's settings.`,
+    ),
+  ).toBeVisible();
+  await expect(decision(author).getByRole("button", { name: "Settings…" })).toBeVisible();
   await own.click({ force: true });
   expect(server.decisions).toEqual([]);
 
@@ -337,6 +351,11 @@ test("a second administrator publishes the draft its author cannot, and a viewer
   const publish = decision(second).getByRole("button", { name: "Publish", exact: true });
   await expect(publish).not.toHaveAttribute("aria-disabled", "true");
   await publish.click();
+  // A publish is not undone, so it asks first.
+  await second
+    .getByRole("dialog", { name: "Publish revision 1 of deploy-notes?" })
+    .getByRole("button", { name: "Publish", exact: true })
+    .click();
   // The page reads again: the revision is the published one and no decision is left on it.
   await expect(decision(second)).toHaveCount(0);
   await expect(second.getByText("Published by second@example.com", { exact: true })).toBeVisible();
@@ -419,6 +438,10 @@ test("a refused publish is in view on a skill taller than the window", async ({ 
   const publish = decision.getByRole("button", { name: "Publish", exact: true });
   await expect(publish).not.toHaveAttribute("aria-disabled", "true");
   await publish.click();
+  await page
+    .getByRole("dialog", { name: /^Publish revision \d+ of deploy-notes\?$/ })
+    .getByRole("button", { name: "Publish", exact: true })
+    .click();
   await expect(decision.getByRole("heading", { name: "Decision" })).toBeFocused();
   await expect(page.getByRole("alert").filter({ hasText: busy })).toBeInViewport();
   // The skill is as it was drawn, so the publish is offered again.

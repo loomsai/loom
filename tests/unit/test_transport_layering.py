@@ -6,7 +6,8 @@ transport: the MCP toolset rosters
 (server/operations/toolsets.py), the bearer check of the non-registry routes
 (server/auth/bearer.py), the code-scope ContextVar (server/code/domain/scope.py),
 the ledger row builder (server/observability/ledger.py), latency budgets
-(server/observability/budgets.py) and the plane defaults (server/code/app/common.py).
+(server/observability/budgets.py), the plane defaults (server/code/app/common.py) and
+the bound on the names an answer lists (server/core/listed_names.py).
 Only the transports themselves, the app wiring (server/main.py) and the CLI
 (an outer adapter) may import server.transport.
 """

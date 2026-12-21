@@ -2,7 +2,8 @@
 revision it names, answers `conflict` with the live document otherwise and `unchanged`
 when the document already holds what it sends, decides on a sequentially consistent read
 before it embeds and again under its source's claim, and under the Postgres authority
-answers a head an unclaimed writer moved as a `conflict`."""
+answers a head an unclaimed writer moved as a `conflict`, a delete's with no governance
+record."""
 
 from __future__ import annotations
 
@@ -15,9 +16,11 @@ import pytest
 from server.core import pg
 from server.core.ch import sequential_reads_active
 from server.core.errors import ValidationError
+from server.core.store import governance_outbox
 from server.knowledge.api.models_knowledge import (
     KnowledgeAddInput,
     KnowledgeBulkAddInput,
+    KnowledgeBulkDeleteInput,
     KnowledgeDeleteInput,
     KnowledgeUpdateMetadataInput,
     KnowledgeUpsertInput,
@@ -386,13 +389,89 @@ def _postgres_at_the_row(store: _Claimed, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(documents_repo, "insert_many", an_unclaimed_write_lands)
 
 
+def _recorded(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The kinds of the governance records written to the Postgres outbox from now on."""
+    recorded: list[str] = []
+
+    async def insert_pg(rows: list[dict[str, Any]], *, conn: Any) -> None:
+        recorded.extend(r["kind"] for r in rows)
+
+    monkeypatch.setattr(governance_outbox, "insert_pg", insert_pg)
+    return recorded
+
+
 def test_guarded_delete_postgres_head_moved(
     monkeypatch: pytest.MonkeyPatch, store: _Claimed
 ) -> None:
+    """Fails when a delete whose tombstone commit the moved head refused deletes the
+    document or writes a governance record: replaying the record would delete a document
+    the call kept."""
     _postgres_at_the_row(store, monkeypatch)
+    recorded = _recorded(monkeypatch)
     out = _delete(expected=1)
     assert (out.outcome, out.revision, out.deleted) == ("conflict", 2, False)
+    with pytest.raises(HeadMoved):
+        _delete()
     assert store.documents[URI].superseded_at is None
+    assert recorded == []
+
+
+@pytest.mark.parametrize("leftovers", [False, True])
+def test_bulk_delete_postgres_head_moved(
+    monkeypatch: pytest.MonkeyPatch, store: _Claimed, leftovers: bool
+) -> None:
+    """Fails when a bulk delete whose tombstones' commit the moved head refused deletes the
+    document, or writes a governance record although nothing went before the refusal:
+    replaying it would delete a document the call kept. The leftover chunks of a deleted
+    source it retired first keep the record."""
+    if leftovers:
+        _guarded("b text", 0, uri="b")
+        _delete("b")
+        store.retired = {pair for pair in store.retired if pair[0] != "b"}
+    _postgres_at_the_row(store, monkeypatch)
+    recorded = _recorded(monkeypatch)
+    body = KnowledgeBulkDeleteInput(org="o", namespace="n", source_uris=[URI, "b"])
+    with pytest.raises(HeadMoved):
+        asyncio.run(kh.handle_knowledge_bulk_delete(body))
+    assert store.documents[URI].superseded_at is None
+    assert recorded == (["knowledge.bulk_delete"] if leftovers else [])
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_a_delete_with_no_tombstone_records_before_it_retires_orphans(
+    monkeypatch: pytest.MonkeyPatch, store: _Claimed, bulk: bool
+) -> None:
+    """Fails when, under the Postgres authority, a delete of a source with no document row
+    retires its chunks before its governance record is written: no tombstone commit
+    carries the record, so it went on the way out, after the chunks, and a crash in
+    between left the removal unrecorded."""
+    _postgres_at_the_row(store, monkeypatch)
+    log: list[str] = []
+
+    async def insert_pg(rows: list[dict[str, Any]], *, conn: Any) -> None:
+        log.extend(r["kind"] for r in rows)
+
+    async def active_for_doc(*_a: Any, **_k: Any) -> int:
+        return 2
+
+    async def active_by_uri(_org: str, _ns: str, uris: list[str], **_k: Any) -> dict[str, int]:
+        return dict.fromkeys(uris, 2)
+
+    async def retire_orphans(_org: str, _ns: str, uris: list[str], _now: Any) -> dict[str, int]:
+        log.extend("orphans retired" for _ in uris)
+        return dict.fromkeys(uris, 2)
+
+    monkeypatch.setattr(governance_outbox, "insert_pg", insert_pg)
+    monkeypatch.setattr(knowledge_repo, "count_active_for_doc", active_for_doc)
+    monkeypatch.setattr(knowledge_repo, "count_active_by_uri", active_by_uri)
+    monkeypatch.setattr(kh, "_retire_orphans", retire_orphans)
+    if bulk:
+        body = KnowledgeBulkDeleteInput(org="o", namespace="n", source_uris=["orphan"])
+        asyncio.run(kh.handle_knowledge_bulk_delete(body))
+    else:
+        assert _delete("orphan").deleted
+    path = "knowledge.bulk_delete" if bulk else "knowledge.delete"
+    assert log == [path, "orphans retired"]
 
 
 def _metadata(**edit: Any) -> Any:

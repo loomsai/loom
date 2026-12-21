@@ -13,19 +13,45 @@ dependent in `notes` carries a note. `--other-edges N` also writes N `precedes` 
 into namespaces of `--edges` edges each beside them (`other-000`, ...), so the edge reads
 run in a table of that size.
 
-`--run` reads the dependents `--build` linked, then sends memory.get (of a dependent),
-memory.search, memory.health and namespace.worklist (`upstream_changed`) `--calls` times
-to each namespace, one call to each in turn; first alone, then beside a writer that sets
-a memory in `notes` every `--writer-interval-ms`. For each read and namespace it reports
-the p50, p95 and p99 with the client round trip, and what the requests' statements read
-(`system.query_log` under each request's tag): rows, the rows of the statements that
-read the edges, ClickHouse time and the projections used, each a call. For `notes` and
-`uncounted` it reports the p99 they add over `baseline`: in `uncounted` what a page
-without counted edges pays, in `notes` what a page of dependents pays. `--run` exits 1
-when a read's p99 in `notes` passes its bound (memory.get 25 ms, memory.search 200 ms,
-memory.health 400 ms, namespace.worklist 3,000 ms) or a read in `notes` answered without
-its notes. `--erase` erases the namespaces `--build` writes, given the same `--edges` and
-`--other-edges`.
+`--scenario` picks what the dependents and their upstream are, with the same edges, on
+every step; each scenario but `facts` and `chain` prefixes its namespaces with its name:
+
+- `facts` (the default): the dependents and `up/policy` are plain memories.
+- `decisions`: rows as captured decisions are (type `decision`, tags `decision` and
+  `decision:proposed`, nothing set aside): `up/policy` and every even dependent are
+  decisions, every odd one a fact, so the edges run decision to decision and fact to
+  decision.
+- `kinds`: the dependents are decisions resting on 100 hypotheses (`hyp:h-<n>`), the
+  `n`th dependent on hypothesis `n % 100`, and an experiment refutes the first 20 instead
+  of a revision, so the dependents resting on them carry a `refuted` note.
+- `chain`: memory.chain in a built `facts` fixture (below).
+
+`--run` reads the dependents `--build` linked, then sends memory.get (of a dependent with
+a note), memory.search, memory.health (not under `kinds`) and namespace.worklist
+(`upstream_changed`) `--calls` times to each namespace, one call to each in turn; first
+alone, then beside a writer that sets a memory in `notes` every `--writer-interval-ms`.
+For each read and namespace it reports the p50, p95 and p99 with the client round trip,
+and what the requests' statements read (`system.query_log` under each request's tag):
+rows, bytes, the rows of the statements that read the edges, ClickHouse time, the
+projections used, and the statements and bytes by the tables they read, each a call. For
+`notes` and `uncounted` it reports the p99 they add over `baseline`: in `uncounted` what
+a page without counted edges pays, in `notes` what a page of dependents pays. `--run`
+exits 1 when a read's p99 in `notes` passes the op's catalog budget (memory.get 25 ms,
+memory.search 200 ms, memory.health 400 ms, namespace.worklist 3,000 ms) or a read in
+`notes` answered without its notes. `--erase` erases the namespaces `--build` writes,
+given the same `--scenario`, `--edges` and `--other-edges`.
+
+`--scenario chain` measures memory.chain in `notes` instead. `--build --scenario chain`
+adds to a built `notes` the memory `chain/seed`, which on its why side rests on one key
+(hop 1), that on one (hop 2), that on 197 (hop 3) and each of those on 5 (hop 4); its
+impact side holds the same `depends_on` edges the other way. The rows, requirements of
+random words, each set aside, are written through the server, the edges straight into
+ClickHouse; a walk reads the state of every row it shows. A walk's last read takes a
+frontier of 197 keys, the most its cap of 200 keys leaves, and a walk four deep ends cut.
+`--run --scenario chain` sends memory.chain (`direction: both`) at depths 3 and 4 to
+`notes` alone and holds each p99 to the op's catalog budget (500 ms; the `depth_4`
+shape's 800 ms); an answer whose deepest node is short of the depth asked counts as
+untreated.
 
 Free: the server runs the fake embedder and the fake LLM, and `--build` refuses a
 ClickHouse that holds another org's memory, so point it only at one started for it.
@@ -35,7 +61,13 @@ ClickHouse that holds another org's memory, so point it only at one started for 
     PYTHONPATH=$PWD .venv/bin/python -m bench.upstream_note_cost --base-url http://localhost:7790 \\
         --org upstream-cost --run --out bench/out/upstream_note_cost.json
     PYTHONPATH=$PWD .venv/bin/python -m bench.upstream_note_cost --base-url http://localhost:7790 \\
+        --org upstream-cost --build --scenario chain
+    PYTHONPATH=$PWD .venv/bin/python -m bench.upstream_note_cost --base-url http://localhost:7790 \\
+        --org upstream-cost --run --scenario chain --out bench/out/upstream_chain_cost.json
+    PYTHONPATH=$PWD .venv/bin/python -m bench.upstream_note_cost --base-url http://localhost:7790 \\
         --org upstream-cost --erase
+    PYTHONPATH=$PWD .venv/bin/python -m bench.upstream_note_cost --base-url http://localhost:7790 \\
+        --org upstream-cost --scenario kinds --build
 """
 
 from __future__ import annotations
@@ -45,6 +77,7 @@ import asyncio
 import functools
 import json
 import os
+import secrets
 import sys
 import threading
 import time
@@ -67,17 +100,29 @@ AGENT = "bench"
 NOTES, UNCOUNTED, BASELINE = "notes", "uncounted", "baseline"
 # The namespaces holding the same memories, each sent every read.
 NAMESPACES = (NOTES, UNCOUNTED, BASELINE)
+FACTS, DECISIONS, KINDS, CHAIN = "facts", "decisions", "kinds", "chain"
+SCENARIOS = (FACTS, DECISIONS, KINDS, CHAIN)
 UPSTREAM = "up/policy"
 QUERY = "deploy freeze policy for the release train"
-# The p99 each read is held to in `notes`, in ms.
-BOUNDS_MS = {
-    "memory.get": 25,
-    "memory.search": 200,
-    "memory.health": 400,
-    "namespace.worklist": 3_000,
-}
+# The tags of a captured decision.
+DECISION_TAGS = ["decision", "decision:proposed"]
+# Under `kinds`: the hypotheses the dependents rest on, and how many of them are refuted.
+HYPOTHESES, REFUTED = 100, 20
 # Writes sent at once while building.
 WRITERS = 8
+# The chain scenario's seed, in `notes`, and the keys each of its hop 3 keys rests on.
+CHAIN_SEED = "chain/seed"
+CHAIN_FAN = 5
+# The keys at hop 3 of each side: the most a walk's cap of 200 keys leaves after hops 1
+# and 2 and one key of hop 4.
+CHAIN_WIDE = 197
+CHAIN_DEPTHS = (3, 4)
+# The chain fixture's rows are requirements, each set aside for this reason, so a walk
+# reads the state of every row it shows.
+CHAIN_TYPE, CHAIN_ASIDE = "requirement", "priority"
+# The rate-limit refusals a chain build write waits out: it sends two writes a row,
+# `WRITERS` at once, past the namespace's write rate.
+CHAIN_WAITS_429 = 30
 
 
 class HarnessError(RuntimeError):
@@ -89,11 +134,30 @@ def dependent(i: int) -> str:
     return f"dep/{i:04d}"
 
 
+def hypothesis(i: int) -> str:
+    return f"hyp:h-{i % HYPOTHESES:03d}"
+
+
+def namespace(scenario: str, name: str) -> str:
+    """The namespace a scenario writes for `name`: `name` itself under `facts`, and under
+    `chain`, which adds its rows to a built `facts` fixture."""
+    return name if scenario in (FACTS, CHAIN) else f"{scenario}-{name}"
+
+
 def fixture_namespaces(args: argparse.Namespace) -> list[str]:
     """The namespaces `--build` writes: `NAMESPACES`, then those holding `--other-edges`
-    at `--edges` each."""
+    at `--edges` each, each prefixed as `namespace` names it."""
     others = -(-args.other_edges // args.edges)
-    return [*NAMESPACES, *(f"other-{i:03d}" for i in range(others))]
+    names = [*NAMESPACES, *(f"other-{i:03d}" for i in range(others))]
+    return [namespace(args.scenario, n) for n in names]
+
+
+def noted_dependents(scenario: str, dependents: int) -> list[int]:
+    """The dependents that carry a note: under `kinds` those resting on a refuted
+    hypothesis, else every one."""
+    if scenario != KINDS:
+        return list(range(dependents))
+    return [i for i in range(dependents) if i % HYPOTHESES < REFUTED]
 
 
 @dataclass(frozen=True)
@@ -101,25 +165,43 @@ class Read:
     op: str
     # The body of call `i`, beside org and namespace.
     body: Callable[[int], dict[str, Any]]
-    # Whether an answer from `notes` carries the notes the read exists to measure.
+    # Whether an answer from `notes` carries what the read exists to measure.
     noted: Callable[[dict[str, Any]], bool]
+    # The p99 the read is held to in `notes`, in ms.
+    bound_ms: float
+    # The read in the report: its op, and the shape that tells two reads of one op apart.
+    name: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.name or self.op
 
 
-def reads(dependents: int) -> list[Read]:
-    return [
-        Read(
+def reads(dependents: int, scenario: str = FACTS) -> list[Read]:
+    """memory.get, memory.search, memory.health and namespace.worklist, each held to its
+    catalog budget."""
+    from server.settings.catalog import OP_BUDGETS_P99_MS
+
+    def read(
+        op: str, body: Callable[[int], dict[str, Any]], noted: Callable[[dict[str, Any]], bool]
+    ) -> Read:
+        return Read(op, body, noted, OP_BUDGETS_P99_MS[op])
+
+    noted = noted_dependents(scenario, dependents)
+    found = [
+        read(
             "memory.get",
-            lambda i: {"agent": AGENT, "memory_key": dependent(i % dependents)},
+            lambda i: {"agent": AGENT, "memory_key": dependent(noted[i % len(noted)])},
             lambda out: bool(out.get("upstream_changes")),
         ),
-        Read(
+        read(
             "memory.search",
             lambda i: {"query": QUERY},
             lambda out: any(h.get("upstream_changed") for h in out["results"]),
         ),
         # A count cut at its slice may answer 0: that it ran is the namespace's edges,
         # and that it answered is a count.
-        Read(
+        read(
             "memory.health",
             lambda i: {},
             lambda out: (
@@ -127,12 +209,56 @@ def reads(dependents: int) -> list[Read]:
                 and out["staleness"]["upstream_flagged"] is not None
             ),
         ),
-        Read(
+        read(
             "namespace.worklist",
             lambda i: {"kinds": ["upstream_changed"]},
             lambda out: any(e["kind"] == "upstream_changed" for e in out["entries"]),
         ),
     ]
+    # memory.health counts notes with namespace.worklist's walk, cut at a time slice: under
+    # `kinds` the worklist times that walk whole.
+    return [r for r in found if not (scenario == KINDS and r.op == "memory.health")]
+
+
+def deepest(out: dict[str, Any]) -> int:
+    """The hop of a chain answer's deepest node; 0 for the seed alone."""
+    return max((int(n["hop"]) for n in out["nodes"]), default=0)
+
+
+def chain_reads() -> list[Read]:
+    """memory.chain both ways at each of `CHAIN_DEPTHS`, each held to its catalog budget."""
+    from server.settings.catalog import OP_BUDGETS_P99_MS, OP_SHAPE_BUDGETS_P99_MS
+
+    def read(depth: int) -> Read:
+        bound = OP_BUDGETS_P99_MS["memory.chain"]
+        if depth == 4:
+            bound = OP_SHAPE_BUDGETS_P99_MS["memory.chain"]["depth_4"]
+        return Read(
+            "memory.chain",
+            lambda i: {"memory_key": CHAIN_SEED, "direction": "both", "depth": depth},
+            lambda out: deepest(out) >= depth,
+            bound,
+            f"memory.chain depth {depth}",
+        )
+
+    return [read(depth) for depth in CHAIN_DEPTHS]
+
+
+def chain_links() -> list[tuple[str, str]]:
+    """The chain fixture's `depends_on` edges, (from, to): on the why side the seed rests
+    on hop 1, which rests on hop 2, which rests on `CHAIN_WIDE` keys, each resting on
+    `CHAIN_FAN`; on the impact side each of those keys rests on the one before it."""
+    links: list[tuple[str, str]] = []
+    for side in ("why", "impact"):
+        hop1, hop2 = f"chain/{side}/1", f"chain/{side}/2"
+        pairs = [(CHAIN_SEED, hop1), (hop1, hop2)]
+        for i in range(CHAIN_WIDE):
+            wide = f"chain/{side}/3/{i:03d}"
+            pairs.append((hop2, wide))
+            pairs += [(wide, f"chain/{side}/4/{i:03d}/{j}") for j in range(CHAIN_FAN)]
+        # Impact walks from what rests on a key: the same edges the other way.
+        links += pairs if side == "why" else [(b, a) for a, b in pairs]
+    return links
 
 
 # --- the store ---------------------------------------------------------------------------
@@ -195,25 +321,56 @@ async def _held(ch: Any, org: str, names: list[str]) -> list[str]:
     return sorted(str(r["namespace"]) for r in rows)
 
 
-async def _dependents(ch: Any, org: str) -> int:
-    """The memories `--build` linked to `up/policy` in `notes`."""
+async def _dependents(ch: Any, org: str, notes: str) -> int:
+    """The memories `--build` linked to their upstream in the namespace `notes`."""
     rows = await ch.query_all(
         "SELECT count() AS n FROM loom.operator_edges FINAL"
-        " WHERE org = {org:String} AND namespace = {ns:String} AND to_key = {up:String}"
+        " WHERE org = {org:String} AND namespace = {ns:String} AND startsWith(from_key, 'dep/')"
         " AND relation = 'depends_on' AND tombstoned_at IS NULL",
-        params={"org": org, "ns": NOTES, "up": UPSTREAM},
+        params={"org": org, "ns": notes},
     )
     return int(rows[0]["n"])
 
 
+async def _chain_built(ch: Any, org: str) -> bool:
+    """Whether `notes` holds the chain fixture's seed."""
+    rows = await ch.query_all(
+        "SELECT count() AS n FROM loom.memory"
+        " WHERE org = {org:String} AND namespace = {ns:String} AND memory_key = {seed:String}",
+        params={"org": org, "ns": NOTES, "seed": CHAIN_SEED},
+    )
+    return bool(int(rows[0]["n"]))
+
+
+async def _chain_edges(ch: Any, org: str, links: list[tuple[str, str]]) -> None:
+    """The chain fixture's edges in `notes`, as `_edges` writes its own."""
+    await ch.execute(
+        """
+        INSERT INTO loom.operator_edges
+            (org, namespace, from_key, to_key, relation, author, created_at)
+        SELECT {org:String}, {ns:String}, link.1, link.2, 'depends_on', 'bench', now()
+        FROM (SELECT arrayJoin(arrayZip({froms:Array(String)}, {tos:Array(String)})) AS link)
+        """,
+        params={
+            "org": org,
+            "ns": NOTES,
+            "froms": [a for a, _ in links],
+            "tos": [b for _, b in links],
+        },
+    )
+
+
 async def _reads_of(ch: Any, op: str, request_ids: list[str]) -> dict[str, Any]:
-    """What the statements of these requests read, a call."""
+    """What the statements of these requests read, a call; `by_tables` splits the
+    statements and their bytes by the tables each read, so two builds compare statement
+    by statement."""
     from server.core import ch_names
 
     await ch.execute("SYSTEM FLUSH LOGS query_log")
-    [row] = await ch.query_all(
+    rows = await ch.query_all(
         """
-        SELECT count() AS statements, sum(read_rows) AS rows,
+        SELECT arrayStringConcat(arraySort(tables), ',') AS read_tables,
+               count() AS statements, sum(read_rows) AS rows, sum(read_bytes) AS read_bytes,
                sumIf(read_rows, has(tables, {edges:String})) AS edge_rows,
                sum(query_duration_ms) AS ch_ms,
                groupUniqArrayArray(projections) AS projections
@@ -221,6 +378,8 @@ async def _reads_of(ch: Any, op: str, request_ids: list[str]) -> dict[str, Any]:
         WHERE type = 'QueryFinish' AND event_date >= yesterday()
           AND startsWith(log_comment, {op:String})
           AND splitByChar(' ', log_comment)[2] IN {ids:Array(String)}
+        GROUP BY read_tables
+        ORDER BY read_tables
         """,
         params={
             "op": op + " ",
@@ -229,10 +388,21 @@ async def _reads_of(ch: Any, op: str, request_ids: list[str]) -> dict[str, Any]:
         },
     )
     n = max(1, len(request_ids))
-    out = {k: round(int(row[k] or 0) / n, 1) for k in ("statements", "rows", "edge_rows")}
+
+    def each(key: str) -> float:
+        return round(sum(int(r[key] or 0) for r in rows) / n, 1)
+
+    out = {k: each(k) for k in ("statements", "rows", "read_bytes", "edge_rows")}
     return out | {
-        "ch_ms": round(float(row["ch_ms"] or 0) / n, 1),
-        "projections": row["projections"],
+        "ch_ms": round(sum(float(r["ch_ms"] or 0) for r in rows) / n, 1),
+        "projections": sorted({p for r in rows for p in r["projections"]}),
+        "by_tables": {
+            str(r["read_tables"]): {
+                "statements": round(int(r["statements"]) / n, 1),
+                "read_bytes": round(int(r["read_bytes"] or 0) / n, 1),
+            }
+            for r in rows
+        },
     }
 
 
@@ -247,12 +417,72 @@ def _build(args: argparse.Namespace, http: httpx.Client) -> None:
         with ThreadPoolExecutor(WRITERS) as pool:
             list(pool.map(lambda c: send(f"/v1/{c[0]}", {"org": args.org} | c[1]), calls))
 
-    def memory_set(ns: str, key: str, value: str) -> tuple[str, dict[str, Any]]:
-        return "memory.set", {"namespace": ns, "agent": AGENT, "memory_key": key, "value": value}
+    scenario = args.scenario
+    spaces = [namespace(scenario, n) for n in NAMESPACES]
+    notes, uncounted = spaces[0], spaces[1]
 
-    def link(key: str) -> tuple[str, dict[str, Any]]:
-        body = {"namespace": NOTES, "from_key": key, "to_key": UPSTREAM}
+    def memory_set(ns: str, key: str, value: str, decision: bool) -> tuple[str, dict[str, Any]]:
+        body = {"namespace": ns, "agent": AGENT, "memory_key": key, "value": value}
+        if decision:
+            body |= {"memory_type": "decision", "tags": DECISION_TAGS}
+        return "memory.set", body
+
+    def upstream_of(i: int) -> str:
+        return hypothesis(i) if scenario == KINDS else UPSTREAM
+
+    def link(i: int) -> tuple[str, dict[str, Any]]:
+        body = {"namespace": notes, "from_key": dependent(i), "to_key": upstream_of(i)}
         return "memory.link", body | {"relation": "depends_on"}
+
+    def dependent_set(ns: str, i: int) -> tuple[str, dict[str, Any]]:
+        key = dependent(i)
+        if scenario == KINDS:
+            # The dependents with a note are the ones a search for QUERY finds first.
+            words = QUERY if i % HYPOTHESES < REFUTED else "rollout schedule"
+            return memory_set(ns, key, f"Dependent {key} follows the {words}.", True)
+        decision = scenario == DECISIONS and i % 2 == 0
+        return memory_set(ns, key, f"Dependent {key} follows the deploy freeze policy.", decision)
+
+    def upstreams(text: str) -> list[tuple[str, dict[str, Any]]]:
+        if scenario == KINDS:
+            return [
+                (
+                    "hypothesis.record",
+                    {
+                        "namespace": ns,
+                        "agent": AGENT,
+                        "memory_key": hypothesis(h),
+                        "name": f"h {h:03d}",
+                        "claim": f"Hypothesis {h} holds for the deploy freeze.",
+                    },
+                )
+                for ns in spaces
+                for h in range(HYPOTHESES)
+            ]
+        return [memory_set(ns, UPSTREAM, text, scenario == DECISIONS) for ns in spaces]
+
+    def changes() -> list[tuple[str, dict[str, Any]]]:
+        """What changes the dependents' upstream after the links: a revision, or under
+        `kinds` the experiments refuting the first REFUTED hypotheses."""
+        if scenario != KINDS:
+            return upstreams("Releases freeze on Wednesdays.")
+        return [
+            (
+                "experiment.record",
+                {
+                    "namespace": ns,
+                    "agent": AGENT,
+                    "memory_key": f"exp:run-{h:03d}",
+                    "name": f"run {h:03d}",
+                    "tried": f"Ran the deploy freeze under hypothesis {h}.",
+                    "result": "It did not hold.",
+                    "status": "done",
+                    "tests": [{"key": hypothesis(h), "outcome": "refutes"}],
+                },
+            )
+            for ns in spaces
+            for h in range(REFUTED)
+        ]
 
     began = time.monotonic()
     names = fixture_namespaces(args)
@@ -266,24 +496,53 @@ def _build(args: argparse.Namespace, http: httpx.Client) -> None:
                 send, org=args.org, namespace=ns, description="upstream note cost fixture"
             ):
                 raise HarnessError(f"{ns} was not registered: nothing is written to it")
-        each([memory_set(ns, UPSTREAM, "Releases freeze on Thursdays.") for ns in NAMESPACES])
-        each(
-            [
-                memory_set(ns, key, f"Dependent {key} follows the deploy freeze policy.")
-                for ns in NAMESPACES
-                for key in dependents
-            ]
-        )
-        each([link(key) for key in dependents])
-        for ns, n in ((NOTES, args.edges - args.dependents), (UNCOUNTED, args.edges)):
+        each(upstreams("Releases freeze on Thursdays."))
+        each([dependent_set(ns, i) for ns in spaces for i in range(args.dependents)])
+        each([link(i) for i in range(args.dependents)])
+        for ns, n in ((notes, args.edges - args.dependents), (uncounted, args.edges)):
             loop.run_until_complete(_edges(ch, args.org, ns, n, dependents, args.months))
         others = zip(names[len(NAMESPACES) :], range(0, args.other_edges, args.edges), strict=True)
         for ns, start in others:
             n = min(args.edges, args.other_edges - start)
             loop.run_until_complete(_edges(ch, args.org, ns, n, ["k"], args.months))
     time.sleep(1.1)  # the second the links were written has passed
-    each([memory_set(ns, UPSTREAM, "Releases freeze on Wednesdays.") for ns in NAMESPACES])
+    each(changes())
     print(f"built in {time.monotonic() - began:.0f} s", flush=True)
+
+
+def _words() -> str:
+    """Random words: rows of one text would read as duplicates and conflicts of each other,
+    and their write passes would version each many times."""
+    return " ".join(secrets.token_hex(4) for _ in range(6))
+
+
+def _build_chain(args: argparse.Namespace, http: httpx.Client) -> None:
+    """The chain fixture, added to a built `notes`: its rows through the server, so a walk
+    shows them, and its edges straight into ClickHouse."""
+    send = functools.partial(post_json, http, timeout_s=120, waits_429=CHAIN_WAITS_429)
+    began = time.monotonic()
+    links = chain_links()
+    keys = sorted({k for link in links for k in link})
+    with _clickhouse() as (ch, loop):
+        loop.run_until_complete(_own_store(ch, args.org))
+        if not loop.run_until_complete(_dependents(ch, args.org, NOTES)):
+            raise HarnessError(f"{NOTES} is not built: run --build first")
+        if loop.run_until_complete(_chain_built(ch, args.org)):
+            raise HarnessError(f"{NOTES} holds {CHAIN_SEED} already: run --erase first")
+        body = {"org": args.org, "namespace": NOTES, "agent": AGENT}
+
+        def row(key: str) -> None:
+            at = body | {"memory_key": key}
+            send("/v1/memory.set", at | {"value": _words(), "memory_type": CHAIN_TYPE})
+            send("/v1/memory.set_aside", at | {"reason": CHAIN_ASIDE})
+
+        with ThreadPoolExecutor(WRITERS) as pool:
+            list(pool.map(row, keys))
+        loop.run_until_complete(_chain_edges(ch, args.org, links))
+    print(
+        f"built {len(keys)} rows and {len(links)} edges in {time.monotonic() - began:.0f} s",
+        flush=True,
+    )
 
 
 # --- run -----------------------------------------------------------------------------------
@@ -297,14 +556,14 @@ def _call(http: httpx.Client, op: str, body: dict[str, Any]) -> tuple[float, str
 
 
 @contextmanager
-def _writer(http: httpx.Client, org: str, interval_s: float) -> Iterator[None]:
+def _writer(http: httpx.Client, org: str, notes: str, interval_s: float) -> Iterator[None]:
     """A memory set in `notes` every `interval_s` for the block."""
     stop = threading.Event()
 
     def write() -> None:
         n = 0
         while not stop.wait(interval_s):
-            body = {"org": org, "namespace": NOTES, "agent": AGENT, "memory_key": f"writer/{n}"}
+            body = {"org": org, "namespace": notes, "agent": AGENT, "memory_key": f"writer/{n}"}
             post_json(http, "/v1/memory.set", body | {"value": f"Write {n} beside the reads."})
             n += 1
 
@@ -322,45 +581,57 @@ ReadsOf = Callable[[str, list[str]], dict[str, Any]]
 
 
 def _measure(
-    args: argparse.Namespace, http: httpx.Client, mode: str, read: Read, reads_of: ReadsOf
+    args: argparse.Namespace,
+    http: httpx.Client,
+    mode: str,
+    read: Read,
+    reads_of: ReadsOf,
+    namespaces: tuple[str, ...] = NAMESPACES,
 ) -> dict[str, Any]:
-    """`read` sent `args.calls` times to each namespace, one call to each in turn, and
-    what the calls took and read."""
-    times: dict[str, list[float]] = {ns: [] for ns in NAMESPACES}
-    ids: dict[str, list[str]] = {ns: [] for ns in NAMESPACES}
+    """`read` sent `args.calls` times to each of `namespaces`, one call to each in turn,
+    and what the calls took and read; with `baseline` among them, what each of the others
+    adds over it."""
+    times: dict[str, list[float]] = {ns: [] for ns in namespaces}
+    ids: dict[str, list[str]] = {ns: [] for ns in namespaces}
     untreated = 0
     for i in range(args.calls):
-        for ns in NAMESPACES:
-            took, request_id, out = _call(
-                http, read.op, {"org": args.org, "namespace": ns} | read.body(i)
-            )
+        for ns in namespaces:
+            body = {"org": args.org, "namespace": namespace(args.scenario, ns)}
+            took, request_id, out = _call(http, read.op, body | read.body(i))
             times[ns].append(took)
             ids[ns].append(request_id)
             if ns == NOTES and not read.noted(out):
                 untreated += 1
-    row: dict[str, Any] = {"mode": mode, "op": read.op, "untreated": untreated}
-    for ns in NAMESPACES:
+    row: dict[str, Any] = {"mode": mode, "op": read.op, "read": read.label}
+    row |= {"bound_ms": read.bound_ms, "untreated": untreated}
+    for ns in namespaces:
         spread = {f"p{p}_ms": round(percentile(times[ns], p / 100), 1) for p in (50, 95, 99)}
         row[ns] = spread | reads_of(read.op, ids[ns])
-    for ns in (NOTES, UNCOUNTED):
-        row[ns]["added_p99_ms"] = round(row[ns]["p99_ms"] - row[BASELINE]["p99_ms"], 1)
-    row["over"] = row[NOTES]["p99_ms"] > BOUNDS_MS[read.op]
+    if BASELINE in namespaces:
+        for ns in (NOTES, UNCOUNTED):
+            row[ns]["added_p99_ms"] = round(row[ns]["p99_ms"] - row[BASELINE]["p99_ms"], 1)
+    row["over"] = row[NOTES]["p99_ms"] > read.bound_ms
     return row
 
 
 def _measure_all(
-    args: argparse.Namespace, http: httpx.Client, dependents: int, reads_of: ReadsOf
+    args: argparse.Namespace,
+    http: httpx.Client,
+    sent: list[Read],
+    reads_of: ReadsOf,
+    namespaces: tuple[str, ...] = NAMESPACES,
 ) -> list[dict[str, Any]]:
     results = []
     for mode in ("alone", "writer"):
+        notes = namespace(args.scenario, NOTES)
         beside = (
-            _writer(http, args.org, args.writer_interval_ms / 1000)
+            _writer(http, args.org, notes, args.writer_interval_ms / 1000)
             if mode == "writer"
             else nullcontext()
         )
         with beside:
-            for read in reads(dependents):
-                results.append(_measure(args, http, mode, read, reads_of))
+            for read in sent:
+                results.append(_measure(args, http, mode, read, reads_of, namespaces))
                 print(json.dumps(results[-1]), flush=True)
     return results
 
@@ -368,31 +639,39 @@ def _measure_all(
 def _report(results: list[dict[str, Any]]) -> str:
     lines = [
         "| Mode | Read | Namespace | p50 | p95 | p99 | Bound | Added p99 | Rows a call |"
-        " Edge rows a call | Statements a call |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        " Read bytes a call | Edge rows a call | Statements a call |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in results:
         for ns in (NOTES, UNCOUNTED):
+            if ns not in r:
+                continue
             n = r[ns]
-            bound = BOUNDS_MS[r["op"]] if ns == NOTES else "-"
+            bound = r["bound_ms"] if ns == NOTES else "-"
             lines.append(
-                f"| {r['mode']} | {r['op']} | {ns} | {n['p50_ms']} | {n['p95_ms']}"
-                f" | {n['p99_ms']} | {bound} | {n['added_p99_ms']} | {n['rows']:,}"
-                f" | {n['edge_rows']:,} | {n['statements']} |"
+                f"| {r['mode']} | {r['read']} | {ns} | {n['p50_ms']} | {n['p95_ms']}"
+                f" | {n['p99_ms']} | {bound} | {n.get('added_p99_ms', '-')} | {n['rows']:,}"
+                f" | {n['read_bytes']:,} | {n['edge_rows']:,} | {n['statements']} |"
             )
     return "\n".join(lines)
 
 
 def _run(args: argparse.Namespace, http: httpx.Client) -> int:
     with _clickhouse() as (ch, loop):
-        dependents = loop.run_until_complete(_dependents(ch, args.org))
+        notes = namespace(args.scenario, NOTES)
+        dependents = loop.run_until_complete(_dependents(ch, args.org, notes))
         if not dependents:
-            raise HarnessError(f"{NOTES} holds no memory linked to {UPSTREAM}: run --build first")
+            raise HarnessError(f"{notes} holds no memory linked to its upstream: run --build first")
+        sent, namespaces = reads(dependents, args.scenario), NAMESPACES
+        if args.scenario == CHAIN:
+            if not loop.run_until_complete(_chain_built(ch, args.org)):
+                raise HarnessError(f"{NOTES} holds no {CHAIN_SEED}: run --build --scenario chain")
+            sent, namespaces = chain_reads(), (NOTES,)
 
         def reads_of(op: str, request_ids: list[str]) -> dict[str, Any]:
             return loop.run_until_complete(_reads_of(ch, op, request_ids))
 
-        results = _measure_all(args, http, dependents, reads_of)
+        results = _measure_all(args, http, sent, reads_of, namespaces)
     memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -400,6 +679,7 @@ def _run(args: argparse.Namespace, http: httpx.Client) -> int:
         json.dumps(
             {
                 "machine": {"cores": os.cpu_count(), "memory_gb": round(memory / 2**30)},
+                "scenario": args.scenario,
                 "calls": args.calls,
                 "dependents": dependents,
                 "results": results,
@@ -441,9 +721,13 @@ def main(argv: list[str] | None = None) -> int:
     step.add_argument("--build", action="store_true", help="write the fixture")
     step.add_argument("--run", action="store_true", help="send the reads and report")
     step.add_argument("--erase", action="store_true", help="erase the fixture")
+    p.add_argument("--scenario", choices=SCENARIOS, default=FACTS, help="what the rows are")
     p.add_argument("--edges", type=int, default=1_000_000, help="edges in a namespace")
     p.add_argument(
-        "--dependents", type=int, default=1_000, help="memories resting on up/policy (--build)"
+        "--dependents",
+        type=int,
+        default=1_000,
+        help="memories resting on the scenario's upstream (--build)",
     )
     p.add_argument("--months", type=int, default=12, help="month partitions the edges span")
     p.add_argument("--other-edges", type=int, default=0, help="edges in other namespaces")
@@ -458,7 +742,9 @@ def main(argv: list[str] | None = None) -> int:
             health = http.get("/v1/health").json()
             if not (health.get("fake_embedding") and health.get("fake_llm")):
                 raise HarnessError("the server is not on the fake embedder and the fake LLM")
-            if args.build:
+            if args.build and args.scenario == CHAIN:
+                _build_chain(args, http)
+            elif args.build:
                 _build(args, http)
             elif args.run:
                 return _run(args, http)

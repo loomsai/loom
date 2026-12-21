@@ -224,6 +224,7 @@ class ContextClient:
         include_decisions: bool = True,
         namespace_scope: str | None = None,
         reviewed_only: bool = False,
+        include_vocabulary: bool | None = None,
         user_id: str | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
@@ -239,8 +240,8 @@ class ContextClient:
             for each published skill of the caller's namespaces) and the
             other_namespaces section (the guide and pinned rows of the other
             namespaces the caller has taken up) are served on top of it, at
-            most 200 and 400 tokens more, and leave the other sections as
-            they are. Sections get per-mode
+            most 200 tokens and 400 plus a 500-token allowance its guides
+            share, and leave the other sections as they are. Sections get per-mode
             shares, overridable via `section_token_budgets` (keys:
             working_memory, memory_stack, profile, memories, procedures,
             decisions, knowledge, conversations). `top_k` is likewise bounded 1-20.
@@ -269,6 +270,11 @@ class ContextClient:
             last line of `rendered`. Sent only when true. Raises `LoomError`
             when the server names the field in `ignored_args`: it built the pack
             unfiltered.
+          include_vocabulary: the "Team vocabulary" section, the terms this
+            namespace's admins defined that the query names (at startup, an
+            index of every term). None follows the mode and `only_sections`;
+            True adds it and always answers `section_meta["vocabulary"]`;
+            False leaves it out. Sent only when set.
 
         Sections are assembled best-effort server-side — a failing section
         degrades to empty rather than failing the pack.
@@ -299,6 +305,8 @@ class ContextClient:
             payload["namespace_scope"] = namespace_scope
         if reviewed_only:
             payload["reviewed_only"] = True
+        if include_vocabulary is not None:
+            payload["include_vocabulary"] = include_vocabulary
         result = await self._agent.transport.post("/v1/context.pack", payload)
         if reviewed_only and "reviewed_only" in (result.get("ignored_args") or ()):
             raise LoomError(

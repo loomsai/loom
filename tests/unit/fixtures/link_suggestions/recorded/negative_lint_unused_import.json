@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "b71bfa44dbe677fad3c8b85a42dd4fdd9418b1c5812906d8b3a8e9359ab27776",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "lint_unused_import",
+      "value": "The linter flagged an unused import in src/jobs/cleanup.py.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:lint-in-ci",
+      "value": "The linter runs on every pull request.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

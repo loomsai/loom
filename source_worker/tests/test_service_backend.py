@@ -4,6 +4,7 @@ gets, and a profile's credential leaves only for the profile's own origin."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -18,7 +19,9 @@ from loom_source_worker.service_backend import (
     parse_profile,
 )
 from loom_source_worker.sync import SyncLimits, run_turn
+from loom_source_worker.sync_binding import SyncBinding
 from loom_source_worker.sync_types import ReaderError
+from site_fakes import BINDING
 from turn_fakes import Loom, Pages
 
 _PAGES = {"reader": "pages", "documents": {"a": "text a"}}
@@ -218,3 +221,61 @@ async def test_an_upstream_that_answers_slowly_ends_at_the_deadline() -> None:
 
     assert loop.time() - started < 1
     await slow.aclose()
+
+
+_CLAIMS = {"words": ["listing"], "fixtures": "/srv/fixtures", "fixtures_sha256": "0" * 64}
+
+
+def test_a_conformance_block_is_part_of_the_digest_and_not_of_the_config() -> None:
+    """Fails when a profile's `conformance` block reaches its reader's configuration,
+    leaves its digest unchanged, or is admitted malformed."""
+    plain, claiming = _profile(_PAGES), _profile({**_PAGES, "conformance": _CLAIMS})
+    assert claiming.config == plain.config and "conformance" not in claiming.config
+    assert claiming.digest != plain.digest
+    assert claiming.conformance is not None and claiming.conformance.words == ("listing",)
+    moved = _profile({**_PAGES, "conformance": {**_CLAIMS, "fixtures_sha256": "1" * 64}})
+    assert moved.digest != claiming.digest
+    for block in (
+        {**_CLAIMS, "words": ["listing", "listing"]},
+        {**_CLAIMS, "words": ["reading"]},
+        {**_CLAIMS, "fixtures": "fixtures"},
+        {"words": ["listing"], "fixtures": "/srv/fixtures"},
+        {**_CLAIMS, "extra": True},
+        ["listing"],
+    ):
+        with pytest.raises(ValueError, match="conformance block is malformed"):
+            _profile({**_PAGES, "conformance": block})
+
+
+async def test_a_qualification_plan_needs_a_block_and_a_reader(tmp_path: Path) -> None:
+    """Fails when a profile without a block, or one whose reader this service does not
+    run, gets a plan, or when a plan names another digest or credential mode."""
+    token = tmp_path / "token"
+    token.write_text("a-token")
+    claiming = _profile({**_PAGES, "conformance": _CLAIMS})
+    served = _profile(
+        {
+            **_PAGES,
+            "origin": "https://wiki.example.com",
+            "credential_file": str(token),
+            "conformance": _CLAIMS,
+        }
+    )
+    unrun = _profile({"reader": "feeds", "conformance": _CLAIMS})
+    plain = _profile(_PAGES)
+    backend = ServiceBackend([claiming, served, unrun, plain], readers={"pages": Pages})
+
+    def binding(profile: Profile) -> SyncBinding:
+        return dataclasses.replace(BINDING, reader=profile.reader, profile_digest=profile.digest)
+
+    try:
+        assert backend.qualification_plan(binding(plain)) is None
+        assert backend.qualification_plan(binding(unrun)) is None
+        plan = backend.qualification_plan(binding(claiming))
+        assert plan is not None
+        assert (plan.spec_digest, plan.credential_mode) == (claiming.digest, "none")
+        plan = backend.qualification_plan(binding(served))
+        assert plan is not None
+        assert (plan.spec_digest, plan.credential_mode) == (served.digest, "service")
+    finally:
+        await backend.aclose()

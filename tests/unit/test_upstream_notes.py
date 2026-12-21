@@ -193,6 +193,25 @@ async def test_the_slice_scales_with_the_latency_multiplier(
     assert found[DEP].state == "changed" and degraded == []
 
 
+async def test_what_a_write_settles_is_read_past_the_slice(
+    store: Store, degraded: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the notes `memory.set_aside` answers it settled are read inside the read
+    path's slice, where one slow statement turns every row unknown and the answer lists
+    none."""
+    monkeypatch.setattr(upstream.settings, "latency_budget_multiplier", 1.0)
+    store.delay = upstream.SLICE_S * 2
+    slow = await upstream.notes_for_rows("o", [DEP], scope=WHOLE_NAMESPACE)
+    assert slow[DEP].state == "unknown"
+    degraded.clear()
+    found = await upstream.key_notes(
+        "o", NS, DEP.memory_key, scope=WHOLE_NAMESPACE, op="memory.set_aside"
+    )
+    [note] = found[DEP].notes
+    assert note.edge.to_key == "assumption/pg" and [c.kind for c in note.changes] == ["revised"]
+    assert degraded == []
+
+
 def _publication(monkeypatch: pytest.MonkeyPatch, published: Any) -> list[tuple]:
     """The waits for a namespace's writes to reach ClickHouse; each runs `published`."""
     from server.memory.app.search import pg_validation
@@ -418,12 +437,127 @@ async def test_an_edge_without_a_declaration_stays_without_one(
         assert [w["declared_at"] for w in plan.writes] == [None]
 
 
+async def test_a_repoint_removes_every_authors_row_of_the_old_edge(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each author holds a row of the edge; with no live row left at the old key the edge
+    # leaves it whoever declared it, or the other author's row would keep it live there.
+    from server.memory.domain.upstream import Successor
+
+    up = store.versions[2]
+    store.versions.append(
+        replace(up, version=up.version + 1, status="superseded", superseded_by="s2")
+    )
+
+    async def successor_chains(*_: Any, **__: Any) -> dict[str, Any]:
+        return {"s2": (Successor("assumption/pg-v2", "s2", "a", "-", "-"), "human:a")}
+
+    monkeypatch.setattr(upstream, "successor_chains", successor_chains)
+    stored = [
+        _edge_row("assumption/pg", author="ana", created_at=DECLARED, declared_at=DECLARED),
+        _edge_row("assumption/pg", author="bo", created_at=DECLARED, declared_at=DECLARED),
+        _edge_row("assumption/pg", author="cy", created_at=DECLARED, tombstoned_at=DECLARED),
+    ]
+    plan = await _plan(
+        monkeypatch,
+        stored,
+        _edge_row("assumption/pg"),
+        reaffirm=True,
+        successor_key="assumption/pg-v2",
+    )
+    assert [(w["to_key"], w["author"], w["tombstoned_at"] is None) for w in plan.writes] == [
+        ("assumption/pg-v2", "bo", True),
+        ("assumption/pg", "ana", False),
+        ("assumption/pg", "bo", False),
+    ]
+
+
+async def test_a_removal_another_author_still_holds_settles_nothing(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The upstream changed after the edge was declared, so the edge holds a note: the
+    # caller's tombstone settles it only once no other author's row keeps the edge live.
+    gone = _edge_row("assumption/pg", author="bo", tombstoned_at=T0.replace(tzinfo=None))
+    ana = _edge_row("assumption/pg", author="ana", created_at=DECLARED, declared_at=DECLARED)
+    bo = ana | {"author": "bo"}
+    held = await _plan(monkeypatch, [ana, bo], dict(gone))
+    assert held.notes_settled == []
+    alone = await _plan(monkeypatch, [bo], dict(gone))
+    assert [n.upstream_key for n in alone.notes_settled] == ["assumption/pg"]
+
+
+async def test_a_record_check_reads_an_edge_of_two_authors_once(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.memory.app import upstream_settle
+
+    seen: list[list[str]] = []
+
+    async def watched_edge_rows(*_: Any, **__: Any) -> list[dict[str, Any]]:
+        row = _edge_row("assumption/pg", created_at=DECLARED, declared_at=DECLARED)
+        return [row, row | {"author": "bo"}]
+
+    async def open_notes(
+        _org: str, _ns: str, _key: str, live: list[dict[str, Any]], *_: Any, **__: Any
+    ) -> dict[Any, Any]:
+        seen.append([str(r["author"]) for r in live])
+        return {}
+
+    monkeypatch.setattr(operator_edges, "watched_edge_rows", watched_edge_rows)
+    monkeypatch.setattr(upstream_settle, "_open_notes", open_notes)
+    check = await upstream_settle.check_edges("o", DEP, [], "the lock order", op="decision.record")
+    assert seen == [["bo"]] and list(check.live) == [("assumption/pg", "depends_on")]
+
+
 async def test_other_writers_rows_at_the_key_are_counted(store: Store) -> None:
     store.versions.append(ver("decisions/db", "dep-b", -10, "d1", agent="b"))
     found = await upstream.notes_for_rows("o", [DEP], scope=WHOLE_NAMESPACE, with_others=True)
     assert found[DEP].others == {("assumption/pg", "depends_on"): 1}
     entries, _ = upstream.change_entries(found[DEP], NS)
     assert entries[0].also_settles_other_writers == 1
+
+
+async def test_a_refuted_upstream_is_listed_with_its_cause(store: Store) -> None:
+    """Fails when a read merges no state change into the edge's note, or serves it without
+    its cause and its own reference time, or serves `cause` on a change that has none."""
+    store.edges = [
+        Edge("decisions/db", "assumption/pg", "depends_on", T0, author="eli", declared=T0)
+    ]
+    store.versions = [
+        ver("decisions/db", "dep", -10, "d1"),
+        ver("assumption/pg", "up", -20, "u1", memory_type="hypothesis"),
+        ver("assumption/pg", "up", 5, "u2", memory_type="hypothesis"),
+        ver(
+            "assumption/pg",
+            "up",
+            9,
+            "u2",
+            memory_type="hypothesis",
+            state="refuted",
+            state_cause="exp:latency-run",
+            actor="human:eli",
+        ),
+    ]
+    found = await upstream.notes_for_rows("o", [DEP], scope=WHOLE_NAMESPACE)
+    [note] = found[DEP].notes
+    assert [c.kind for c in note.changes] == ["revised", "refuted"]
+    entries, _ = upstream.change_entries(found[DEP], NS)
+    refuted, revised = (e.model_dump(mode="json") for e in entries)
+    assert refuted["change"] == "refuted" and refuted["changed_by"] == "human:eli"
+    assert refuted["cause"] == {
+        "kind": "experiment",
+        "experiment_key": "exp:latency-run",
+        "reason": None,
+        "note": "",
+    }
+    # Eli declared the edge after Dana's decision, so the refutation is compared with the
+    # epoch, and the revision with the edge's write.
+    assert refuted["since"] == "1970-01-01T00:00:00Z" and revised["since"] != refuted["since"]
+    assert "cause" not in revised
+    # One call settles the edge: it rides the newest change only.
+    assert refuted["keep_call"] is not None and revised["keep_call"] is None
+    flag = upstream.upstream_flag(found[DEP])
+    assert flag is not None and flag.change == "refuted"
 
 
 # --- search ------------------------------------------------------------------------------

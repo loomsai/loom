@@ -11,9 +11,9 @@ the rows it reads or deletes.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from server.core.ch import sequential_reads
 from server.core.ch_names import split_table
@@ -110,23 +110,24 @@ async def purgeable_documents(
     *,
     deleted_before: datetime,
     written_before: int,
-    held: bool = False,
+    holds: Mapping[str, Any] | None = None,
 ) -> dict[str, Purgeable]:
     """Which of these addresses hold an imported document that is live, or was deleted
     before `deleted_before`, in a row stamped before `written_before` (a document
-    version, epoch nanoseconds), each with its row's revision. With `held` (the
-    namespace has an active legal hold) none a hold covers. `uris` fits one bound
-    parameter (`ch_params.chunks`)."""
+    version, epoch nanoseconds), each with its row's revision. With `holds`, the
+    namespace's hold parameters when it has an active legal hold
+    (`legal_holds.held_params_of`), none a hold covers. `uris` fits one bound parameter
+    (`ch_params.chunks`)."""
     with sequential_reads():
         rows = await ch.query_all(
-            _PURGEABLE + (_NOT_HELD if held else ""),
+            _PURGEABLE + (_NOT_HELD if holds else ""),
             params={
                 "org": org,
                 "namespace": namespace,
                 "uris": list(uris),
                 "deleted_before": deleted_before,
                 "written_before": written_before,
-                **({"held_ns": [namespace]} if held else {}),
+                **(holds or {}),
             },
         )
     return {str(r["source_uri"]): Purgeable(int(r["revision"]), bool(r["deleted"])) for r in rows}

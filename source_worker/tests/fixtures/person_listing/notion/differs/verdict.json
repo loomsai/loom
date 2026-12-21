@@ -1,0 +1,6 @@
+{
+  "outcome": "failed",
+  "probe": "content_invariance",
+  "rule": "content_differs",
+  "enumeration_complete": false
+}

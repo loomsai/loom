@@ -14,6 +14,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_trust import DecisionTrustOptional
 from server.operations.base import MCP_HIDDEN
 from server.tasks.api.models_task import MAX_WAIT_SECONDS, _Caller
@@ -86,9 +87,9 @@ class QuestionPrecedent(DecisionTrustOptional):
     # The namespace the decision was found in.
     namespace: str
     # The question the decision answered.
-    scenario: str = ""
+    scenario: Annotated[str, CONTENT] = ""
     # What was decided.
-    outcome: str = ""
+    outcome: Annotated[str, CONTENT] = ""
     # How like this question it is, 0 to 1.
     similarity: float = 0.0
     # Who decided.
@@ -108,11 +109,11 @@ class QuestionAnswer(BaseModel):
     # The option id chosen, or `other`.
     choice: str = ""
     # The chosen option's label; for `other` and a settled question, the decision's outcome.
-    label: str = ""
+    label: Annotated[str, CONTENT] = ""
     # The answer's own words, for `other`.
     text: str = ""
     # The answerer's note.
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
     # Who answered; for a settled question, who made the decision that settled it.
     answered_by: str = ""
     # How the answer reached Loom: dashboard, cli, in_session, mcp, agent_http or http.

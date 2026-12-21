@@ -193,16 +193,17 @@ export function withHeld(state, keys, now) {
 const MEMORY_CITE = "memory:";
 
 /**
- * Keep the records a prompt handed the main thread whole: `citations` are the
- * prompt recall's for them (renderRecall's `whole`), and a `memory:<namespace>/
- * <key>` one names its record as recordId does. A citation that also names the
- * record's source (`…#<source>`) matches no row, and a decision or a procedure
- * is another rendering of its row: those are still printed at their file.
+ * Keep the records a recall handed the main thread, or the subagent `agentId`,
+ * whole: `citations` are the recall's for them (renderRecall's `whole`), and a
+ * `memory:<namespace>/<key>` one names its record as recordId does. A citation
+ * that also names the record's source (`…#<source>`) matches no row, and a
+ * decision or a procedure is another rendering of its row: those are still
+ * printed at their file.
  */
-export function holdPromptRecords(sessionId, citations, now = Date.now()) {
+export function holdPromptRecords(sessionId, citations, { agentId = "", now = Date.now() } = {}) {
   const keys = citations
     .filter((cite) => typeof cite === "string" && cite.startsWith(MEMORY_CITE))
-    .map((cite) => seenKey("", cite.slice(MEMORY_CITE.length)));
+    .map((cite) => seenKey(agentId, cite.slice(MEMORY_CITE.length)));
   if (!keys.length) return;
   const state = readSessionState(FILE_CONTEXT_STATE, sessionId);
   writeSessionState(FILE_CONTEXT_STATE, sessionId, withHeld(state, keys, now));

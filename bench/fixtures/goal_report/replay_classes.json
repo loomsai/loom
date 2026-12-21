@@ -1,0 +1,14 @@
+{
+  "identifier": {
+    "delta_pp": -0.5,
+    "lb_pp": -2.0,
+    "n": 310,
+    "ub_pp": 1.0
+  },
+  "semantic": {
+    "delta_pp": 4.5,
+    "lb_pp": 3.2,
+    "n": 320,
+    "ub_pp": 5.8
+  }
+}

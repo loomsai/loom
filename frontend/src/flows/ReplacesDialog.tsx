@@ -13,10 +13,8 @@ import { errorLine } from "../lib/errorWords";
 import { ApiError } from "../lib/errors";
 import { type WriteConflict, conflictOf, overRevision } from "../lib/guardedWrite";
 import { useAbortableEffect } from "../lib/hooks";
-import { notApplied } from "../lib/notApplied";
+import { NotAppliedError, requireApplied } from "../lib/notApplied";
 
-/** How many documents one document replaces (`knowledge.update_metadata`'s `replaces`). */
-const REPLACES_MAX = 10;
 // How many documents of the namespace the address field suggests, and after how long a pause.
 const SUGGESTED = 8;
 const SUGGEST_AFTER_MS = 250;
@@ -66,9 +64,10 @@ export function ReplacesDialog({
   const [suggested, setSuggested] = useState<KnowledgeEntry[]>([]);
   const [invalid, setInvalid] = useState<number | null>(null);
   const [error, setError] = useState("");
+  // A save an older server answered without the list: the list stays as edited.
+  const [unapplied, setUnapplied] = useState("");
   const [conflict, setConflict] = useState<WriteConflict | null>(null);
   const [busy, setBusy] = useState(false);
-  const full = list.length >= REPLACES_MAX;
   const prefix = typed.trim();
 
   // The documents of this namespace whose address starts with what is typed, once typing pauses.
@@ -90,7 +89,7 @@ export function ReplacesDialog({
   );
 
   const add = (address: string) => {
-    if (!address || full || list.includes(address)) return;
+    if (!address || list.includes(address)) return;
     setList([...list, address]);
     setTyped("");
     setInvalid(null);
@@ -103,21 +102,24 @@ export function ReplacesDialog({
   const save = async () => {
     setBusy(true);
     setError("");
+    setUnapplied("");
     setInvalid(null);
     setConflict(null);
     try {
       const answer = await updateKnowledgeMetadata(place, sourceUri, { replaces: list, ...overRevision(revision) });
       const conflicted = conflictOf(sourceUri, answer);
       if (conflicted) return setConflict(conflicted);
-      if (notApplied(answer, ["replaces"]).length)
-        return setError(docsText("ui.not_supported_write", { field: "replaces" }));
+      requireApplied("knowledge.update_metadata", answer, ["replaces"], {
+        labels: { replaces: docsText("ui.links.replaces_title") },
+      });
       toast(docsText("ui.links.replaces_saved"), "ok");
       onOpenChange(false);
       onSaved();
     } catch (e) {
       // The entry the refusal names is marked where it is listed.
       const at = e instanceof ApiError && e.detail.reason === "replaces_unknown" ? e.detail.index : null;
-      if (typeof at === "number") setInvalid(at);
+      if (e instanceof NotAppliedError) setUnapplied(e.message);
+      else if (typeof at === "number") setInvalid(at);
       else setError(errorLine(e));
     } finally {
       setBusy(false);
@@ -191,10 +193,10 @@ export function ReplacesDialog({
                 value={typed}
                 onChange={setTyped}
                 aria-describedby="replaces-address-hint"
-                disabled={full || busy}
+                disabled={busy}
               />
             </div>
-            <Button type="secondary" htmlType="submit" disabled={!prefix || full || busy}>
+            <Button type="secondary" htmlType="submit" disabled={!prefix || busy}>
               {docsText("ui.links.replaces_add")}
             </Button>
             <p id="replaces-address-hint" className="m-0 basis-full text-xs text-text-muted">
@@ -202,7 +204,7 @@ export function ReplacesDialog({
             </p>
           </form>
         )}
-        {offered.length > 0 && !full && (
+        {offered.length > 0 && (
           <ul className="m-0 list-none space-y-1 p-0 text-xs">
             {offered.map((d) => (
               <li key={d.source_uri}>
@@ -213,11 +215,7 @@ export function ReplacesDialog({
             ))}
           </ul>
         )}
-        {full && (
-          <p className="m-0 text-xs text-text-muted">
-            {docsText("ui.links.replaces_max", { n: String(REPLACES_MAX) })}
-          </p>
-        )}
+        {unapplied && <Alert role="status" state="warning" text={unapplied} />}
         {error && <Alert role="alert" state="danger" text={error} />}
         {conflict && <WriteConflictNotice act="edit" conflict={conflict} onReload={onReload} />}
       </div>

@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen, waitFor, within } from "../../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, listCollections, type WhoAmI } from "../../api";
+import { ApiError, listCollections, listErasures, type WhoAmI } from "../../api";
 import {
   getLegalHold,
   listLegalHolds,
@@ -17,13 +17,15 @@ import { forgetPlacements } from "../../lib/legalHolds";
 import { useStore } from "../../lib/state";
 import { LegalHolds } from "./LegalHolds";
 
-// The Legal holds page: the list of a namespace's holds (or, for an org admin, every
-// namespace's), a hold's panel addressed by its namespace and id, and its release after a
-// dry run of what the release lets run.
+// The Holds and erasures page: on Legal holds, the list of a namespace's holds (or, for an
+// org admin, every namespace's), a hold's panel addressed by its namespace and id, and its
+// release after a dry run of what the release lets run; on Erasures, the erasures that skip
+// what a hold keeps.
 
 vi.mock("../../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api")>()),
   listCollections: vi.fn(),
+  listErasures: vi.fn(async () => ({ rows: [] })),
 }));
 
 vi.mock("../../api/legalHolds", async (importOriginal) => ({
@@ -128,6 +130,57 @@ afterEach(() => {
   invalidateSharedCollections();
 });
 
+// Fails if legal holds and erasures are two pages again, if the address does not open the tab
+// it names, or if a tab another page left in the address stays.
+describe("the page's tabs", () => {
+  const tabs = () => [...screen.getByRole("tablist", { name: "Holds and erasures" }).querySelectorAll('[role="tab"]')];
+
+  it("opens on Legal holds beside Erasures, and reads no erasure until Erasures is picked", async () => {
+    seed();
+    vi.mocked(listLegalHolds).mockResolvedValue(list([HOLD]));
+    const user = userEvent.setup();
+    page();
+    expect(screen.getByRole("heading", { level: 1, name: "Holds and erasures" })).toBeInTheDocument();
+    expect(tabs().map((t) => t.textContent)).toEqual(["Legal holds", "Erasures"]);
+    expect(await screen.findByText("Covers 32 documents")).toBeInTheDocument();
+    expect(listErasures).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("tab", { name: "Erasures" }));
+    expect(await screen.findByText("No erasures yet")).toBeInTheDocument();
+    expect(new URLSearchParams(window.location.search).get("tab")).toBe("erasures");
+  });
+
+  // Fails if the header names the namespace over the org's erasures.
+  it("opens the Erasures tab the address names, reading no hold, under the org's badge", async () => {
+    seed();
+    window.history.replaceState(null, "", "/admin/legal-holds?tab=erasures");
+    page();
+    expect(screen.getByRole("tab", { name: "Erasures" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("No erasures yet")).toBeInTheDocument();
+    expect(listLegalHolds).not.toHaveBeenCalled();
+    expect(screen.getByText("organization")).toHaveTextContent("organization acme");
+  });
+
+  it("drops a tab another page left in the address as it opens", async () => {
+    seed();
+    vi.mocked(listLegalHolds).mockResolvedValue(list([]));
+    window.history.replaceState(null, "", "/admin/legal-holds?tab=reports");
+    page();
+    expect(screen.getByRole("tab", { name: "Legal holds" })).toHaveAttribute("aria-selected", "true");
+    await waitFor(() => expect(new URLSearchParams(window.location.search).get("tab")).toBeNull());
+  });
+
+  it("says a failed erasures read failed, with Retry", async () => {
+    seed();
+    window.history.replaceState(null, "", "/admin/legal-holds?tab=erasures");
+    vi.mocked(listErasures).mockRejectedValueOnce(new ApiError({ status: 500, message: "boom" }));
+    const user = userEvent.setup();
+    page();
+    expect(await screen.findByText("Couldn't load erasures")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No erasures yet")).toBeInTheDocument();
+  });
+});
+
 describe("the list", () => {
   it("says a release that places no hold, with no New legal hold", async () => {
     seed();
@@ -223,6 +276,33 @@ describe("a hold", () => {
     expect(screen.getByText("docs://acme-msa.pdf")).toBeInTheDocument();
   });
 
+  // Fails when a repository target reads as a document, or when a mirrored source's
+  // uncounted copies are not said.
+  it("names a repository target and says a mirrored source's copies are kept uncounted", async () => {
+    vi.mocked(getLegalHold).mockResolvedValue({
+      hold: {
+        ...HOLD,
+        targets: [
+          { kind: "source", value: "drive", source_state: "live", title: "" },
+          { kind: "repository", value: "9dc8f06881", title: "" },
+        ],
+        coverage: [
+          { target: "source:drive", documents: 0, mirrored: true },
+          { target: "repository:9dc8f06881", documents: 12, mirrored: false },
+        ],
+        documents: 12,
+      },
+      documents: [],
+      next_cursor: null,
+    });
+    seed();
+    page();
+    expect(await screen.findByText("Repository documents")).toBeInTheDocument();
+    expect(screen.getByText("9dc8f06881")).toBeInTheDocument();
+    expect(screen.getByText("0 documents · Copies in the mirror are kept (not counted)")).toBeInTheDocument();
+    expect(screen.getByText("12 documents")).toBeInTheDocument();
+  });
+
   it.each([
     ["open", true],
     ["not_in_release", false],
@@ -263,7 +343,7 @@ describe("a hold", () => {
   it("says a hold that is not there", async () => {
     seed();
     vi.mocked(getLegalHold).mockRejectedValue(
-      new ApiError({ status: 404, code: "RESOURCE_NOT_FOUND", message: "no legal hold H-7 in eng" }),
+      new ApiError({ status: 404, code: "RESOURCE_NOT_FOUND", message: "no legal hold H-7 in 'eng'" }),
     );
     page();
     expect(await screen.findByText("This legal hold doesn't exist in eng.")).toBeInTheDocument();
@@ -277,7 +357,7 @@ describe("a hold", () => {
       next_cursor: null,
     });
     vi.mocked(getLegalHold).mockRejectedValue(
-      new ApiError({ status: 404, code: "RESOURCE_NOT_FOUND", message: "no legal hold H-7 in col-handbook" }),
+      new ApiError({ status: 404, code: "RESOURCE_NOT_FOUND", message: "no legal hold H-7 in 'col-handbook'" }),
     );
     page();
     expect(await screen.findByText("This legal hold doesn't exist in Handbook.")).toBeInTheDocument();
@@ -440,7 +520,7 @@ describe("waiting deletions", () => {
     );
   });
 
-  it("names the erasures waiting on a hold in the list and its panel, linking to the Erasures tab", async () => {
+  it("names the erasures waiting on a hold in the list and its panel, linking to the page's Erasures tab", async () => {
     seed();
     const held: LegalHold = {
       ...HOLD,
@@ -472,7 +552,8 @@ describe("waiting deletions", () => {
     page();
     expect(await screen.findByRole("heading", { name: "Waiting erasures" })).toBeInTheDocument();
     const link = screen.getByRole("link", { name: "PRIV-4411" });
-    expect(link.getAttribute("href")).toContain("tab=erasures");
+    const href = new URL(link.getAttribute("href") ?? "", "http://loom.test");
+    expect([href.pathname, href.searchParams.get("tab")]).toEqual(["/admin/legal-holds", "erasures"]);
     expect(screen.getByText(/1 document · 3 turns/)).toBeInTheDocument();
     expect(await screen.findByText(/Waits to be erased: PRIV-4411/)).toBeInTheDocument();
   });

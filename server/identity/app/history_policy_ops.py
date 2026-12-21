@@ -21,6 +21,7 @@ from server.identity.api.models_policy import (
     PolicySetOutput,
 )
 from server.identity.app import history_policy as _policy
+from server.identity.app.policy_gate import is_write_shaped, judges, unjudged
 from server.identity.app.request_scope import request_scope
 from server.identity.domain import policy_rules
 from server.identity.domain.policy_change import ChangeVerdict, classify_change
@@ -34,6 +35,7 @@ def _rule_out(row: dict[str, Any]) -> PolicyRuleOut:
         policy_id=row["policy_id"],
         effect=str(row["effect"]),
         actions=list(row["actions"]),
+        unjudged_actions=unjudged(list(row["actions"])),
         condition=json.loads(cond) if isinstance(cond, str) else dict(cond),
         description=row.get("description", "") or "",
         enabled=bool(row.get("enabled", True)),
@@ -154,41 +156,62 @@ async def handle_policy_delete(input: PolicyDeleteInput) -> PolicyDeleteOutput:
 
 async def handle_policy_check(input: PolicyCheckInput) -> PolicyCheckOutput:
     """Dry run: the gate's evaluator against a hypothetical call. Never
-    blocks anything; `would_enforce` says what `enforce` mode would do."""
+    blocks anything; `would_enforce` says what `enforce` mode would do. For an operation
+    no call of which is judged (`policy_gate.judges`) it reads no rule, flushes nothing
+    and evaluates nothing, as the gate does, and says so (`judged`)."""
     from server.auth.context import current_auth
     from server.core.ch import get_client
-    from server.identity.app.policy_gate import is_write_shaped
     from server.observability.event_args import project_args
-    from server.operations.registry import ALL_OPERATIONS
+    from server.operations.registry import OPERATIONS_BY_NAME
     from server.settings import settings
 
+    rules = None
     if input.rules is not None:
         try:
             rules = [policy_rules.parse_rule(r) for r in input.rules]
         except (ValueError, TypeError) as e:
             raise ValidationError(f"policy rule rejected: {e}") from e
-    else:
+
+    op = OPERATIONS_BY_NAME.get(input.operation)
+    write_shaped = is_write_shaped(op) if op is not None else None
+    if not judges(op):
+        return PolicyCheckOutput(
+            judged=False,
+            decision="allow",
+            would_enforce=False,
+            mode=str(settings.policy_mode),
+            write_shaped=write_shaped,
+            determining_rules=[],
+            errors=[],
+            rules=[],
+            latency_ms=0,
+        )
+    if rules is None:
         rules = await _policy.rules_for(input.org, input.namespace)
 
     auth = current_auth()
+    # The three as they are sent, an empty one included: the gate binds the leaves over
+    # the event trace of a call recorded under an empty label to that label. An absent
+    # one is the model's `-`. A `breadth_within` leaf takes `-` for an empty one, as the
+    # transports' gate hands it (`gates.policy`): an exposure row holds an empty agent,
+    # user or session as `-`.
     ctx = policy_rules.CallContext(
         org=input.org,
         namespace=input.namespace,
-        agent=input.agent or "-",
-        user_id=input.user_id or "-",
-        session_id=input.session_id or "-",
+        agent=input.agent,
+        user_id=input.user_id,
+        session_id=input.session_id,
         operation=input.operation,
         args=project_args(input.args),
         now=input.at,
         actor=str(getattr(auth, "subject", "") or "") if auth is not None else "",
+        exposed_as=(input.agent or "-", input.user_id or "-", input.session_id or "-"),
     )
     from server.observability.events import get_emitter
 
     await get_emitter().flush_now()  # same trace the gate would see
     decision = await _policy.evaluate(rules, ctx, get_client())
 
-    op = next((o for o in ALL_OPERATIONS if o.name == input.operation), None)
-    write_shaped = is_write_shaped(op) if op is not None else None
     ordinary_errors = any(v.errors and not v.protected_history for v in decision.verdicts)
     would_enforce = (
         decision.decision == "deny"

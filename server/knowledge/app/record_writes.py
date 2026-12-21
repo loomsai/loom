@@ -4,6 +4,11 @@ Each record is one versioned row per id. A write waits for the fleet, names its 
 from the token, takes the record's claim and inserts inside the write fence the table's
 erasers take. The record passes what is its own: its fleet check, its lease name and its
 store's insert.
+
+Under the Postgres authority a record whose head is a Postgres row is written in one
+transaction instead (`committed`): the org's lock on the table shared, the erasure ledger
+read on the transaction's connection, then the write. Its erasure step takes the lock
+alone, so writers wait for each other on no fence, only for one page of an erasure.
 """
 
 from __future__ import annotations
@@ -12,7 +17,9 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
-from server.core import lease_writes, leases
+import asyncpg
+
+from server.core import lease_writes, leases, pg
 from server.core.errors import (
     AuthInsufficientError,
     BackendUnavailableError,
@@ -81,14 +88,53 @@ def claim(name: str) -> AbstractAsyncContextManager[bool]:
     return leases.holding(name, ttl_s=CLAIM_TTL_S, wait_s=CLAIM_WAIT_S)
 
 
+def _erased() -> ErasureRunningError:
+    return ErasureRunningError("an erasure reaching this record is running; retry after it")
+
+
+def _reaching(people: set[str]) -> set[str]:
+    """The people a user erasure can name: no one is '' or '-'."""
+    return {p for p in people if p and p != "-"}
+
+
 async def refuse_erased(org: str, namespace: str, started_s: int, people: set[str]) -> None:
     """Refuse while an erasure reaching one of `people`, or the namespace, is unfinished
     or has finished since `started_s`."""
     from server.knowledge.app.gaps import erasure_since
 
-    reaching = {p for p in people if p and p != "-"}
-    if await erasure_since(org, namespace, started_s, reaching):
-        raise ErasureRunningError("an erasure reaching this record is running; retry after it")
+    if await erasure_since(org, namespace, started_s, _reaching(people)):
+        raise _erased()
+
+
+async def committed[T](
+    org: str,
+    namespace: str,
+    started_s: int,
+    people: set[str],
+    *,
+    lock_key: str,
+    busy: type[OverloadedError],
+    write: Callable[[Any], Awaitable[T]],
+) -> T:
+    """Under the Postgres authority, `write(conn)` in one transaction that holds the org's
+    lock `lock_key` (`$1` the org) shared, refusing while an erasure reaching the record
+    or one of `people` is unfinished or has finished since `started_s`, as `refuse_erased`
+    does; the ledger, and the directory an open user erasure needs, are read on the
+    transaction's connection, so it holds the lock shared for a few Postgres round trips.
+    A wait for the lock, or for a row another write holds, past `pg_commit_lock_timeout_ms`
+    raises `busy`, a retryable 503."""
+    from server.knowledge.app.gaps import erasure_since
+
+    async with pg.transaction() as conn:
+        # Caught inside the block: the transaction answers a lock wait as an outage.
+        try:
+            await pg.bound_lock_waits(conn)
+            await conn.execute(f"SELECT pg_advisory_xact_lock_shared({lock_key})", org)
+            if await erasure_since(org, namespace, started_s, _reaching(people), conn=conn):
+                raise _erased()
+            return await write(conn)
+        except asyncpg.exceptions.LockNotAvailableError:
+            raise busy("another change holds this record; retry", retry_after_s=1) from None
 
 
 async def fenced_insert(

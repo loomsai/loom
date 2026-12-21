@@ -66,6 +66,25 @@ func TestMemoryUpdateUsesOnlyAnExplicitAgentFilter(t *testing.T) {
 	}
 }
 
+func TestAnEveryAgentReadSendsEveryAgentUnlessTheCallNamesOne(t *testing.T) {
+	// The bound agent would narrow memory.search to the rows it wrote.
+	for _, agent := range []*string{nil, Ptr("writer")} {
+		srv, rec := fakeServer(t, http.StatusOK, `{"results":[]}`, nil)
+		_, err := newClient(srv).Memory.Search(context.Background(), "deploys",
+			WithInput(MemorySearchInput{Agent: agent}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "*"
+		if agent != nil {
+			want = *agent
+		}
+		if rec.body["agent"] != want {
+			t.Errorf("agent = %v, want %q", rec.body["agent"], want)
+		}
+	}
+}
+
 func TestMemoryClearDoesNotDefaultAgentSelector(t *testing.T) {
 	ctx := context.Background()
 	t.Run("user across agents", func(t *testing.T) {
@@ -439,6 +458,20 @@ func TestClientRaisesWhenCoverageMissing(t *testing.T) {
 	}
 	if rec.body["known_as_of"] != "2030-01-01T00:00:00Z" {
 		t.Errorf("request body = %v", rec.body)
+	}
+}
+
+func TestAPresentTimeBlockDoesNotAnswerATimeField(t *testing.T) {
+	// search.query answers a coverage block on every request; with no clock it is today's.
+	srv, _ := fakeServer(t, http.StatusOK,
+		`{"results":[],"coverage":{"complete":true,"summary":"Searched memory."}}`, nil)
+	var out map[string]any
+	in := map[string]any{"org": "acme", "namespace": "support", "query": "q", "as_of": "2030-01-01T00:00:00Z"}
+	err := newClient(srv).call(context.Background(), "search.query", in, &out)
+
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodePastTimeNotAnswered {
+		t.Fatalf("err = %v, want %s", err, CodePastTimeNotAnswered)
 	}
 }
 

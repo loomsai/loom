@@ -1,24 +1,43 @@
-# The vector indexes' room in ClickHouse's vector index cache, in both modes. A build that
-# finds the ready graphs and its own would fill more than their share of the cache fails,
-# and without the document index a namespace's searches scan; a replica that cannot hold the
-# document graphs loads them again on reads. The failed builds are counted by the process
-# that ran the build; the document reads are read on the lease holder, one series per
+# The vector indexes' room in ClickHouse's vector index cache, in both modes. Every graph
+# counts at its loaded bytes against the vector index memory budget; a build that has
+# filled its index is held while its graphs would pass the budget or its org's share, and
+# a namespace whose build is held, or still queued for a build slot, scans. A replica that
+# cannot hold the document graphs loads them again on reads. The budget levels and the
+# waiting builds are reported by the process that ran the build's last pass, for 15
+# minutes after it; the document reads are read on the lease holder, one series per
 # ClickHouse replica.
 groups:
   - name: loom-vector-index
     rules:
-      # A failed build is checked again by each pass with budget left, so the count keeps
-      # rising while the graphs do not fit; the hour covers passes that ran out first.
-      - alert: LoomVectorIndexCacheTooSmall
+      # Each pass with time left checks a held build again, so the build starts as soon as
+      # room comes back. An index that has been ready keeps serving past the budget, and
+      # the graphs already loaded past it hold every new build.
+      - alert: LoomVectorIndexBudget
         expr: |
-          sum by (index) (increase(loom_vector_index_failed_builds_total{job="__JOB__",reason="cache_too_small"}[1h])) > 0
+          max by (index) (loom_vector_index_builds_waiting{job="__JOB__",state="held"}) > 0
+          or max(loom_vector_index_budget_used_bytes{job="__JOB__"}) > max(loom_vector_index_budget_bytes{job="__JOB__"})
+        for: 15m
         labels:
           severity: warning
           job: __JOB__
         annotations:
-          summary: "A {{ $labels.index }} build failed: the graphs do not fit ClickHouse's vector index cache"
-          description: "The ready graphs and this one would fill more than 80% of vector_similarity_index_cache_size, so the build failed and the index stays not ready until they fit. Without the chunk_vectors index a document namespace's searches scan; no search reads memory_vectors."
-          runbook_url: __RUNBOOK_URL__#loomvectorindexcachetoosmall
+          summary: "Vector index builds are held for the vector index memory budget"
+          description: "A build that filled its index would pass vector_index_memory_budget_bytes or its org's vector_index_memory_org_share_max, or the graphs already counted passed the budget. Searches of a held namespace scan until room comes back; ready indexes keep serving."
+          runbook_url: __RUNBOOK_URL__#loomvectorindexbudget
+      # Fires while some build has been queued at every evaluation for 6 hours: a queue
+      # that does not move is builds in flight that do not finish, and one that moves
+      # without emptying is bounds too low for the namespaces that ask for an index.
+      - alert: LoomVectorBuildsQueued
+        expr: |
+          max by (index) (loom_vector_index_builds_waiting{job="__JOB__",state="queued"}) > 0
+        for: 6h
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.index }} has had builds queued for a build slot for 6 hours"
+          description: "Builds past vector_index_builds_in_flight, or vector_index_builds_in_flight_per_org for their org, wait as queued, and their namespaces' searches scan until they are built."
+          runbook_url: __RUNBOOK_URL__#loomvectorbuildsqueued
       # Once a replica holds a namespace's graphs, a read misses only on a part a merge or
       # an insert made since; a replica that cannot hold them misses on every part a read
       # touches. The floor keeps a quiet replica's first reads after a restart out.

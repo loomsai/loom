@@ -23,7 +23,7 @@ def test_the_overlay_wins_over_old_environment_without_installing_it(
 ) -> None:
     from server.cli.cell_update_config import read_target
 
-    current = _config(code_org="before", tracker_org="tracker")
+    current = _config(code_org="before", oidc_jit_org="jit")
     monkeypatch.setenv("LOOM_CODE_ORG", "environment")
     # A candidate validates supplied values, without rereading another settings file.
     monkeypatch.setenv("LOOM_SETTINGS_FILE", str(tmp_path / "absent.yaml"))
@@ -32,7 +32,7 @@ def test_the_overlay_wins_over_old_environment_without_installing_it(
     before_env, before_settings = dict(os.environ), settings.model_dump()
     target = read_target(path, current)
     assert target.code_org == "after"
-    assert target.tracker_org == "tracker"
+    assert target.oidc_jit_org == "jit"
     assert current.code_org == "before"
     assert dict(os.environ) == before_env
     assert settings.model_dump() == before_settings
@@ -71,8 +71,8 @@ def test_full_model_rules_apply_and_unknown_settings_keep_the_normal_warning(
 
     current = _config()
     path = tmp_path / "target.yaml"
-    path.write_text("version: 1\nsettings:\n  future_cell_field: ignored\n  tracker_org: next\n")
-    assert read_target(path, current).tracker_org == "next"
+    path.write_text("version: 1\nsettings:\n  future_cell_field: ignored\n  oidc_jit_org: next\n")
+    assert read_target(path, current).oidc_jit_org == "next"
     assert "future_cell_field" in caplog.text
     path.write_text(
         "version: 1\nsettings:\n  inference_token_audience: own-audience\n  public_base_url: ''\n"
@@ -125,15 +125,15 @@ def test_explicit_code_parser_keeps_process_semantics_without_registry_or_gauge_
 def test_explicit_fingerprint_is_identical_to_the_process_and_uses_candidate_orgs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current = _config(code_org="before", tracker_org="tracker")
+    current = _config(code_org="before", oidc_jit_org="jit")
     for name in Settings.model_fields:
         monkeypatch.setattr(settings, name, getattr(current, name))
-    monkeypatch.setattr(cell, "_code_orgs", lambda: {"extra"})
+    monkeypatch.setattr(cell, "_operator_orgs", lambda: {"extra"})
     fields = cell.fingerprint_for(current, "deployment", {"extra"})
     assert json.dumps(fields, sort_keys=True) == json.dumps(
         cell.fingerprint("deployment"), sort_keys=True
     )
-    target = _config(code_org="after", tracker_org="tracker")
+    target = _config(code_org="after", oidc_jit_org="jit")
     changed = cell.fingerprint_for(target, "deployment", {"target-repo"})
     assert "after" in changed["configured_orgs"]
     assert "target-repo" in changed["configured_orgs"]
@@ -145,15 +145,15 @@ def test_explicit_fingerprint_is_identical_to_the_process_and_uses_candidate_org
     "template",
     [
         "version: 1\nsettings:\n  openai_base_url: {marker}\n",
-        "version: 1\nsettings:\n  tracker_org: !!int {marker}\n",
-        "version: 1\nsettings:\n  tracker_org: !!float {marker}\n",
-        "version: 1\nsettings:\n  tracker_org: !!bool {marker}\n",
-        "version: 1\nsettings:\n  tracker_org: !!timestamp {marker}\n",
+        "version: 1\nsettings:\n  code_org: !!int {marker}\n",
+        "version: 1\nsettings:\n  code_org: !!float {marker}\n",
+        "version: 1\nsettings:\n  code_org: !!bool {marker}\n",
+        "version: 1\nsettings:\n  code_org: !!timestamp {marker}\n",
         "version: {marker}\nsettings: {{}}\n",
         "version: 1\nsettings:\n  jwt_secret: [\n  {marker}\n",
         "version: 1\nsettings:\n  memory_ask_deep_evidence_max_memories: {marker}\n",
         "version: 1\nsettings:\n  {marker}: first\n  {marker}: second\n",
-        "version: 1\nsettings:\n  tracker_org: 'next'\n{marker}: extra\n",
+        "version: 1\nsettings:\n  code_org: 'next'\n{marker}: extra\n",
     ],
 )
 def test_invalid_target_errors_never_echo_supplied_values(tmp_path: Path, template: str) -> None:
@@ -173,6 +173,6 @@ def test_malformed_target_encoding_is_a_safe_configuration_refusal(tmp_path: Pat
     from server.cli.cell_update_config import read_target
 
     path = tmp_path / "target.yaml"
-    path.write_bytes(b"version: 1\nsettings:\n  tracker_org: \xff\n")
+    path.write_bytes(b"version: 1\nsettings:\n  code_org: \xff\n")
     with pytest.raises(SettingsFileError, match="invalid target settings file"):
         read_target(path, _config())

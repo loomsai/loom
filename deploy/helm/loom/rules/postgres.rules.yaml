@@ -1,12 +1,12 @@
 # The Postgres authority: connections, the retention sweeps, vacuum, held snapshots, the
-# standbys and the memory journal's partitions (docs/operations/monitoring.md, Retention
-# sweeps). The pool gauges are per process. The sweep, table and database gauges are
-# dropped two export periods after their reading, so the rules read them through
-# max_over_time over 5 minutes, and every process that holds them exports the same
-# reading, so they take the max. A process that lost the workers lease exports a growing
-# reading age, so those take the min. The lanes check the standbys every second and the
-# journal worker reads its partitions every 10 seconds, so those rules read the last
-# reading.
+# standbys, the memory journal's partitions, the task events' late commits and the orgs
+# near a limit (docs/operations/monitoring.md, What to alert on and Retention sweeps). The
+# pool gauges are per process. The sweep, table and database gauges are dropped two export
+# periods after their reading, so the rules read them through max_over_time over 5
+# minutes, and every process that holds them exports the same reading, so they take the
+# max. A process that lost the workers lease exports a growing reading age, so those take
+# the min. The lanes check the standbys every second and the journal worker reads its
+# partitions every 10 seconds, so those rules read the last reading.
 groups:
   - name: loom-postgres
     rules:
@@ -182,3 +182,22 @@ groups:
           summary: "A memory journal partition is more than 2 hours past the horizon"
           description: "The partition worker has not dropped a partition whose hour ended before the horizon."
           runbook_url: __RUNBOOK_URL__#loomjournalpasthorizon
+      - alert: LoomTaskEventLateCommit
+        expr: sum by (instance) (increase(loom_task_events_late_commits_total{job="__JOB__"}[15m])) > 0
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.instance }}: a task event became visible after the cursor lag"
+          description: "A task write's COMMIT returned more than 3 s after its stamp, so a cursor may have passed the event; the process's log names the task and its seq."
+          runbook_url: __RUNBOOK_URL__#loomtaskeventlatecommit
+      - alert: LoomQuotaNear
+        expr: max by (unit) (loom_quota_orgs_near{job="__JOB__"}) > 0
+        for: 15m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} org(s) hold 80% or more of their {{ $labels.unit }} limit"
+          description: "At its limit an org's new {{ $labels.unit }} answer 409 QUOTA_EXCEEDED. Find the orgs on Orgs or with loom call /v1/admin/tenant_quota.list, then raise the limit with /v1/admin/tenant_quota.set or have the org delete what it no longer needs."
+          runbook_url: __RUNBOOK_URL__#loomquotanear

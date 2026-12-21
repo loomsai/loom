@@ -14,11 +14,13 @@ import { ListTime } from "../../components/ui/ListTime";
 import { ListToolbar } from "../../components/ui/ListToolbar";
 import {
   CLOSED,
+  correctionChip,
   CORRECTIONS_ABSENT,
+  distinctNames,
   INTERRUPTED,
+  NONE_ON_PAGE,
   planWords,
   REMOVE_REPORT_FILTER,
-  reportChip,
   resultWords,
   stateWords,
   usd,
@@ -33,6 +35,7 @@ import { useOpReason } from "../../lib/useOpReason";
 import { useRowNav } from "../../lib/useRowNav";
 import { useUrlParam } from "../../lib/useUrlParam";
 import { CorrectionDetail } from "./CorrectionDetail";
+import { ReportNames, useReportNames } from "./reportNames";
 
 /** The rows of one read. */
 const PAGE = 50;
@@ -66,6 +69,20 @@ const ASK: Record<Filter, CorrectionAsk> = {
 
 const NONE = <span className="text-text-muted">—</span>;
 
+/** A correction as its row names it: the report it was opened on, and its attempt after the
+ *  first; one opened on no report, by the head of its id. Two rows that would read the same
+ *  (two first attempts on one report) take the head of their ids too (`distinctNames`). */
+function correctionName(row: CorrectionRow, reportName: (id: string) => string): string {
+  const [first, ...more] = row.report_ids ?? [];
+  const on =
+    first === undefined
+      ? correctionChip(row.correction_id)
+      : more.length > 0
+        ? `${reportName(first)} and ${more.length} more`
+        : reportName(first);
+  return row.attempt > 1 ? `${on}, attempt ${row.attempt}` : on;
+}
+
 /**
  * Corrections: the namespace's corrections as the server lists them, the latest change
  * first, and one correction in place of the list when a row is opened. An administrator
@@ -74,10 +91,13 @@ const NONE = <span className="text-text-muted">—</span>;
  *
  * It reads when the tab opens, for a role that reaches the list, when the filter changes,
  * on Retry and after a cancel, and a page at a time past the first. A later page that
- * fails keeps the rows on hand. The open correction is the address's (`correction`), so a
- * link, a reload and Back reopen it. The address also carries the report whose corrections
- * are listed (`for_report`), which an opened report links to: the server filters by it,
- * under every preset and on every page.
+ * fails keeps the rows on hand. A page can hold no row and still go on, since the server
+ * reads a bounded stretch of the list a page: the panel says so and offers the next. The
+ * open correction is the address's (`correction`), so a link, a reload and Back reopen it.
+ * The address also carries the report whose corrections are listed (`for_report`), which
+ * an opened report links to: the server filters by it, under every preset and on every
+ * page. A row and that filter name the report by what it is about (`useReportNames`): the
+ * list answers its id alone.
  */
 export function CorrectionsPanel() {
   const identity = useIdentity();
@@ -109,10 +129,19 @@ export function CorrectionsPanel() {
     loading: loadingMore,
     more: cursor !== "",
     rows: () => openers().map((el) => [el.dataset.key ?? "", el]),
-    fallback: () => null,
+    // A last page after a page with no match can hold none either: no row to land on.
+    fallback: () => {
+      focusViewHeading();
+      return null;
+    },
   });
   const scope = { org: identity.org, namespace: identity.namespace };
   const ask: CorrectionAsk = forReport ? { ...ASK[filter], report_id: forReport } : ASK[filter];
+  const reportName = useReportNames(identity.org, identity.namespace, !reason, reload);
+  const rowNames = distinctNames(
+    (rows ?? []).map((r) => correctionName(r, reportName)),
+    (rows ?? []).map((r) => r.correction_id),
+  );
 
   // A link, Back and Forward change the address without remounting the panel.
   useEffect(() => {
@@ -181,15 +210,17 @@ export function CorrectionsPanel() {
   };
   if (opened !== null)
     return (
-      <CorrectionDetail
-        // Another correction is a new view: the one before it is not drawn under its id.
-        key={opened}
-        org={identity.org}
-        namespace={identity.namespace}
-        correctionId={opened}
-        onBack={() => open(null)}
-        onChanged={() => setReload((n) => n + 1)}
-      />
+      <ReportNames.Provider value={reportName}>
+        <CorrectionDetail
+          // Another correction is a new view: the one before it is not drawn under its id.
+          key={opened}
+          org={identity.org}
+          namespace={identity.namespace}
+          correctionId={opened}
+          onBack={() => open(null)}
+          onChanged={() => setReload((n) => n + 1)}
+        />
+      </ReportNames.Provider>
     );
 
   const dropReport = () => {
@@ -209,7 +240,7 @@ export function CorrectionsPanel() {
         {forReport && (
           <span className="flex max-w-80 shrink-0">
             <Chip
-              label={reportChip(forReport)}
+              label={reportName(forReport)}
               onRemove={() => {
                 dropReport();
                 // The button pressed leaves with its chip.
@@ -228,14 +259,14 @@ export function CorrectionsPanel() {
         )
       ) : rows === null ? (
         <TableSkeleton label="Loading corrections" />
-      ) : rows.length === 0 && filter === "all" && !forReport ? (
+      ) : rows.length === 0 && !cursor && filter === "all" && !forReport ? (
         <ListState
           kind="empty"
           icon="pencil"
           title="No corrections"
           description="A host opens a correction when it investigates doubtful shared knowledge, and records each stage of its work on it."
         />
-      ) : rows.length === 0 ? (
+      ) : rows.length === 0 && !cursor ? (
         <ListState
           kind="filtered"
           things="corrections"
@@ -246,51 +277,54 @@ export function CorrectionsPanel() {
         />
       ) : (
         <>
-          <div ref={nav}>
-            <div ref={listBox}>
-              <Table
-                aria-label="Corrections"
-                aria-busy={loadingMore || undefined}
-                size="sm"
-                headers={HEADERS}
-                rows={rows.map((r) => ({
-                  id: r.correction_id,
-                  items: [
-                    {
-                      label: (
-                        <Link
-                          component="button"
-                          type="button"
-                          data-row-open=""
-                          data-key={r.correction_id}
-                          size="sm"
-                          weight="mono"
-                          className="min-w-0 max-w-full break-all text-left"
-                          onClick={() => open(r.correction_id)}
-                        >
-                          {r.correction_id}
-                        </Link>
-                      ),
-                      overflowMode: "wrap" as const,
-                    },
-                    { label: <ListTime time={r.updated_at} quiet /> },
-                    {
-                      label: (
-                        <span className="flex flex-wrap items-center gap-1.5">
-                          {stateWords(r.state)}
-                          {r.interrupted && <Badge text={INTERRUPTED} state="warning" size="sm" />}
-                        </span>
-                      ),
-                    },
-                    { label: r.result ? resultWords(r.result) : NONE },
-                    { label: r.plan_state ? planWords(r) : NONE },
-                    { label: r.opened_by ? <NameBadge name={r.opened_by} quiet /> : NONE },
-                    { label: <span className="tabular">{usd(r.cost_usd)}</span> },
-                  ],
-                }))}
-              />
+          {rows.length === 0 ? (
+            <p className="m-0 text-sm text-text-muted">{NONE_ON_PAGE}</p>
+          ) : (
+            <div ref={nav}>
+              <div ref={listBox}>
+                <Table
+                  aria-label="Corrections"
+                  aria-busy={loadingMore || undefined}
+                  size="sm"
+                  headers={HEADERS}
+                  rows={rows.map((r, i) => ({
+                    id: r.correction_id,
+                    items: [
+                      {
+                        label: (
+                          <Link
+                            component="button"
+                            type="button"
+                            data-row-open=""
+                            data-key={r.correction_id}
+                            size="sm"
+                            className="min-w-0 max-w-full text-left [overflow-wrap:anywhere]"
+                            onClick={() => open(r.correction_id)}
+                          >
+                            {rowNames[i]}
+                          </Link>
+                        ),
+                        overflowMode: "wrap" as const,
+                      },
+                      { label: <ListTime time={r.updated_at} quiet /> },
+                      {
+                        label: (
+                          <span className="flex flex-wrap items-center gap-1.5">
+                            {stateWords(r.state)}
+                            {r.interrupted && <Badge text={INTERRUPTED} state="warning" size="sm" />}
+                          </span>
+                        ),
+                      },
+                      { label: r.result ? resultWords(r.result) : NONE },
+                      { label: r.plan_state ? planWords(r) : NONE },
+                      { label: r.opened_by ? <NameBadge name={r.opened_by} quiet /> : NONE },
+                      { label: <span className="tabular">{usd(r.cost_usd)}</span> },
+                    ],
+                  }))}
+                />
+              </div>
             </div>
-          </div>
+          )}
           {/* Under the rows, which stay. The button asks for the page that failed again, and
               is one element through both labels, so it keeps the focus. */}
           {moreError !== null && (

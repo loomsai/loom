@@ -36,6 +36,7 @@ _COMBINES = frozenset(
         "cursor",
         "fields",
         "delimiter",
+        "reply_chars",
     }
 )
 # A value other than the default of each field of DELIMITER_EXCLUSIVE.

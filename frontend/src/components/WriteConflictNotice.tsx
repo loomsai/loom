@@ -21,7 +21,7 @@ const NOTHING_DONE: Record<GuardedAct, string> = {
 /** What the person finds in place of the document they opened. A delete, and a dialog as
  *  it opens, find it changed against the list row they acted from. */
 function found(act: GuardedAct, { sourceUri, current }: WriteConflict, atOpen: boolean): string {
-  if (!current) return `${sourceUri} is no longer in the Library.`;
+  if (!current) return `${sourceUri} is no longer in Documents.`;
   if (act === "add") return `A document already exists at ${sourceUri}.`;
   return atOpen || act === "delete"
     ? `${sourceUri} changed since the list was read.`

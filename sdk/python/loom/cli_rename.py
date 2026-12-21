@@ -50,7 +50,8 @@ from typing import Any
 from loom import _checkout, cli_output
 from loom._address import server_shown
 from loom.cli_curator import _line, _plural, _session_options
-from loom.cli_repo_groups import _agent, _mappings
+from loom.cli_default_namespace import code_agent
+from loom.cli_repo_groups import _mappings
 from loom.errors import AuthInvalid, ValidationError
 
 OP = "code.rename_plan"
@@ -139,7 +140,7 @@ async def _run(args: argparse.Namespace, base_url: str | None, top: str | None) 
     }
     async with contextlib.AsyncExitStack() as stack:
         try:
-            agent = await stack.enter_async_context(_agent(args, base_url))
+            agent = await stack.enter_async_context(code_agent(args, base_url))
         except ValueError as e:
             # Options that contradict each other, such as --profile and another --server.
             cli_output.report("rename-plan", e)
@@ -154,8 +155,8 @@ async def _run(args: argparse.Namespace, base_url: str | None, top: str | None) 
             if agent.transport.has_credential:
                 raise
             server = server_shown(agent.transport.base_url)
-            login = cli_output.printed_command(["loom", "login"], cli_output.login_words(args))
-            print(f"loom: not signed in to {_line(server)}; run {login}", file=sys.stderr)
+            hint = cli_output.sign_in(args, quoted=False)
+            print(f"loom: not signed in to {_line(server)}; {hint}", file=sys.stderr)
             return 5
         print(json.dumps(reply, indent=2))
         return _EXIT.get(str(reply.get("verdict")), 3)

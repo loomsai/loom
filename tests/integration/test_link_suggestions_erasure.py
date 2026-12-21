@@ -6,8 +6,6 @@ pending version, its reason and quote included, is served again."""
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import json
 from collections.abc import AsyncIterator, Sequence
 from datetime import timedelta
@@ -26,6 +24,7 @@ from server.memory.domain import link_suggestions as domain
 from server.memory.store import link_suggestions as store
 from tests.integration._in_process import stores
 from tests.integration._resources import unique_org
+from tests.integration._versions_kept import versions_kept
 from tests.unit.test_link_suggestions_store import job_row, suggestion
 
 ANA = "ana@example.test"
@@ -68,35 +67,6 @@ async def _put(*, jobs: Rows = (), rows: Rows = (), rejections: Rows = ()) -> No
         await store.put_suggestions([row])
     await store.put_jobs(jobs)
     await store.put_rejections(rejections)
-
-
-@contextlib.asynccontextmanager
-async def _versions_kept(org: str) -> AsyncIterator[None]:
-    """Merges of the suggestions paused, so every version a write left is still a row when
-    the erasure reads them (a merge keeps only a fingerprint's newest). They resume once a
-    delete of this org is pending: a paused table never applies the mutation, which by then
-    covers every version the erasure read."""
-    ch = get_client()
-    await ch.execute(f"SYSTEM STOP MERGES {domain.TABLE}")
-
-    async def resume_on_the_delete() -> None:
-        while True:
-            pending = await ch.query_all(
-                "SELECT 1 FROM system.mutations WHERE database || '.' || table = {t:String}"
-                " AND NOT is_done AND position(command, {org:String}) > 0 LIMIT 1",
-                {"t": domain.TABLE, "org": f"'{org}'"},
-            )
-            if pending:
-                break
-            await asyncio.sleep(0.05)
-        await ch.execute(f"SYSTEM START MERGES {domain.TABLE}")
-
-    resumer = asyncio.create_task(resume_on_the_delete())
-    try:
-        yield
-    finally:
-        resumer.cancel()
-        await ch.execute(f"SYSTEM START MERGES {domain.TABLE}")
 
 
 async def _erase(org: str, scope_type: str, *scope: str) -> None:
@@ -213,7 +183,7 @@ async def test_erasing_the_decider_brings_no_pending_version_back() -> None:
     org = unique_org("sugg-erase-final")
     pending = _link(org, 1, owners=[f"process:{BO}"])
     rejected = _decided(pending, "rejected", decided_by="human:Ana@Example.test")
-    async with _versions_kept(org):
+    async with versions_kept(org, domain.TABLE):
         await _put(rows=[pending, rejected], rejections=[store.rejection_row(pending, now=NOW)])
         assert len(await _versions(org, domain.TABLE)) == 2
         await _erase(org, "user_id", ANA)
@@ -229,7 +199,7 @@ async def test_an_owner_only_in_an_older_version_is_erased() -> None:
     first = _link(org, 1, owners=[f"process:{ANA}"])
     writers = [f"process:w{n}@example.test" for n in range(20)]
     refreshed = store.suggestion_version(first, state="pending", now=NOW, owners=writers)
-    async with _versions_kept(org):
+    async with versions_kept(org, domain.TABLE):
         await _put(rows=[first, refreshed])
         assert len(await _versions(org, domain.TABLE)) == 2
         await _erase(org, "user_id", ANA)
@@ -242,7 +212,7 @@ async def test_session_erasure_deletes_every_version_of_a_suggestion() -> None:
     first = _link(org, 1, session_id="T")
     refreshed = store.suggestion_version(first, state="pending", now=NOW, session_id="S")
     rejected = _decided(refreshed, "rejected", decided_by=f"human:{BO}")
-    async with _versions_kept(org):
+    async with versions_kept(org, domain.TABLE):
         await _put(rows=[first, refreshed, rejected])
         assert len(await _versions(org, domain.TABLE)) == 3
         await _erase(org, "session", "team", "S")

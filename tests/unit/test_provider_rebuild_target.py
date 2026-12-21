@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from server.embedding.fake import FakeNGramEmbedder
 from server.insights.app import provider_rebuild_target as target
 
 
@@ -22,6 +23,20 @@ async def test_raw_target_preserves_input_order_and_never_uses_cached_embed(monk
     client.embed_many.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("provider", "url", "root"),
+    [
+        ("compatible", "http://emb.internal:8080/v1", "http://emb.internal:8080/v1"),
+        # An environment reset carries the deployment's root whatever its provider; only
+        # a compatible target posts to it.
+        ("fake", "http://emb.internal:8080/v1", ""),
+    ],
+)
+def test_the_target_names_the_root_it_posts_to(provider, url, root):
+    """The batch rule reads it: the settings name a switch's root only once it serves."""
+    assert target.rebuild_target((provider, "model", 2, url, False), None).root == root
+
+
 @pytest.mark.asyncio
 async def test_failed_raw_batch_cancels_and_awaits_siblings():
     finished = asyncio.Event()
@@ -35,7 +50,7 @@ async def test_failed_raw_batch_cancels_and_awaits_siblings():
         finally:
             finished.set()
 
-    instance = target.RebuildEmbedder("model", 2, fetch)
+    instance = target.RebuildEmbedder("model", 2, fetch, FakeNGramEmbedder(dim=2))
     with pytest.raises(ExceptionGroup):
         await instance.embed_many(["good", "bad"])
     assert finished.is_set()
@@ -66,7 +81,9 @@ async def test_a_raw_identity_hold_drains_its_siblings_and_keeps_its_type(kind):
             finished.set()
 
     with pytest.raises(type(error)) as caught:
-        await target.RebuildEmbedder("model", 2, fetch).embed_many(["sibling", "held"])
+        await target.RebuildEmbedder("model", 2, fetch, FakeNGramEmbedder(dim=2)).embed_many(
+            ["sibling", "held"]
+        )
     assert caught.value is error
     assert finished.is_set()
 
@@ -89,7 +106,9 @@ async def test_a_mixed_raw_failure_keeps_the_provider_error():
         raise ValueError("provider failed")
 
     with pytest.raises(ExceptionGroup) as caught:
-        await target.RebuildEmbedder("model", 2, fetch).embed_many(["held", "bad"])
+        await target.RebuildEmbedder("model", 2, fetch, FakeNGramEmbedder(dim=2)).embed_many(
+            ["held", "bad"]
+        )
     assert caught.value.subgroup(ValueError) is not None
 
 
@@ -104,7 +123,9 @@ async def test_cancelling_a_raw_batch_finishes_its_requests():
         finally:
             finished.set()
 
-    batch = asyncio.create_task(target.RebuildEmbedder("model", 2, fetch).embed_many(["a"]))
+    batch = asyncio.create_task(
+        target.RebuildEmbedder("model", 2, fetch, FakeNGramEmbedder(dim=2)).embed_many(["a"])
+    )
     await started.wait()
     batch.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -128,5 +149,7 @@ async def test_nested_raw_holds_keep_the_longest_wait_or_the_unread_switch(unrea
 
     wanted = switch if unread else long
     with pytest.raises(type(wanted)) as caught:
-        await target.RebuildEmbedder("model", 2, fetch).embed_many(["held"])
+        await target.RebuildEmbedder("model", 2, fetch, FakeNGramEmbedder(dim=2)).embed_many(
+            ["held"]
+        )
     assert caught.value is wanted

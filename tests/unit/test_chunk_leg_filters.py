@@ -1,8 +1,9 @@
 """A chunk hit obeys the read's filters.
 
 The canonical memory parent supplies the served-status and time gate. Hard
-tags additionally require a matching `memory_embeddings` parent. Both stages
-and neighbour windows share the predicates; session-only chunks remain eligible.
+tags additionally require a matching `memory_embeddings` parent, and excluded
+tags a parent key no row of which carries one. Both stages and neighbour
+windows share the predicates; session-only chunks remain eligible.
 """
 
 from __future__ import annotations
@@ -74,13 +75,68 @@ async def test_hard_tags_gate_both_stages_through_the_parent() -> None:
     (sql1, p1), (sql2, p2) = await _both_stages(_q(tags=["workflow:w"], agent="bot"))
     for sql, params in ((sql1, p1), (sql2, p2)):
         assert _PARENT_IN in sql
-        assert "hasAny(tags, {tags:Array(String)})" in sql  # the fact leg's tag_predicate
+        assert "hasAny(tags, {tags:Array(String)})" in sql  # the fact leg's tag clause
         assert "status IN (" in sql and "tombstoned_at IS NULL" in sql
         assert "agent = {agent:String}" in sql  # a private read stays per-agent
         assert params["tags"] == ["workflow:w"] and params["agent"] == "bot"
     # stage 1 stays the shape the codes-first read serves: the predicate is a
     # WHERE term, not a JOIN, and there is no FINAL on the chunk table itself
     assert "FROM loom.memory_chunks AS c\n" in sql1 and "JOIN" not in sql1
+
+
+def test_every_tag_and_excluded_tags_gate_through_the_parent() -> None:
+    from server.memory.app.retrieval.chunks import _chunk_parent_pred
+
+    params: dict[str, Any] = {}
+    pred = _chunk_parent_pred(_q(tags=["a", "b"], tags_every=True, exclude_tags=["wip"]), params)
+    assert _PARENT_NOT_IN in pred
+    assert _PARENT_IN in pred and "hasAll(tags, {tags:Array(String)})" in pred
+    # the required tags' subquery holds no exclusion; the exclusion is its own NOT IN
+    assert "NOT hasAny" not in pred
+    assert "c.parent_memory_key NOT IN (SELECT memory_key FROM loom.memory_embeddings FINAL" in pred
+    assert "hasAny(tags, {exclude_tags:Array(String)})" in pred
+    assert params["tags"] == ["a", "b"] and params["exclude_tags"] == ["wip"]
+
+
+def test_excluded_tags_alone_keep_session_only_chunks() -> None:
+    """A chunk with no memory parent carries no tag: an exclusion keeps it, where a
+    required tag would drop it."""
+    from server.memory.app.retrieval.chunks import _chunk_parent_pred
+
+    params: dict[str, Any] = {}
+    pred = _chunk_parent_pred(_q(tags=["t"], tags_soft=True, exclude_tags=["wip"]), params)
+    assert _PARENT_IN not in pred
+    assert "c.parent_memory_key NOT IN (SELECT memory_key" in pred
+    assert params["exclude_tags"] == ["wip"] and "tags" not in params
+
+
+def test_a_key_is_tested_among_the_rows_the_read_reaches() -> None:
+    """Fails when a row outside the read's user, session or run decides a chunk: under
+    `own_session` a row in another session that carries an excluded tag would leave out
+    the caller's own chunks, and say through that whether such a row exists."""
+    import re
+
+    from server.memory.app.retrieval.chunks import _chunk_parent_pred
+
+    params: dict[str, Any] = {}
+    q = _q(tags=["t"], exclude_tags=["wip"], user_id="u1", session_id="s1", run_id="r1", agent="*")
+    pred = _chunk_parent_pred(q, params)
+    subqueries = re.findall(
+        r"IN \(SELECT memory_key FROM loom\.memory_embeddings FINAL [^)]*", pred
+    )
+    assert len(subqueries) == 2
+    for sub in subqueries:
+        assert "user_id = {user_id:String}" in sub
+        assert "session_id = {session_id:String}" in sub
+        assert "run_id = {run_id:String}" in sub
+    assert (params["user_id"], params["session_id"], params["run_id"]) == ("u1", "s1", "r1")
+    spanning = _chunk_parent_pred(_q(exclude_tags=["wip"], session_ids=["s1", "s2"]), {})
+    assert "session_id IN {session_ids:Array(String)}" in spanning
+    unbounded = _chunk_parent_pred(_q(exclude_tags=["wip"], agent="*"), {})
+    (sub,) = re.findall(
+        r"IN \(SELECT memory_key FROM loom\.memory_embeddings FINAL [^)]*", unbounded
+    )
+    assert "user_id" not in sub and "session_id" not in sub and "run_id" not in sub
 
 
 def test_cross_agent_read_has_no_agent_term() -> None:

@@ -17,6 +17,7 @@ from typing import Any
 
 from server.core.repo_base import _CHClient, _default_client
 from server.identity.domain.read_scope import ReadFilters, scope_and
+from server.memory.domain.delete_marks import TRACE_BODY_SQL
 from server.memory.domain.temporal_sql import GRAPH_HOLDER_SQL, TYPE_HOLDER_SQL
 
 _LIVE = (
@@ -103,7 +104,7 @@ async def extraction_writers(
         f"""
         SELECT agent, count() AS rows, count() OVER () AS total,
                sum(count()) OVER () AS total_rows {_LIVE}
-          AND startsWith(source_trace, {{trace:String}}){scope_and(scope, params)}
+          AND startsWith({TRACE_BODY_SQL}, {{trace:String}}){scope_and(scope, params)}
         GROUP BY agent ORDER BY rows DESC, agent LIMIT {{lim:UInt32}}
         """,
         params=params,
@@ -132,7 +133,7 @@ async def written_by_extraction(
     return await (ch or _default_client()).query_all(
         f"""
         SELECT {_IDENTITY} {_LIVE}
-          AND startsWith(source_trace, {{trace:String}})
+          AND startsWith({TRACE_BODY_SQL}, {{trace:String}})
           AND ({_IDENTITY}) IN {{ids:Array(Tuple(String, String, String, String))}}
           {scope_and(scope, params)}
         LIMIT {{lim:UInt32}}

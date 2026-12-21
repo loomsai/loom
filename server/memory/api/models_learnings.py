@@ -4,9 +4,12 @@ candidates into the institutional shared zone."""
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
+
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 LearningStatus = Literal["pending", "promoted", "rejected"]
 ReviewDecision = Literal["promote", "reject", "rewrite"]
@@ -16,7 +19,7 @@ ReviewDecision = Literal["promote", "reject", "rewrite"]
 ListedDecision = Literal["", "promoted", "rejected", "rewritten"]
 
 
-class LearningsListInput(BaseModel):
+class LearningsListInput(ReplyChars):
     org: str
     namespace: str
     status: LearningStatus | None = None  # None = pending
@@ -29,7 +32,7 @@ class _LearningEntry(BaseModel):
     candidate_id: str
     memory_key: str
     memory_type: str
-    proposed_value: Any
+    proposed_value: Annotated[Any, CONTENT]
     # Supporters behind the candidate; for `assistant_turn`, the distinct end users.
     supporter_count: int
     # `assistant_turn` only (0 otherwise): distinct (user, session) pairs that
@@ -40,7 +43,7 @@ class _LearningEntry(BaseModel):
     supporter_writers: int = 0
     confidence_avg: float
     supporters: list[str]
-    rationale: str
+    rationale: Annotated[str, CONTENT]
     source_kind: str = "memory_supporters"
     # The gap id or query-history group that produced a definition draft, or the gap a
     # `curator_draft` answers; empty otherwise.
@@ -60,7 +63,7 @@ class _LearningEntry(BaseModel):
     proposed_at: datetime
     decided_at: datetime | None = None
     decided_by: str = ""
-    decision_reason: str = ""
+    decision_reason: Annotated[str, CONTENT] = ""
     # What was decided; '' while pending. `rewritten`, for a `curator_draft` only: its
     # reviewer wrote the fact in their own text, and `status` is `rejected`.
     decision: ListedDecision = ""
@@ -143,7 +146,7 @@ class LearningsReviewOutput(BaseModel):
 
 # Per-namespace pending/promoted/rejected counts + approve-ratio for the
 # Health view's Extraction Quality panel.
-class LearningsQualityInput(BaseModel):
+class LearningsQualityInput(ReplyChars):
     org: str
     namespace: str | None = None  # None = org-wide rollup
     # Only candidates from this producer; None counts every producer. The default

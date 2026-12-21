@@ -19,14 +19,19 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal
 
+import numpy as np
+
 from server.core.hashing import sha256_text, sha256_value
 from server.memory.domain import prompt_fence
 from server.memory.domain.decision_extract import MIN_SPAN_CHARS, document_span
+from server.memory.domain.decision_schema import is_decision_key, may_retire
 from server.memory.domain.decision_statement import collapse_ws
 from server.memory.domain.extraction_policy import with_policy
-from server.memory.domain.memory_stage import said_by_of
+from server.memory.domain.fact_scope import BRANCH_PREFIX, LINEAGE_PREFIX, REPO_PREFIX
+from server.memory.domain.memory_stage import MemoryStage, said_by_of
 from server.memory.domain.memory_types import KIND_TYPES
 from server.memory.domain.session_brief_render import one_line
+from server.memory.domain.workstream import WORK_TAG_PREFIX
 
 SuggestionType = Literal["kind", "link"]
 SuggestionSaidBy = Literal["user", "assistant", "mixed"]
@@ -63,6 +68,46 @@ LIST_SCAN: Final = 500
 EXCERPT_CHARS: Final = 160
 # Hex characters of the fingerprint every op names a suggestion by.
 WIRE_ID_HEX: Final = 16
+# Characters of the note a person gives with a decision.
+NOTE_CHARS: Final = 300
+# Suggestions one decision takes.
+DECIDE_IDS: Final = 50
+
+# The pass. Not settings: the prompt's size, and so its price and the recorded precision,
+# hangs on them, and two deployments' suggestions compare only while they agree.
+# The drop ledger's stage for what the pass leaves out, and for a job never written.
+DROP_STAGE: Final = "link_suggestions"
+# Row ids a job keeps of the rows its capture wrote or adopted.
+MAX_JOB_KEYS: Final = 40  # not a setting: the job row's size bound
+# New rows one prompt shows, and the characters of each.
+NEW_ROWS: Final = 12  # not a setting: the prompt's size
+NEW_ROW_CHARS: Final = 400
+# Stored rows one prompt shows, and the characters of each.
+CANDIDATES: Final = 30
+CANDIDATE_CHARS: Final = 300
+# Hits one candidate search reads.
+SEARCH_TOP_K: Final = 15  # not a setting: the prompt's size
+# The reply's output cap; a reply cut at it is asked once more at twice the cap.
+MAX_OUTPUT_TOKENS: Final = 1600  # not a setting: the recorded replies fit it
+# Owners a suggestion keeps, newest last: the capture writers who asked for it.
+MAX_OWNERS: Final = 20  # not a setting: the row's size bound
+# How long a claimed job is held; a job left running past it is taken again.
+LEASE: Final = timedelta(seconds=180)
+# The wait before a job that failed is taken again, times its attempts.
+BACKOFF: Final = timedelta(seconds=30)
+# Attempts a job gets before it ends failed.
+MAX_ATTEMPTS: Final = 3  # not a setting: each attempt is a paid call
+# Due jobs one pass reads.
+DUE_BATCH: Final = 32  # not a setting: a pass's bound under its deadline
+# Candidate searches one job runs at once.
+SEARCHES_AT_ONCE: Final = 4  # not a setting: at most NEW_ROWS + 1 searches a job
+# The stop reasons of a reply cut at its output cap.
+CUT_STOP_REASONS: Final = ("length", "max_tokens")
+# The tags of a capture's line of work a job keeps: they choose its candidates.
+LINE_PREFIXES: Final = (REPO_PREFIX, BRANCH_PREFIX, LINEAGE_PREFIX, WORK_TAG_PREFIX)
+# The reasons a capture writes no job that almost every capture outside a coding session
+# gives: counted by metric only, never in the drop ledger.
+QUIET: Final = frozenset({"off", "not_coding", "no_rows"})
 
 # The fields a reviewer reads, which an accept or a reject binds through content_sha256.
 _REVIEWED: Final = (
@@ -113,17 +158,29 @@ def retain_until(
     return until if previous is None else max(until, previous)
 
 
+def mean_vector(vectors: Sequence[Sequence[float]]) -> list[float]:
+    """The unit-length mean of `vectors`: one query for what the rows share."""
+    mean = np.mean(np.asarray(vectors, dtype=float), axis=0)
+    norm = float(np.linalg.norm(mean))
+    return [float(x) for x in (mean / norm if norm else mean)]
+
+
+def row_text(value: Any) -> str:
+    """A row's value as text: its string, else its JSON."""
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
 def excerpt(value: Any) -> str:
-    """A row's value as the one line a listed suggestion shows: its text, else its JSON."""
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    return one_line(text, EXCERPT_CHARS)
+    """A row's value as the one line a listed suggestion shows (`row_text`)."""
+    return one_line(row_text(value), EXCERPT_CHARS)
 
 
-# The relations a suggestion may name: the structural ones a row rests on, then the
-# evidence that settles a hypothesis.
+# The relations a suggestion may name: the structural ones a row rests on, the evidence
+# that settles a hypothesis, then a decision replacing another, which retires it.
 STRUCTURAL: Final = ("depends_on", "derived_from")
 EVIDENCE: Final = ("supports", "refutes", "tests")
-LINK_RELATIONS: Final = (*STRUCTURAL, *EVIDENCE)
+SUPERSEDES: Final = "supersedes"
+LINK_RELATIONS: Final = (*STRUCTURAL, *EVIDENCE, SUPERSEDES)
 
 # Links one new row may take from one reply.
 MAX_LINKS_PER_ROW: Final = 3  # not a setting: the prompt states it; prompt_digest pins the prompt
@@ -136,7 +193,7 @@ QUOTE_CHARS: Final = 120  # not a setting: the prompt states it; prompt_digest p
 REASON_CHARS: Final = 200  # not a setting: the prompt states it; prompt_digest pins the prompt
 
 # Names this prompt's wording; change it with PROMPT, `render_prompt` or RESPONSE_FORMAT.
-PROMPT_VERSION: Final = "suggest-1"
+PROMPT_VERSION: Final = "suggest-2"
 # The effort to send with PROMPT, whatever the deployment's llm_openai_reasoning_effort
 # says (openai.effort_for raises it to the model's floor); prompt_digest covers it, so a
 # recorded reply replays only at this effort.
@@ -165,7 +222,9 @@ Relations, from row A to row B:
 - supports: A shows hypothesis B holds.
 - refutes: A shows hypothesis B fails.
 - tests: experiment A tests hypothesis B and has no verdict yet.
+- supersedes: decision A replaces decision B, which is no longer the team's choice.
 A planned experiment has no verdict yet: link it to a hypothesis with tests only.
+Use supersedes only when A's text says B is replaced or no longer chosen.
 
 An approach dropped for cost, time, priority or scope was not shown wrong. Never use refutes for it,
 and never mark a decision or requirement refuted.
@@ -200,6 +259,7 @@ _ENDS: Final[Mapping[str, tuple[frozenset[str] | None, frozenset[str] | None]]] 
     "supports": (None, frozenset({"hypothesis"})),
     "refutes": (None, frozenset({"hypothesis"})),
     "tests": (frozenset({"experiment"}), frozenset({"hypothesis"})),
+    SUPERSEDES: (frozenset({"decision"}), frozenset({"decision"})),
 }
 
 
@@ -214,8 +274,13 @@ EVIDENCE_KINDS: Final[Mapping[str, tuple[str, str]]] = {
     r: (_only(_ENDS[r][0]), _only(_ENDS[r][1])) for r in EVIDENCE
 }
 # An accept writes kinds first, then structural links, then evidence, so a refutation
-# accepted beside a link that rests on its hypothesis raises that link's note.
-_GROUPS: Final[Mapping[str, int]] = {**dict.fromkeys(STRUCTURAL, 1), **dict.fromkeys(EVIDENCE, 2)}
+# accepted beside a link that rests on its hypothesis raises that link's note; a decision
+# replacing another goes last, as its own retirement.
+_GROUPS: Final[Mapping[str, int]] = {
+    **dict.fromkeys(STRUCTURAL, 1),
+    **dict.fromkeys(EVIDENCE, 2),
+    SUPERSEDES: 3,
+}
 # How a new row's label line names who said it.
 _SAID_WORDS: Final[Mapping[SuggestionSaidBy, str]] = {
     "user": "person",
@@ -289,6 +354,12 @@ class PromptRow:
     user_id: str
     session_id: str  # with user_id, who may read the row
     held: bool  # new rows only: a capture-review proposal not yet kept
+    # Decisions only: who decided it (`memory_stage.row_stage`); an assistant-only capture
+    # is "undecided" even when `status` reads decided. "" for any other row.
+    stage: MemoryStage
+    # Stored decisions only: its key holds another live decision, so an accept that chose
+    # this one retires nothing there (`decision_supersede.shared_keys`).
+    key_shared: bool
 
     @property
     def is_new(self) -> bool:
@@ -486,6 +557,23 @@ def _kind_and_status(row: PromptRow, suggested: Mapping[str, tuple[str, str]]) -
     return suggested.get(row.label) or (row.pending_kind, row.pending_status)
 
 
+def _supersedes_drop(a: PromptRow, b: PromptRow) -> str:
+    """Why a `supersedes` link from `a` to `b` is left out, "" when it is kept: only a new
+    decision a person decided replaces a stored decision at a decision key that its writer
+    may retire and that holds no other live decision, the one pair an accept retires as
+    `decision.record(supersedes=...)` does. Both ends are decisions as stored: the accept
+    reads the stored rows' kind and stage, so a kind only suggested retires nothing."""
+    if not a.is_new or b.is_new or a.kind != "decision" or b.kind != "decision":
+        return "direction"
+    if not is_decision_key(b.key):
+        return "not_decision_key"
+    if not may_retire(b.user_id, b.session_id, a.user_id, a.session_id):
+        return "not_retirable"
+    if a.stage != "decided":
+        return "undecided"
+    return "shared_key" if b.key_shared else ""
+
+
 def _link(
     item: LinkItem, rows: Mapping[str, PromptRow], suggested: Mapping[str, tuple[str, str]]
 ) -> Proposed | str:
@@ -505,6 +593,8 @@ def _link(
         return "planned_outcome"
     if not relation_allowed(item.relation, from_kind, to_kind):
         return "direction"
+    if item.relation == SUPERSEDES and (why := _supersedes_drop(a, b)):
+        return why
     if not MIN_SPAN_CHARS <= len(collapse_ws(item.quote)) <= QUOTE_CHARS:
         return "quote"
     new_ends = [r for r in (a, b) if r.is_new]
@@ -577,7 +667,8 @@ def validate(
 
 def accept_group(type: str, relation: str) -> int:
     """The group an accept writes a suggestion in: 0 for a kind, 1 for a structural link,
-    2 for an evidence link. Decide writes one group at a time, in that order."""
+    2 for an evidence link, 3 for a decision replacing another. Decide writes one group at
+    a time, in that order."""
     return 0 if type == "kind" else _GROUPS[relation]
 
 

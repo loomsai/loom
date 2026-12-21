@@ -53,10 +53,12 @@ from server.knowledge.api.models_knowledge import KnowledgeBulkDeleteInput
 from server.knowledge.app import document_removals, document_state, legal_holds, writes
 from server.knowledge.domain.legal_holds import HeldSet, HoldsUnreadable
 from server.knowledge.domain.removals import (
+    MECHANISM_OF_CAUSE,
     PRIVACY_CAUSES,
     RESTORABLE_CAUSES,
     RETIREMENT_QUEUE,
     Removal,
+    decision_subject,
 )
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource, source_tag
 from server.knowledge.store import document_removals as removals_store
@@ -100,11 +102,15 @@ _loaded: set[str] = set()
 
 def register(kind: str, cause: str, fn: Evaluator) -> None:
     """Register the evaluator of the records of `cause` of a source of `kind` ("*": every
-    kind without its own). ValueError for a key taken, or a cause that is not a removal
-    cause."""
+    kind without its own). ValueError for a key another function holds, or a cause that is
+    not a removal cause. The same function from its module run again replaces its entry."""
     if cause not in PRIVACY_CAUSES and cause not in RESTORABLE_CAUSES:
         raise ValueError(f"{cause!r} is not a removal cause")
-    if (kind, cause) in _EVALUATORS:
+    held = _EVALUATORS.get((kind, cause))
+    if held is not None and (held.__module__, held.__qualname__) != (
+        fn.__module__,
+        fn.__qualname__,
+    ):
         raise ValueError(f"an evaluator for ({kind!r}, {cause!r}) is registered already")
     _EVALUATORS[(kind, cause)] = fn
 
@@ -417,14 +423,21 @@ async def _free_page(org: str, namespace: str, start: str) -> list[Removal]:
     page. A failed read, a hold of a kind this build does not know included, is
     unreadable holds."""
     try:
+        holds = await holds_store.held_params_of(org, [namespace])
         with sequential_reads():
             page = await removals_store.free_deferred(
-                org, namespace, after=(start, ""), upto=_TOP, limit=ROWS_PER_NAMESPACE
+                org,
+                namespace,
+                holds=holds,
+                after=(start, ""),
+                upto=_TOP,
+                limit=ROWS_PER_NAMESPACE,
             )
             if len(page) < ROWS_PER_NAMESPACE:
                 page += await removals_store.free_deferred(
                     org,
                     namespace,
+                    holds=holds,
                     after=("", ""),
                     upto=start,
                     limit=ROWS_PER_NAMESPACE - len(page),
@@ -571,10 +584,16 @@ async def _deleted(org: str, namespace: str, uris: list[str]) -> bool:
 async def _audit_retired(
     org: str, namespace: str, records: Sequence[Removal], pass_id: str
 ) -> None:
-    """One `knowledge.delete` row per source the retirement named: counts and address
-    hashes, never an address."""
-    for name, rs in groupby(
-        sorted(records, key=lambda r: r.source_name), key=lambda r: r.source_name
+    """One `knowledge.delete` row per source and decision the retirement carried out:
+    counts, address hashes and how the records say it was decided (one that names
+    nothing, its cause's, as its rewrite does), never an address."""
+
+    def decided(r: Removal) -> tuple[str, str, int, str, str]:
+        mechanism = r.mechanism or MECHANISM_OF_CAUSE.get(r.cause, "")
+        return (r.source_name, mechanism, r.listing_count, r.listing_digest, r.profile_digest)
+
+    for (name, mechanism, count, digest, profile), rs in groupby(
+        sorted(records, key=decided), key=decided
     ):
         hashes = [r.address_sha256 for r in rs]
         await audit.emit(
@@ -587,6 +606,12 @@ async def _audit_retired(
                 "documents": len(hashes),
                 "reason": "legal_hold_released",
                 "pass_id": pass_id,
+                **decision_subject(
+                    mechanism=mechanism,
+                    listing_count=count,
+                    listing_digest=digest,
+                    profile_digest=profile,
+                ),
                 "address_sha256s": hashes,
             },
         )
@@ -602,8 +627,9 @@ async def _remove_for_privacy(
     result: LegResult,
 ) -> None:
     """Remove for privacy the documents of `records`: a live head through `privacy_remove`
-    (which reuses the open record and keeps a document held since), a deleted or absent
-    one by its record alone (the purge purges it, checking holds again)."""
+    (which reuses the open record, with how it was decided, and keeps a document held
+    since), a deleted or absent one by its record alone (the purge purges it, checking
+    holds again). A record written before records named a mechanism takes its cause's."""
     if not records:
         return
     facts = await document_state.head_facts(org, namespace, [r.source_uri for r in records])
@@ -627,6 +653,7 @@ async def _remove_for_privacy(
                 pass_id=pass_id,
                 actor=SYNC_WORKER_ACTOR,
                 held=held,
+                decided=document_removals.decided_for(sources.get(name), MECHANISM_OF_CAUSE[cause]),
                 rule_id=rule_id,
                 change_id=change_id,
             )
@@ -648,7 +675,8 @@ async def _remove_while_retired(
 async def _remove_all(
     src: KnowledgeSource | None, records: Sequence[Removal]
 ) -> Mapping[str, Verdict]:
-    """The store reported the documents gone: positive evidence, so they go."""
+    """The store reported the documents gone, or a person removed their source with its
+    documents for good: positive evidence, so they go."""
     return {r.removal_id: "remove" for r in records}
 
 
@@ -661,4 +689,5 @@ async def _cancel_all(
 
 register("*", "source_retired", _remove_while_retired)
 register("*", "store_retired", _remove_all)
+register("*", "source_removed", _remove_all)
 register("*", "copy_expired", _cancel_all)

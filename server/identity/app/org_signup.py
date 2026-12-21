@@ -39,6 +39,7 @@ from server.auth.self_signup import human_signups, valid_signup_email
 from server.core import cell, org_admins, org_names, pg
 from server.core.ch import set_query_tag
 from server.core.errors import LoomServerError, NotFoundError
+from server.core.listed_names import quoted_name
 from server.core.secrets_at_rest import open_sealed, seal
 from server.identity.app import mail
 from server.observability import metrics
@@ -151,7 +152,9 @@ async def org_signup(input: OrgSignupInput, request: Request) -> dict[str, bool]
         )
     if await _taken(input.org):
         raise _refused(
-            409, code="ORG_EXISTS", message=f"org {input.org!r} exists; pick another name"
+            409,
+            code="ORG_EXISTS",
+            message=f"org {quoted_name(input.org)} exists; pick another name",
         )
     query = urlencode({"token": link_token(input.org, shown, email)})
     url = f"{mail.link_base()}{VERIFY_PATH}?{query}"

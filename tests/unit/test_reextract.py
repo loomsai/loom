@@ -7,6 +7,7 @@ import asyncio
 from datetime import datetime
 from typing import Any
 
+import httpx
 import pytest
 
 from server.memory.app.reextract import (
@@ -139,7 +140,65 @@ def test_replay_posts_every_session_and_a_failure_fails_only_that_session() -> N
     )
 
 
-def test_replay_hands_each_answer_below_400_to_the_callback() -> None:
+# What the line of a call answered with a redirect says after its status.
+_NOT_FOLLOWED = (
+    "the address answers a redirect, which is not followed: "
+    "give --base-url the address it redirects to"
+)
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_replay_counts_a_redirect_answer_as_a_failed_call_named_by_its_status(
+    status: int,
+) -> None:
+    """Fails when `replay` counts a call answered with a redirect as done, hands its
+    body to the callback, or names the call by more than its status and what to give
+    `--base-url`: the body of a redirect can name another address."""
+    sessions = sessions_from_rows([_row("a", 0, "x", datetime(2023, 5, 7))])
+    got: list[object] = []
+    page = '<a href="https://elsewhere.example/v1/made-up-0003">moved-word</a>'
+    moved = _Resp(status, text=page, body={"stored": True, "see": "https://elsewhere.example"})
+    rep = asyncio.run(
+        replay(
+            sessions,
+            base_url="http://x",
+            token="tok",
+            org="o",
+            into="dst",
+            client=_Client(answers={"a": moved}),
+            log=lambda s: None,
+            answered=got.append,
+        )
+    )
+    assert rep.failed == 1 and rep.errors == [f"a: HTTP {status} {_NOT_FOLLOWED}"]
+    assert got == []
+
+
+def test_replay_reads_no_location_of_a_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when the HTTP client `replay` builds hands the HTTP library the `Location`
+    of a redirect: for one it builds no request from, the call is named by the
+    library's error, which quotes part of the `Location`, and not by its status."""
+    import server.memory.app.reextract as rx
+
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        location = "https://elsewhere.example:made-up-0005/v1/made-up-0003"
+        return httpx.Response(302, headers={"Location": location})
+
+    real = rx.new_client
+    monkeypatch.setattr(
+        rx, "new_client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
+    )
+    sessions = sessions_from_rows([_row("a", 0, "x", datetime(2023, 5, 7))])
+    rep = asyncio.run(
+        replay(sessions, base_url="http://x", token="tok", org="o", into="dst", log=lambda s: None)
+    )
+    assert rep.errors == [f"a: HTTP 302 {_NOT_FOLLOWED}"] and len(sent) == 1
+
+
+def test_replay_hands_each_2xx_answer_to_the_callback() -> None:
     """Fails when `replay` drops the body of an answered call, hands over the body of a
     failure, counts a session as failed because its answer is not JSON, or reads a body
     when no caller asked for it."""
@@ -357,7 +416,7 @@ def test_reextract_ends_with_the_notes_of_its_answers_after_the_report(
             return sessions
 
         monkeypatch.setattr(rx, "load_sessions", _load)
-        monkeypatch.setattr(rx.httpx, "AsyncClient", lambda: http)
+        monkeypatch.setattr(rx, "new_client", lambda **kw: http)
         rc = m._cmd_reextract(args)
         printed = capsys.readouterr()
         return rc, printed.out, printed.err, http.answered

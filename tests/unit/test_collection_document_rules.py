@@ -7,14 +7,16 @@ or an MCP call changing them, a null field clearing a rule or an empty call stor
 prefixes resent in another order audited as a change, the answer leaving out a grandchild
 without the rule or naming one that holds it or more, or one the caller does not reach, a
 new child in the tree before it holds its parent's rules, a rule column the copy leaves
-out, a new collection keeping a row a create of its name cut short left, or Agent drafts
-turned on before every replica holds drafts."""
+out, a new collection keeping a row a create of its name cut short left, Agent drafts
+turned on before every replica holds drafts, or a `document_repo_ref` stored, answered,
+handed to a parse or copied that is no name the code registry holds for the repository."""
 
 from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,16 +27,26 @@ from server.identity.api.models_collections import CollectionDocumentRulesSetInp
 from server.identity.app import collection_document_rules as h
 from server.identity.app import collections
 from server.identity.app.namespace import refuse_unwritable_name
-from server.knowledge.app import anchor_reconcile, document_rules
+from server.knowledge.app import anchor_reconcile, code_readers, document_rules
 from server.knowledge.domain import mark_notes
 from server.knowledge.store import document_rules as rules_store
+from server.observability.event_args import bounded_error
 from server.operations.base import Role
 from server.operations.registry import ALL_OPERATIONS
 from server.operations.toolsets import _MCP_HIDDEN_OPS
+from tests.unit import code_registry_fake
 
 ORG, COL = "acme", "col-arch"
 PERSON, AGENT = "human:dana", "process:ci-bot"
 AT = datetime(2026, 12, 1, 9, 0)
+# The code registry's repository with a branch of it in a code namespace of its own, and
+# a second repository on a port of its own.
+API = code_registry_fake.entry("code-api", "acme/api", "https://git.example/acme/api.git")
+API_BRANCH = code_registry_fake.entry(
+    "code-api-25", "acme/api", "https://git.example/acme/api.git", branch="25.8"
+)
+APP = code_registry_fake.entry("code-app", "team/app", "ssh://git@git.example:2222/team/app.git")
+API_ID, APP_ID = "f838eeb29e", code_registry_fake.repo_id(APP)
 
 
 class _World:
@@ -107,6 +119,26 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     monkeypatch.setattr(h.client_channel, "call_transport", lambda: w.transport)
     monkeypatch.setattr(sharing, "tree", tree)
     return w
+
+
+@pytest.fixture
+def registry(monkeypatch: pytest.MonkeyPatch) -> code_registry_fake.Derivations:
+    """The code registry holds `API`, its branch `API_BRANCH` and `APP`, read by the real
+    resolver; the answer counts how often the test derived it."""
+    return code_registry_fake.configure(monkeypatch, API, API_BRANCH, APP)
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch, registry: code_registry_fake.Derivations) -> list[bool]:
+    """Over the code registry of `registry`, the caller reads the repositories' code
+    while the one answer held is True."""
+    answer = [True]
+
+    async def row_reach(org: str, namespace: str, role: Role) -> bool:
+        return answer[0]
+
+    monkeypatch.setattr(code_readers, "row_reach", row_reach)
+    return answer
 
 
 def _set(**fields: Any) -> CollectionDocumentRulesSetInput:
@@ -237,13 +269,13 @@ async def test_children_without_lists_descendants(
 
 
 async def test_create_copies_the_parent_rules(
-    world: _World, monkeypatch: pytest.MonkeyPatch
+    world: _World, monkeypatch: pytest.MonkeyPatch, reads: list[bool]
 ) -> None:
     prefixes = [{"prefix": "rfc/", "set_by": "human:ada", "set_at": AT}]
     parent = _row(
         COL,
-        document_repo="r1",
-        document_repo_ref="acme/widgets",
+        document_repo=API_ID,
+        document_repo_ref="acme/api",
         document_auto_anchors=0,
         auto_anchors_set_by="human:ada",
         auto_anchors_set_at=AT,
@@ -333,6 +365,317 @@ async def test_create_copies_the_parent_rules(
         CollectionCreateInput(org=ORG, namespace="col-top"), "col-top", "dana"
     )
     assert steps[3:] == ["copy ->col-top", "tree row", "insert loom.namespaces"]
+
+
+async def test_document_repo_is_stored_and_quoted_without_any_part_of_its_user_info(
+    world: _World, monkeypatch: pytest.MonkeyPatch, reads: list[bool]
+) -> None:
+    """Fails when `document_repo` sent as a URL whose user name holds an `@` is resolved
+    with its user info, stores a `document_repo_ref` that holds a part of it, or is
+    quoted with one in the refusal for a repository this server does not know."""
+    sent = "https://ci@corp.example:made-up@git.example/acme/api.git"
+    asked: list[str] = []
+    known: list[Any] = [SimpleNamespace(repo_id=API_ID)]
+
+    async def readable(org: str, ref: str) -> Any:
+        asked.append(ref)
+        return known[0] if known else None
+
+    monkeypatch.setattr(document_rules, "readable_repo", readable)
+    await h.handle_collection_document_rules_set(_set(document_repo=sent))
+    stored = world.written[-1]
+    assert (stored["document_repo"], stored["document_repo_ref"]) == (
+        API_ID,
+        "git.example/acme/api",
+    )
+    known.clear()
+    with pytest.raises(ValidationError) as refused:
+        await h.handle_collection_document_rules_set(_set(document_repo=sent))
+    assert refused.value.message == (
+        "document_repo: git.example/acme/api is unknown to this server, or you cannot read it"
+    )
+    assert asked == ["https://git.example/acme/api.git"] * 2
+
+
+# References whose reduction to `host/owner/name` holds a part of their user info.
+_THROUGH_THE_HANDLER = (
+    "ci:made/up@git.example/acme/api",
+    "https:/made-up@git.example/acme/api",
+    "//made-up@git.example/acme/api",
+)
+_BELOW_THE_WIRE_TYPE = (
+    "https://git.example/acme/api.git https://ci:made-up@git.example/acme/api.git",
+    "https://proxy.example/https://ci:made-up@git.example/acme/api.git",
+    "https:///ci:made-up@git.example/acme/api",
+    "https://git.example/ci:made-up@other.example/acme/api",
+)
+
+
+@pytest.mark.parametrize("sent", [*_THROUGH_THE_HANDLER, *_BELOW_THE_WIRE_TYPE])
+async def test_document_repo_is_stored_under_a_name_the_registry_holds(
+    world: _World, reads: list[bool], sent: str
+) -> None:
+    """Fails when the stored `document_repo_ref` is a reduction of the text sent, which
+    can hold a part of a user info the reader does not cut, or when a member who cannot
+    read the repository is answered its name or any such part."""
+    if sent in _THROUGH_THE_HANDLER:
+        await h.handle_collection_document_rules_set(_set(document_repo=sent))
+    else:
+        change = await document_rules.rules_change(
+            ORG, document_repo=sent, document_auto_anchors=None, protected_prefixes=None
+        )
+        assert change is not None
+        await document_rules.set_namespace_rules(ORG, COL, change, actor=PERSON, channel="http")
+    stored = world.written[-1]
+    assert (stored["document_repo"], stored["document_repo_ref"]) == (API_ID, "acme/api")
+    reads[0] = False
+    out = await document_rules.served_of(ORG, COL)
+    assert (out.document_repo_name, out.document_repo_ref) == ("", "acme/api")
+    assert "made" not in out.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        ("https://git.example/acme/api.git", "git.example/acme/api"),
+        ("git@git.example:acme/api.git", "git.example/acme/api"),
+        ("git.example/acme/api", "git.example/acme/api"),
+        ("acme/API", "acme/api"),
+        ("code-api", "code-api"),
+        ("code-api-25", "code-api-25"),  # a branch's code namespace, as written
+        (f"repo:{API_ID}", f"repo:{API_ID}"),
+        (API_ID, API_ID),
+        ("made-up@git.example/acme/api", "acme/api"),
+        ("ci:tok/en/more@git.example/acme/api", "acme/api"),
+        ("https://git.example:8443/acme/api.git", "acme/api"),  # another port than the entry's
+        # superscript two is a digit and no decimal: the host is read without a port
+        ("git.example:²/acme/api", "git.example/acme/api"),
+        # it resolves by its first three parts and is no name of the registry
+        ("git.example/acme/api/extra", ""),
+    ],
+)
+async def test_the_stored_reference_keeps_the_form_the_administrator_chose(
+    reads: list[bool], sent: str, stored: str
+) -> None:
+    """Fails when a name of the registry is stored in another form than the one sent (an
+    id as a name, a code namespace as a host), or when a text that is no name of the
+    registry is stored."""
+    change = await document_rules.rules_change(
+        ORG, document_repo=sent, document_auto_anchors=None, protected_prefixes=None
+    )
+    assert change is not None
+    assert change.repo == {"document_repo": API_ID, "document_repo_ref": stored}
+
+
+@pytest.mark.parametrize(
+    "sent", ["ssh://git@git.example:2222/team/app.git", "git.example:2222/team/app"]
+)
+async def test_a_repository_on_a_port_of_its_own_is_stored_with_that_port(
+    reads: list[bool], sent: str
+) -> None:
+    change = await document_rules.rules_change(
+        ORG, document_repo=sent, document_auto_anchors=None, protected_prefixes=None
+    )
+    assert change is not None
+    assert change.repo == {
+        "document_repo": APP_ID,
+        "document_repo_ref": "git.example:2222/team/app",
+    }
+
+
+_STORED = [
+    ("https/ci/made-up@git.example", ""),
+    ("git clone https/ci/made-up@git.example", ""),
+    ("ci/made-up@git.example/acme", ""),
+    ("git.example/ci/made-up@other.example", ""),
+    ("ci/made/up@git.example", ""),
+    ("proxy.example/https/ci", ""),
+    ("https/made-up@git.example/acme", ""),
+    ("ci/tok/en", ""),
+    ("made-up@git.example/acme/api", "acme/api"),
+    ("acme/API", "acme/api"),
+    ("git.example/acme/api", "git.example/acme/api"),
+    ("git.example:²/acme/api", "git.example/acme/api"),  # a digit that is no decimal
+    ("code-api", "code-api"),
+    ("code-api-25", "code-api-25"),  # a branch's code namespace, as written
+    (f"repo:{API_ID}", f"repo:{API_ID}"),
+]
+
+
+@pytest.mark.parametrize(("stored", "shown"), _STORED)
+async def test_a_stored_reference_is_answered_and_carried_as_a_name_of_the_registry(
+    world: _World, monkeypatch: pytest.MonkeyPatch, reads: list[bool], stored: str, shown: str
+) -> None:
+    """Fails when a row's `document_repo_ref` is answered to a member, handed to a parse
+    as its default scope, or copied to a new collection as stored: a row can hold a text
+    that is no name of the registry."""
+    reads[0] = False  # a member who cannot read the repository
+    world.rules[COL] = _row(COL, document_repo=API_ID, document_repo_ref=stored)
+    world.rules["col-b"] = dict(world.rules[COL], namespace="col-b")
+    assert (await document_rules.served_of(ORG, COL)).document_repo_ref == shown
+    rows = await document_rules.served_rows(ORG, [COL, "col-b"])
+    assert [r.document_repo_ref for r in rows.values()] == [shown, shown]
+    assert (await document_rules.anchor_rules_of(ORG, COL)).document_repo_ref == shown
+    assert await document_rules.copy_rules(ORG, COL, "col-new", actor=PERSON, channel="http")
+    [child] = world.written
+    assert (child["document_repo"], child["document_repo_ref"]) == (API_ID, shown)
+
+    code_registry_fake.unread(monkeypatch)
+    assert (await document_rules.served_of(ORG, COL)).document_repo_ref == ""
+    unread = await document_rules.served_rows(ORG, [COL, "col-b"])
+    assert [r.document_repo_ref for r in unread.values()] == ["", ""]
+    assert (await document_rules.anchor_rules_of(ORG, COL)).document_repo_ref == ""
+    assert await document_rules.copy_rules(ORG, COL, "col-late", actor=PERSON, channel="http")
+    assert (world.written[-1]["document_repo"], world.written[-1]["document_repo_ref"]) == (
+        API_ID,
+        "",
+    )
+
+
+async def test_a_reference_stored_without_its_port_is_answered_as_the_owner_and_name(
+    world: _World, reads: list[bool]
+) -> None:
+    """The entry's key holds its port, so a stored `host/owner/name` without it is no key
+    of the registry: the row is answered by the repository's `owner/name`."""
+    world.rules[COL] = _row(COL, document_repo=APP_ID, document_repo_ref="git.example/team/app")
+    assert (await document_rules.served_of(ORG, COL)).document_repo_ref == "team/app"
+
+
+async def test_a_page_of_rules_asks_the_registry_once_for_each_distinct_reference(
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    reads: list[bool],
+    registry: code_registry_fake.Derivations,
+) -> None:
+    """Fails when a read of many namespaces' rules scans the registry once a row, or
+    derives it more than once. Counted: the calls of `shown_reference`, and the
+    derivations of the registry, which are the reads of its entries outside a
+    `derived_once` block and the blocks that hold one."""
+    asked: list[tuple[str, str]] = []
+    shown = document_rules.shown_reference
+
+    def counted(org: str, repo_id: str, ref: str) -> str:
+        asked.append((repo_id, ref))
+        return shown(org, repo_id, ref)
+
+    monkeypatch.setattr(document_rules, "shown_reference", counted)
+    names = [f"col-{i}" for i in range(6)]
+    for i, ns in enumerate(names):
+        ref = "acme/api" if i % 2 else "code-api"
+        world.rules[ns] = _row(ns, document_repo=API_ID, document_repo_ref=ref)
+    world.rules["col-bare"] = _row("col-bare")
+    registry.clear()
+    rows = await document_rules.served_rows(ORG, [*names, "col-bare"])
+    assert [rows[ns].document_repo_ref for ns in names] == ["code-api", "acme/api"] * 3
+    assert rows["col-bare"].document_repo_ref == ""
+    # once for each distinct pair: a row without a repository is one, answered unscanned
+    assert sorted(asked) == [("", ""), (API_ID, "acme/api"), (API_ID, "code-api")]
+    # the repository's name and both references read one derivation
+    assert registry.count == 1
+    # the rules a call's child collections are compared by hold no reference
+    asked.clear()
+    world.tree = sharing.Tree(parent={COL: "", **dict.fromkeys(names, COL), "col-bare": COL})
+    lacking = await document_rules.children_without(ORG, COL, rows[names[0]], ["document_repo"])
+    assert (lacking, asked, registry.count) == (["col-bare"], [], 1)
+
+
+async def test_the_rules_of_one_namespace_derive_the_registry_once(
+    world: _World, reads: list[bool], registry: code_registry_fake.Derivations
+) -> None:
+    """Fails when the rules of one namespace derive the registry for the repository's
+    name and again for its reference. Counted: the derivations of the registry, which
+    are the reads of its entries outside a `derived_once` block and the blocks that
+    hold one."""
+    world.rules[COL] = _row(COL, document_repo=API_ID, document_repo_ref="code-api-25")
+    registry.clear()
+    out = await document_rules.served_of(ORG, COL)
+    assert (out.document_repo_name, out.document_repo_ref) == ("acme/api", "code-api-25")
+    assert registry.count == 1
+
+
+async def test_an_unknown_repository_is_refused_without_a_part_of_its_user_info(
+    world: _World, reads: list[bool]
+) -> None:
+    """Fails when the refusal names a reference by a reduction that holds an `@`: the
+    text before it can be a part of a user info."""
+    with pytest.raises(ValidationError) as refused:
+        await h.handle_collection_document_rules_set(
+            _set(document_repo="ci:made/up@git.example/acme/nothing")
+        )
+    assert refused.value.message == (
+        "document_repo: the repository named is unknown to this server, or you cannot read it"
+    )
+    assert "made" not in str(refused.value.to_detail())
+    assert world.written == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/srv/git/acme/nothing.git",
+        "file:///srv/git/acme/nothing.git",
+        "C:/Users/ci/acme/nothing",
+    ],
+)
+async def test_an_unknown_repository_named_by_a_path_on_the_machine_is_refused_unnamed(
+    world: _World, reads: list[bool], path: str
+) -> None:
+    """Fails when the refusal names a reference that is a path on the machine, plain, as
+    a `file` URL or with a drive letter: it then holds a folder of the path."""
+    with pytest.raises(ValidationError) as refused:
+        await h.handle_collection_document_rules_set(_set(document_repo=path))
+    assert refused.value.message == (
+        "document_repo: the repository named is unknown to this server, or you cannot read it"
+    )
+    assert not any(part in str(refused.value.to_detail()) for part in ("srv", "Users", "acme"))
+    assert world.written == []
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "https://git.example/acme/nothing.git?name=value",
+        "https://git.example/acme/nothing.git#name=value",
+        "acme/nothing?name=value",
+    ],
+)
+async def test_an_unknown_repository_written_with_a_query_or_a_fragment_is_refused_unnamed(
+    world: _World, reads: list[bool], sent: str
+) -> None:
+    """Fails when the refusal names a reference that holds a `?` or a `#`: it reads the
+    words it reads for a reference it does not name."""
+    with pytest.raises(ValidationError) as refused:
+        await h.handle_collection_document_rules_set(_set(document_repo=sent))
+    assert refused.value.message == (
+        "document_repo: the repository named is unknown to this server, or you cannot read it"
+    )
+    assert "value" not in str(refused.value.to_detail())
+    assert world.written == []
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "ssh://ci:made-up%40git.example/acme/nothing.git",
+        "ci%40git.example:acme/nothing.git",
+        "git.example/acme/nothing%3Fmade-up",
+        "https://git.example/acme/nothing%23made-up",
+    ],
+)
+async def test_an_unknown_repository_written_with_a_percent_encoded_character_is_refused_unnamed(
+    world: _World, reads: list[bool], sent: str
+) -> None:
+    """Fails when the refusal, its detail or the first line the ledger keeps of it names
+    a reference that holds a percent-encoded `@`, `?` or `#`: each then holds a part of
+    the value sent."""
+    with pytest.raises(ValidationError) as refused:
+        await h.handle_collection_document_rules_set(_set(document_repo=sent))
+    refusal = "document_repo: the repository named is unknown to this server, or you cannot read it"
+    assert refused.value.message == refusal
+    assert bounded_error(refused.value) == ("ValidationError", refusal)
+    detail = str(refused.value.to_detail())
+    assert not any(part in detail for part in ("made-up", "git.example", "nothing"))
+    assert world.written == []
 
 
 async def test_fleet_gate(world: _World) -> None:

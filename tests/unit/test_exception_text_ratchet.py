@@ -2,13 +2,14 @@
 file's baseline says so: an exception's text can carry a statement, the server's
 address or another row's values, and text kept in a raise, a return, a response
 field, a stored column or an outcome reaches a caller. Use `caller_text(e)` and log
-the text. The baseline only shrinks; each site it counts was checked by hand: it
-quotes the caller's own input (a pattern, a token, a document) or Loom-written text,
-or its text stays internal (a string check, a list only logged, a column no op
-returns, the operator's output). A logging call's arguments are not counted, nor is
-`server/cli`, which prints to the operator who ran it. The scan reads the handler's
-own body: a helper or a new exception that is passed the caught one
-(`raise Refused(e)`, whose text is then `e`'s) and formats it, an exception taken from
+the text. Each site the baseline counts was checked by hand: it quotes the caller's
+own input (a pattern, a token, a document) or Loom-written text, or its text stays
+internal (a string check, a list only logged, a column no op returns, the operator's
+output). Raise a count only for such a site, and write its reason beside the entry.
+A logging call's arguments are not counted, nor is `server/cli`, which prints to the
+operator who ran it. The scan reads the handler's own body: a helper or a new
+exception that is passed the caught one (`raise Refused(e)`, whose text is then `e`'s)
+and formats it, an exception taken from
 `asyncio.gather(..., return_exceptions=True)`, `task.exception()` or an `__exit__`, an
 attribute kept unformatted (`error=e.stderr`), an alias formatted after the handler
 ends or bound inside a logging call, `traceback` or `sys` imported under another
@@ -31,7 +32,8 @@ _LOGGERS = frozenset({"log", "logger", "_log", "logging"})
 
 # {path: places inside `except ... as e` that format `e` outside a logging call}.
 BASELINE = {
-    "server/auth/bearer.py": 2,
+    # the model provider's HTTP status code, an integer: none of the response's text
+    "server/assistant/app/runtime.py": 1,
     "server/auth/jwt.py": 6,
     "server/auth/login.py": 1,
     "server/auth/machines.py": 3,
@@ -43,6 +45,10 @@ BASELINE = {
     "server/clients/_http_errors.py": 1,
     "server/clients/github.py": 1,
     "server/code/app/blame.py": 1,
+    # normalize_path's ValueError: Loom-written, it quotes none of the path it refuses.
+    "server/code/app/draft_doc.py": 1,
+    # normalize_path's ValueError: Loom-written, it quotes none of the path it refuses.
+    "server/code/app/draft_targets.py": 1,
     "server/code/app/grep.py": 1,
     "server/code/app/index/compaction.py": 1,
     "server/code/app/index/compiler_tier.py": 1,
@@ -64,6 +70,9 @@ BASELINE = {
     "server/code/app/memory_links.py": 1,
     "server/code/app/repo_admin.py": 7,
     "server/code/app/search/handler.py": 1,
+    # _compiled_globs' reason a glob of the operator's code_search_generated_globs is
+    # refused: kept in a list that is only logged
+    "server/code/app/search/priors.py": 1,
     "server/code/domain/index/instruction_sync.py": 2,
     "server/code/workers/backport_gaps.py": 2,
     "server/code/workers/coverage_import.py": 1,
@@ -86,31 +95,49 @@ BASELINE = {
     "server/erasure/domain/scopes.py": 1,
     "server/erasure/workers/recovery.py": 1,
     "server/identity/app/claim_release.py": 1,
+    # RefSyntax.reason: a Loom-written reason code that picks the message; the exception
+    # holds none of the ref.
+    "server/identity/app/code_refs.py": 1,
     "server/identity/app/collections.py": 1,
     "server/identity/app/history_policy.py": 1,
     "server/identity/app/history_policy_ops.py": 2,
-    "server/identity/app/namespace_classification.py": 1,
+    # ParseFailed.path, a file path in the repository the pass reads and none of the
+    # parser's text: kept in the pass's errors, a list that is only logged.
+    "server/identity/app/ontology_refs_follow.py": 1,
     "server/insights/app/admin_routes.py": 2,
+    # check_authorized's refusal: Loom-written, quoting the caller's own org and namespace.
+    "server/insights/app/ops.py": 1,
     "server/insights/app/provider_validation.py": 3,
     "server/insights/store/deploy_delta.py": 1,
     "server/knowledge/app/conversations.py": 1,
     "server/knowledge/app/document_checks.py": 2,
     "server/knowledge/app/download_routes.py": 2,
     "server/knowledge/app/extractors.py": 3,
-    "server/knowledge/app/ingest_run.py": 3,
+    # A transcription option's path and rule (`MediaOptionsInvalid`), which quote no value.
+    "server/knowledge/app/ingest.py": 1,
+    # A transcriber's refusal of a code Loom names no text for, bounded by the client as
+    # the document path's; a transcript check's path and rule, which quote no value.
+    "server/knowledge/app/ingest_run.py": 6,
     "server/knowledge/app/originals.py": 7,
     "server/knowledge/app/query.py": 1,
     "server/knowledge/app/readable.py": 2,
     "server/knowledge/app/source_probes.py": 11,
+    # A rule's BAD_CONFIG, Loom-written and quoting the caller's own value, named by its index.
+    "server/knowledge/app/source_set_rules.py": 1,
     "server/knowledge/app/source_sync.py": 5,
     "server/knowledge/app/source_sync_notion.py": 2,
     "server/knowledge/app/source_sync_recording.py": 4,
     "server/knowledge/app/source_sync_slack.py": 1,
-    "server/knowledge/app/sources.py": 4,
+    "server/knowledge/app/sources.py": 5,
     "server/knowledge/app/upload_routes.py": 3,
     "server/knowledge/app/writes.py": 1,
     "server/knowledge/domain/datasets.py": 2,
+    # TranscriptInvalid's text: Loom-written, a field's path and what it must be, never its value
+    "server/knowledge/domain/media.py": 2,
     "server/knowledge/domain/query.py": 1,
+    # compile_caller_regex's refusal of the rule's own pattern, Loom-written around RE2's
+    # fragment of that pattern
+    "server/knowledge/domain/reference_rules.py": 1,
     "server/knowledge/domain/transcript_upload.py": 3,
     "server/memory/app/apply.py": 1,
     "server/memory/app/blacklist.py": 1,

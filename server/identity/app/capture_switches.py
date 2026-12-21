@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Final
 
+from server.core.ch import sequential_reads
 from server.core.ttl_cache import MISS, TtlCache
 from server.identity.api.models import NamespaceRegisterInput
 from server.identity.store import namespaces as namespaces_repo
@@ -34,12 +35,15 @@ class CaptureSwitch:
         if hit is not MISS:
             return hit
         started = time.monotonic()
+        generation = self.cache.generation  # a `forget` while the read runs voids its put
         try:
-            on = await namespaces_repo.switch(org, namespace, self.column) is not False
+            # Sequential: the read after a register may reach a replica its insert has not.
+            with sequential_reads():
+                on = await namespaces_repo.switch(org, namespace, self.column) is not False
         except Exception as e:  # noqa: BLE001 — an unread switch is off; the capture goes on
             log.warning("%s switch unread for %s/%s: %s", self.column, org, namespace, e)
             return False
-        self.cache.put(key, on, started=started)
+        self.cache.put(key, on, started=started, generation=generation)
         return on
 
     def forget(self, org: str, namespace: str) -> None:

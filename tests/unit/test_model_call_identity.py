@@ -7,106 +7,24 @@ per identity."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
 from typing import Any
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
-from server.auth.context import current_auth_var
-from server.auth.jwt import AuthInfo
 from server.llm import customer, identity
 from server.observability import genai
 from server.settings import Settings, settings
-from tests.unit.model_client import through_the_model_client
-
-AGENT = "sa:cell-t1:agent-7"
-AGENT_NS = "cell-t1-agent-7"
-_HEADERS = (
-    '{"X-Tenant": "{tenant}", "X-Agent": "{agent}", "X-Actor": "{email}", '
-    '"X-Org": "{org}", "X-Namespace": "{namespace}", "X-User": "{user_id}"}'
+from tests.unit.identity_world import (
+    AGENT,
+    AGENT_NS,
+    HEADERS,
+    embedding_stub,
+    request_as,
 )
-
-
-class _Directory:
-    """The reads identity headers make, stubbed: trust `cell-t1` requires
-    `tenant_id=t1`, namespace `cell-t1-agent-7` is its agent's, `sso-alice`'s
-    address is alice@example.com."""
-
-    def __init__(self) -> None:
-        self.claims: dict[str, dict[str, str]] = {
-            "cell-t1": {"tenant_id": "t1", "org_id": "o9", "agent_id": "*"}
-        }
-        self.owners: dict[tuple[str, str], str] = {("acme", AGENT_NS): AGENT, ("acme", "ns"): ""}
-        self.reads: list[tuple[str, str]] = []
-        self.failing = False
-        # The writer (`actor`) of each memory, by identity key and memory key.
-        self.writers: dict[tuple[str, str, str, str, str, str], str] = {}
-
-    async def machine(self, name: str, *, active_only: bool = True, ch: Any = None) -> Any:
-        self.reads.append(("trust", name))
-        if self.failing:
-            raise ConnectionError("clickhouse is away")
-        claims = self.claims.get(name)
-        return None if claims is None else {"name": name, "claims": claims}
-
-    async def owner(self, ch: Any, org: str, namespace: str) -> str | None:
-        self.reads.append(("owner", namespace))
-        if self.failing:
-            raise ConnectionError("clickhouse is away")
-        return self.owners.get((org, namespace))
-
-    async def actors_by_key(
-        self, org: str, keys: Any, *, scope: Any, ch: Any = None
-    ) -> dict[tuple[str, str], list[dict[str, str]]]:
-        wanted = {(org, ns, key) for ns, key in keys}
-        out: dict[tuple[str, str], list[dict[str, str]]] = {}
-        for (o, ns, agent, uid, sid, key), actor in self.writers.items():
-            if (o, ns, key) in wanted:
-                head = {"agent": agent, "user_id": uid, "session_id": sid, "actor": actor}
-                out.setdefault((ns, key), []).append(head)
-        return out
-
-    async def aliases(self, org: str, subject: str, *, ch: Any = None) -> list[str]:
-        self.reads.append(("aliases", subject))
-        return [subject, "alice@example.com"] if subject == "sso-alice" else [subject]
-
-
-@pytest.fixture
-def directory(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Directory]:
-    d = _Directory()
-    monkeypatch.setattr(settings, "inference_identity_headers_json", _HEADERS)
-    monkeypatch.setattr(settings, "inference_customer_header", "")
-    monkeypatch.setattr("server.auth.machines.get", d.machine)
-    monkeypatch.setattr("server.auth.personal_namespace.namespace_owner", d.owner)
-    monkeypatch.setattr("server.auth.aliases.subject_aliases", d.aliases)
-    monkeypatch.setattr("server.auth.aliases.read_aliases", d.aliases)
-    monkeypatch.setattr("server.memory.store.actors_by_key", d.actors_by_key)
-    monkeypatch.setattr("server.core.ch.get_client", lambda: None)
-    identity._reset_for_tests()
-    genai._identity.set(None)
-    token = current_auth_var.set(None)
-    yield d
-    current_auth_var.reset(token)
-    genai._identity.set(None)
-    identity._reset_for_tests()
-
-
-def _as(
-    subject: str, *, service: bool = True, namespace: str = AGENT_NS, user_id: str = ""
-) -> None:
-    """A request of `subject`'s token, addressing acme/`namespace`."""
-    current_auth_var.set(
-        AuthInfo(
-            subject=subject,
-            org="acme",
-            namespaces=(namespace,),
-            roles=(),
-            is_service_account=service,
-        )
-    )
-    genai.set_identity(org="acme", namespace=namespace, user_id=user_id, operation="memory.search")
+from tests.unit.identity_world import directory as directory  # the fixture
+from tests.unit.model_client import through_the_model_client
 
 
 def _sent() -> dict[str, str]:
@@ -114,7 +32,7 @@ def _sent() -> dict[str, str]:
 
 
 def test_a_request_names_its_agent_and_the_tenant_its_trust_requires(directory) -> None:
-    _as(AGENT)
+    request_as(AGENT)
     assert _sent() == {
         "X-Tenant": "t1",
         "X-Agent": "agent-7",
@@ -125,7 +43,7 @@ def test_a_request_names_its_agent_and_the_tenant_its_trust_requires(directory) 
 
 
 def test_a_persons_request_names_their_address_and_no_agent(directory) -> None:
-    _as("sso-alice", service=False, namespace="ns", user_id="end-user-1")
+    request_as("sso-alice", service=False, namespace="ns", user_id="end-user-1")
     assert _sent() == {
         "X-Actor": "alice@example.com",
         "X-Org": "acme",
@@ -143,7 +61,7 @@ def test_an_empty_header_is_left_out_and_a_value_is_encoded_only_where_it_must(
         '{"X-Caller": "loom", "X-Agent": "{agent}", "X-Seat": "agent:{agent}", '
         '"X-User": "u:{user_id}", "X-Who": "{email}"}',
     )
-    _as("sso-alice", service=False, namespace="ns", user_id="a b%c@d+e.f/ü")
+    request_as("sso-alice", service=False, namespace="ns", user_id="a b%c@d+e.f/ü")
     assert _sent() == {
         "X-Caller": "loom",  # no placeholder: always sent
         # X-Seat names the agent, which a person's call has none of: left out whole
@@ -160,22 +78,22 @@ def test_a_value_is_trimmed_and_left_out_when_nothing_but_space_remains(
         "inference_identity_headers_json",
         '{"X-Actor": "{email} via loom", "X-Pad": "  {email}  ", "X-Agent": "{agent}"}',
     )
-    _as(AGENT)  # an agent has no address: a header value never starts with a space
+    request_as(AGENT)  # an agent has no address: a header value never starts with a space
     assert _sent() == {"X-Actor": "via loom", "X-Agent": "agent-7"}
-    _as("sso-alice", service=False, namespace="ns")
+    request_as("sso-alice", service=False, namespace="ns")
     assert _sent() == {"X-Actor": "alice@example.com via loom", "X-Pad": "alice@example.com"}
 
 
 def test_without_identity_headers_nothing_is_sent_or_read(directory, monkeypatch) -> None:
     monkeypatch.setattr(settings, "inference_identity_headers_json", "")
-    _as(AGENT)
+    request_as(AGENT)
     assert _sent() == {}
     assert directory.reads == []
 
 
 def test_only_what_the_templates_name_is_read(directory, monkeypatch) -> None:
     monkeypatch.setattr(settings, "inference_identity_headers_json", '{"X-Agent": "{agent}"}')
-    _as(AGENT)
+    request_as(AGENT)
     assert _sent() == {"X-Agent": "agent-7"}
     assert directory.reads == []  # the agent is in the subject itself
     monkeypatch.setattr(settings, "inference_identity_headers_json", '{"X-User": "{user_id}"}')
@@ -185,26 +103,26 @@ def test_only_what_the_templates_name_is_read(directory, monkeypatch) -> None:
 
 
 def test_a_trust_is_read_once_a_minute_and_a_prefix_claim_names_no_tenant(directory) -> None:
-    _as(AGENT)
+    request_as(AGENT)
     _sent()
     _sent()
     assert directory.reads.count(("trust", "cell-t1")) == 1
     directory.claims["cell-t2"] = {"tenant_id": "t*"}
-    _as("sa:cell-t2:agent-1")
+    request_as("sa:cell-t2:agent-1")
     sent = _sent()  # no tenant: the agent does not go alone either
     assert "X-Tenant" not in sent and "X-Agent" not in sent and sent["X-Org"] == "acme"
 
 
 def test_the_tenant_is_the_claim_inference_tenant_claim_names(directory, monkeypatch) -> None:
     monkeypatch.setattr(settings, "inference_tenant_claim", "org_id")
-    _as(AGENT)
+    request_as(AGENT)
     assert _sent()["X-Tenant"] == "o9"
 
 
 def test_an_unreadable_identity_holds_the_call_and_a_stale_copy_serves(
     directory, monkeypatch
 ) -> None:
-    _as(AGENT)
+    request_as(AGENT)
     directory.failing = True
     with pytest.raises(identity.IdentityUnread):
         _sent()
@@ -248,7 +166,7 @@ def test_a_deployment_call_names_no_one(directory) -> None:
 
 
 def test_a_job_names_its_rows_identity_never_the_requests(directory) -> None:
-    _as("sa:cell-t1:agent-9", namespace="other")
+    request_as("sa:cell-t1:agent-9", namespace="other")
     with customer.for_org("acme", namespace=AGENT_NS, user_id="u1"):
         sent = _sent()
     assert (sent["X-Agent"], sent["X-User"]) == ("agent-7", "u1")  # the namespace's agent
@@ -286,7 +204,7 @@ def _carries(headers: dict[str, str]) -> bool:
 def test_openai_chat_carries_the_identity(directory, monkeypatch) -> None:
     from server.llm import openai as chat_mod
 
-    _as(AGENT)
+    request_as(AGENT)
     chat = _Recorder(_RESPONSE)
     monkeypatch.setattr(chat_mod, "_http_client", lambda: chat)
     asyncio.run(chat_mod.OpenAILLMClient(model="gpt-4o-mini", api_key="k").complete("s", "u"))
@@ -296,7 +214,7 @@ def test_openai_chat_carries_the_identity(directory, monkeypatch) -> None:
 def test_anthropic_messages_carry_the_identity(directory, monkeypatch) -> None:
     from server.llm import anthropic as anthropic_mod
 
-    _as(AGENT)
+    request_as(AGENT)
     messages = _Recorder(_MESSAGES)
     monkeypatch.setattr(anthropic_mod, "_http_client", lambda: messages)
     asyncio.run(
@@ -308,7 +226,7 @@ def test_anthropic_messages_carry_the_identity(directory, monkeypatch) -> None:
 def test_openai_embeddings_carry_the_identity(directory, monkeypatch) -> None:
     from server.embedding import openai as embed_mod
 
-    _as(AGENT)
+    request_as(AGENT)
     vectors = _Recorder(
         {"data": [{"index": 0, "embedding": [0.0] * 8}], "usage": {"total_tokens": 1}}
     )
@@ -322,7 +240,7 @@ def test_openai_embeddings_carry_the_identity(directory, monkeypatch) -> None:
 def test_compatible_embeddings_carry_the_identity(directory, monkeypatch) -> None:
     from server.embedding import compatible as compatible_mod
 
-    _as(AGENT)
+    request_as(AGENT)
     vectors = _Recorder({"data": [{"index": 0, "embedding": [0.5] * 8}]})
     monkeypatch.setattr(compatible_mod, "get_model_client", lambda: vectors)
     embedder = compatible_mod.CompatibleEmbedder(
@@ -335,7 +253,7 @@ def test_compatible_embeddings_carry_the_identity(directory, monkeypatch) -> Non
 def test_gemini_embeddings_carry_the_identity(directory, monkeypatch) -> None:
     from server.embedding import gemini as gemini_mod
 
-    _as(AGENT)
+    request_as(AGENT)
     vectors = _Recorder({"embedding": {"values": [0.0] * 8}})
     monkeypatch.setattr(gemini_mod, "_http_client", lambda: vectors)
     embedder = gemini_mod.GeminiEmbedder(model="gemini-embedding-001", dim=8, api_key="k")
@@ -361,9 +279,13 @@ def test_rerank_requests_carry_the_identity_to_the_gateway_only(directory, monke
 
     sent = _sent_headers(monkeypatch)
     monkeypatch.setattr(settings, "inference_gateway_hosts", "rerank.example")
+    # The gateway takes the call with no key: allowed, as a deployment allows its gateway.
+    monkeypatch.setattr(
+        settings, "model_endpoint_insecure_allowed", '{"rerank.example": "the gateway"}'
+    )
     monkeypatch.setattr(settings, "rerank_endpoints_json", '{"gw": "https://rerank.example/v1"}')
     monkeypatch.setenv("COHERE_API_KEY", "key")
-    _as(AGENT)
+    request_as(AGENT)
     candidates = [rerank_mod.RerankCandidate("k", AGENT_NS, "v", "fact", 1.0)]
     asyncio.run(
         rerank_mod.rerank(endpoint="gw", prompt_template="t", query="q", candidates=candidates)
@@ -378,7 +300,10 @@ def test_classify_requests_carry_the_identity(directory, monkeypatch) -> None:
 
     sent = _sent_headers(monkeypatch)
     monkeypatch.setattr(settings, "inference_gateway_hosts", "classify.example")
-    _as(AGENT)
+    monkeypatch.setattr(
+        settings, "model_endpoint_insecure_allowed", '{"classify.example": "the gateway"}'
+    )
+    request_as(AGENT)
     asyncio.run(
         classify_mod.classify(
             org="acme",
@@ -505,27 +430,14 @@ def test_the_embedding_worker_makes_one_call_per_identity(directory, monkeypatch
             return [[float(len(t)), 0.0] for t in texts]
 
     rows = [
-        _stub(AGENT_NS, "k1", "a", user_id="u1"),
-        _stub("cell-t1-agent-8", "k2", "bb", user_id="u1"),
-        _stub(AGENT_NS, "k3", "ccc", user_id="u2"),
+        embedding_stub(AGENT_NS, "k1", "a", user_id="u1"),
+        embedding_stub("cell-t1-agent-8", "k2", "bb", user_id="u1"),
+        embedding_stub(AGENT_NS, "k3", "ccc", user_id="u2"),
     ]
     out = asyncio.run(embedding._embed_rows(_Embedder(), rows))
     # One call per agent: the user_id is no part of these headers, so it splits nothing.
     assert sent == [("agent-7", 2), ("agent-8", 1)]
     assert [v[0] for v, _ in out] == [1.0, 2.0, 3.0]  # in the rows' order
-
-
-def _stub(namespace: str, key: str, text: str, *, user_id: str = "u1") -> dict[str, Any]:
-    """An embedding stub of acme/`namespace`, its memory keyed `key`."""
-    return {
-        "org": "acme",
-        "namespace": namespace,
-        "agent": "a",
-        "user_id": user_id,
-        "session_id": "-",
-        "memory_key": key,
-        "content_excerpt": text,
-    }
 
 
 def _load(headers: str, **extra: str) -> Settings:
@@ -534,7 +446,7 @@ def _load(headers: str, **extra: str) -> Settings:
 
 
 def test_settings_take_identity_headers_and_refuse_ones_a_call_could_not_send() -> None:
-    assert _load(_HEADERS).identity_headers()[1] == ("X-Agent", "{agent}")
+    assert _load(HEADERS).identity_headers()[1] == ("X-Agent", "{agent}")
     for bad, why in [
         ('{"X Agent": "{agent}"}', "HTTP header name"),
         ('{"Authorization": "{agent}"}', "HTTP header name"),
@@ -575,13 +487,13 @@ def test_the_agent_and_its_tenant_go_together_or_not_at_all(directory, monkeypat
         '{"X-Tenant": "{tenant}", "X-Agent": "{agent}", "X-Actor": "{email}"}',
     )
     directory.claims["cell-t3"] = {"agent_id": "*"}  # a trust that requires no tenant
-    _as("sa:cell-t3:agent-2")
+    request_as("sa:cell-t3:agent-2")
     assert _sent() == {}  # an agent alone is no identity the gateway takes: neither goes
-    _as("sa:cell-t1")  # the trust's own token: a tenant, and no agent
+    request_as("sa:cell-t1")  # the trust's own token: a tenant, and no agent
     assert _sent() == {}
-    _as("sso-alice", service=False, namespace="ns")
+    request_as("sso-alice", service=False, namespace="ns")
     assert _sent() == {"X-Actor": "alice@example.com"}  # the actor stands alone
-    _as(AGENT)
+    request_as(AGENT)
     assert _sent() == {"X-Tenant": "t1", "X-Agent": "agent-7"}
 
 
@@ -615,9 +527,9 @@ def test_a_jobs_batch_groups_rows_by_the_identity_they_render(directory, monkeyp
             return [[1.0, 0.0] for _ in texts]
 
     rows = [
-        _stub("cell-t1-agent-8", "k1", "its own namespace"),
-        _stub("shared", "k2", "the shared namespace, written by agent-8"),
-        _stub(AGENT_NS, "k3", "agent-7's"),
+        embedding_stub("cell-t1-agent-8", "k1", "its own namespace"),
+        embedding_stub("shared", "k2", "the shared namespace, written by agent-8"),
+        embedding_stub(AGENT_NS, "k3", "agent-7's"),
     ]
     directory.writers[("acme", "shared", "a", "u1", "-", "k2")] = "process:sa:cell-t1:agent-8"
     asyncio.run(embedding._embed_rows(_Embedder(), rows))

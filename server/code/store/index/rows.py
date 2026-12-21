@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
+from datetime import datetime
 from typing import Any
 
 from server.code.domain.pr_lexemes import linked_issues, pr_lexemes
@@ -168,7 +169,9 @@ CODE_PR_COLS: dict[str, Any] = {
     "deletions": 0,
     "merge_commit_sha": "",
     "merged_at": None,
-    "opened_at": None,
+    # The column's own DEFAULT toDateTime(0): open time unknown (git history records none).
+    # The column is not Nullable, so None fails the insert; the transport reads 0 as null.
+    "opened_at": datetime(1970, 1, 1),
     # App-tokenized title + description + linked-issue
     # titles, and the issues the description closes.
     "lexemes": "",

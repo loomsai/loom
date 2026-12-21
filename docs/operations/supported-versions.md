@@ -67,6 +67,9 @@ release before the one that removes it, under "What changed for clients". Until 
 server serves the old field or op; after it, a removed request field is still accepted and named
 in `ignored_args`, so a client sending it learns of the change without failing, and a removed op
 answers `404` (`NotFound`), which `ops.capabilities` tells apart from a missing row.
+`decision.chain` is the exception: it is removed in the release that adds `memory.chain`, with
+no earlier release announcing it. An SDK from an earlier release that calls it gets `404`
+(`NotFound`): upgrade the SDK to a release that has `memory.chain` and call that instead.
 
 ## Release artifacts
 

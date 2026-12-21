@@ -2,7 +2,8 @@
 (`loom.memory_suggestion_jobs`), the suggestions it makes (`loom.memory_suggestions`) and
 the suggestions people rejected (`loom.memory_suggestion_rejections`), with the row
 builders. A state change is a new version; reads of a current state use FINAL. The
-erasure statements are `server/erasure/store/steps_memory.py`'s."""
+erasure statements are `server/erasure/store/steps_memory.py`'s; `memory.redact` deletes
+the older versions that still hold a redacted row's text (`purge_redacted_text`)."""
 
 from __future__ import annotations
 
@@ -16,19 +17,26 @@ from server.core.ch_writes import encodable_row
 from server.core.hashing import hash_text
 from server.core.repo_base import _CHClient, _default_client
 from server.memory.domain.link_suggestions import (
+    EXPIRY,
     JOB_KEEP,
     JOB_WINDOW,
     JOBS_TABLE,
     LIST_SCAN,
+    MAX_OWNERS,
     MAX_PER_REPLY,
+    PROMPT_VERSION,
     REJECTIONS_TABLE,
     STALE_SWEEP,
     TABLE,
     JobState,
+    Proposed,
     SuggestionState,
     retain_until,
+    wire_id,
 )
 from server.memory.domain.memory_types import KIND_TYPES
+from server.memory.domain.workstream import workstream_of
+from server.memory.store.redaction import Scrub, run_scrubs
 from server.memory.store.rows import next_version
 
 JOB_COLS: Final = (
@@ -161,6 +169,52 @@ class Job:
         return row | {"memory_ids": list(self.memory_ids), "line_tags": list(self.line_tags)}
 
 
+def job_row(
+    *,
+    org: str,
+    namespace: str,
+    agent: str,
+    user_id: str,
+    session_id: str,
+    run_id: str,
+    capture_id: str,
+    memory_ids: Sequence[str],
+    line_tags: Sequence[str],
+    owner: str,
+    enqueued_by: str,
+    capture_origin: str,
+    read_scope: str,
+    now: datetime,
+) -> dict[str, Any]:
+    """A capture's job, owed and due at once: every column set."""
+    return Job(
+        org=org,
+        namespace=namespace,
+        agent=agent,
+        user_id=user_id,
+        session_id=session_id,
+        run_id=run_id,
+        capture_id=capture_id,
+        memory_ids=tuple(memory_ids),
+        line_tags=tuple(line_tags),
+        owner=owner,
+        enqueued_by=enqueued_by,
+        capture_origin=capture_origin,
+        read_scope=read_scope,
+        state="owed",
+        skip_reason="",
+        attempts=0,
+        lease_until=now,
+        suggested=0,
+        tokens_in=0,
+        tokens_out=0,
+        model="",
+        enqueued_at=now,
+        updated_at=now,
+        version=next_version(),
+    ).as_row()
+
+
 def job_version(job: Job, *, now: datetime, **changes: Any) -> dict[str, Any]:
     """The next version of `job`: `changes` applied, `updated_at` now. `enqueued_at`, the
     partition key, is kept: a version in another partition never merges with the old."""
@@ -202,6 +256,72 @@ def rejection_row(row: Mapping[str, Any], *, now: datetime) -> dict[str, Any]:
         "target_user_id": row["target_user_id"],
         "session_id": row["session_id"],
         "decided_at": now,
+        "version": next_version(),
+    }
+
+
+def pending_row(
+    job: Job,
+    proposed: Proposed,
+    *,
+    fingerprint: str,
+    previous: Mapping[str, Any] | None,
+    model: str,
+    now: datetime,
+) -> dict[str, Any]:
+    """A suggestion `job`'s call made, pending: every column set. A refresh of a stored
+    one (`previous`) keeps its partition key `first_seen_at` and its owners, the job's
+    moved to the end, and never brings its removal forward."""
+    memory, target = proposed.memory, proposed.target
+    expires_at = now + EXPIRY
+    # Newest last, so the cut at MAX_OWNERS drops whoever asked for it least recently.
+    owners = [o for o in (previous["owners"] if previous else []) if o and o != job.owner]
+    if job.owner:
+        owners.append(job.owner)
+    return {
+        "org": job.org,
+        "namespace": job.namespace,
+        "fingerprint": fingerprint,
+        "id": wire_id(fingerprint),
+        "type": proposed.type,
+        "state": "pending",
+        "memory_key": memory.key,
+        "memory_id": memory.memory_id,
+        "memory_sha256": memory.sha256,
+        "agent": job.agent,
+        "user_id": memory.user_id,
+        "session_id": job.session_id,
+        "suggested_kind": proposed.kind,
+        "suggested_status": proposed.status,
+        "relation": proposed.relation,
+        "from_key": proposed.from_key,
+        "to_key": proposed.to_key,
+        "target_key": target.key if target else "",
+        "target_memory_id": target.memory_id if target else "",
+        "target_sha256": target.sha256 if target else "",
+        "target_user_id": target.user_id if target else "-",
+        "reason": proposed.reason,
+        "quote": proposed.quote,
+        "said_by": proposed.said_by,
+        "owners": owners[-MAX_OWNERS:],
+        "capture_id": job.capture_id,
+        "workstream": workstream_of(job.line_tags),
+        "held": int(memory.held),
+        "model": model,
+        "prompt_version": PROMPT_VERSION,
+        "first_seen_at": previous["first_seen_at"] if previous else now,
+        "suggested_at": now,
+        "expires_at": expires_at,
+        "decided_by": "",
+        "decided_at": None,
+        "decision_code": "",
+        "decision_note": "",
+        "retain_until": retain_until(
+            "pending",
+            expires_at=expires_at,
+            now=now,
+            previous=previous["retain_until"] if previous else None,
+        ),
         "version": next_version(),
     }
 
@@ -282,6 +402,25 @@ async def job(
             """,
             params={"org": org, "ns": namespace, "cid": capture_id},
         )
+
+
+async def newest_versions(
+    keys: Sequence[tuple[str, str, str]], *, ch: _CHClient | None = None
+) -> dict[tuple[str, str, str], int]:
+    """The newest version of each `(org, namespace, capture_id)` job still stored, read in
+    sequence in one statement: the check before the stale sweep ends the jobs it read."""
+    if not keys:
+        return {}
+    with sequential_reads():
+        rows = await (ch or _default_client()).query_all(
+            """
+            SELECT org, namespace, capture_id, version FROM loom.memory_suggestion_jobs FINAL
+            WHERE (org, namespace, capture_id) IN {keys:Array(Tuple(String, String, String))}
+            LIMIT {n:UInt32}
+            """,
+            params={"keys": list(keys), "n": len(keys)},
+        )
+    return {(r["org"], r["namespace"], r["capture_id"]): int(r["version"]) for r in rows}
 
 
 async def by_fingerprints(
@@ -490,20 +629,27 @@ async def pending_for_rows(
     )
 
 
+# The suggestions bound at either end to the revision `sha` of the row `mid` at `key`. The
+# keys prune through their bloom indexes; the row id leaves out another identity's row at
+# the key, whose hash is the same for the same text.
+_BOUND_TO_REVISION: Final = """org = {org:String} AND namespace = {ns:String}
+  AND (from_key = {key:String} OR to_key = {key:String})
+  AND ((memory_id = {mid:String} AND memory_sha256 = {sha:String})
+       OR (target_memory_id = {mid:String} AND target_sha256 = {sha:String}))"""
+
+
 async def pending_naming(
-    org: str, namespace: str, key: str, sha: str, *, ch: _CHClient | None = None
+    org: str, namespace: str, key: str, memory_id: str, sha: str, *, ch: _CHClient | None = None
 ) -> list[dict[str, Any]]:
-    """The pending suggestions bound to the revision `sha` of `key` at either end."""
+    """The pending suggestions bound to the revision `sha` of the row `memory_id` at `key`,
+    at either end."""
     return await (ch or _default_client()).query_all(
         f"""
         SELECT {_SELECT} FROM loom.memory_suggestions FINAL
-        WHERE org = {{org:String}} AND namespace = {{ns:String}} AND state = 'pending'
-          AND (from_key = {{key:String}} OR to_key = {{key:String}})
-          AND ((memory_key = {{key:String}} AND memory_sha256 = {{sha:String}})
-               OR (target_key = {{key:String}} AND target_sha256 = {{sha:String}}))
+        WHERE {_BOUND_TO_REVISION} AND state = 'pending'
         LIMIT {_ROWS_READ_CAP}
         """,
-        params={"org": org, "ns": namespace, "key": key, "sha": sha},
+        params={"org": org, "ns": namespace, "key": key, "mid": memory_id, "sha": sha},
     )
 
 
@@ -539,3 +685,28 @@ async def pending_kind_rows(
         },
     )
     return [(str(r["memory_key"]), str(r["kind"]), str(r["status"])) for r in rows]
+
+
+# The suggestion versions that still hold the text of a redacted revision; spelled out so
+# the mutation inventory sees it.
+_REDACTED_TEXT_PURGE: Final = "ALTER TABLE loom.memory_suggestions DELETE"
+
+
+async def purge_redacted_text(
+    org: str, namespace: str, key: str, memory_id: str, sha: str, *, ch: _CHClient | None = None
+) -> int:
+    """Delete every version of a suggestion bound to the revision `sha` of the row
+    `memory_id` at `key` that still holds a reason or a quote, and answer how many there
+    were. A pending version a refresh replaced and a decided suggestion's earlier versions
+    keep their text until a merge or their own TTL; the count reads without FINAL, so it
+    sees them, never the blank current version, and a second run submits nothing. A
+    mutation waited for on every replica, so the bytes are gone when it returns; the counts
+    read sequentially, so they see a version another replica just wrote."""
+    scrub = Scrub(
+        TABLE,
+        _REDACTED_TEXT_PURGE,
+        f"{_BOUND_TO_REVISION} AND (reason != '' OR quote != '')",
+        {"org": org, "ns": namespace, "key": key, "mid": memory_id, "sha": sha},
+    )
+    with sequential_reads():
+        return (await run_scrubs([scrub], apply=True, ch=ch))[TABLE]

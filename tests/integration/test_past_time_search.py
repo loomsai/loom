@@ -47,6 +47,8 @@ PAST_HIT_FIELDS = {
     "withheld",
 }
 OPS = ("memory.search", "memory.ask", "search.query")
+# Keys only the coverage of a search at another time holds.
+PAST_COVERAGE_KEYS = {"clock", "known_as_of", "as_of", "kinds", "todays", "precision"}
 NOT_SEARCHED = "this search does not read this kind at a past time"
 
 
@@ -724,14 +726,16 @@ async def test_todays_named_and_complete_unaffected(client, me, ch_client) -> No
 
 
 async def test_search_without_time_field_shape_unchanged(client, me) -> None:
-    """A search with no time field answers as it did: no `coverage`, and no hit field
-    of a search at another time."""
+    """A search with no time field answers for the present: a coverage block with no
+    key of the past-time block, and no hit field of a search at another time."""
     await _set(client, me, "k", "the Osaka office opens at nine")
     for op in OPS:
         r = await _call(client, me, op, "Osaka office opens at nine", namespace_scope="this")
         assert r.status_code == 200, r.text
         out = r.json()
-        assert "coverage" not in out, op
+        assert not PAST_COVERAGE_KEYS & set(out.get("coverage") or {}), op
+        if op != "memory.ask":
+            assert out["coverage"]["summary"], op
         hits = _hits(op, out)
         assert hits, op
         assert not PAST_HIT_FIELDS & set(hits[0]), op
@@ -764,7 +768,6 @@ async def test_vector_leg_keeps_its_distance_read(ch_client) -> None:
     full vectors of the shortlist alone. Fails when the semi-join on the set searched,
     or another change to the statement, makes the plan read every vector."""
     from server.core.vectors import patch_parts
-    from server.core.vectors.quantized_setting import set_quantized_codes_supported
     from server.memory.app.retrieval import vector_search
     from server.memory.store import past_time_search as store
 
@@ -774,14 +777,7 @@ async def test_vector_leg_keeps_its_distance_read(ch_client) -> None:
                 return [{"patch_parts": 0}]
             return await super().query_all(sql, params)
 
-    # A server that does not know the setting has no codes-first read in either leg.
-    known = bool(
-        ch_client.query(
-            "SELECT count() FROM system.settings WHERE name = 'vector_search_use_quantized_codes'"
-        ).result_rows[0][0]
-    )
     patch_parts.reset()
-    set_quantized_codes_supported(known)
     try:
         ch = _NoPatchParts()
         q = _q(execution_planes=["fact"])
@@ -796,21 +792,19 @@ async def test_vector_leg_keeps_its_distance_read(ch_client) -> None:
         )
         then = (sql + await store.codes_settings(60, ch), params)
     finally:
-        set_quantized_codes_supported(None)
         patch_parts.reset()
     present = _distance_read(ch_client, *today)
     assert _distance_read(ch_client, *then) == present
-    if known:
-        assert present == [
-            "JoinLazyColumnsStep",
-            "Limit (quantized shortlist limit)",
-            "Sorting (quantized shortlist sort)",
-            "LazilyReadFromMergeTree",
-            "full vectors read for the shortlist alone",
-        ]
-        # A statement that loses it: with a second sort key the plan sorts every vector.
-        lost = then[0].replace("ORDER BY value_distance ASC", "ORDER BY value_distance ASC, 1")
-        assert lost != then[0] and _distance_read(ch_client, lost, then[1]) == []
+    assert present == [
+        "JoinLazyColumnsStep",
+        "Limit (quantized shortlist limit)",
+        "Sorting (quantized shortlist sort)",
+        "LazilyReadFromMergeTree",
+        "full vectors read for the shortlist alone",
+    ]
+    # A statement that loses it: with a second sort key the plan sorts every vector.
+    lost = then[0].replace("ORDER BY value_distance ASC", "ORDER BY value_distance ASC, 1")
+    assert lost != then[0] and _distance_read(ch_client, lost, then[1]) == []
 
 
 # ---------------------------------------------------------------- guards

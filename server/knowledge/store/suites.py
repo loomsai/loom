@@ -6,7 +6,8 @@ A suite's current revision is read as one aggregate: the columns are taken toget
 as a tuple, from the row of the highest revision, so no read mixes two rows. Only
 `head` selects `cases`, the column that holds case text; `heads` reads no text and no
 case id, `selections` reads what each suite covers and nothing else, and
-`heads_with_ids` adds the ids for the results of a suite's cases.
+`heads_with_ids` adds the ids for the results of a suite's cases. `pinned_cases` reads
+the column inside the statement and answers only each pinned case's id and pins.
 
 Every read answers `required`, the requirement in force at the revision it reads: the
 newest value a revision at or below it states
@@ -33,6 +34,15 @@ from server.knowledge.domain.suites import MAX_SUITES
 
 _HEAD_COLUMNS = ("memory_keys", "memory_key_prefixes", "case_kinds", "written_by", "written_at")
 _SCOPE = "org = {org:String} AND namespace = {ns:String}"
+# The cases of named revisions that hold a pin, each as its id and its pins alone: no
+# case text leaves the table. A revision is one row, written once.
+_PINNED = (
+    "SELECT suite, arrayMap(c -> concat('{\"case_id\":', JSONExtractRaw(c, 'case_id'), "
+    "',\"pins\":', JSONExtractRaw(c, 'pins'), '}'), "
+    "arrayFilter(c -> JSONHas(c, 'pins'), JSONExtractArrayRaw(cases))) AS pinned "
+    f"FROM loom.knowledge_suites WHERE {_SCOPE} "
+    "AND (suite, revision) IN {revisions:Array(Tuple(String, UInt32))} LIMIT 1 BY suite"
+)
 
 
 def _head_select(columns: tuple[str, ...], where: str, having: str = "") -> str:
@@ -126,3 +136,16 @@ async def head(
         _head_select((*_HEAD_COLUMNS, "cases"), where, having), params=params
     )
     return row
+
+
+async def pinned_cases(
+    org: str, namespace: str, revisions: dict[str, int], *, ch: _CHClient | None = None
+) -> dict[str, list[str]]:
+    """The cases that hold a pin in each suite's named revision, by suite, each as the
+    JSON of its `case_id` and `pins` alone; a suite whose revision holds none is absent.
+    One statement for every suite named."""
+    ch = ch or _default_client()
+    rows: list[dict[str, Any]] = await ch.query_all(
+        _PINNED, params={"org": org, "ns": namespace, "revisions": list(revisions.items())}
+    )
+    return {str(r["suite"]): list(r["pinned"]) for r in rows if r["pinned"]}

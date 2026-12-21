@@ -1,7 +1,8 @@
 """`code.repos` rows carry a repository's PR decision switches (`pr_decisions`) only for
 a caller who maintains its trunk (the gate `code.repo.set_pr_decisions` takes), with the
-switch as the trunk's state holds it and one grouped count of the undecided decisions
-read back from merged PRs."""
+switches as the trunk's state holds them, why read-back cannot take effect, one cost cap
+read per trunk, and one grouped count of the undecided decisions read back from merged
+PRs."""
 
 from __future__ import annotations
 
@@ -48,6 +49,7 @@ class World:
         self.state: dict[str, dict[str, Any]] = {}  # namespace -> its state rows
         self.counted: list[list[tuple[str, str]]] = []
         self.counts: dict[tuple[str, str], int] | None = {}
+        self.caps_read: list[str] = []  # the trunks whose cost cap was read
 
 
 @pytest.fixture
@@ -111,6 +113,13 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
         return w.counts
 
     monkeypatch.setattr(code_plane_reads, "undecided_pr_decisions", _count)
+
+    async def _budget(org: str, ns: str, **kw: Any) -> Any:
+        w.caps_read.append(ns)
+        return SimpleNamespace(cap_source="namespace")
+
+    monkeypatch.setattr(pr_decisions_state, "budget_snapshot", _budget)
+    monkeypatch.setattr(pr_decisions_state, "model_ok", lambda: True)
     nc.reset()
     set_current_auth(
         AuthInfo(
@@ -220,3 +229,63 @@ async def test_a_published_status_keeps_the_switch(
     out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo="acme/site"))
     (listed,) = out.repos
     assert listed.pr_decisions is not None and listed.pr_decisions.offers is False
+
+
+async def test_read_back_fields_come_from_the_trunk_state(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the read-back switch, its sentence or its causes are not the trunk's, a
+    branch row reads the cost cap again, or the causes are left out while read-back is
+    off."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_pr_history_enabled", True)
+    since = datetime(2026, 3, 1, 12)
+    world.admin_of = {"code-shop"}
+    world.state["code-shop"] = {
+        pr_decisions_state.STATE_KEY: {
+            "value": "on",
+            "detail": pd.detail_of(pd.PrDecisionsState(read_back=True, read_back_since=since)),
+        },
+        "git_head": {"value": "a" * 40},
+    }
+    out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo="acme/shop"))
+    for row in out.repos:
+        got = row.pr_decisions
+        assert got is not None
+        assert (got.read_back, got.read_back_since) == (True, "2026-03-01T12:00:00.000Z")
+        assert got.effects.read_back == pd.read_back_sentence("acme/shop", per_day=200, capped=True)
+        assert got.inactive_because == [] and got.inactive_lines == []
+    assert world.caps_read == ["code-shop"]
+
+    # no first index yet, read-back off: the cause still shows, for the confirm
+    del world.state["code-shop"]["git_head"]
+    world.state["code-shop"][pr_decisions_state.STATE_KEY] = {"value": "on", "detail": ""}
+    index_status.reset_repo_status_cache()
+    out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo="acme/shop"))
+    got = out.repos[0].pr_decisions
+    assert got is not None and got.read_back is False
+    assert got.inactive_because == ["awaiting_first_index"]
+    assert got.inactive_lines == ["Not reading: its first index has not finished."]
+
+
+async def test_an_unread_cost_cap_leaves_out_the_cap_clause(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a cost cap that could not be read fails the listing, keeps a cap clause
+    in the read-back sentence, or leaves no degradation note."""
+
+    async def unread(org: str, ns: str, **kw: Any) -> Any:
+        raise RuntimeError("budget read timed out")
+
+    monkeypatch.setattr(pr_decisions_state, "budget_snapshot", unread)
+    world.admin_of = {"code-shop"}
+    with degradations.scoped():
+        out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG))
+        notes = degradations.current()
+    assert len(out.repos) == 3
+    for ns in ("code-shop", "code-shop-1-2"):
+        got = next(r for r in out.repos if r.namespace == ns).pr_decisions
+        assert got is not None, ns
+        assert got.effects.read_back == pd.read_back_sentence("acme/shop", per_day=200, capped=None)
+    assert any("pr_decisions_cap_unread" in n for n in notes), notes

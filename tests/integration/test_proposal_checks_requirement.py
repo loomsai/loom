@@ -23,7 +23,11 @@ import pytest
 
 from server.auth.jwt import mint_token
 from tests.integration._eventually import wait_until
-from tests.integration._resources import decided_nothing_for_a_writer, unique_org
+from tests.integration._resources import (
+    decided_nothing_for_a_writer,
+    require_independent_review,
+    unique_org,
+)
 
 NS = "finance"
 SUITE = "finance"
@@ -304,10 +308,10 @@ def test_turning_required_on_outdates_recorded_results(queue: _Queue) -> None:
 
 
 def test_a_service_account_and_the_proposer_cannot_accept_with_satisfied_checks(
-    queue: _Queue,
+    queue: _Queue, ch_client: Any
 ) -> None:
-    """Fails when satisfied checks let a service account, the proposer or a stale hash
-    accept."""
+    """Fails when satisfied checks let a service account, the proposer under independent
+    review or a stale hash accept."""
     queue.publish(required=True)
     sha = queue.propose(who="author")
     queue.record(sha)
@@ -315,6 +319,7 @@ def test_a_service_account_and_the_proposer_cannot_accept_with_satisfied_checks(
 
     bot = queue.decide({KEY: sha}, "runner")
     assert decided_nothing_for_a_writer(bot), bot.text
+    require_independent_review(ch_client, queue.org, NS)
     own = queue.accept({KEY: sha}, "author")[KEY]
     assert (own["decided"], own["code"]) == (False, "not_independent")
     other = ("0" if sha[0] != "0" else "1") + sha[1:]
@@ -472,3 +477,46 @@ def test_a_proposal_no_suite_covers_is_accepted_as_before(queue: _Queue) -> None
     assert queue.results(sha, key)["covered"] is False
     accepted = queue.accept({key: sha})[key]
     assert (accepted["decided"], accepted["status"], accepted["code"]) == (True, "active", "")
+
+
+def test_a_drifted_case_refuses_the_accept_until_a_publish_pins_its_evidence_again(
+    queue: _Queue,
+) -> None:
+    """Fails when results recorded before a case's pinned evidence changed still satisfy
+    the suite, or when a revision that pins the current evidence and a rerun on it do
+    not let the accept through."""
+    glossary = "glossary/gross_revenue"
+    live = {"agent": "release-bot", "memory_key": glossary}
+    queue.call(
+        "memory.set", {**live, "value": "Gross revenue is the total of all orders."}, "writer"
+    )
+    pinned = [{**CASES[0], "pins": [{"kind": "memory_version", "key": glossary}]}, CASES[1]]
+    queue.publish(required=True, cases=pinned)
+    sha = queue.propose()
+    queue.record(sha)
+    assert queue.results(sha)["state"] == "satisfied"
+
+    queue.call("memory.set", {**live, "value": "Gross revenue counts paid orders."}, "writer")
+
+    def drift() -> dict[str, Any] | None:
+        got = queue.results(sha)
+        return got if got["drifted"] == 1 else None
+
+    drifted = wait_until(drift, max_wait=15, description="the pinned case to drift")
+    assert (drifted["state"], drifted["passed"]) == ("missing", 1)
+    queue.refused(
+        sha,
+        _required(
+            1,
+            "1 case drifted: the pinned evidence changed or is gone. Pin the current "
+            "evidence on the Regression suites page (Pin current evidence), or run `loom "
+            f"suites show {SUITE} --namespace <namespace> --out suite.json`, then `loom "
+            "suites publish suite.json --namespace <namespace> --repin --apply`; for "
+            "evidence that is gone, remove its pin or its case from suite.json first",
+        ),
+    )
+
+    # A pin with no revision pins the key's current version.
+    assert queue.publish(cases=pinned)["revision"] == 2
+    queue.record(sha, revision=2)
+    assert queue.accept({KEY: sha})[KEY]["decided"] is True

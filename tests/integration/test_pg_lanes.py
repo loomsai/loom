@@ -1,6 +1,6 @@
 """The publication lanes against Postgres, on a database of the test's own (LOOM_PG_DSN),
 and this process's ClickHouse client: a lane pass publishes what a writer left, with the
-vectors it staged, and raises the write stamp the evidence rule reads; the delivery's
+vectors it staged, and records the landing the evidence rule reads; the delivery's
 completion drops its staged vectors and the retention sweep the ones no delivery owes; the
 statements that hand back a send with no answer (fenced, isolated, counted, a silent send) or
 a claim held back, and a claim that takes no more deliveries to send alone than it has room
@@ -27,7 +27,7 @@ import numpy as np
 import pytest
 
 from bench import scale_drain as drain
-from server.core import leases, pg, unconfirmed, write_stamps
+from server.core import leases, pg, unconfirmed
 from server.erasure.store import steps_pg
 from server.memory.app import pg_admission, pg_delivery, pg_lanes
 from server.memory.app.search import pg_validation
@@ -63,6 +63,20 @@ async def stores(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
         finally:
             await pg.close_pool()
             await ch.disconnect()
+
+
+async def test_the_migrations_leave_no_write_stamp_table(stores: None) -> None:
+    """The evidence rule reads this process's landings, so migration 071 drops the table of
+    namespace write stamps that 027 created."""
+    assert await pg.fetchval("SELECT to_regclass('loom.namespace_write_stamps')") is None
+    applied = await pg.fetch(
+        "SELECT filename FROM loom.pg_migrations "
+        "WHERE filename LIKE '%namespace_write_stamps%' ORDER BY filename"
+    )
+    assert [r["filename"] for r in applied] == [
+        "027_namespace_write_stamps.sql",
+        "071_drop_namespace_write_stamps.sql",
+    ]
 
 
 async def _stage(count: int) -> list[dict[str, Any]]:
@@ -122,6 +136,7 @@ async def test_a_lane_pass_publishes_what_a_writer_left_with_the_vectors_it_stag
         return documents(claims, **kw)
 
     monkeypatch.setattr(pg_delivery, "_search_documents", recorded)
+    started = time.monotonic()
     done = await pg_delivery.lane_pass()
     assert (done.claimed, done.published, done.failed, done.unanswered) == (3, 3, 0, 0)
     (mine,) = [c for c in seen if str(c.row["memory_id"]) == str(first["memory_id"])]
@@ -131,8 +146,7 @@ async def test_a_lane_pass_publishes_what_a_writer_left_with_the_vectors_it_stag
     assert drain.verify(ch_client, org, versions) == {
         "missing": {"memory": 0, "memory_embeddings": 0}
     }
-    age = await write_stamps.newest_age()
-    assert age is not None and 0 <= age < 60  # the evidence a silent send is judged by
+    assert pg_delivery._landed_since(started)  # the evidence a silent send is judged by
     # The completion took the delivered version's staged vectors; the sweep takes the
     # rest once no delivery owes them.
     assert await _staged_versions(org) == [version + 1000]
@@ -161,12 +175,8 @@ async def test_a_young_revision_with_nothing_staged_is_held_back_not_sent_as_a_s
     )
     assert (row["attempts"], row["held"], row["settled"]) == (0, False, False)
     assert 0 < row["due_in"].total_seconds() <= 0.2
-    await pg.execute(
-        "UPDATE loom.memory_revisions SET committed_at = now() - make_interval(secs => $2) "
-        "WHERE org = $1",
-        org,
-        MISS_AFTER_S,
-    )
+    # The commit's age, which its delivery's pointer at its journal row stamps.
+    await asyncio.sleep(MISS_AFTER_S)
     await pg.execute("UPDATE loom.memory_deliveries SET lease_until = now() WHERE org = $1", org)
     done = await pg_delivery.lane_pass()
     assert (done.claimed, done.published) == (1, 1)
@@ -298,8 +308,8 @@ async def test_suspects_that_hang_together_are_isolated_at_their_third_silent_se
         if not any((c.seq, c.namespace) in hang for c in claims):
             return await publish(claims, **kw)
         await asyncio.sleep(0.05)
-        async with pg.transaction() as conn:  # another insert lands meanwhile
-            await write_stamps.raise_stamps(conn, [(org, f"other-{time.monotonic_ns()}")])
+        # Another send lands meanwhile.
+        monkeypatch.setattr(pg_delivery, "_last_landed", time.monotonic())
         raise TimeoutError
 
     def apart(claims: list[Any]) -> None:
@@ -422,7 +432,7 @@ async def test_a_parked_delivery_is_released_with_its_attempts_at_0(stores: None
 async def test_two_processes_share_the_lane_slots(
     stores: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def lane_pass(*, outage: bool = False) -> pg_delivery.LanePass:
+    async def lane_pass(*, outage: bool = False, lane: int = 0) -> pg_delivery.LanePass:
         return pg_delivery.LanePass()
 
     monkeypatch.setattr(pg_delivery, "lane_pass", lane_pass)

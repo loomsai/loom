@@ -19,6 +19,7 @@ from server.memory.api.models_search import MemorySearchInput
 from server.memory.app import scan_ceiling
 from server.observability import degradations
 from server.settings import settings
+from tests.unit._search_plan import NO_DEADLINE, search_plan, turns_found
 from tests.unit.clickhouse_local import CLICKHOUSE, EMBEDDINGS, run
 from tests.unit.clock_fake import ManualClock
 from tests.unit.memory_search_fakes import install_search_fakes
@@ -1793,6 +1794,21 @@ async def test_a_count_at_the_ceiling_serves_and_one_past_it_refuses(
         await _op_search(_whole())
 
 
+async def test_every_memory_search_answer_carries_its_coverage(ceiling: SimpleNamespace) -> None:
+    """The op's answer ends with one finished block: its memory leg, and for an empty
+    answer the sentence that says so."""
+    from server.core.read_envelope import ABSENCE_SENTENCE
+
+    await _keep(ceiling.counts, 10)
+    out = await _op_search(_whole())
+    assert out.coverage is not None and out.coverage.complete
+    assert [(leg.leg, leg.state, leg.hits) for leg in out.coverage.legs] == [
+        ("memory", "searched", 0)
+    ]
+    assert out.coverage.summary.endswith(ABSENCE_SENTENCE)
+    assert "coverage" in out.model_dump()
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -2170,8 +2186,13 @@ async def test_search_query_drops_its_memory_leg_on_a_refusal_and_names_it(
     async def resolve(inp: Any) -> knowledge_search.SearchRequest:
         return knowledge_search.SearchRequest(inp.model_copy(deep=True), (inp.namespace,), ())
 
-    async def prepare(org: str, namespaces: Any) -> source_access.ReadPlan:
-        return source_access.ReadPlan(org)
+    kept: list[bool] = []
+
+    async def prepare(
+        org: str, namespaces: Any, *, keeps_stale: bool = False
+    ) -> source_access.ReadPlan:
+        kept.append(keeps_stale)
+        return source_access.ReadPlan(org, keeps_stale=keeps_stale)
 
     async def leaf(request: Any, plan: Any) -> knowledge_search.CheckedSearch:
         output = KnowledgeSearchOutput(results=[], embedding_model="fake")
@@ -2188,11 +2209,11 @@ async def test_search_query_drops_its_memory_leg_on_a_refusal_and_names_it(
         return []
 
     async def conversations(*_args: Any, **_kwargs: Any) -> ConversationSearchOutput:
-        return ConversationSearchOutput(hits=[])
+        return turns_found()
 
     monkeypatch.setattr(knowledge_search, "resolve_search", resolve)
     monkeypatch.setattr(knowledge_search, "run_checked_search", leaf)
-    monkeypatch.setattr(fanout, "prepare", prepare)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.prepare", prepare)
     monkeypatch.setattr("server.auth.fanout.namespaces_to_search", namespaces)
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory)
     monkeypatch.setattr(fanout, "search_profile", profile)
@@ -2205,21 +2226,24 @@ async def test_search_query_drops_its_memory_leg_on_a_refusal_and_names_it(
     degradations.begin()
     try:
         with tenant_slots.hold("o"):  # the org's share is in use
-            payload = await fanout.search_sections(
-                org="o",
-                namespace="ns",
-                agent="a",
-                query="q",
-                top_k=5,
-                tags=[],
-                kinds_first=[],
-                namespace_scope="this",
-                recipe="",
-                bodies="excerpt",
-                page="",
-                explain=False,
-                repo_namespace="",
-                tracker_plan=None,
+            payload, _ = await fanout.search_sections(
+                await search_plan(
+                    org="o",
+                    namespace="ns",
+                    agent="a",
+                    query="q",
+                    top_k=5,
+                    tags=[],
+                    kinds_first=[],
+                    namespace_scope="this",
+                    recipe="",
+                    bodies="excerpt",
+                    page="",
+                    explain=False,
+                    repo_namespace="",
+                    tracker_plan=None,
+                ),
+                NO_DEADLINE,
             )
     finally:
         release.set()
@@ -2228,5 +2252,6 @@ async def test_search_query_drops_its_memory_leg_on_a_refusal_and_names_it(
     # sections stay, and the response names the dropped leg on `degraded`
     assert payload["memory"]["results"] == []
     assert payload["memory"]["error"].startswith("RATE_LIMITED")
-    assert payload["knowledge"]["results"] == []
+    assert payload["knowledge"]["results"] == [] and "error" not in payload["knowledge"]
+    assert kept == [True]  # the knowledge section counts the copies a stale list holds back
     assert any("loom_search: memory_leg_dropped" in d for d in degradations.current())

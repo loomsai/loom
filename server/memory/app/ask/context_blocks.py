@@ -25,6 +25,9 @@ def knowledge_block(hits: list[Any]) -> tuple[str, list[Any]]:
     no hits with content."""
     passage_max = settings.memory_ask_knowledge_passage_max_chars
     block_max = settings.memory_ask_knowledge_block_max_chars
+    # A collection's search reads the collections inside it, where two documents can share
+    # a uri: hits from several namespaces name theirs.
+    spans = len({str(getattr(h, "namespace", "") or "") for h in hits}) > 1
     lines: list[str] = []
     kept: list[Any] = []
     for h in hits:
@@ -36,7 +39,9 @@ def knowledge_block(hits: list[Any]) -> tuple[str, list[Any]]:
         src = str(getattr(h, "source_uri", "") or "document")
         idx = getattr(h, "chunk_idx", 0)
         title = str(getattr(h, "title", "") or getattr(h, "section", "") or "").strip()
-        head = f"[knowledge:{src}#{idx}]" + (f" ({title})" if title else "")
+        namespace = str(getattr(h, "namespace", "") or "")
+        place = f"{namespace}/" if spans and namespace else ""
+        head = f"[knowledge:{place}{src}#{idx}]" + (f" ({title})" if title else "")
         lines.append(f"{head} {content}")
         kept.append(h)
     while lines and sum(len(x) + 1 for x in lines) > block_max:

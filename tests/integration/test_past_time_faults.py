@@ -502,10 +502,13 @@ async def test_a_delivery_that_has_not_cleared_refuses_the_read(control_plane_ur
             return owed == 0
 
         await eventually(landed, description="the first write's delivery published")
+        from server.memory.domain.content_keys import key_sql
         from server.memory.domain.head_row import TYPED_HEAD_FIELDS
 
+        # A sealed head opens with its content key (`head_row`).
         stored = await conn.fetchrow(
-            f"SELECT {', '.join(TYPED_HEAD_FIELDS)}, row FROM loom.memory_current "
+            f"SELECT {', '.join(TYPED_HEAD_FIELDS)}, row, {key_sql('c')} AS content_key "
+            "FROM loom.memory_current c "
             "WHERE org = $1 AND namespace = $2 AND memory_key = 'mast'",
             store.org,
             place.namespace,
@@ -517,7 +520,7 @@ async def test_a_delivery_that_has_not_cleared_refuses_the_read(control_plane_ur
         await inserts.insert_memory_versions([behind], publish_now=False)
         lease = (
             "UPDATE loom.memory_deliveries SET {} WHERE org = $1 AND namespace = $2 "
-            "AND NOT settled AND seq = (SELECT max(seq) FROM loom.memory_revisions "
+            "AND NOT settled AND seq = (SELECT max(seq) FROM loom.memory_journal "
             "WHERE org = $1 AND namespace = $2) RETURNING seq"
         )
         # A writer still publishing: the read waits for it, no longer than its bound.

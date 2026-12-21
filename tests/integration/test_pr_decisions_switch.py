@@ -205,6 +205,39 @@ async def test_set_and_list_round_trip(trunk: Trunk) -> None:
     assert (await trunk.row(trunk.maintainer))["pr_decisions"]["offers"] is True
 
 
+async def test_read_back_round_trip(trunk: Trunk, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when the maintainer's read-back switch is not what the listing then shows,
+    turning it on leaves offers other than stored, the same call again moves the time
+    read-back counts from, or the answer leaves out why it cannot take effect yet."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "code_pr_history_enabled", False)
+    row = (await trunk.row(trunk.maintainer))["pr_decisions"]
+    assert (row["read_back"], row["read_back_since"]) == (False, "")
+    assert f"undecided decisions on {trunk.repo}" in row["effects"]["read_back"]
+
+    out = await trunk.ok(trunk.maintainer, "code.repo.set_pr_decisions", read_back=True)
+    assert (out["read_back"], out["previous_read_back"], out["offers"]) == (True, False, True)
+    assert out["read_back_since"] > ""
+    assert "pr_history_off" in out["inactive_because"]
+    assert len(out["inactive_lines"]) == len(out["inactive_because"])
+    listed = (await trunk.row(trunk.maintainer))["pr_decisions"]
+    assert (listed["read_back"], listed["read_back_since"]) == (True, out["read_back_since"])
+    assert listed["inactive_because"] == out["inactive_because"]
+    written = await _versions(trunk.org, trunk.namespace)
+
+    again = await trunk.ok(trunk.maintainer, "code.repo.set_pr_decisions", read_back=True)
+    assert (again["previous_read_back"], again["read_back_since"]) == (
+        True,
+        out["read_back_since"],
+    )
+    assert await _versions(trunk.org, trunk.namespace) == written
+
+    off = await trunk.ok(trunk.maintainer, "code.repo.set_pr_decisions", read_back=False)
+    assert (off["read_back"], off["inactive_because"], off["inactive_lines"]) == (False, [], [])
+    assert (await trunk.row(trunk.maintainer))["pr_decisions"]["read_back"] is False
+
+
 async def test_reader_is_refused_and_sees_no_group(trunk: Trunk) -> None:
     """Fails when a reader of the trunk sets its switch or is shown it."""
     r = await trunk.call(trunk.reader, "code.repo.set_pr_decisions", offers=False)

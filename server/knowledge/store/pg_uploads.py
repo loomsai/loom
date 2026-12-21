@@ -19,6 +19,7 @@ from uuid import UUID
 
 from server.core import election_fence, pg
 from server.core.datetimes import as_aware_utc, to_naive_utc
+from server.knowledge.domain.owed_originals import ENDED_JOB
 
 # A row is deleted this long after it expires, as loom.knowledge_uploads' TTL drops it.
 KEPT_AFTER_EXPIRY = timedelta(days=7)  # not a setting: the ClickHouse table's TTL
@@ -120,13 +121,45 @@ async def get(org: str, namespace: str, upload_id: str) -> dict[str, Any] | None
     }
 
 
+async def get_many(
+    org: str, namespace: str, upload_ids: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """The namespace's uploads among `upload_ids`, by id, as `ingestions.get_uploads`
+    answers them: upload_id, sha256, size, actor and a naive UTC expires_at."""
+    if not upload_ids or pg.unstorable([org, namespace]):
+        return {}
+    rows = await pg.fetch(
+        "SELECT upload_id, sha256, size, actor, expires_at FROM loom.knowledge_uploads"
+        " WHERE org = $1 AND namespace = $2 AND upload_id = ANY($3::uuid[])",
+        org,
+        namespace,
+        [UUID(u) for u in upload_ids],
+    )
+    return {
+        str(r["upload_id"]): {
+            **dict(r),
+            "upload_id": str(r["upload_id"]),
+            "expires_at": to_naive_utc(r["expires_at"]),
+        }
+        for r in rows
+    }
+
+
 async def held_among(org: str, namespace: str, shas: Sequence[str]) -> set[str]:
-    """Of `shas`, the originals the namespace's unexpired uploads hold."""
+    """Of `shas`, the originals the namespace's unexpired uploads hold. An audio or video
+    upload is its job's to read, not the document's to keep: it holds nothing once a job of
+    it has ended (`owed_originals` holds it while another job of it is open). The ended
+    jobs' uploads are read once, uncorrelated, which Postgres hashes, not once an upload."""
     if not shas or pg.unstorable([org, namespace]):
         return set()
     rows = await pg.fetch(
-        "SELECT DISTINCT sha256 FROM loom.knowledge_uploads WHERE org = $1 AND namespace = $2"
-        " AND sha256 = ANY($3::text[]) AND expires_at > now()",
+        "SELECT DISTINCT u.sha256 FROM loom.knowledge_uploads u"
+        " WHERE u.org = $1 AND u.namespace = $2"
+        " AND u.sha256 = ANY($3::text[]) AND u.expires_at > now()"
+        " AND NOT (u.format IN ('audio', 'video') AND u.upload_id::text IN ("
+        # coalesce: a NULL among them would make the IN unknown, and hold nothing
+        "SELECT coalesce(row->>'upload_id', '') FROM loom.knowledge_jobs"
+        f" WHERE org = $1 AND namespace = $2 AND {ENDED_JOB}))",
         org,
         namespace,
         list(shas),

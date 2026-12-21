@@ -4,6 +4,8 @@ request. What each pool counts and how a refusal answers:
 docs/architecture/failure-and-recovery.md#process-admission. Each pool keeps the tenant
 reserve (`server.core.tenant_pool`), keyed by the request's org once it is known
 (`Admission.identify`); upload bytes keep none, as one full-size upload is the whole pool.
+The request pool also sheds by the op's criticality: batch requests first, background
+ones next, interactive ones only when it is full.
 """
 
 from __future__ import annotations
@@ -11,14 +13,19 @@ from __future__ import annotations
 import contextvars
 import functools
 import json
+import logging
+import math
 import random
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal, get_args
 
 from server.core.errors import LoomServerError
 from server.core.tenant_pool import TenantPool, no_reserve
 from server.settings import settings
+
+log = logging.getLogger(__name__)
 
 MIB = 1024 * 1024
 # A parsed JSON body holds the cached wire bytes, the Python objects and the validated
@@ -56,18 +63,35 @@ REASONS = (*POOLS, TENANT_RESERVE, TOO_LARGE)
 
 _REFUSED: dict[str, int] = dict.fromkeys(REASONS, 0)
 
+# How a request is shed when the request pool fills (`Operation.criticality`): batch
+# past admission_share_batch of the pool, background past admission_share_background,
+# interactive only when the pool is full.
+Criticality = Literal["interactive", "background", "batch"]
+CRITICALITIES: tuple[Criticality, ...] = get_args(Criticality)
+# Every refusal of a request slot, by the request's class.
+_SHED: dict[str, int] = dict.fromkeys(CRITICALITIES, 0)
+# While requests are shed, the process logs it at most once per this many seconds.
+SHED_LOG_INTERVAL_S = 60.0  # not a setting: spaces log lines, bounds nothing
+_shed_logged_at = -math.inf
+
 
 class ServerBusyError(LoomServerError):
     """429 — this server process is at one of its in-flight limits (requests, held calls,
     body bytes, upload bytes or uploads, named in `reason`). A pool's tenant reserve, kept
     for orgs holding little of it, refuses other orgs the same way. Nothing ran: resend
     after `retry_after_s`. The Python, TypeScript, Go, Rust and Ruby SDKs resend it as any
-    429; the Java and .NET SDKs raise it with `retry_after`."""
+    429; the Java and .NET SDKs raise it with `retry_after`. A refused request names its
+    class in `criticality`: batch and background requests are refused before the pool is
+    full, so interactive ones keep room
+    (docs/architecture/failure-and-recovery.md#process-admission)."""
 
     code = "SERVER_BUSY"
     status_code = 429
 
-    def __init__(self, reason: str, *, reserve: bool = False) -> None:
+    def __init__(
+        self, reason: str, *, reserve: bool = False, criticality: Criticality | None = None
+    ) -> None:
+        """`criticality` is the class of a request the request pool refused."""
         what = reason.replace("_", " ")
         if reserve:
             message = (
@@ -81,7 +105,20 @@ class ServerBusyError(LoomServerError):
             reason=reason,
             # Jittered, so callers refused together do not all come back together.
             retry_after_s=random.randint(1, 3),
+            **({"criticality": criticality} if criticality else {}),
         )
+
+    @classmethod
+    def shedding(cls, criticality: Criticality) -> ServerBusyError:
+        """The refusal of a batch or background request at its class's share of the
+        request pool, before the pool is full (`shed_bound`)."""
+        refused = cls(REQUESTS, criticality=criticality)
+        refused.message = (
+            f"this server is shedding {criticality} requests to keep room for interactive "
+            "ones; retry shortly"
+        )
+        refused.args = (refused.message,)
+        return refused
 
 
 class PayloadTooLargeError(LoomServerError):
@@ -143,11 +180,64 @@ def _take(pool: str, key: str | None, n: int) -> None:
         raise _refuse(pool, reserve=tenant.has_room(n))
 
 
+def shed_bound(criticality: Criticality) -> int | None:
+    """The requests in flight at which a request of this class is refused: its share of
+    the request pool, rounded down, for batch and background, at least 1 so an idle
+    process admits any request; None for interactive, refused only when the pool is full,
+    and for a pool with no limit."""
+    size = limit(REQUESTS)
+    if size <= 0 or criticality == "interactive":
+        return None
+    share = (
+        settings.admission_share_batch
+        if criticality == "batch"
+        else settings.admission_share_background
+    )
+    return max(1, math.floor(share * size))
+
+
+def admits(criticality: Criticality) -> bool:
+    """Whether this process would admit one more request of this class now; a background
+    pass doing work of that class can skip while such requests are shed."""
+    pool = _POOLS[REQUESTS]
+    bound = shed_bound(criticality)
+    return pool.has_room() if bound is None else pool.in_use < bound
+
+
+def _take_request(criticality: Criticality) -> None:
+    """A request slot for a request of this class, or its refusal, counted under
+    REQUESTS and under the class."""
+    pool = _POOLS[REQUESTS]
+    if admits(criticality) and pool.take():
+        return
+    _REFUSED[REQUESTS] += 1
+    _SHED[criticality] += 1
+    _log_shedding(criticality)
+    if pool.has_room():  # refused at its class's share
+        raise ServerBusyError.shedding(criticality)
+    raise ServerBusyError(REQUESTS, criticality=criticality)
+
+
+def _log_shedding(criticality: Criticality) -> None:
+    global _shed_logged_at
+    now = time.monotonic()
+    if now - _shed_logged_at >= SHED_LOG_INTERVAL_S:
+        _shed_logged_at = now
+        log.warning(
+            "admission: shedding %s requests (%d of %d in use)",
+            criticality,
+            _POOLS[REQUESTS].in_use,
+            limit(REQUESTS),
+        )
+
+
 def reading() -> dict[str, dict[str, int]]:
-    """What each pool holds now and how many requests each refused since the start."""
+    """What each pool holds now, how many requests each refused since the start, and the
+    request pool's refusals by class."""
     return {
         "in_use": {name: pool.in_use for name, pool in _POOLS.items()},
         "refused_total": dict(_REFUSED),
+        "shed_total": dict(_SHED),
     }
 
 
@@ -190,12 +280,16 @@ class Admission:
         if body:
             self.body_key = key
 
-    def take(self, slot: str) -> None:
+    def take(self, slot: str, criticality: Criticality = "interactive") -> None:
         """A request or held slot, no org's until `identify`; ServerBusyError when the pool
-        is full."""
+        is full or, for a batch or background request, holds its class's share
+        (`shed_bound`). A held slot is never shed by class."""
         if self.nested:
             return
-        _take(slot, None, 1)
+        if slot == REQUESTS:
+            _take_request(criticality)
+        else:
+            _take(slot, None, 1)
         self.slot = slot
 
     def hold(self) -> bool:
@@ -298,11 +392,18 @@ def admitted(admission: Admission) -> Iterator[Admission]:
         admission.release()
 
 
-def json_reservation(body: bytes) -> int:
-    """The memory a JSON body holds once parsed and validated, at most. Each value or key
+def json_values(body: bytes) -> int:
+    """The values and keys a JSON body holds, at most, counted without parsing it. Each
     follows a `,`, `[`, `{` or `:`; bytes inside strings only raise the count."""
-    values = body.count(b",") + body.count(b"[") + body.count(b"{") + body.count(b":") + 1
-    return JSON_BYTE_FACTOR * len(body) + JSON_VALUE_BYTES * values
+    return body.count(b",") + body.count(b"[") + body.count(b"{") + body.count(b":") + 1
+
+
+def json_reservation(body: bytes) -> int:
+    """The memory reserved for a JSON body once parsed and validated, which covers the
+    shapes `tests/unit/test_admission.py` measures. A body with a character past U+00FF can
+    hold more: `json.loads` decodes the whole body at 2 or 4 bytes a character, and a
+    string holding that character takes that width again."""
+    return JSON_BYTE_FACTOR * len(body) + JSON_VALUE_BYTES * json_values(body)
 
 
 def reserve_json(body: bytes) -> None:
@@ -329,16 +430,16 @@ async def json_body(request: Any) -> Any:
 
 
 @contextmanager
-def entry() -> Iterator[None]:
-    """One JSON-RPC entry of a `POST /mcp`: a request slot for its own run, counted as the
-    entry's org's once it holds its tenant slot and given back when it ends (ServerBusyError
-    when the pool is full). Each entry starts with none, so a long-poll that moved to the
-    held pool moves only itself."""
+def entry(criticality: Criticality = "interactive") -> Iterator[None]:
+    """One JSON-RPC entry of a `POST /mcp`: a request slot for its own run, taken as its
+    op's class takes one, counted as the entry's org's once it holds its tenant slot and
+    given back when it ends (ServerBusyError when the pool refuses it). Each entry starts
+    with none, so a long-poll that moved to the held pool moves only itself."""
     running = current()
     if running is None or running.nested:
         yield
         return
-    running.take(REQUESTS)
+    running.take(REQUESTS, criticality)
     try:
         yield
     finally:

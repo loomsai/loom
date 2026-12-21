@@ -1063,6 +1063,41 @@ async def test_focus_writes_nothing_with_the_worker_off(
     assert world["cursors"].values == {}
 
 
+async def test_settle_items_are_written_with_the_worker_off(
+    world: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An erasure's or a purge's pages wait for the worker: its cycles re-parse what is
+    behind once it is on, but settle no decision mark."""
+    monkeypatch.setattr(settings, "code_doc_anchors_enabled", False)
+    await anchor_reconcile.focus(ORG, documents=[("docs", "doc://s.md")], settle=True)
+    await anchor_reconcile.focus(ORG, documents=[("docs", "doc://t.md")])
+    (item,) = world["cursors"].values.values()
+    assert json.loads(item) == {"docs": [["docs", "doc://s.md"]], "settle": True}
+
+
+async def test_only_settle_items_settle(
+    world: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plain documents item (a delivery's, a write's busy pages) reads no decision."""
+    settled: list[list[tuple[str, str]]] = []
+
+    async def settle(org: str, keys: Any) -> int:
+        settled.append(list(keys))
+        return 2
+
+    async def rows(org: str, ks: Any, **_: Any) -> list[dict[str, Any]]:
+        return [_row(ns, uri) for ns, uri in ks]
+
+    monkeypatch.setattr(anchor_reconcile.decision_link_pass, "settle_documents", settle)
+    monkeypatch.setattr(documents, "reconcile_rows", rows)
+    await anchor_reconcile.focus(ORG, documents=[("docs", "doc://s.md")], settle=True)
+    await anchor_reconcile.focus(ORG, documents=[("docs", "doc://t.md")])
+    result = AnchorPassResult()
+    await anchor_reconcile._focused(ORG, result, until=float("inf"))
+    assert settled == [[("docs", "doc://s.md")]] and result.decision_parts_closed == 2
+    assert await code.worker_cursors(f"focus/{ORG}/d/", namespace="code_doc_anchors") == {}
+
+
 NS = "docs"
 OLD, PAGE = (NS, "kb/old.md"), (NS, "kb/new.md")
 FM_LINKS = (("replaces", "kb/old.md"), ("supersedes", "knowledge:team/kb/faq.md"))

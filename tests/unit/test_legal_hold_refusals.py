@@ -29,8 +29,10 @@ from server.knowledge.api.models_knowledge import (
 )
 from server.knowledge.app import legal_holds, move, restore, source_claims, writes
 from server.knowledge.domain.legal_holds import unreadable_message
+from server.knowledge.domain.removals import Decided
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
 from server.knowledge.store import documents
+from server.knowledge.store import sources as sources_store
 from server.knowledge.store.documents import DocumentRow
 from tests.unit.legal_holds_fake import NS, ORG, HoldsWorld
 from tests.unit.legal_holds_fake import world as world  # the fixture
@@ -415,23 +417,30 @@ def test_a_sync_retirement_keeps_a_held_document(
     monkeypatch.setattr(source_sync, "_free", free)
     monkeypatch.setattr(source_sync, "home", lambda src: (NS, None))
     src = SimpleNamespace(org=ORG, namespace=NS, name="a", source_id="id-a")
-    assert asyncio.run(source_sync.retire(src, "docs://a/1")) is False  # type: ignore[arg-type]
+    decided = Decided("lookup")
+    assert asyncio.run(source_sync.retire(src, "docs://a/1", decided=decided)) is False  # type: ignore[arg-type]
     assert delete_refused == ["docs://a/1"]
 
 
 @pytest.mark.parametrize(
-    "refusal",
-    [LegalHoldError("held", held=["docs://a/1"], held_count=1), HoldsUnreadableError("unread")],
+    ("refusal", "why", "deferred"),
+    [
+        (LegalHoldError("held", held=["docs://a/1"], held_count=1), "legal hold", 1),
+        (HoldsUnreadableError("unread"), "holds unread", 0),
+    ],
 )
 def test_a_repository_retirement_keeps_a_held_document_and_logs_why(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     refusal: LegalHoldError | HoldsUnreadableError,
+    why: str,
+    deferred: int,
 ) -> None:
     from server.code.app.index import repo_documents
+    from server.code.app.index.pass_budget import CodeIngestResult
 
     async def ours(org: str, ns: str, uri: str) -> Any:
-        return SimpleNamespace(actor=repo_documents.ACTOR)
+        return SimpleNamespace(actor=repo_documents.ACTOR, revision=1)
 
     async def refused(input: Any, *, review_route: str = "") -> Any:
         raise refusal
@@ -439,9 +448,61 @@ def test_a_repository_retirement_keeps_a_held_document_and_logs_why(
     monkeypatch.setattr(repo_documents.address_copies, "held", ours)
     monkeypatch.setattr(writes, "handle_knowledge_delete", refused)
     cfg = SimpleNamespace(org=ORG, namespace=NS)
+    keeps = repo_documents._Keeps(CodeIngestResult())
     with caplog.at_level("INFO", logger=repo_documents.logger.name):
-        assert asyncio.run(repo_documents._retire(cfg, "docs://a/1")) is False
-    assert f"repo document docs://a/1 kept: {refusal.code}" in caplog.text
+        assert asyncio.run(repo_documents._retire(cfg, NS, "docs://a/1", keeps)) is False
+    assert f"repo document docs://a/1 kept: {why}" in caplog.text
+    # Only a hold's refusal has hold numbers to record; unread holds keep the head row.
+    assert len(keeps.kept) == keeps.result.repo_documents_deferred == deferred
+    assert keeps.unread is not bool(deferred)
+
+
+def test_a_repository_pass_reads_which_former_documents_no_hold_covers(
+    held: HoldsWorld, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fails when a document a hold covers, by its source or by its address, is answered
+    as free, or when holds that cannot be read answer any document as free: its file
+    would be written as replacing a document the pass then keeps. Fails too when no
+    log line says the holds were unread, or when it lists the addresses."""
+    from server.knowledge.app import address_copies
+
+    uris = ["docs://a/1", "docs://free", "docs://contract.pdf", "docs://a/2", "docs://none"]
+    with caplog.at_level("INFO", logger=address_copies.__name__):
+        assert asyncio.run(address_copies.unheld(ORG, NS, uris)) == ["docs://free", "docs://none"]
+        assert not caplog.text
+        held.unreadable = True
+        assert asyncio.run(address_copies.unheld(ORG, NS, uris)) == []
+    assert f"documents of {ORG}/{NS} held: HOLDS_UNREADABLE" in caplog.text
+    assert "docs://" not in caplog.text
+
+
+def test_a_repository_pass_leaves_out_a_former_document_an_erasure_waits_on(
+    held: HoldsWorld, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fails when a document an erasure waits on is answered as free while no hold
+    covers it, when the waiting erasures are read in another scope or for other
+    addresses than the ones asked, or when waiting erasures that cannot be read answer
+    any document as free. Fails too when no log line says so."""
+    from server.knowledge.app import address_copies
+    from server.knowledge.store import legal_holds as store
+
+    uris = ["docs://a/1", "docs://free", "docs://contract.pdf", "docs://none"]
+    asked: list[tuple[str, list[str], list[str]]] = []
+    failing: list[Exception] = []
+
+    async def waiting(org: str, nss: list[str], addresses: list[str]) -> dict[str, str]:
+        asked.append((org, list(nss), list(addresses)))
+        if failing:
+            raise failing[0]
+        return {"docs://free": "erasure-1", "docs://a/1": "erasure-1"}
+
+    monkeypatch.setattr(store, "waiting_erasure_of", waiting)
+    with caplog.at_level("INFO", logger=address_copies.__name__):
+        assert asyncio.run(address_copies.unheld(ORG, NS, uris)) == ["docs://none"]
+        assert asked == [(ORG, [NS], uris)] and not caplog.text
+        failing.append(ConnectionError("clickhouse is down"))
+        assert asyncio.run(address_copies.unheld(ORG, NS, uris)) == []
+    assert f"documents of {ORG}/{NS} held: HOLDS_UNREADABLE" in caplog.text
 
 
 # ---- the writes' retag checks, before the claim and under it ----
@@ -456,7 +517,13 @@ def written(held: HoldsWorld, monkeypatch: pytest.MonkeyPatch) -> _Deletes:
     """The held documents as the document store keeps them: docs://a/1 written by the
     sync of source a, docs://a/2 (source a) and docs://free (source b) by a person. A
     rewrite of new text makes its writer the author, so the sync's tag lock
-    (SOURCE_TAGS_LOCKED) does not answer for docs://a/1."""
+    (SOURCE_TAGS_LOCKED) does not answer for docs://a/1. No source is registered, so a new
+    title is screened under the deployment's policy."""
+
+    async def unregistered(*_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sources_store, "get_source", unregistered)
     docs = _Deletes(monkeypatch)
     entries = [
         _entry("docs://a/1", ["source:a"], "text"),

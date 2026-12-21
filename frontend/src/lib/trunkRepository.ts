@@ -4,9 +4,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
 import type { CodeRepoSummary } from "../api/code";
-import { needsMaintainer } from "./callReason";
 import { kindOf } from "./namespace";
-import { useWriterReason } from "./namespaceRole";
+import { useWriterReason } from "./callReason";
 import { sharedCodeRepos } from "./sharedReads";
 
 /** A `code.repos` row's `repo` as `owner/name`: its last two `/`-separated parts, so a
@@ -72,10 +71,7 @@ export function callerActor(whoami: WhoAmI | null): string | null {
 export function useTrunkWriterReason(trunk: string, repository: string): (namespace: string) => string | null {
   const writerReason = useWriterReason();
   return useCallback(
-    (ns: string) => {
-      const r = writerReason(ns);
-      return r !== null && trunk !== "" && ns === trunk ? needsMaintainer(repository) : r;
-    },
+    (ns: string) => (trunk !== "" && ns === trunk ? writerReason(ns, repository, true) : writerReason(ns)),
     [writerReason, trunk, repository],
   );
 }

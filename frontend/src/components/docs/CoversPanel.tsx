@@ -7,7 +7,7 @@ import { docsText, type DocsTextKey, shortCommit } from "../../lib/docsText";
 import { errorLine } from "../../lib/errorWords";
 import { type WriteConflict, conflictOf, overRevision } from "../../lib/guardedWrite";
 import { useAbortableEffect } from "../../lib/hooks";
-import { notApplied } from "../../lib/notApplied";
+import { NotAppliedError, requireApplied } from "../../lib/notApplied";
 import { anchorWarningLine } from "../../lib/storedWarnings";
 import { stateWord } from "../../lib/trust";
 import { Alert, Loading } from "../ui";
@@ -70,20 +70,25 @@ function AutoAnchorsSwitch({
   const id = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // A flip an older server answered without the switch: it shows what is stored.
+  const [unapplied, setUnapplied] = useState("");
   const [conflict, setConflict] = useState<WriteConflict | null>(null);
   const flip = async (next: boolean) => {
     setBusy(true);
     setError("");
+    setUnapplied("");
     setConflict(null);
     try {
       const answer = await setAutoAnchors(place, sourceUri, { auto_anchors: next, ...overRevision(revision) });
-      const ignored = notApplied(answer, ["auto_anchors"]);
+      requireApplied("knowledge.update_metadata", answer, ["auto_anchors"], {
+        labels: { auto_anchors: docsText("ui.covers.auto_anchors") },
+      });
       const conflicted = conflictOf(sourceUri, answer);
-      if (ignored.length) setError(docsText("ui.not_supported_write", { field: ignored[0] }));
-      else if (conflicted) setConflict(conflicted);
+      if (conflicted) setConflict(conflicted);
       else onSaved();
     } catch (e) {
-      setError(errorLine(e));
+      if (e instanceof NotAppliedError) setUnapplied(e.message);
+      else setError(errorLine(e));
     } finally {
       setBusy(false);
     }
@@ -107,6 +112,7 @@ function AutoAnchorsSwitch({
           {writeReason}
         </p>
       )}
+      {unapplied && <Alert role="status" state="warning" size="small" text={unapplied} />}
       {error && <Alert role="alert" state="danger" size="small" text={error} />}
       {conflict && (
         <WriteConflictNotice

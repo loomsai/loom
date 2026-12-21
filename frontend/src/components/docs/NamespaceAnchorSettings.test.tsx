@@ -71,12 +71,12 @@ describe("NamespaceAnchorSettings", () => {
     expect(save).toHaveBeenLastCalledWith({ document_repo: "" });
   });
 
-  it("says a server that ignores the field changed nothing", async () => {
+  it("says a server that ignores the field did not apply it", async () => {
     const save = vi.fn(async () => ({ ignored_args: ["document_auto_anchors"] }) as never);
     render(<NamespaceAnchorSettings org="acme" rules={RULES} locked={false} lockedReason={null} save={save} />);
     await userEvent.click(screen.getByRole("switch", { name: "Automatic anchors" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "This server does not support document_auto_anchors; nothing was changed.",
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Not applied by this server: Automatic anchors. Try again after the upgrade.",
     );
   });
 

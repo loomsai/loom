@@ -18,17 +18,18 @@ import {
   type NamespaceInventory,
   type NamespaceTune,
   type NamespaceWorklist,
+  type WhoAmI,
 } from "../../../api";
 import { announceAssistant } from "../../../lib/assistantDockRuntime";
 import { chatOff, useDock } from "../../../lib/assistantDock";
 import { callReason } from "../../../lib/callReason";
 import { humanizeError } from "../../../lib/errorWords";
-import { useNamespaceRoleRead } from "../../../lib/namespaceRole";
+import { type NamespaceRoleRead, useNamespaceRoleRead } from "../../../lib/namespaceRole";
 import { isOpAbsent } from "../../../lib/opAbsent";
 import { useStore } from "../../../lib/state";
 import { PART_MISSING } from "../../../lib/worklistWords";
-import { ask, cardReads, save, useChat } from "../chatStore";
-import { randomId } from "../conversations";
+import { ask, cardReads, newConversation, save, startIn, useChat } from "../chatStore";
+import { randomId, type Turn } from "../conversations";
 import { narrowedToken, tokenReadScope } from "../../../lib/readScope";
 import type { LastCorrectionRead } from "./lastCorrection";
 import { type OverTimeRead, overTime } from "./overTime";
@@ -46,6 +47,18 @@ const WORKLIST_ABSENT = "The worklist is not available on this deployment yet.";
 const fresh = new Set<string>();
 
 export const isFresh = (turnId: string) => fresh.has(turnId);
+
+/** Per turn, what sends the writes its card holds (the tune card's rejects while their Undo
+ *  is on screen), which a read of the card awaits first: the read then reflects them. */
+const settlers = new Map<string, () => Promise<void>>();
+
+/** Register `settle` for turn `turnId`; returns its unregister. */
+export function holdSettler(turnId: string, settle: () => Promise<void>): () => void {
+  settlers.set(turnId, settle);
+  return () => {
+    if (settlers.get(turnId) === settle) settlers.delete(turnId);
+  };
+}
 
 /** The newest inventory card's data in the conversation shown, for the subject starter's
  *  suggestions and the scope it says the token reads. */
@@ -67,6 +80,16 @@ export function useCardGate(namespace: string): (op: CardOp) => string | null {
   const whoami = useStore((s) => s.whoami);
   const roleRead = useNamespaceRoleRead(namespace);
   const turns = useChat((s) => s.turns);
+  return cardGate(namespace, roleRead, whoami, turns);
+}
+
+/** useCardGate's answer from what it reads, for a card started outside the panel. */
+function cardGate(
+  namespace: string,
+  roleRead: NamespaceRoleRead,
+  whoami: WhoAmI | null,
+  turns: Turn[],
+): (op: CardOp) => string | null {
   const tokenScope = tokenReadScope(storedToken());
   const inventory = lastInventory(turns);
   const narrowed = tokenScope?.readScope != null || (inventory !== null && inventory.scope.read_scope !== "namespace");
@@ -159,7 +182,7 @@ function read(card: TurnCard, scope: { org: string; namespace: string }, signal:
     case "knowledge.inspect":
       return inspectKnowledge(scope, { signal });
     case "namespace.tune":
-      return tuneNamespace(scope, { draftEntityTypes: a.draftEntityTypes, signal });
+      return tuneNamespace(scope, { draftEntityTypes: a.draftEntityTypes, sources: a.sources, signal });
     case "namespace.worklist":
       return readWorklist(scope, signal);
     case "graph":
@@ -264,7 +287,18 @@ export function readCard(turnId: string, gate: string | null, args?: CardArgs): 
     // An answer still streaming saves its turn when it ends; otherwise the card is saved now.
     if (!useChat.getState().answering) save();
   };
-  read(card, { org, namespace }, mine.signal).then(
+  // The card's held writes land first, so the read reflects them; a newer read that stopped
+  // this one meanwhile reads instead. A held write that fails does not stop the read.
+  const settling = settlers.get(turnId)?.();
+  const reading = settling
+    ? settling
+        .catch(() => undefined)
+        .then(() => {
+          if (mine.signal.aborted) throw mine.signal.reason;
+          return read(card, { org, namespace }, mine.signal);
+        })
+    : read(card, { org, namespace }, mine.signal);
+  reading.then(
     (data) =>
       settle((c) => ({ ...c, data, readAt: Date.now(), busy: false, error: undefined }), cardLine(card.op, data), true),
     (e: unknown) => {
@@ -327,6 +361,17 @@ export function startStarter(
   useChat.setState({ notice: null });
   alone(null);
   useDock.setState({ focusField: false });
+}
+
+/** Settings → Structure's Draft from code: the tune card of entity types drafted from the
+ *  code alone (`sources: ["code"]`), read with no model call, in a conversation about
+ *  `namespace`. One about another namespace gives way to a new one, as Ask about this does,
+ *  and so does a stored one that opens read-only with the chat off; the old one stays in
+ *  History. */
+export function startCodeDrafts(namespace: string, roleRead: NamespaceRoleRead, whoami: WhoAmI | null): void {
+  if (startIn(namespace) === null && chatOff() && useChat.getState().id !== null) newConversation();
+  const gate = cardGate(namespace, roleRead, whoami, useChat.getState().turns)("namespace.tune");
+  startStarter("namespace.tune", { sources: ["code"] }, { alsoAsk: false, gate, namespace });
 }
 
 /** Forget the reads made in this tab, for a test to start clean (a read that lands after

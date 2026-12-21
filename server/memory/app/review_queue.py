@@ -148,6 +148,19 @@ class _Grants(NamedTuple):
     admin: bool  # marks wrong what another person confirmed, reopens another's mark
 
 
+class _Facts(NamedTuple):
+    """The facts of the document a mined row cites, and whether the caller may read it."""
+
+    cited: ItemFacts | None
+    readable: bool
+
+    @property
+    def shown(self) -> ItemFacts | None:
+        """The facts the row's quote, item and check flags show: none of a document the
+        caller may not read."""
+        return self.cited if self.readable else None
+
+
 class _Context(NamedTuple):
     """What every row of a page is built from beside its own head and records."""
 
@@ -159,6 +172,7 @@ class _Context(NamedTuple):
     maps: Mapping[_DocRevision, TurnMap]
     texts: Mapping[_DocRevision, str]
     marked: bool  # the marked_wrong view: the outcome is the head's statement
+    facts: Mapping[str, _Facts]  # memory_id -> the facts of the document the row cites
     trust: Mapping[str, TrustFields]  # memory_id -> the row's trust fields
     guidance: Mapping[str, UseGuidance]  # memory_id -> its use guidance, where decided
 
@@ -481,25 +495,52 @@ async def _served(
         e = r.edge
         if e is not None and e.quotes and not r.high and e.doc_namespace in docs.readable:
             wanted.setdefault(e.doc_namespace, set()).add((e.source_uri, e.doc_revision))
-    trusted = {str(r.head.memory_id): _trust(r) for r in kept}
+    facts: dict[str, _Facts] = {}
+    trusted: dict[str, TrustFields] = {}
+    for r in kept:
+        mid = str(r.head.memory_id)
+        facts[mid] = _facts_of(r, docs)
+        trusted[mid] = _trust(r, facts[mid].shown)
     left = min(GUIDANCE_TIMEOUT_S, request_time_left_s(_OP))
     (maps, texts), guidance = await asyncio.gather(
         _turn_context(input.org, wanted) if wanted else skipped(({}, {})),
         decision_guidance(input.org, [r.head for r in kept], trusted, timeout_s=left, op=_OP),
     )
     ctx = _Context(
-        caller, aliases, grants, docs, parts, maps, texts, input.marked_wrong, trusted, guidance
+        caller,
+        aliases,
+        grants,
+        docs,
+        parts,
+        maps,
+        texts,
+        input.marked_wrong,
+        facts,
+        trusted,
+        guidance,
     )
     return [_queue_row(r, ctx, include_quotes=input.include_quotes) for r in kept]
 
 
-def _trust(r: _Kept) -> TrustFields:
+def _facts_of(r: _Kept, docs: CitedDocs) -> _Facts:
+    """The facts of the document a mined row cites, and whether the caller may read it."""
+    cited = cited_facts(r.edge, r.cite, docs.facts) if is_mined(r.head) else None
+    return _Facts(cited, r.edge is None or r.edge.doc_namespace in docs.readable)
+
+
+def _trust(r: _Kept, shown: ItemFacts | None) -> TrustFields:
     """The trust fields a row serves and its guidance is decided with: a high decision
-    serves no check flags."""
+    serves no check flags. A flag's offset names its recording file against the item's
+    file count from the `shown` facts, unknown without them."""
     edge = r.edge
+    if edge is None or r.high:
+        flags = []
+    else:
+        files = shown.recording_files if shown is not None else 0
+        flags = check_flags_out(edge, r.confirmation, files=files)
     return TrustFields(
         origin=r.origin,
-        check_flags=[] if edge is None or r.high else check_flags_out(edge, r.confirmation),
+        check_flags=flags,
         source_gone=source_gone_of(edge),
         confirmation=r.confirmation,
     )
@@ -514,11 +555,10 @@ def _queue_row(r: _Kept, ctx: _Context, *, include_quotes: bool) -> QueueRow:
         parts = _Parts(_statement(head.value), "", "")
     elif ctx.marked:
         parts = parts._replace(outcome=_statement(head.value))
-    facts = cited_facts(edge, r.cite, ctx.docs.facts) if is_mined(head) else None
-    readable = edge is None or edge.doc_namespace in ctx.docs.readable
-    shown = facts if readable else None
-    quote, more = (None, []) if edge is None else _quotes(edge, shown, readable, ctx, high=high)
     mid = str(head.memory_id)
+    cited = ctx.facts[mid]
+    facts, readable, shown = cited.cited, cited.readable, cited.shown
+    quote, more = (None, []) if edge is None else _quotes(edge, shown, readable, ctx, high=high)
     row = QueueRow(
         origin=cast(Origin, r.origin),
         confirmation=r.confirmation,

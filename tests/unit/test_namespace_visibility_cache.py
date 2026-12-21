@@ -109,6 +109,21 @@ async def test_expiry_requeries(patch_ch, monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_read_under_way_across_a_flush_keeps_nothing(patch_ch) -> None:
+    """The read may have begun before the change the flush was for."""
+
+    class _FlushingCH(_FakeCH):
+        async def query_all(self, sql: str, params: dict | None = None):
+            nv.reset()
+            return await super().query_all(sql, params)
+
+    ch = patch_ch(_FlushingCH([{"namespace": "pub", "visibility": "public"}]))
+    for _ in range(2):
+        assert await nv.visibility_map("org", ["pub"]) == {"pub": "public"}
+    assert ch.calls == 2
+
+
+@pytest.mark.asyncio
 async def test_query_failure_returns_empty_not_raise(patch_ch) -> None:
     """Fail open. An empty map routes the caller to the flat fan-out, which
     searches every namespace — more work, never less visibility."""
@@ -153,18 +168,18 @@ async def test_orgs_do_not_share_entries(patch_ch) -> None:
 
 @pytest.mark.asyncio
 async def test_the_cache_stays_within_its_cap(patch_ch, monkeypatch) -> None:
-    monkeypatch.setattr(nv._cache, "_maxsize", 3)
+    monkeypatch.setattr(nv._cache._cache, "_maxsize", 3)
     patch_ch(_FakeCH([{"namespace": f"n{i}", "visibility": "public"} for i in range(6)]))
     await nv.visibility_map("org", ["n0", "n1"])
     await nv.visibility_map("org", ["n2", "n3", "n4"])
-    assert len(nv._cache) <= 3
+    assert len(nv._cache._cache) <= 3
 
 
 @pytest.mark.asyncio
 async def test_past_its_cap_a_recent_namespace_still_answers_from_memory(
     patch_ch, monkeypatch
 ) -> None:
-    monkeypatch.setattr(nv._cache, "_maxsize", 2)
+    monkeypatch.setattr(nv._cache._cache, "_maxsize", 2)
     ch = patch_ch(_FakeCH([{"namespace": f"n{i}", "visibility": "public"} for i in range(3)]))
     for ns in ("n0", "n1", "n0", "n2"):
         await nv.visibility_map("org", [ns])

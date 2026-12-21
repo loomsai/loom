@@ -107,10 +107,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Both images carry the release workflow's keyless signature
+      - name: Every image carries the release workflow's keyless signature
         env:
           VERSION: ${{ inputs.version }}
-          IMAGES: ghcr.io/clickhouse/loom ghcr.io/clickhouse/loom-extractor
+          IMAGES: ghcr.io/clickhouse/loom ghcr.io/clickhouse/loom-extractor ghcr.io/clickhouse/loom-transcriber
         run: |
           # shellcheck disable=SC2086 # one argument per image
           bash scripts/release/verify_signatures.sh "$VERSION" $IMAGES
@@ -168,6 +168,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+          package-manager-cache: false
       - name: Validate the checked release tag
         env:
           VERSION: ${{ inputs.version }}
@@ -349,6 +350,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+          package-manager-cache: false
       - name: Install the published SDK with its declared peer
         env:
           VERSION: ${{ inputs.version }}

@@ -13,7 +13,9 @@ const org = process.env.LOOM_ORG ?? "dev";
 const client = new LoomClient(); // LOOM_BASE_URL and LOOM_API_KEY from the environment
 
 function printCounts(answer: MemoryCopyRuleRunOutput): void {
-  console.log(`rule ${answer.rule_id} revision ${answer.revision}, from ${answer.from_namespace}`);
+  // The source is named only to a reader of it.
+  const source = answer.from_namespace || "withheld";
+  console.log(`rule ${answer.rule_id} revision ${answer.revision}, from ${source}`);
   if (answer.source_counts === "withheld") {
     // A null count is one this caller may not read, never zero.
     console.log("source counts withheld");

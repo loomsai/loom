@@ -66,6 +66,7 @@ def _head(body: str, requeue: int, minutes: int, title: str = "PR 7") -> dict[st
         "body_sha256": sha256_text(strip_for_read_back(title, body)).encode(),  # FixedString
         "requeue": requeue,
         "queued_at": SINCE + timedelta(minutes=minutes),
+        "attempts": 0,
     }
 
 

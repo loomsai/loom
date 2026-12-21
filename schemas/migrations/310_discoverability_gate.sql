@@ -1,0 +1,8 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads the `discoverability` key of a stored access list and a source's
+-- `discover_org_wide` option (`DISCOVERABILITY_MIGRATION` in
+-- server/knowledge/domain/access_list.py). A worker's upload stores the key, and
+-- knowledge.source.add, .update and .worker_assign turn the option on, only once every
+-- live process runs this version (`machines.fleet_at`): an older build reads a list with
+-- a key it does not know as unread, and a crawl source whose options name one as
+-- unavailable.

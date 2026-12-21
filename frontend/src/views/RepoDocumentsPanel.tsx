@@ -1,8 +1,9 @@
 /**
  * A repository's Markdown files as documents, on its card while the option is on: each file
- * with its trust line and its anchor warnings, opening the document view (the text is read
- * only here: Fix in opens the file). Above them, what was checked of the repository (the
- * server's line), its 30-day trend of open marks, and its possibly stale sections by commit.
+ * with its trust line and its anchor and decision warnings, opening the document view (the
+ * text is read only here: Fix in opens the file). Above them, what was checked of the
+ * repository (the server's line), its 30-day trend of open marks, and its possibly stale
+ * sections by commit, by decision and by source.
  */
 import { lazy, Suspense, useState } from "react";
 import { Link } from "@clickhouse/click-ui/Link";
@@ -78,8 +79,11 @@ function FileDialog({
     },
     [org, namespace, entry.source_uri, nonce],
   );
+  // Both keep `doc` until the new answer. A Retry after a failed decision read writes
+  // nothing, so it reads the document alone; a write reads the list and the checks too.
+  const reread = () => setNonce((n) => n + 1);
   const reload = () => {
-    setNonce((n) => n + 1);
+    reread();
     onChanged();
   };
   const marks = doc && "found" in doc ? (doc.stale_sections ?? []) : [];
@@ -106,6 +110,7 @@ function FileDialog({
             writeReason={writeReason}
             onConfirmed={reload}
             onReload={reload}
+            onRetry={reread}
           />
           <Suspense fallback={null}>
             <DocumentPanels
@@ -116,6 +121,13 @@ function FileDialog({
               onReload={reload}
               derivedFrom={doc.derived_from}
               properties={doc.properties}
+              restsOn={doc.rests_on}
+              owner={doc.text_owner}
+              onShowDecisionMark={() => {
+                const m = marks.find((x) => x.cause === "decision");
+                if (m) jumpToCallout(m, () => undefined);
+              }}
+              onReread={reread}
             />
           </Suspense>
         </>
@@ -213,6 +225,11 @@ export function RepoDocumentsPanel({
               {(f.anchor_warnings ?? 0) > 0 && (
                 <span className="text-xs text-text-muted">
                   {docsText("ui.repo.anchor_warnings", { n: String(f.anchor_warnings) })}
+                </span>
+              )}
+              {(f.decision_warnings ?? 0) > 0 && (
+                <span className="text-xs text-text-muted">
+                  {docsText("ui.repo.decision_warnings", { n: String(f.decision_warnings) })}
                 </span>
               )}
             </li>

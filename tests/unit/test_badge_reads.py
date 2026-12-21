@@ -23,9 +23,9 @@ class _FakeConflictsRepo:
         self.backlog_reads = 0
         self.lists = 0
 
-    async def count_review(self, org: str, namespace: str, **_: Any) -> tuple[int, int]:
+    async def count_review(self, org: str, namespace: str, **_: Any) -> tuple[int, int, int]:
         self.counts += 1
-        return 4, 2
+        return 4, 2, 3
 
     async def count_conflict_backlog(
         self, org: str, namespace: str, scope: Any = None
@@ -70,6 +70,8 @@ async def test_count_only_answers_the_number_from_one_cached_count(
         ConflictsListInput(org="acme", namespace="team", count_only=True)
     )
     assert (out1.total, out1.proposals) == (out2.total, out2.proposals) == (4, 2)
+    # Four conflicted rows, two of them a pair that names each other: three conflicts.
+    assert out1.open_conflicts == out2.open_conflicts == 3
     assert out1.backlog.pending_judgement.plugin_captured == 1
     assert out1.backlog.resolver_judged.caller_written == 1
     assert out1.backlog.cosine_only.unknown == 1
@@ -124,14 +126,14 @@ async def test_an_overtaken_count_does_not_put_its_old_number_back(
     reads = 0
     held_read, release = asyncio.Event(), asyncio.Event()
 
-    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int]:
+    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int, int]:
         nonlocal reads
         reads += 1
         seen = pending
         if reads == 1:  # the badge's tick reads one pending proposal, then stalls
             held_read.set()
             await release.wait()
-        return 0, seen
+        return 0, seen, 0
 
     monkeypatch.setattr(conflicts_repo, "count_review", count_review)
 
@@ -166,14 +168,14 @@ async def test_a_decision_elsewhere_lets_a_fresh_count_replace_the_cached_one(
     reads = 0
     held_read, release = asyncio.Event(), asyncio.Event()
 
-    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int]:
+    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int, int]:
         nonlocal reads
         reads += 1
         seen = pending
         if reads == 2:  # the queue's fresh count reads zero, then stalls
             held_read.set()
             await release.wait()
-        return 0, seen
+        return 0, seen, 0
 
     monkeypatch.setattr(conflicts_repo, "count_review", count_review)
 
@@ -232,14 +234,14 @@ async def test_a_read_before_a_decision_caches_nothing_after_the_cap_drops_its_t
     reads = 0
     held_read, release = asyncio.Event(), asyncio.Event()
 
-    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int]:
+    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int, int]:
         nonlocal reads
         reads += 1
         seen = pending
         if reads == 1:  # the badge's tick reads five pending proposals, then stalls
             held_read.set()
             await release.wait()
-        return 0, seen
+        return 0, seen, 0
 
     async def count_conflict_backlog(
         org: str, namespace: str, scope: Any = None
@@ -272,9 +274,9 @@ async def test_a_fresh_count_reads_with_sequential_consistency(
 
     modes: list[bool] = []
 
-    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int]:
+    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int, int]:
         modes.append(sequential_reads_active())
-        return 0, 0
+        return 0, 0, 0
 
     monkeypatch.setattr(conflicts_repo, "count_review", count_review)
 
@@ -392,8 +394,8 @@ async def test_a_failed_backlog_read_still_answers_the_counts_and_a_decision_rea
 
     backlog_reads = 0
 
-    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int]:
-        return 3, 1
+    async def count_review(org: str, namespace: str, **_: Any) -> tuple[int, int, int]:
+        return 3, 1, 2
 
     async def count_conflict_backlog(*_: Any, **__: Any) -> dict[str, dict[str, int]]:
         nonlocal backlog_reads
@@ -405,9 +407,9 @@ async def test_a_failed_backlog_read_still_answers_the_counts_and_a_decision_rea
     out = await conflicts_mod.handle_conflicts_list(
         ConflictsListInput(org="acme", namespace="team", count_only=True, fresh=True)
     )
-    assert (out.total, out.proposals, out.backlog) == (3, 1, None)
+    assert (out.total, out.open_conflicts, out.proposals, out.backlog) == (3, 2, 1, None)
     assert backlog_reads == 1
-    total, _, split = await conflicts_mod._review_counts_cached(
+    total, _, _, split = await conflicts_mod._review_counts_cached(
         conflicts_repo, "acme", "team", conflicts_mod.WHOLE_NAMESPACE, fresh=True
     )
     assert (total, split, backlog_reads) == (3, None, 1)

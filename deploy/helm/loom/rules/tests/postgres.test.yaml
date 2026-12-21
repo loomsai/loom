@@ -384,7 +384,7 @@ tests:
   - name: a table's transaction ids 1.2 billion old
     interval: 1m
     input_series:
-      - series: loom_pg_table_xid_age_ratio{job="loom/loom.loom",instance="web-1",table="memory_revisions"}
+      - series: loom_pg_table_xid_age_ratio{job="loom/loom.loom",instance="web-1",table="memory_current"}
         values: 1200000000x10
     alert_rule_test:
       - eval_time: 5m
@@ -393,7 +393,7 @@ tests:
           - exp_labels:
               severity: critical
               job: loom/loom.loom
-              table: memory_revisions
+              table: memory_current
             exp_annotations:
               summary: "Postgres transaction ids are a billion old: freezing is falling behind"
               description: Postgres stops taking writes near 2^31 to avoid wraparound.
@@ -641,4 +641,69 @@ tests:
     alert_rule_test:
       - eval_time: 1m
         alertname: LoomJournalPastHorizon
+        exp_alerts: []
+  - name: a task event visible after the cursor lag
+    interval: 1m
+    input_series:
+      - series: loom_task_events_late_commits_total{job="loom/loom.loom",instance="web-1"}
+        values: 0 0 0 1 1 1 1 1
+      - series: loom_task_events_late_commits_total{job="loom/loom.loom",instance="web-2"}
+        values: "0x7"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomTaskEventLateCommit
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomTaskEventLateCommit
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              instance: web-1
+            exp_annotations:
+              summary: "web-1: a task event became visible after the cursor lag"
+              description: A task write's COMMIT returned more than 3 s after its stamp, so a cursor may have passed the event; the process's log names the task and its seq.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtaskeventlatecommit
+  - name: task commits within the cursor lag
+    interval: 1m
+    input_series:
+      - series: loom_task_events_late_commits_total{job="loom/loom.loom",instance="web-1"}
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomTaskEventLateCommit
+        exp_alerts: []
+  - name: one org near its documents limit for 20 minutes, then none reported
+    interval: 1m
+    input_series:
+      - series: loom_quota_orgs_near{job="loom/loom.loom",instance="workers-1",unit="documents"}
+        values: 1x20 _x20
+      - series: loom_quota_orgs_near{job="loom/loom.loom",instance="workers-1",unit="memories"}
+        values: 0x20 _x20
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomQuotaNear
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LoomQuotaNear
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              unit: documents
+            exp_annotations:
+              summary: "1 org(s) hold 80% or more of their documents limit"
+              description: "At its limit an org's new documents answer 409 QUOTA_EXCEEDED. Find the orgs on Orgs or with loom call /v1/admin/tenant_quota.list, then raise the limit with /v1/admin/tenant_quota.set or have the org delete what it no longer needs."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomquotanear
+      - eval_time: 40m
+        alertname: LoomQuotaNear
+        exp_alerts: []
+  - name: no org near a limit
+    interval: 1m
+    input_series:
+      - series: loom_quota_orgs_near{job="loom/loom.loom",instance="workers-1",unit="documents"}
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LoomQuotaNear
         exp_alerts: []

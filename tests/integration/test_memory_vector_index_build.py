@@ -28,6 +28,7 @@ import pytest
 
 from server.core import instances
 from server.core.ch import get_client
+from server.core.vectors.index import budget
 from server.core.vectors.index import build as engine
 from server.core.vectors.index import domain as vi
 from server.core.vectors.index import state as index_state
@@ -78,10 +79,9 @@ _HOURS_AGO = "SELECT toString(now64(3, 'UTC') - toIntervalHour({h:UInt32})) AS t
 
 @pytest.fixture(autouse=True)
 async def _ch_connected(monkeypatch: pytest.MonkeyPatch):
-    """The index turned on, and the test the namespace's only writer, so no write is
-    still in flight under a state it read before the method row or the drop, and no
-    search holds a state older than a `building` row."""
-    monkeypatch.setattr(settings, "memory_vector_index_max_namespaces_per_org", 4)
+    """The test the namespace's only writer, so no write is still in flight under a
+    state it read before the method row or the drop, and no search holds a state older
+    than a `building` row."""
     monkeypatch.setattr(engine, "whole_after_ms", lambda: 0)
     monkeypatch.setattr(engine, "unread_after_ms", lambda: 0)
     index_state.reset_cache()
@@ -131,6 +131,7 @@ class _Namespace:
             width=await self.width(),
             below_age_ms=below_age_ms,
             below_live=below_live,
+            limit=await budget.limit_bytes(),
         )
         return await engine.advance(await self.state(), env)
 

@@ -1,5 +1,6 @@
-"""Wire models of `knowledge.legal_hold.*`: a namespace's legal holds over sources and
-documents, and the admin-only hold fields other reads carry."""
+"""Wire models of `knowledge.legal_hold.*`: a namespace's legal holds over sources,
+documents and repositories' document sets, and the admin-only hold fields other reads
+carry."""
 
 from __future__ import annotations
 
@@ -9,18 +10,20 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, field_validator
 
+from server.core.content_tag import CONTENT
 from server.knowledge.domain.legal_holds import (
     MAX_REASON,
     MAX_TARGETS,
     hold_label,
     parse_hold_label,
 )
+from server.operations.base import EXAMPLE_HIDDEN
 
 # A request's target list: twice a hold's targets, so a list with repeats still reaches
 # the `target_limit` refusal once they are dropped, while the body stays bounded.
 _MAX_TARGET_ITEMS = 2 * MAX_TARGETS
 
-TargetKind = Literal["source", "document"]
+TargetKind = Literal["source", "document", "repository"]
 Placement = Literal["open", "not_in_release", "rolling_out"]
 # The hold fields a read answers only to a namespace admin, dropped when None.
 HOLD_FIELDS = ("on_hold", "hold_ids", "documents_on_hold", "deferred_deletions")
@@ -50,29 +53,36 @@ def _matter(value: str) -> str:
 
 
 class HoldTargetInput(BaseModel):
-    # `source`: a source's name, whose documents are held now and while it writes;
-    # `document`: one document's address (`source_uri`).
+    # `source`: a source's name, whose documents are held now and while it writes (a
+    # mirrored source's copies in the namespace's mirror too); `document`: one document's
+    # address (`source_uri`); `repository`: every document of a repository's document set
+    # in the namespace (`repo-doc:<id>:` addresses).
     kind: TargetKind
-    # The source name or the document address.
-    value: str = Field(..., min_length=1, max_length=2048)
+    # The source name, the document address, or the repository as `repo:<id>`, its id or
+    # its git remote (answered as its id). The example of a refused call shows `…` here.
+    value: Annotated[str, EXAMPLE_HIDDEN] = Field(..., min_length=1, max_length=2048)
 
 
 class HoldTargetOut(BaseModel):
     kind: TargetKind
+    # The source name, the document address, or the repository's id.
     value: str
-    # `live` while a served source of that name exists, `retired` after it was removed;
-    # null for a `document` target.
+    # `live` while a source of that name a hold may name exists, `retired` after it was
+    # removed; null for a `document` or `repository` target.
     source_state: Literal["live", "retired"] | None = None
     # The document's title for a `document` target ('' when untitled, null when no row has
-    # the address); '' for a `source` target.
+    # the address); '' for a `source` or `repository` target.
     title: str | None = None
 
 
 class TargetCoverage(BaseModel):
-    # "source:<name>" or "document:<address>".
+    # "source:<name>", "document:<address>" or "repository:<id>".
     target: str
-    # The documents (addresses) it covers now.
+    # The documents (addresses) it covers now in the namespace.
     documents: int
+    # True for a mirrored source: the hold also keeps its copies in the namespace's
+    # mirror, which `documents` does not count.
+    mirrored: bool = False
 
 
 class WaitingErasure(BaseModel):
@@ -89,6 +99,9 @@ class WaitingErasure(BaseModel):
 class HoldConflicts(BaseModel):
     # Documents the hold keeps that their source's retention would delete now.
     past_retention: int = 0
+    # Documents the hold keeps whose deletion an exclusion rule still active asked for,
+    # deferred until no hold covers them.
+    rule_matched: int = 0
 
 
 class Hold(BaseModel):
@@ -98,7 +111,7 @@ class Hold(BaseModel):
     namespace: str
     state: Literal["active", "released"]
     # The matter, shown to namespace admins only.
-    reason: str
+    reason: Annotated[str, CONTENT]
     targets: list[HoldTargetOut]
     placed_by: str
     placed_at: datetime | None
@@ -110,9 +123,9 @@ class Hold(BaseModel):
     coverage: list[TargetCoverage]
     # The distinct documents the hold covers now.
     documents: int
-    # Per cause, the documents whose deletion waits on the hold: those of its source
-    # targets and of its document targets. Empty on a released hold; null on a place dry
-    # run, and when the count could not be read.
+    # Per cause, the documents of the namespace whose deletion waits on the hold: those of
+    # its source, document and repository targets. Empty on a released hold; null on a
+    # place dry run, and when the count could not be read.
     deferred_deletions: dict[str, int] | None = None
     # The erasures that skipped documents the hold keeps, each finished for them once the
     # hold is released. Empty on a released hold; null on a place dry run, and when the
@@ -169,7 +182,8 @@ class HeldDocument(BaseModel):
     title: str
     # When the document's source last changed; null when it records none.
     item_time: datetime | None = None
-    # The target of the hold that covers it: "source:<name>" or "document:<address>".
+    # The target of the hold that covers it: "source:<name>", "document:<address>" or
+    # "repository:<id>".
     target: str
     # Why its deletion waits on the hold; null when nothing waits.
     deferred_cause: str | None = None
@@ -182,8 +196,9 @@ class HeldDocument(BaseModel):
 
 class KnowledgeLegalHoldPlaceInput(BaseModel):
     """Preserve a namespace's documents for a legal matter: the documents of each source
-    target (now and while it writes) and each document target stay undeletable and
-    unmovable until a namespace admin releases the hold. `dry_run` answers what the hold
+    target (now and while it writes, a mirrored source's copies in the namespace's mirror
+    included), each document target and each repository's document set stay undeletable
+    and unmovable until a namespace admin releases the hold. `dry_run` answers what the hold
     would cover and writes nothing. Until every server runs a release that places holds it
     answers 503 OVERLOADED `holds_not_ready`, and a server of an older release 409
     PRECONDITION_FAILED `holds_not_in_release` (a dry run is answered)."""
@@ -192,8 +207,10 @@ class KnowledgeLegalHoldPlaceInput(BaseModel):
     namespace: str
     # The matter, 1-500 characters, shown to namespace admins only.
     reason: str = Field(..., min_length=1, max_length=MAX_REASON)
-    # What to preserve: sources by name, documents by address (1-500 once repeats are
-    # dropped; more answers BAD_CONFIG `target_limit`; at most 1,000 entries sent).
+    # What to preserve: sources by name, documents by address, repositories' document
+    # sets (1-500 once repeats are dropped; more answers BAD_CONFIG `target_limit`; at most
+    # 1,000 entries sent). A mirrored source or a repository answers 503 OVERLOADED
+    # `rollout_incomplete` until every server runs this release.
     targets: list[HoldTargetInput] = Field(..., min_length=1, max_length=_MAX_TARGET_ITEMS)
     # Answer what the hold would cover; write nothing. Default false.
     dry_run: bool = False

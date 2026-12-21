@@ -23,3 +23,5 @@ NEEDS_ORIGINAL = "NOT settled AND row->>'superseded_at' IS NULL AND row->>'blob_
 # FROM loom.knowledge_jobs WHERE ... AND <this>: the open ingestion jobs, each of which
 # reads its original (`row->>'sha256'`).
 OPEN_JOB = "state IN ('pending', 'processing')"
+# ... AND <this>: the ended jobs, which no longer read their audio or video upload.
+ENDED_JOB = "state NOT IN ('pending', 'processing')"

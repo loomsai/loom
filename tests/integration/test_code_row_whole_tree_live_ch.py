@@ -106,13 +106,12 @@ async def world(ch_client: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     work = tmp_path / "work"
     work.mkdir()
     _git(work, "init", "-q", "-b", "main")
-    mirror = Path(reg.git_dir_for(_REPO))
+    org = unique_org("wtree")
+    mirror = Path(reg.git_dir_for(org, _REPO, reg.remote_for(_REPO)))
     mirror.parent.mkdir(parents=True)
     _bare(mirror)
     reg.reset_for_tests()
-    yield SimpleNamespace(
-        repo=CodeRepo(), work=work, mirror=mirror, org=unique_org("wtree"), ch=get_client()
-    )
+    yield SimpleNamespace(repo=CodeRepo(), work=work, mirror=mirror, org=org, ch=get_client())
     reg.reset_for_tests()
 
 

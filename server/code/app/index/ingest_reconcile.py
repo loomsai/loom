@@ -3,11 +3,11 @@ live rows, inserting what is new, re-emitting what moved and tombstoning what is
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Sequence
 from typing import Any, Literal
 
+from server.code.app.index.cpu_gate import off_loop
 from server.code.app.index.ingest_edges import _derive_edges, _with_deep_recursion
 from server.code.app.index.ingest_stats import FileIngestStats
 from server.code.domain.extract.edges_treesitter import Edge
@@ -424,7 +424,7 @@ async def _reconcile_call_guards(
     # still binds the walk: a recursion limit belongs to the interpreter, not to the
     # thread that recurses, and Python-to-Python frames cost no C stack, so a worker
     # thread's stack carries the walk as deep as the tree nests.
-    records = await asyncio.to_thread(extract_call_guards, pf, edges)
+    records = await off_loop(extract_call_guards, pf, edges)
     await write_guard_diff(repo, org, ns, path, records, commit_sha, stats)
 
 

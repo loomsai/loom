@@ -30,7 +30,7 @@ from server.knowledge.app.writes import chunk_text
 
 
 def _ingest_chunks(docs: list[dict]) -> dict[str, list]:
-    """Each document's chunks as ingest makes them, at the configured size and stride."""
+    """Each document's chunks as ingest makes them, in the configured windows."""
     return {d["source_uri"]: chunk_text(d["content"]) for d in docs}
 
 

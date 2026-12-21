@@ -13,6 +13,11 @@ import { docsText } from "../../lib/docsText";
 import { toast } from "../../components/Toast";
 import { DraftReview } from "./DraftReview";
 
+// A publish asks first: the person answers Publish unless a test says otherwise.
+vi.mock("../../components/ConfirmDialog", async (original) => ({
+  ...(await original<typeof import("../../components/ConfirmDialog")>()),
+  confirmAction: vi.fn(async () => true),
+}));
 vi.mock("../../api/documentDrafts", async (original) => ({
   ...(await original<typeof import("../../api/documentDrafts")>()),
   getDraft: vi.fn(),

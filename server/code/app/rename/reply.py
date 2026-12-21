@@ -2,9 +2,9 @@
 the page's token and character budgets, each rendered from its blob at `as_of`, and one
 next step per cause.
 
-Every page of every transport stays within `units.MCP_REPLY_MAX_CHARS`: the character
-budget is what the page's reply without files leaves, and a single file over it is listed
-with an empty diff (`diff_over_reply_size`)."""
+Every page of every transport stays within the reply's character budget
+(`units.reply_max_chars`): the files' budget is what the page's reply without files
+leaves, and a single file over it is listed with an empty diff (`diff_over_reply_size`)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from server.code.domain.index.repos import repo_for_namespace
 from server.code.domain.rename import assemble, causes, patch
 from server.code.domain.rename.limits import MAX_READ_BYTES
 from server.code.domain.rename.plan import FilePlan, Plan
-from server.code.domain.units import MCP_REPLY_MAX_CHARS, estimate_json_tokens, reply_chars
+from server.code.domain.units import estimate_json_tokens, reply_chars, reply_max_chars
 from server.core.errors import OverloadedError, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -101,7 +101,7 @@ def _cut(plan: Plan, ask: Ask, base: list[str]) -> tuple[int, int | None, bool]:
     """(end, next_offset, whether the page's one file is over the character budget)."""
     files = plan.files
     skeleton = _out(plan, ask, [*base, *_PAGE_CAUSES], (), "", len(files))
-    char_budget = MCP_REPLY_MAX_CHARS - reply_chars(skeleton.model_dump(mode="json"))
+    char_budget = reply_max_chars() - reply_chars(skeleton.model_dump(mode="json"))
     lists: list[Any] = []
     if ask.offset == 0:
         lists = [*skeleton.unresolved, *skeleton.mentions, *skeleton.candidates]

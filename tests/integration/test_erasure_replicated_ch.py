@@ -61,6 +61,8 @@ _TABLES = (
     # A tombstone row is stamped with its namespace's retention, read from these two.
     "namespaces",
     "org_retention",
+    # A count leaves out the namespaces under an active legal hold, read from this one.
+    "legal_holds",
 )
 # loom.entity_vectors is left out: this fixture's copy of its quantized codec column is
 # refused (code 36). Its summary statement binds a tuple array and holds no subquery.

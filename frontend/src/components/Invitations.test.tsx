@@ -49,6 +49,11 @@ describe("InviteLinks", () => {
     expect(screen.getByText("https://loom.example.com/spaces#x")).toBeInTheDocument();
   });
 
+  it("says until when the link works, in UTC", () => {
+    render(<InviteLinks links={[{ email: "pat@example.com", result: sent }]} />);
+    expect(screen.getByText(/^It works once, until Dec 11, 2026, 12:00 UTC:/)).toBeInTheDocument();
+  });
+
   it("keeps Copy link in the link's row, not placed over the dialog", () => {
     render(<InviteLinks links={[{ email: "pat@example.com", result: sent }]} />);
     expect(screen.getByRole("button", { name: /Copy link/ })).not.toHaveClass("absolute");
@@ -92,7 +97,8 @@ describe("OpenInvitations", () => {
         roleWord={repoRoleWord}
       />,
     );
-    expect(await screen.findByText(/^maintainer, by ann, until /)).toBeInTheDocument();
+    // In UTC, with its zone, as the dialog's other times are.
+    expect(await screen.findByText("maintainer, by ann, until Dec 11, 2026, 12:00 UTC")).toBeInTheDocument();
   });
 
   it("lists the open invitations and cancels one", async () => {

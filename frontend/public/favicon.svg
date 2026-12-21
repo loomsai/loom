@@ -1,6 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <!-- Click UI's dark ClickHouse logo (Assets/Logos), as the dashboard's rail draws it, on
-       the header's tile (--palette-neutral-800) so it shows on light and dark tabs alike. -->
+       the header's colour (Click UI's palette neutral 800) so it shows on light and dark
+       tabs alike. A browser draws an SVG icon only when it is well-formed XML, where a
+       comment holds no double hyphen. -->
   <rect width="64" height="64" rx="14" fill="#1d1d1d"/>
   <g transform="translate(12 12) scale(0.625)" fill="white">
     <rect x="5" y="5" width="6" height="54" rx="1.46"/>

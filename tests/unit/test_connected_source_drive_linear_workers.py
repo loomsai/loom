@@ -23,6 +23,8 @@ from tests.unit.test_connected_source_publication import _MIRROR
 from tests.unit.test_connected_source_workers import _turn
 from tests.unit.test_connected_source_workers import _World as _NotionWorld
 
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
 _PROJECT = "11111111-1111-4111-8111-111111111111"
 _TEAM = "22222222-2222-4222-8222-222222222222"
 _DOCUMENT = "33333333-3333-4333-8333-333333333333"
@@ -73,6 +75,7 @@ class _World(_NotionWorld):
         )
         self.graphql: list[str] = []
         self.permission_pages: list[str] = []
+        self.copy_reads = 0
         monkeypatch.setattr(accounts.settings, f"connect_{kind}_client_id", "worker-client")
         monkeypatch.setattr(accounts.settings, f"connect_{kind}_client_secret", "worker-secret")
         monkeypatch.setattr(gdrive, "get_client", lambda: http)
@@ -80,8 +83,9 @@ class _World(_NotionWorld):
         monkeypatch.setattr(source_store, "every_copy", self.every_copy)
         monkeypatch.setattr(documents, "committed_lists", self.committed_lists)
 
-    async def every_copy(self, org: str, namespace: str, tag: str):
+    async def every_copy(self, org: str, namespace: str, tag: str, **_kw: object):
         assert (org, namespace, tag) == ("team", _MIRROR, "source-id:source-id")
+        self.copy_reads += 1
         return []
 
     async def committed_lists(self, org: str, namespace: str, uris: list[str]):
@@ -258,6 +262,8 @@ def _expected_acl(world: _World) -> AccessList:
 
 def _assert_native_reads(world: _World) -> None:
     assert len(world.refresh_requests) == 1
+    # One read of the stored copies serves the turn and its permission refresh.
+    assert world.copy_reads == 1
     if world.kind == "gdrive":
         assert world.permission_pages == ["", "second-permission-page"]
         assert [request.url.path for request in world.native_requests] == [

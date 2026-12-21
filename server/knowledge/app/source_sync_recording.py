@@ -6,9 +6,10 @@ Unfinished transcripts are retried until SETTLE_S, then on completed full listin
 or a full sync request. Off-host transcript links are refused.
 
 A full listing covers ZOOM_LISTING_DAYS; incremental listings reach SETTLE_S before
-the stamp. A recording no longer listed is never retired: absence is not a request
-to delete. An inaccessible meeting fails the turn while other ids can be written.
-Rate limits and refused credentials stop the turn.
+the stamp. A recording no longer listed is never retired, unless follow-the-store is
+on: then Loom asks Zoom about each stored transcript and removes those Zoom deleted
+(`store_check`, governance). An inaccessible meeting fails the turn while other ids can
+be written. Rate limits and refused credentials stop the turn.
 
 An instance is described before its transcript is read (`ZoomDiscussionSource`): its
 topic, its share link and its past participants when the token holds a participants
@@ -459,7 +460,7 @@ async def turn(src: KnowledgeSource, state: dict[str, str], run: sync.Pass) -> s
     if result.full and result.complete:
         listed_ids = {f["id"] for f in items}
         result.waits = {k: v for k, v in result.waits.items() if k in listed_ids}
-    stored = await sync.stored_copies_with_room(src, result)
+    stored = await sync.stored_copies_with_room(src, result, listed=[f["uri"] for f in items])
     for meta in metas:
         f = source.listed[meta.item_id]
         prior = stored.get(f["id"])
@@ -522,8 +523,13 @@ async def _fetch_and_write(
     `stop`, as `sync.sync_item` expects."""
     try:
         described, rec = await source.describe(meta)
-        # `described` holds the topic and participants: what is judged of the instance
-        # before any transcript file is downloaded.
+        # `described` holds the topic and participants: what a title or participant rule
+        # judges of the instance before any transcript file is downloaded. A match is
+        # remembered, so the next listing skips it with no describe.
+        if (gate := source_gate.current()) is not None and (reason := gate.check(described)):
+            gate.remember(reason, described)
+            result.skipped += 1
+            return "skipped"
         item = source.render(described, rec, await source.download(rec), new=new)
     except NoTranscript:
         if _settled(f):

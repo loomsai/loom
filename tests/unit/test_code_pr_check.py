@@ -8,6 +8,7 @@ MCP text."""
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -52,6 +53,18 @@ def test_a_reference_in_the_decisions_block_is_no_issue_of_the_draft() -> None:
         title="Retry", body=f"Fixes #120\n\n{typed}\n", paths=[], symbols=[], issues=[]
     )
     assert d.issues == [120] and "13" not in d.body
+
+
+def test_an_issue_url_of_another_repository_is_no_issue_of_the_draft() -> None:
+    body = (
+        "Fixes https://github.com/other/project/issues/77\n"
+        "Fixes https://github.com/acme/widgets/issues/78"
+    )
+    d = pc.Draft.build(
+        title="Retry", body=body, paths=[], symbols=[], issues=[], repo="acme/widgets"
+    )
+    assert d.issues == [78]
+    assert pc.Draft.build(title="Retry", body=body, paths=[], symbols=[], issues=[]).issues == []
 
 
 def _cand(**kw: Any) -> pc.Candidate:
@@ -335,6 +348,21 @@ async def test_handler_finds_the_open_and_merged_duplicates_and_caps_closed_and_
     assert out.legs["open"] == 3 and out.legs["merged_hydrated"] == 2
     assert out.items[0]["score"] >= out.items[-1]["score"]
     assert out.draft["issues"] == [120] and out.thresholds == {"duplicate": 0.55, "related": 0.2}
+
+
+@pytest.mark.asyncio
+async def test_handler_reads_issue_urls_in_the_namespaces_repository(stub, monkeypatch) -> None:
+    entries = {(ORG, NS): SimpleNamespace(repo="acme/widgets")}
+    monkeypatch.setattr(h, "repo_for_namespace", lambda org, ns: entries.get((org, ns)))
+    body = (
+        "Fixes https://github.com/acme/widgets/issues/120\n"
+        "Fixes https://github.com/other/project/issues/77"
+    )
+    out = await h.handle_code_pr_check(_input(body=body))
+    assert out.draft["issues"] == [120] and out.legs["merged_issues"] == 1
+    entries.clear()  # a namespace no entry names: only `#N` links
+    out = await h.handle_code_pr_check(_input(body=body))
+    assert out.draft["issues"] == [] and "merged_issues" not in out.legs
 
 
 @pytest.mark.asyncio

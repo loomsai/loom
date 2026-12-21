@@ -5,7 +5,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { act, cleanup, fireEvent, render, screen } from "../test/rtl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfirmViewport, confirmAction } from "./ConfirmDialog";
-import { ToastViewport, toast } from "./Toast";
+import { ToastViewport, keepOpenOnToasts, toast } from "./Toast";
 
 afterEach(() => {
   cleanup();
@@ -67,6 +67,23 @@ describe("toast layer over dialogs", () => {
     act(() => toast("Save failed", "error"));
     expect(viewport().closest("[aria-hidden='true']")).toBeNull();
     expect(screen.getByRole("alert")).toHaveTextContent("Save failed");
+  });
+
+  it("keeps the dialog open when Undo removes the toast before the outside press arrives", () => {
+    renderWithDialog();
+    const undo = vi.fn();
+    act(() => toast("Confirmed.", "ok", { action: { label: "Undo", run: undo } }));
+    const button = screen.getByRole("button", { name: "Undo" });
+    fireEvent.click(button);
+    expect(undo).toHaveBeenCalledOnce();
+    expect(button).not.toBeInTheDocument();
+
+    const outside = () => new Event("outside", { cancelable: true });
+    button.addEventListener("outside", keepOpenOnToasts);
+    expect(button.dispatchEvent(outside())).toBe(false);
+    const overlay = screen.getByTestId("overlay");
+    overlay.addEventListener("outside", keepOpenOnToasts);
+    expect(overlay.dispatchEvent(outside())).toBe(true);
   });
 
   it("pauses on hover while the modal has pointer events off on <body>", () => {

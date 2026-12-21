@@ -12,10 +12,12 @@ from typing import Any
 
 from server.core import pg
 from server.core.datetimes import to_naive_utc_second
+from server.core.tag_sql import excluded_where, required_where
 from server.core.vectors.search_settings import vector_search_settings
 from server.memory.app.retrieval.retry import _call_retrying_empty_block
 from server.memory.domain.passage_trim import trim_chunk_excerpt
 from server.memory.domain.search_parsing import _iso_date
+from server.memory.domain.search_sql import hard_tag_filter, read_bounds
 from server.memory.domain.search_types import (
     SearchHit,
     SearchQuery,
@@ -107,9 +109,11 @@ def _chunk_parent_pred(q: SearchQuery, params: dict[str, Any], chunks: str = "")
 
     The parent identity keeps anonymous spellings equivalent and named writers
     and sessions distinct. Canonical rows carry status even without a vector.
-    Hard tags additionally require a matching searchable parent. Both stages
-    and neighbour windows use this predicate. Long point-write chunks have a
-    synthetic session; the pool checks those against their current value.
+    Hard tags additionally require a matching searchable parent, and excluded tags a
+    parent key whose searchable rows carry none of them, among the rows within the read's
+    user, session and run bounds (`read_bounds`). Both stages and neighbour
+    windows use this predicate. Long point-write chunks have a synthetic session; the
+    pool checks those against their current value.
 
     `chunks` is a predicate over `loom.memory_chunks` for a statement that
     names the chunks it reads. Only their parents can match, so the read of
@@ -118,24 +122,28 @@ def _chunk_parent_pred(q: SearchQuery, params: dict[str, Any], chunks: str = "")
     has no FINAL: a superset of identities excludes the same rows.
 
     Under Postgres the statements read no `loom.memory`: the leg reads the parents'
-    heads beside them (`_ParentHeads`), and the predicate holds the hard tags alone.
+    heads beside them (`_ParentHeads`), and the predicate holds the tag filter alone: the
+    required tags' semi-join and the excluded keys' anti-join, over the mirror's tags.
     """
-    from server.core.tag_sql import tag_predicate
-    from server.memory.domain.search_sql import hard_tag_filter
-
     identity, state = _chunk_parent_state(q, params)
     parent = "" if pg.enabled() else _unserved_parent_pred(identity, state, chunks)
-    hard_tags = hard_tag_filter(q.tags, q.tags_soft)
-    if not hard_tags:
+    hard = hard_tag_filter(q)
+    if hard is None:
         return parent
-    params["tags"] = hard_tags
-    return (
-        parent
-        + "\nAND c.parent_memory_key IN (SELECT memory_key FROM loom.memory_embeddings FINAL"
-        + " WHERE "
-        + " AND ".join([*identity, *state, tag_predicate("")])
-        + ")"
-    )
+    # A key's rows the read may reach, as the fact leg bounds them: a row outside the
+    # read's user, session or run decides nothing about the chunks it serves.
+    bounds = read_bounds(q, params, alias="")
+
+    def parents(test: str) -> str:
+        where = " AND ".join([*identity, *bounds, *state, test])
+        return f"(SELECT memory_key FROM loom.memory_embeddings FINAL WHERE {where})"
+
+    if hard.tags:
+        parent += f"\nAND c.parent_memory_key IN {parents(required_where(hard, params))}"
+    if hard.exclude:
+        # A key, not a row: the key of a row carrying one leaves every row's chunks out.
+        parent += f"\nAND c.parent_memory_key NOT IN {parents(excluded_where(hard, params))}"
+    return parent
 
 
 def _unserved_parent_pred(identity: list[str], state: list[str], chunks: str) -> str:
@@ -659,21 +667,9 @@ def _chunk_identity_pred(q: SearchQuery, params: dict[str, Any]) -> str:
     if q.scope == "private" and q.agent not in ("*", "-"):
         terms.append("AND c.agent = {agent:String}")
         params["agent"] = q.agent
-    if q.run_id is not None:
-        terms.append("AND c.run_id = {run_id:String}")
-        params["run_id"] = q.run_id
-    # A user-bounded read (read_scope own_user, a pinned token, a user filter)
-    # reads only chunks stamped with that user; chunks stamped '-' are excluded
-    # (fail closed).
-    if q.user_id is not None:
-        terms.append("AND c.user_id = {user_id:String}")
-        params["user_id"] = q.user_id
-    if q.session_id is not None:
-        terms.append("AND c.session_id = {session_id:String}")
-        params["session_id"] = q.session_id
-    if q.session_ids:
-        terms.append("AND c.session_id IN {session_ids:Array(String)}")
-        params["session_ids"] = [str(x) for x in q.session_ids]
+    # A user-bounded read (read_scope own_user, a pinned token, a user filter) reads only
+    # chunks stamped with that user; chunks stamped '-' are excluded (fail closed).
+    terms += [f"AND {bound}" for bound in read_bounds(q, params, alias="c")]
     return "\n          ".join(terms)
 
 

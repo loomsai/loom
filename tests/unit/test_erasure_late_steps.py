@@ -351,21 +351,30 @@ def test_user_scope_delete_steps_skip_the_tables_without_a_user_axis() -> None:
 
 
 def test_a_users_read_receipts_are_the_reads_they_made_under_any_spelling() -> None:
-    """As the end user the read ran as, or as the token's subject. The step deletes every
-    one it finds; the census counts the same readers."""
+    """As the end user the read ran as, the token's subject, the person read for or an
+    audience member, in both stores. The step deletes every one it finds; the census
+    counts the same readers."""
     ch = _StubCH(count=2)
     spellings = ["alice", "alice@example.com"]
     n = asyncio.run(ledger_steps.delete_read_receipts_by_user("o", spellings, ch=ch))
-    assert n == 2
-    [(sql, params)] = ch.commands
-    assert sql.lstrip().startswith("DELETE FROM loom.read_receipts")
-    assert predicates.RECEIPT_READER in sql and "recorded_at" not in sql
-    assert "lowerUTF8(user_id)" in sql and "lowerUTF8(actor)" in sql
-    assert (params["org"], params["spellings"]) == ("o", spellings)
-    [row] = [s for s in erasure_census._CENSUS if s.table == "loom.read_receipts"]
-    assert row.user_pred == predicates.RECEIPT_READER_UP_TO
+    assert n == 4
+    assert _tables(ch) == list(ledger_steps.RECEIPT_TABLES)
+    for sql, params in ch.commands:
+        assert predicates.RECEIPT_READER in sql and "recorded_at" not in sql
+        assert all(f"lowerUTF8({c})" in sql for c in ("user_id", "actor", "person"))
+        assert (params["org"], params["spellings"]) == ("o", spellings)
+    for table in ledger_steps.RECEIPT_TABLES:
+        [row] = [s for s in erasure_census._CENSUS if s.table == table]
+        assert row.user_pred == predicates.RECEIPT_READER_UP_TO
+        assert (row.ns_step, row.user_step) == ("read_receipts.delete", "read_receipts.delete")
     assert predicates.RECEIPT_READER in predicates.RECEIPT_READER_UP_TO
-    assert (row.ns_step, row.user_step) == ("read_receipts.delete", "read_receipts.delete")
+
+
+def test_the_receipt_tables_are_the_memory_stores() -> None:
+    from server.memory.store import read_receipts
+
+    assert ledger_steps.RECEIPT_TABLES == (read_receipts.TABLE, read_receipts.PRIVATE_TABLE)
+    assert set(ledger_steps.RECEIPT_TABLES) <= erasure_mutations.LIGHTWEIGHT_PURGE_TABLES
 
 
 def test_a_users_bounded_step_deletes_the_receipts_the_census_counts() -> None:
@@ -377,13 +386,13 @@ def test_a_users_bounded_step_deletes_the_receipts_the_census_counts() -> None:
         n = asyncio.run(
             ledger_steps.delete_read_receipts_by_user("o", spellings, up_to_recorded=True, ch=ch)
         )
-    assert n == 2
-    [(sql, params)] = ch.commands
-    assert sql.lstrip().startswith("DELETE FROM loom.read_receipts")
-    assert predicates.RECEIPT_READER_UP_TO in sql
-    # Naive UTC to the second, as the census binds it.
-    assert params["recorded_at"] == datetime(2026, 3, 4, 5, 6, 7)
-    assert (params["org"], params["spellings"]) == ("o", spellings)
+    assert n == 4
+    assert _tables(ch) == list(ledger_steps.RECEIPT_TABLES)
+    for sql, params in ch.commands:
+        assert predicates.RECEIPT_READER_UP_TO in sql
+        # Naive UTC to the second, as the census binds it.
+        assert params["recorded_at"] == datetime(2026, 3, 4, 5, 6, 7)
+        assert (params["org"], params["spellings"]) == ("o", spellings)
 
 
 def test_a_namespaces_bounded_step_leaves_the_receipts_from_the_census_second_on() -> None:
@@ -395,9 +404,14 @@ def test_a_namespaces_bounded_step_leaves_the_receipts_from_the_census_second_on
     def step(namespace: Any, **bound: Any) -> tuple[str, dict[str, Any]]:
         ch = _StubCH(count=3)
         run = ledger_steps.delete_read_receipts_by_namespace("o", namespace, ch=ch, **bound)
-        assert asyncio.run(run) == 3
-        [(sql, params)] = ch.commands
-        assert sql.lstrip().startswith("DELETE FROM loom.read_receipts")
+        assert asyncio.run(run) == 6
+        assert _tables(ch) == list(ledger_steps.RECEIPT_TABLES)
+        (sql, params), (private_sql, private_params) = ch.commands
+        tag = erasure_mutations._MUTATION_TAG_PARAM
+        assert {k: v for k, v in private_params.items() if k != tag} == {
+            k: v for k, v in params.items() if k != tag
+        }
+        assert "loom.read_receipts_private" in private_sql
         return " ".join(sql.split()), params
 
     sql, params = step(["a", "b"], before=cut)
@@ -471,7 +485,8 @@ def test_a_users_census_counts_the_receipts_up_to_the_second_the_erasure_was_rec
         asyncio.run(
             erasure_census.table_residue("o", "user_id", "alice", ch=ch, spellings=["alice"])
         )
-        [(sql, params)] = [c for c in ch.counts if "loom.read_receipts" in c[0]]
+        (sql, params), private = [c for c in ch.counts if "loom.read_receipts" in c[0]]
+        assert private[1] == params and "loom.read_receipts_private" in private[0]
         return sql, params
 
     with erasure_mutations.recorded_scope(recorded):
@@ -485,8 +500,9 @@ def test_a_users_census_counts_the_receipts_up_to_the_second_the_erasure_was_rec
     # A namespace's census counts every receipt under it, whenever it was written.
     ch = _StubCH(count=0)
     asyncio.run(erasure_census.table_residue("o", "namespace", "n", ch=ch))
-    [(sql, params)] = [c for c in ch.counts if "loom.read_receipts" in c[0]]
-    assert "recorded_at" not in sql and "recorded_at" not in params
+    counted = [c for c in ch.counts if "loom.read_receipts" in c[0]]
+    assert len(counted) == 2
+    assert not [c for c in counted if "recorded_at" in c[0] or "recorded_at" in c[1]]
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -574,41 +590,44 @@ def test_a_users_receipt_counts_run_under_the_ddl_deadline(
             verified_at=datetime(2026, 3, 4, 5, 6, 7),
         )
 
-    def by_user() -> tuple[float, set[float], float]:
+    tables = set(ledger_steps.RECEIPT_TABLES)
+
+    def by_user() -> tuple[set[float], set[float], set[float]]:
         step = deadlines(ledger_steps.delete_read_receipts_by_user, "o", ["alice"])
         census = deadlines(
             erasure_census.table_residue, "o", "user_id", "alice", spellings=["alice"]
         )
-        assert set(step) == {"loom.read_receipts"} and "loom.read_receipts" in census
+        assert set(step) == tables and tables <= set(census)
         counted = late("user_id", "alice")
-        assert set(counted) == {"loom.read_receipts"}
-        return step["loom.read_receipts"], set(census.values()), counted["loom.read_receipts"]
+        assert set(counted) == tables
+        return set(step.values()), set(census.values()), set(counted.values())
 
     monkeypatch.setattr(erasure_census, "copy_residue", no_copies)
     monkeypatch.setattr(settings, "ch_timeout_read_s", 30.0)
     monkeypatch.setattr(settings, "ch_timeout_ddl_s", 300.0)
-    assert by_user() == (300.0, {300.0}, 300.0)
+    assert by_user() == ({300.0}, {300.0}, {300.0})
     # A namespace's counts are keyed by the namespace and keep the read deadline.
     step = deadlines(ledger_steps.delete_read_receipts_by_namespace, "o", "n")
     census = deadlines(erasure_census.table_residue, "o", "namespace", "n")
-    assert step == {"loom.read_receipts": 30.0} and set(census.values()) == {30.0}
-    assert late("namespace", "n") == {"loom.read_receipts": 30.0}
+    assert step == dict.fromkeys(tables, 30.0) and set(census.values()) == {30.0}
+    assert late("namespace", "n") == dict.fromkeys(tables, 30.0)
     # With the DDL deadline off the scope sets nothing, and the read deadline stands.
     monkeypatch.setattr(settings, "ch_timeout_ddl_s", 0.0)
-    assert by_user() == (30.0, {30.0}, 30.0)
+    assert by_user() == ({30.0}, {30.0}, {30.0})
 
 
 def test_a_namespaces_read_receipts_leave_by_a_lightweight_delete_in_every_mode() -> None:
     """A namespace's receipts sit in every monthly part, so a mutation would rewrite the
     whole table: the step masks the rows instead, with or without a purge."""
     ch = _StubCH(count=3)
-    assert asyncio.run(ledger_steps.delete_read_receipts_by_namespace("o", ["a", "b"], ch=ch)) == 3
-    [(sql, params)] = ch.commands
-    assert sql.lstrip().startswith("DELETE FROM loom.read_receipts")
-    assert "(org = {org:String} AND namespace IN {ns:Array(String)})" in sql
-    assert (params["org"], params["ns"]) == ("o", ["a", "b"])
+    assert asyncio.run(ledger_steps.delete_read_receipts_by_namespace("o", ["a", "b"], ch=ch)) == 6
+    assert _tables(ch) == list(ledger_steps.RECEIPT_TABLES)
+    for sql, params in ch.commands:
+        assert sql.lstrip().startswith("DELETE FROM loom.read_receipts")
+        assert "(org = {org:String} AND namespace IN {ns:Array(String)})" in sql
+        assert (params["org"], params["ns"]) == ("o", ["a", "b"])
     assert all(" FINAL" not in count for count, _ in ch.counts)  # a plain MergeTree
-    assert "loom.read_receipts" in erasure_mutations.LIGHTWEIGHT_PURGE_TABLES
+    assert set(ledger_steps.RECEIPT_TABLES) <= erasure_mutations.LIGHTWEIGHT_PURGE_TABLES
 
 
 @pytest.mark.parametrize("postgres", [False, True])
@@ -630,9 +649,12 @@ def test_the_sagas_run_every_late_step_in_the_scope_that_owns_it(
     assert user_steps <= owners_user, user_steps - owners_user
     assert user_steps <= ns_steps
     assert ("pg_learnings.delete" in ns_steps) == postgres
-    # every census row is owned by a saga step in the scope it is counted in
+    # every census row is owned by a saga step in the scope it is counted in; a row
+    # counted under the Postgres authority alone is not counted under ClickHouse-only
     for sub in erasure_census._CENSUS:
-        if sub.ns_step in ns_steps:
+        if sub.pg_only and not postgres:
+            assert sub.table not in erasure_census.census_tables("namespace")
+        elif sub.ns_step in ns_steps:
             assert sub.table in erasure_census.census_tables("namespace")
             assert (sub.user_step is not None) == (
                 sub.table in erasure_census.census_tables("user_id")

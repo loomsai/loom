@@ -118,7 +118,7 @@ describe("the count and the no-match state follow the rows, not the box", () => 
   it("Library: a word the rows have not taken yet leaves the count at what is shown", async () => {
     render(<Documents />);
     await screen.findByText("Refund escalation");
-    await typeHeld(screen.getByLabelText("Search library"), "refund");
+    await typeHeld(screen.getByLabelText("Search documents"), "refund");
     expect(screen.getByText("Ingest spec")).toBeInTheDocument();
     expect(toolbar()).toHaveTextContent("2 shown");
   });
@@ -126,7 +126,7 @@ describe("the count and the no-match state follow the rows, not the box", () => 
   it("Library: clearing a search that matched nothing keeps saying so until the rows return", async () => {
     render(<Documents />);
     await screen.findByText("Refund escalation");
-    const box = screen.getByLabelText("Search library");
+    const box = screen.getByLabelText("Search documents");
     await userEvent.type(box, "zzz");
     await screen.findByText("zzz", { selector: ".font-mono" });
     await clearHeld(box);

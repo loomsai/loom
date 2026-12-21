@@ -5,12 +5,13 @@
  * What is retried and why:
  * - connection failures (the server never saw the request);
  * - HTTP statuses in `statuses` — 408 and 5xx by default — for an op the
- *   registry marks idempotent (its `Idempotency-Key` is deduplicated); any
- *   other op only on a 408 or a refusal made before dispatch (503
- *   AUTH_UNAVAILABLE), since a 5xx after the handler started may have written;
+ *   registry marks idempotent; any other op only on a 408 or a refusal made
+ *   before dispatch (503 AUTH_UNAVAILABLE), since a 5xx after the handler
+ *   started may have written;
  * - a per-call timeout only when the op is idempotent by the registry and
  *   not read-only (`retryTimeouts: "idempotent"`), because the request
- *   carried an `Idempotency-Key` the server dedups on; any other op that
+ *   carried an `Idempotency-Key` the server dedups on, or the op is of kind
+ *   `idempotent, no replay` and runs again; any other op that
  *   timed out may still be executing (a read-only `memory.ask` would run its
  *   synthesis twice) and is never retried by default;
  * - a response cut off or a socket dropped after sending, by the same rule as
@@ -33,12 +34,12 @@ export interface RetryPolicy {
   backoffMaxMs: number;
   /** 0..1: each sleep is `delay × (1 − jitter/2 + random × jitter)`. */
   backoffJitter: number;
-  /** HTTP statuses retried (a 429 is paced, not retried). */
+  /** HTTP statuses retried (a 429 is paced, not retried; a redirect status is never retried). */
   statuses: ReadonlySet<number>;
   /** Retry when the connection failed (Node names a connect-phase error). */
   retryConnectionErrors: boolean;
   /** Retry a per-call timeout, a cut-off response or a socket dropped after sending: never,
-   *  only for ops the server dedups (registry-idempotent, not read-only), or always. */
+   *  only for registry-idempotent ops that are not read-only, or always. */
   retryTimeouts: RetryTimeouts;
   /** Honour a `Retry-After` on a retried status instead of the backoff. */
   respectRetryAfter: boolean;

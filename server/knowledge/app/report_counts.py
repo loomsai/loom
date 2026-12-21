@@ -24,17 +24,19 @@ from server.knowledge.store import reports as store
 
 @dataclass(frozen=True, slots=True)
 class OpenReportCounts:
-    """The open reports of a namespace by kind, and when the oldest was filed: the stored
-    time, a naive datetime in UTC, None when no report is open."""
+    """The open reports of a namespace by kind, removal requests (`remove`) included, and
+    when the oldest was filed: the stored time, a naive datetime in UTC, None when no
+    report is open."""
 
     missing: int
     incorrect: int
     outdated: int
+    remove: int
     oldest_at: datetime | None
 
     @property
     def total(self) -> int:
-        return self.missing + self.incorrect + self.outdated
+        return self.missing + self.incorrect + self.outdated + self.remove
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +63,7 @@ class ReportedTarget:
 
 @dataclass(frozen=True, slots=True)
 class ReportedTargets:
-    """The reported targets, most reports first, and whether more exist than the cap."""
+    """The reported targets, most reports first, and whether the answer leaves some out."""
 
     targets: tuple[ReportedTarget, ...]
     filled: bool
@@ -69,12 +71,13 @@ class ReportedTargets:
 
 async def open_report_counts(org: str, namespace: str) -> OpenReportCounts:
     """The namespace's open reports by kind. A namespace with no report, or one that does
-    not exist, answers three zeros and no time."""
+    not exist, answers zeros and no time."""
     row = await store.open_counts(org, namespace)
     return OpenReportCounts(
         missing=int(row["missing"]),
         incorrect=int(row["incorrect"]),
         outdated=int(row["outdated"]),
+        remove=int(row["remove"]),
         oldest_at=row["oldest_at"],
     )
 
@@ -111,12 +114,16 @@ async def _held(org: str, namespace: str, rows: list[dict[str, Any]]) -> set[str
 async def reported_targets(org: str, namespace: str, cap: int) -> ReportedTargets:
     """The first `cap` reported targets of the namespace, most open reports first, in an
     order two calls agree on. The read asks for one row over the cap: getting it means
-    more targets are reported than the answer holds (`filled`). A target is listed while
-    its report is open, whether or not its memory or document still exists; a document
-    says whether the namespace holds it (`held`)."""
+    more targets are reported than the answer holds (`filled`). Under the Postgres
+    authority a read that stopped at the reports' scan cap is `filled` too, since targets
+    past it are left out. A target is listed while its report is open, whether or not its
+    memory or document still exists; a document says whether the namespace holds it
+    (`held`)."""
     if cap < 1:
         # `LIMIT 0` would answer "no target" for a namespace that has some.
         raise ValueError(f"cap must be at least 1, got {cap}")
-    rows = await store.open_on_targets(org, namespace, cap + 1)
-    held = await _held(org, namespace, rows[:cap])
-    return ReportedTargets(tuple(_target(r, held) for r in rows[:cap]), filled=len(rows) > cap)
+    page = await store.open_on_targets(org, namespace, cap + 1)
+    rows = page.rows[:cap]
+    held = await _held(org, namespace, rows)
+    filled = len(page.rows) > cap or page.capped
+    return ReportedTargets(tuple(_target(r, held) for r in rows), filled=filled)

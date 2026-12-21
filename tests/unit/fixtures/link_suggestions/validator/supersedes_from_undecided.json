@@ -1,0 +1,25 @@
+{
+  "case": "Only a decided decision replaces another: a decision the assistant alone floated is left out as undecided, and a row only suggested as a decision in the same reply as no decision yet.",
+  "new_rows": [
+    {"label": "N1", "key": "decision:7c1e0f9a2b4d6e83", "value": "We could export from the event stream instead of the nightly ledger dump.", "tags": ["source_role:assistant"], "kind": "decision", "status": "decided", "stage": "undecided"},
+    {"label": "N2", "key": "export_from_stream", "value": "Export from the event stream; the nightly ledger dump is no longer used.", "tags": ["source_role:user"]}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "decision:3f9a1c7e5b2d8046", "value": "Export from a nightly dump of the ledger.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [
+      {"row": "N2", "kind": "decision", "status": "", "reason": "It states a choice between two export sources."}
+    ],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "instead of the nightly ledger dump", "reason": "It would replace the nightly dump.", "relation": "supersedes"},
+      {"from": "N2", "to": "S1", "quote": "the nightly ledger dump is no longer used", "reason": "The nightly dump is no longer used.", "relation": "supersedes"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "kind", "memory": "N2", "target": null, "from": "N2", "to": null, "relation": "", "kind": "decision", "status": "", "said_by": "user"}
+    ],
+    "drops": {"direction": 1, "undecided": 1}
+  }
+}

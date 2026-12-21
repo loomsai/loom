@@ -1,6 +1,6 @@
 """The operator rebuild tool: its pure parts (batching, the delta set, the gate,
-the next step) and its runs against a fake ClickHouse (confirmation, the twin
-as the lock, postconditions, signals over the exchange)."""
+the next step), the order it reads parts in, and its runs against a fake ClickHouse
+(confirmation, the twin as the lock, postconditions, signals over the exchange)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import pytest
 
 from scripts.ops import table_rebuild as tool
 from server.core.schema import table_rebuild as tr
+from tests.unit.clickhouse_local import CLICKHOUSE, run
 
 
 def test_batches_cover_a_part_in_offset_ranges() -> None:
@@ -26,6 +27,19 @@ def test_the_delta_is_every_part_not_copied_yet() -> None:
     # a merge or an insert makes a new part name; a copied part that is gone is irrelevant
     now = {"all_1_1_0": 5, "all_1_3_1": 9, "all_4_4_0": 1}
     assert tool.new_parts(now, {"all_1_1_0", "all_2_2_0"}) == {"all_1_3_1": 9, "all_4_4_0": 1}
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+def test_the_parts_come_in_insert_order() -> None:
+    # As text a part of block 10 sorts before one of block 2; the copy reads by block number.
+    setup = [
+        "CREATE TABLE loom.t (n UInt8) ENGINE = MergeTree ORDER BY n "
+        "SETTINGS max_bytes_to_merge_at_max_space_in_pool = 1",
+        *(f"INSERT INTO loom.t VALUES ({n})" for n in range(12)),
+    ]
+    parts = [r["_part"] for r in run(setup, tool.PARTS_SQL.format(t="t"))]
+    blocks = [int(p.split("_")[1]) for p in parts]
+    assert len(parts) == 12 and blocks == sorted(blocks)
 
 
 def test_the_sample_gate_skips_keys_written_after_the_pass() -> None:
@@ -46,6 +60,14 @@ def test_a_key_twice_on_one_side_is_a_difference_in_what_merges() -> None:
     # the old table's partitions kept two rows of one key that the twin merged
     live = [(("a",), 5, 1), (("a",), 4, 7)]
     assert tool.compare_sample(live, [(("a",), 5, 1)], 10) == [("a",)]
+
+
+def test_a_target_that_appends_key_columns_is_compared_by_the_live_key() -> None:
+    # `author` joining the key splits a live row into one per author: compare by the old key
+    assert tool.compared_by(["k", "to"], ["k", "to", "author"]) == ["k", "to"]
+    # a key that keeps the rows a live row holds, or reorders them, is compared as it is
+    assert tool.compared_by(["k", "to"], ["k", "to"]) == ["k", "to"]
+    assert tool.compared_by(["org", "name"], ["org", "path", "name"]) == ["org", "path", "name"]
 
 
 def test_counts_agree_only_within_the_rows_written_since_the_pass() -> None:
@@ -72,14 +94,17 @@ class _CH:
     """The system-table reads and the statements the tool issues, over a dict
     of tables: name -> {layout, rows, engine, uuid}."""
 
-    def __init__(self, **tables: dict[str, Any]) -> None:
+    def __init__(self, cols: list[tuple[str, ...]] = COLS, **tables: dict[str, Any]) -> None:
         self.t = tables
+        self.cols = cols
+        self.queries: list[str] = []
         self.commands: list[str] = []
         self.fail_create = False
         self.mutation_count = 0
         self.uuids = iter(f"u{i}" for i in range(100))
 
     def query(self, sql: str, parameters: Any = None, settings: Any = None) -> _Result:
+        self.queries.append(sql)
         p = parameters or {}
         name = str(p.get("t", ""))
         if "name = '_migrations'" in sql:
@@ -97,7 +122,7 @@ class _CH:
                 )
             return _Result([(row["layout"].sorting_key, row["layout"].partition_key)])
         if "system.columns" in sql:
-            return _Result(COLS)
+            return _Result(self.cols)
         if "hostName()" in sql:
             return _Result([("26.8", "ch-0")])
         if "system.replicas" in sql or "startsWith(name, 'patch')" in sql:
@@ -106,15 +131,16 @@ class _CH:
             return _Result([(1024,)])
         if "system.mutations" in sql:
             return _Result([(self.mutation_count,)])
-        if "WHERE version >" in sql:
+        if "WHERE toUInt64(`" in sql:
             return _Result([(0,)])
         if sql == "SELECT now()":
             return _Result([("2000-01-01 00:00:00",)])
-        table = sql.split("FROM loom.", 1)[1].split()[0]
+        table = sql.split("FROM loom.", 1)[1].split()[0].rstrip(")")
         rows = self.t[table]["rows"]
-        if "GROUP BY _part" in sql:
-            return _Result([(f"{table}_part", rows)] if rows else [])
-        if "max(version)" in sql:
+        if "GROUP BY _part" in sql:  # a part, and one more for each step run on the table
+            steps = [(f"{table}_step{i}", 1) for i in range(self.t[table].get("steps", 0))]
+            return _Result([(f"{table}_part", rows), *steps] if rows else [])
+        if "SELECT max(toUInt64(`" in sql:
             return _Result([(rows,)])
         if "cityHash64(" in sql:  # the sample
             return _Result([])
@@ -128,7 +154,7 @@ class _CH:
             if self.fail_create:
                 raise RuntimeError("Code: 57. Table already exists")
             self.t[words[2]] = {
-                "layout": NEW,
+                "layout": tr.layout_of(stmt),
                 "rows": 0,
                 "engine": "ReplacingMergeTree",
                 "uuid": next(self.uuids),
@@ -143,6 +169,8 @@ class _CH:
         elif s.startswith("INSERT INTO"):
             dst, src = words[2], s.split("FROM loom.", 1)[1].split()[0]
             self.t[dst]["rows"] = max(self.t[dst]["rows"], self.t[src]["rows"])
+            if dst == src:
+                self.t[dst]["steps"] = self.t[dst].get("steps", 0) + 1
 
 
 def _table(layout: tr.Layout, rows: int, engine: str = "ReplacingMergeTree") -> dict[str, Any]:
@@ -304,6 +332,120 @@ def test_preflight_refuses_an_engine_the_gate_cannot_check() -> None:
     assert _run(ch, "--yes") == tool.REFUSED and ch.commands == []
 
 
+def test_a_table_versioned_by_its_write_time_is_ordered_by_it(tmp_path: Path) -> None:
+    # A ReplacingMergeTree(created_at) table: the check and the rollback read the
+    # DateTime as seconds, and the rollback copies the rows of the last second again.
+    target = (
+        "-- loom: rebuild-if-empty edges\n"
+        "CREATE TABLE loom.edges\n(\n    `k` String,\n    `author` String,\n"
+        "    `created_at` DateTime\n)\nENGINE = ReplacingMergeTree(created_at)\n"
+        "ORDER BY (k, author);\n"
+    )
+    (tmp_path / "001_edges.sql").write_text(target)
+    cols = [("k", "String", "", "", ""), ("created_at", "DateTime", "", "", "")]
+    old, new = tr.Layout("k", ""), tr.Layout("k, author", "")
+    ch = _CH(cols, edges=_table(old, 5))
+    argv = ["--table", "edges", "--settle-s", "0", "--migrations-dir", str(tmp_path)]
+    assert tool.main([*argv, "--yes"], ch=ch) == tool.OK
+    assert (ch.t["edges"]["layout"], ch.t["edges_pre_rebuild"]["layout"]) == (new, old)
+    # `author` joined the key, so each side is read by the live key `k`
+    checks = [" ".join(q.split()) for q in ch.queries if "cityHash64(" in q or "DISTINCT" in q]
+    assert "SELECT count() FROM (SELECT DISTINCT k FROM loom.edges_rebuild)" in checks
+    assert any(q.endswith("GROUP BY k") and "max(toUInt64(`created_at`))" in q for q in checks)
+    # A version in seconds counts the rows of the pass's own second as written since it.
+    assert any(q.endswith("WHERE toUInt64(`created_at`) > 4") for q in ch.queries)
+    assert tool.main([*argv, "--rollback", "--yes"], ch=ch) == tool.OK
+    copied = [c for c in ch.commands if c.startswith("INSERT INTO loom.edges ")]
+    assert copied and copied[-1].endswith("WHERE toUInt64(`created_at`) >= {v:UInt64}")
+
+
+def test_a_version_number_counts_only_the_rows_above_the_pass() -> None:
+    ch = _CH(code_test_facets=_table(OLD, 5))
+    assert _run(ch, "--yes") == tool.OK
+    assert any(q.endswith("WHERE toUInt64(`version`) > 5") for q in ch.queries)
+
+
+def test_a_step_reads_the_table_it_is_given_and_inserts_into_its_own() -> None:
+    stmt = (
+        "INSERT INTO loom.t (k) SELECT k FROM loom.t "
+        "WHERE k IN (SELECT k FROM loom.t_other) AND k NOT IN (SELECT k FROM loom.t)"
+    )
+    assert tool.reading_from(stmt, "t", "t_pre_rebuild") == (
+        "INSERT INTO loom.t (k) SELECT k FROM loom.t_pre_rebuild "
+        "WHERE k IN (SELECT k FROM loom.t_other) AND k NOT IN (SELECT k FROM loom.t_pre_rebuild)"
+    )
+    assert tool.reading_from(stmt, "t", "t") == stmt
+
+
+STEP = "INSERT INTO loom.edges SELECT k, author, created_at FROM loom.edges WHERE 0"
+STEP_AFTER_SWAP = (
+    "INSERT INTO loom.edges SELECT k, author, created_at FROM loom.edges_pre_rebuild WHERE 0"
+)
+EDGES_COLS = [("k", "String", "", "", ""), ("created_at", "DateTime", "", "", "")]
+
+
+def _stepped(tmp_path: Path) -> list[str]:
+    """A declaring file with one step before its target; the tool's arguments for it."""
+    (tmp_path / "001_edges.sql").write_text(
+        "-- loom: rebuild-if-empty edges\n"
+        f"{STEP};\n"
+        "CREATE TABLE loom.edges\n(\n    `k` String,\n    `author` String,\n"
+        "    `created_at` DateTime\n)\nENGINE = ReplacingMergeTree(created_at)\n"
+        "ORDER BY (k, author);\n"
+    )
+    return ["--table", "edges", "--settle-s", "0", "--migrations-dir", str(tmp_path)]
+
+
+def test_the_steps_run_before_the_copy_and_the_swap_and_read_the_old_table_after_it(
+    tmp_path: Path,
+) -> None:
+    # The old table holds the rows written before the exchange under the old key; a row
+    # written after it is on the new key, which the steps never read.
+    ch = _CH(EDGES_COLS, edges=_table(tr.Layout("k", ""), 5))
+    assert tool.main([*_stepped(tmp_path), "--yes"], ch=ch) == tool.OK
+    writes = _writes(ch)
+    heads = [" ".join(c.split()[:3]) for c in writes]
+    on_live = [i for i, c in enumerate(writes) if c == STEP]
+    assert len(on_live) == 2 and on_live[0] < heads.index("INSERT INTO loom.edges_rebuild")
+    # what the second run on the live table writes is copied by the last pass before the
+    # exchange
+    exchange = heads.index("EXCHANGE TABLES loom.edges")
+    assert on_live[1] < heads.index("INSERT INTO loom.edges_rebuild", on_live[1]) < exchange
+    # after the swap they insert into the new table what they read in the old one
+    assert writes[-1] == STEP_AFTER_SWAP
+    assert heads.index("RENAME TABLE loom.edges_rebuild") < len(writes) - 1
+
+
+def test_a_run_stopped_after_its_exchange_finishes_with_the_steps(
+    tmp_path: Path, capsys: Any
+) -> None:
+    swapped = {
+        "edges": _table(tr.Layout("k, author", ""), 5),
+        "edges_pre_rebuild": _table(tr.Layout("k", ""), 5),
+    }
+    ch = _CH(EDGES_COLS, **swapped)
+    argv = _stepped(tmp_path)
+    assert tool.main(argv, ch=ch) == tool.UNCONFIRMED and ch.commands == []
+    assert "pass --yes to run them" in capsys.readouterr().out
+    assert tool.main([*argv, "--yes"], ch=ch) == tool.OK
+    assert ch.commands == [STEP_AFTER_SWAP]
+    step = _next(capsys.readouterr().out)
+    assert "`python -P -m scripts.ops.table_rebuild --table edges --yes`" in step
+    # without steps the swapped table has nothing left to do
+    ch = _CH(code_test_facets=_table(NEW, 5), code_test_facets_pre_rebuild=_table(OLD, 5))
+    assert _run(ch, "--yes") == tool.OK and ch.commands == []
+
+
+def test_a_table_with_no_version_column_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "001_t.sql").write_text(
+        "-- loom: rebuild-if-empty t\nCREATE TABLE loom.t\n(\n    `k` String\n)\n"
+        "ENGINE = ReplacingMergeTree\nORDER BY (k);\n"
+    )
+    ch = _CH([("k", "String", "", "", "")], t=_table(tr.Layout("tuple()", ""), 5))
+    argv = ["--table", "t", "--migrations-dir", str(tmp_path), "--yes"]
+    assert tool.main(argv, ch=ch) == tool.REFUSED and ch.commands == []
+
+
 def test_rollback_and_drop_need_yes_and_check_their_result() -> None:
     ch = _CH(code_test_facets=_table(NEW, 5), code_test_facets_pre_rebuild=_table(OLD, 5))
     assert _run(ch, "--rollback") == tool.UNCONFIRMED and ch.commands == []
@@ -349,6 +491,11 @@ def test_the_next_step_follows_what_the_three_names_hold() -> None:
     assert "`run --restart --yes`" in g(False, False, None)
     assert "by hand" in g(None, True, False)
     assert "blocks a new run" in g(False, None, False)
+    # Steps on the old layout run after a swap reading the rollback copy: a run stopped
+    # after its exchange finishes with them, before the copy is dropped.
+    swapped = tr.guidance("t", "run", True, None, False, steps=True)
+    assert "`run --rollback --yes`" in swapped and "`run --yes`" in swapped
+    assert "`run --yes`" not in g(True, None, False)
 
 
 def test_the_tool_reports_the_layouts_as_on_or_off_target(capsys: Any) -> None:

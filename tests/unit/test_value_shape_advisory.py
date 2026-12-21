@@ -8,8 +8,7 @@ import json
 
 import pytest
 
-import server.memory.app.write as _mw
-from server.memory.api.models_crud import MemorySetInput, MemorySetOutput
+from server.memory.api.models_crud import MemorySetInput
 from server.memory.app import write as write_mod
 from server.memory.domain.value_shape import (
     double_encoded_json_advisory,
@@ -17,6 +16,7 @@ from server.memory.domain.value_shape import (
     value_shape_advisories,
 )
 from server.settings import settings
+from tests.unit.memory_store import MemoryStore, wire_memory_store
 
 _ALERT = {
     "excerpt": "CPU steal time above 40% on three nodes for eleven minutes " * 20,
@@ -124,15 +124,8 @@ def test_base64_envelope_sent_as_a_string_earns_the_base64_line_alone() -> None:
 async def test_memory_set_returns_both_lines_for_a_large_double_encoded_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[MemorySetInput] = []
-
-    async def _inner(input: MemorySetInput, **_: object) -> MemorySetOutput:
-        seen.append(input)
-        return MemorySetOutput(
-            version=7, memory_id="m1", namespace=input.namespace, memory_key=input.memory_key
-        )
-
-    monkeypatch.setattr(_mw, "_handle_memory_set", _inner)
+    store = MemoryStore()
+    wire_memory_store(monkeypatch, store)
     value = json.dumps({"excerpt": _LONG_TEXT, "severity": "page", "symbol": "cpu_steal_high"})
     assert len(value) > 40_000
     out = await write_mod.handle_memory_set(
@@ -140,7 +133,8 @@ async def test_memory_set_returns_both_lines_for_a_large_double_encoded_value(
             org="t", namespace="n", agent="a", memory_key="k", value=value, classify=False
         )
     )
-    assert seen and seen[0].value == value, "the write path ran with the value as given"
+    head = store.head(memory_key="k", agent="a")
+    assert head is not None and json.loads(head["value"]) == value, "stored as given"
     assert len(out.advisories) == 2
     assert "double-encoded" in out.advisories[0]
     assert "knowledge.add" in out.advisories[1]
@@ -166,13 +160,11 @@ async def test_a_string_of_nested_brackets_is_a_string_and_the_write_answers(
     """Fails when the advisory reads only the parser's `ValueError`: a string nested
     deeper than the parser reads is no document, and the write that stored it answers."""
     assert double_encoded_json_advisory(text) is None
-
-    async def _inner(input: MemorySetInput, **_: object) -> MemorySetOutput:
-        return MemorySetOutput(version=1)
-
-    monkeypatch.setattr(_mw, "_handle_memory_set", _inner)
+    wire_memory_store(monkeypatch, MemoryStore())
     out = await write_mod.handle_memory_set(
-        MemorySetInput(org="t", namespace="n", agent="a", memory_key="k", value=text)
+        MemorySetInput(
+            org="t", namespace="n", agent="a", memory_key="k", value=text, classify=False
+        )
     )
-    assert out.version == 1
+    assert out.version > 0 and not out.noop
     assert not any("double-encoded" in line for line in out.advisories)

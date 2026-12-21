@@ -1,0 +1,18 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/conversations.replies",
+    "query": {
+      "channel": "C0ACME0001",
+      "ts": "1767600000.000100",
+      "limit": "1000"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"ok\":true,\"messages\":[{\"type\":\"message\",\"user\":\"U0ACME0001\",\"text\":\"Release checklist for the handbook site\",\"ts\":\"1767600000.000100\",\"thread_ts\":\"1767600000.000100\",\"reply_count\":2,\"reply_users_count\":1,\"latest_reply\":\"1767601200.000100\",\"reply_users\":[\"U0ACME0002\"],\"is_locked\":false,\"subscribed\":false},{\"type\":\"message\",\"user\":\"U0ACME0002\",\"text\":\"Tag the release first, then build.\",\"ts\":\"1767600600.000100\",\"thread_ts\":\"1767600000.000100\",\"parent_user_id\":\"U0ACME0001\"},{\"type\":\"message\",\"user\":\"U0ACME0002\",\"text\":\"Publish once the image scan passes.\",\"ts\":\"1767601200.000100\",\"thread_ts\":\"1767600000.000100\",\"parent_user_id\":\"U0ACME0001\"}],\"has_more\":false,\"response_metadata\":{\"next_cursor\":\"\"}}"
+  }
+}

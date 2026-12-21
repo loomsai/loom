@@ -77,8 +77,16 @@ export interface MemoryBacklinkEdge {
   created_at: string;
 }
 
-/** POST /v1/memory.backlinks: the typed links into and out of a memory, and the session
- *  digests that cite it. */
+/** One document resting on a decision, in a namespace the caller reads. */
+export interface RestingDocument {
+  namespace: string;
+  source_uri: string;
+  title: string;
+}
+
+/** POST /v1/memory.backlinks: the typed links into and out of a memory, the session
+ *  digests that cite it and, for a decision, up to 20 documents resting on it with how many
+ *  there are (counted up to 1,000). A server a release behind sends neither resting field. */
 export async function memoryBacklinks(
   id: Identity,
   memoryKey: string,
@@ -87,6 +95,8 @@ export async function memoryBacklinks(
   links_in: MemoryBacklinkEdge[];
   links_out: MemoryBacklinkEdge[];
   digests: { session_id: string; date: string }[];
+  resting_documents?: RestingDocument[];
+  resting_documents_total?: number;
 }> {
   return post("/v1/memory.backlinks", { ...id, memory_key: memoryKey, limit: 20 });
 }

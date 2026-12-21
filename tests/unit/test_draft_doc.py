@@ -369,6 +369,9 @@ def test_render_links_each_citation_to_the_commit() -> None:
     assert plain("a.py", 3, 9) == f"https://github.com/acme/shop/blob/{COMMIT}/a.py"
     _, content = dd.render(_doc(cut=cut))
     assert "- `F` (class), a.py:3-9\n" in content
+    # A template of the documentation site links no source file.
+    site = dd.citation_link("https://docs.example.com/{doc_path}", forge="github", commit=COMMIT)
+    assert site("a.py", 3, 9) is None
 
 
 def test_render_writes_frontmatter_anchors_and_decisions() -> None:
@@ -547,6 +550,36 @@ def test_digest_ignores_commit_links_and_rank() -> None:
     assert dd.purpose_plan("none") == "none"
 
 
+@pytest.mark.parametrize(
+    ("repo", "named"),
+    [
+        ("git.example/acme/shop", "git.example/acme/shop"),
+        ("acme/shop", "github.com/acme/shop"),
+        ("shop", "repo:0123456789"),
+        ("git.example/shop", "repo:0123456789"),
+        ("/srv/git/acme/shop.git", "repo:0123456789"),
+        ("file:///srv/git/acme/shop.git", "repo:0123456789"),
+    ],
+)
+@pytest.mark.parametrize(
+    "remote",
+    ["/srv/git/acme/shop.git", "file:///srv/git/acme/shop.git", "helper::/srv/git/shop.git"],
+)
+def test_a_document_names_an_entry_over_a_path_by_its_name(
+    remote: str, repo: str, named: str
+) -> None:
+    """Fails when the name a drafted document gives a repository whose remote is a path
+    on the machine (`loom-repo`, and its address outside the trunk) is not the
+    `host/owner/name` of the entry's name, or `repo:<id>` for a name of one part, of a
+    host and one part, or written as a path itself: the name then holds a folder of a
+    path."""
+    ref = dd.repo_ref(remote, repo, "0123456789")
+    assert ref == named
+    assert dd.address(scope=dd.Scope("a/b.py", False), in_trunk=False, repo_ref=ref) == (
+        f"code-doc:{named}/a/b.py"
+    )
+
+
 def test_addresses() -> None:
     root, file = dd.Scope("", True), dd.Scope("a/b.py", False)
     ref = "github.com/acme/shop"
@@ -557,8 +590,8 @@ def test_addresses() -> None:
     assert dd.index_address(scope=UPLOAD, in_trunk=True, repo_ref=ref) == (
         "code-doc-index:services/upload"
     )
-    assert dd.repo_ref("https://github.com/Acme/Shop.git", "0123456789") == ref
-    assert dd.repo_ref("git@git.example.com:shop.git", "0123456789") == "repo:0123456789"
+    assert dd.repo_ref("https://github.com/Acme/Shop.git", "acme/shop", "0123456789") == ref
+    assert dd.repo_ref("git@git.example.com:shop.git", "shop", "0123456789") == "repo:0123456789"
     assert dd.library_path("code-shop", "code-doc:a b") == (
         "/library?namespace=code-shop&doc=code-doc%3Aa+b"
     )

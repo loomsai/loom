@@ -25,7 +25,7 @@ from loom._logging import (
     redact_headers,
     redact_text,
 )
-from loom.errors import BackendUnavailable, NotFound, Overloaded
+from loom.errors import BackendUnavailable, LoomError, NotFound, Overloaded
 from loom.retry import DEFAULT_RETRY_POLICY, RetryPolicy, coerce_policy
 from loom.transport import Transport
 
@@ -232,11 +232,38 @@ async def test_a_5xx_is_retried_for_a_non_idempotent_op_only_when_it_never_ran(
     await t.close()
 
 
+@pytest.mark.parametrize(("reason", "posts"), [("idempotency_unavailable", 2), ("", 1)])
+async def test_a_keyed_write_the_replay_gate_refused_is_resent_with_its_key(
+    sleeps: list[float], reason: str, posts: int
+) -> None:
+    """The server refuses a keyed call whose idempotency store did not answer before
+    running it: an op that is not idempotent is resent too, under the same key."""
+    keys: list[str | None] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        keys.append(req.headers.get("Idempotency-Key"))
+        if len(keys) == 1:
+            detail = {"code": "BACKEND_UNAVAILABLE", "message": "x", "retryable": True}
+            return httpx.Response(503, json={"detail": {**detail, "reason": reason}})
+        return httpx.Response(200, json={})
+
+    t = Transport("http://x")
+    _mock(t, handler)
+    if posts == 1:
+        with pytest.raises(BackendUnavailable):
+            await t.post("/v1/memory.set_from_messages", {})
+    else:
+        await t.post("/v1/memory.set_from_messages", {})
+    assert len(keys) == posts and keys[0] and set(keys) == {keys[0]}
+    await t.close()
+
+
 @pytest.mark.parametrize(
     "code",
     [
         "ANALYSIS_UNAVAILABLE",
         "CODED_WIDTH_MISMATCH",
+        "EGRESS_REFUSED",
         "GATEWAY_REQUIRED",
         "MODEL_CALL_UNATTRIBUTED",
         "TENANCY_REFUSED",
@@ -256,6 +283,32 @@ async def test_a_configuration_error_is_not_retried(sleeps: list[float], code: s
     with pytest.raises(BackendUnavailable):
         await t.post("/v1/memory.get", {})  # idempotent, yet not retried
     assert calls == 1 and sleeps == []
+    await t.close()
+
+
+async def test_a_provider_past_the_retry_share_is_not_resent(sleeps: list[float]) -> None:
+    """A resend adds to the load the server's retry share sheds: the caller gets the
+    error, retryable after its wait, and decides."""
+    calls = 0
+    detail = {
+        "code": "RETRY_BUDGET_EXHAUSTED",
+        "message": "x",
+        "category": "dependency",
+        "retryable": True,
+        "retry_after_s": 57,
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, json={"detail": detail}, headers={"Retry-After": "57"})
+
+    t = Transport("http://x")
+    _mock(t, handler)
+    with pytest.raises(BackendUnavailable) as raised:
+        await t.post("/v1/memory.set", {})  # idempotent, yet not resent
+    assert calls == 1 and sleeps == []
+    assert raised.value.retryable and raised.value.detail["retry_after_s"] == 57
     await t.close()
 
 
@@ -447,6 +500,8 @@ SHOWN = [
     ("X-API-KEY", "made-up-first made-up-second", "…cond"),
     ("X-Api-Key", "a b", "…"),
     ("X-Api-Key", "k1 abcd5678", "…"),
+    ("X-Api-Key", "Basic bWFkZTp1cC1wYXNzd29yZA==", "…"),
+    ("X-Api-Key", "basic bWFkZTp1cC1wYXNzd29yZA==", "…"),
     ("Cookie", "sid=made-up-1", "…up-1"),
     ("Cookie", "sid=ab=cd=made-up-0001", "…0001"),
     ("Cookie", "sid=made-up-1; t=made-up-2", "…up-2"),
@@ -458,12 +513,228 @@ SHOWN = [
     ("Set-Cookie", "sid=made-up-1; Path=/; HttpOnly", "…"),
     ("X-Loom-On-Behalf-Of", "made-up-subject", "made-up-subject"),
     ("Idempotency-Key", "made-up-idem-0001", "made-up-idem-0001"),
+    ("X-Auth-Token", "made-up-token-0001", "…0001"),
+    ("X-Session-Token", "made-up-first made-up-second", "…cond"),
+    ("ACCESS-TOKEN", "short", "…"),
+    ("X-AccessToken", "made-up-token-0001", "…0001"),
+    ("X-Gateway-Secret", "made-up-secret-0001", "…0001"),
+    ("X-Subscription-Key", "made-up-key-0001", "…0001"),
+    ("apikey", "made-up-key-0001", "…0001"),
+    ("X-Auth-Token ", "made-up-token-0001", "…0001"),
+    ("X-Forwarded-Authorization", "Bearer made-up-token-0001", "Bearer …0001"),
+    ("X-Forwarded-Authorization", "Basic bWFkZTp1cC1wYXNzd29yZA==", "Basic …"),
+    ("X-Upstream-Cookie", "sid=made-up-1; t=made-up-2", "…up-2"),
+    ("X-Idempotency-Key", "made-up-idem-0001", "…0001"),
+    ("IDEMPOTENCY-KEY", "made-up-idem-0001", "made-up-idem-0001"),
+    ("X-Token-Count", "made-up-count", "made-up-count"),
+    ("Keep-Alive", "timeout=5", "timeout=5"),
+    ("X-Team", "made-up-team", "made-up-team"),
 ]
 
 
 @pytest.mark.parametrize(("name", "value", "shown"), SHOWN)
 def test_a_log_line_shows_a_header_as_its_row_says(name: str, value: str, shown: str) -> None:
     assert redact_header_value(name, value) == shown
+
+
+# A header name at its edges: the case's label, the name, its value and the text a log
+# line shows for it. The TypeScript and Ruby clients' suites hold the same rows. A name is
+# written with escapes, and the label is the case's id: a name can hold a character that
+# does not print.
+NAME_ROWS = [
+    ("a colon at its end", "X-Api-Key:", "made-up-key-0001", "…0001"),
+    ("a space inside, before another word", "X-Api-Key x", "made-up-key-0001", "…0001"),
+    ("a no-break space at its end", "X-Api-Key\u00a0", "made-up-key-0001", "…0001"),
+    ("an em space at its end", "X-Api-Key\u2003", "made-up-key-0001", "…0001"),
+    ("a zero width space at its end", "X-Api-Key\u200b", "made-up-key-0001", "…0001"),
+    ("a byte order mark at its end", "X-Api-Key\ufeff", "made-up-key-0001", "…0001"),
+    ("a next line character at its end", "X-Api-Key\u0085", "made-up-key-0001", "…0001"),
+    ("a unit separator at its end", "X-Api-Key\u001f", "made-up-key-0001", "…0001"),
+    ("a null character at its end", "X-Api-Key\u0000", "made-up-key-0001", "…0001"),
+    ("a control character at its end", "X-Api-Key\u0001", "made-up-key-0001", "…0001"),
+    ("the empty name", "", "made-up-key-0001", "…0001"),
+    ("another name with a space at its end", "X-Team ", "made-up-team", "…team"),
+    ("another name with a line break at its end", "X-Team\n", "made-up-team", "…team"),
+    ("another name with a colon", "X-Team:", "made-up-team", "…team"),
+    ("another name with a space inside", "X Team", "made-up-team", "…team"),
+    ("another name with a letter outside ASCII", "X-Cl\u00e9", "made-up-team", "…team"),
+    ("a cookie name with a dotted capital I", "COOK\u0130E", "sid=made-up-1", "…up-1"),
+    (
+        "the replay label with a space before it",
+        " Idempotency-Key",
+        "made-up-idem-0001",
+        "…0001",
+    ),
+    (
+        "the replay label with a no-break space",
+        "Idempotency-Key\u00a0",
+        "made-up-idem-0001",
+        "…0001",
+    ),
+    (
+        "an authorization name with a colon",
+        "Authorization:",
+        "Bearer made-up-token-0001",
+        "…0001",
+    ),
+    (
+        "an authorization name with a space at its end",
+        "Authorization ",
+        "Bearer made-up-token-0001",
+        "…0001",
+    ),
+    (
+        "an authorization name with a space inside",
+        "Proxy Authorization",
+        "Bearer made-up-token-0001",
+        "Bearer …0001",
+    ),
+    (
+        "a Basic credential under Authorization and a space",
+        "Authorization ",
+        "Basic bWFkZTp1cC1wYXNzd29yZA==",
+        "…",
+    ),
+    ("a Kelvin sign for the K", "X-Api-\u212aey", "made-up-key-0001", "…0001"),
+    ("an underscore name", "x_api_key", "made-up-key-0001", "…0001"),
+    ("every token character", "!#$%&'*+-.^_`|~0aZ", "made-up-team", "made-up-team"),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "shown"),
+    [row[1:] for row in NAME_ROWS],
+    ids=[row[0] for row in NAME_ROWS],
+)
+def test_a_log_line_reads_a_header_name_as_given(name: str, value: str, shown: str) -> None:
+    """Fails when a name is trimmed before it is read, when a header whose name is not an
+    HTTP token shows more than a credential header does, or when the rule lacks a token
+    character."""
+    assert redact_header_value(name, value) == shown
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("X-Api-Key", 12345678901),
+        ("X-Api-Key", None),
+        ("X-Api-Key", ["made-up-key-0001"]),
+        ("X-Api-Key", True),
+        ("X-Api-Key", b"made-up-key-0001"),
+        ("Authorization", 12345678901),
+        ("Authorization", None),
+        ("Authorization", ["made-up-key-0001"]),
+        ("Authorization", True),
+        ("Authorization", b"Basic bWFkZTp1cC1wYXNzd29yZA=="),
+        (5, "made-up-key-0001"),
+        (None, "made-up-key-0001"),
+        (b"X-Api-Key", "made-up-key-0001"),
+        (b"X-Team", "made-up-team"),
+    ],
+    ids=["a number", "None", "a list", "a boolean", "bytes"]
+    + ["a number as Authorization", "None as Authorization", "a list as Authorization"]
+    + ["a boolean as Authorization", "a Basic credential as bytes"]
+    + ["a number as the name", "None as the name"]
+    + ["a bytes name", "a bytes name outside the rule"],
+)
+def test_a_log_line_shows_a_credential_header_that_is_not_text_as_an_ellipsis_alone(
+    name: Any, value: Any
+) -> None:
+    """Fails when the redactor raises for, or shows a character of, a credential header
+    whose value is not `str`, or a header whose name is not `str`."""
+    assert redact_header_value(name, value) == "…"
+
+
+def test_a_log_line_shows_any_other_header_as_given_whatever_its_value() -> None:
+    """Fails when a header outside the rule is converted, redacted or refused for the
+    type of its value."""
+    team: Any = 5
+    assert redact_header_value("X-Team", team) == 5
+    assert redact_header_value("X-Team:", team) == "…"
+    assert redact_headers({"X-Team": team, "X-Api-Key": team}) == {"X-Team": 5, "X-Api-Key": "…"}
+
+
+async def test_the_debug_line_shows_a_header_under_a_bytes_name_as_an_ellipsis_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Fails when a header whose name is `bytes` is not sent, or when a record holds a
+    part of its value."""
+    seen: list[httpx.Headers] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.headers)
+        return httpx.Response(200, json={"ok": True})
+
+    t = Transport("http://x", api_key=KEY)
+    _mock(t, handler)
+    extra: Any = {b"X-Api-Key": "made-up-key-0001"}
+    with caplog.at_level(logging.DEBUG, logger="loom"):
+        await t.post_with_meta("/v1/memory.get", {}, extra_headers=extra)
+    await t.close()
+    assert seen[0]["x-api-key"] == "made-up-key-0001"
+    debug = [r for r in caplog.records if r.name == "loom" and r.levelno == logging.DEBUG]
+    assert len(debug) == 1 and isinstance(debug[0].args, tuple)
+    headers = debug[0].args[-1]
+    assert isinstance(headers, dict) and headers[b"X-Api-Key"] == "…"
+    for r in caplog.records:
+        assert "made-up-key" not in r.getMessage() and "made-up-key" not in repr(r.args)
+
+
+async def test_the_header_copy_of_the_debug_line_is_built_only_for_a_line_that_is_written(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    """Fails when a call above DEBUG runs the redactor, so that a raise there fails the
+    call, or when a call at DEBUG builds another number of copies than its attempts."""
+    import loom.transport as tmod
+
+    def refuses(headers: Any) -> dict[str, str]:
+        raise AssertionError("no debug line is written at WARNING")
+
+    answers = [503, 200]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        status = answers.pop(0)
+        return httpx.Response(status, json={"detail": {"code": "OVERLOADED", "message": "busy"}})
+
+    t = Transport("http://x", api_key=KEY, retry={"backoff_s": 0.001})
+    _mock(t, handler)
+    monkeypatch.setattr(tmod, "redact_headers", refuses)
+    with caplog.at_level(logging.WARNING, logger="loom"):
+        out = await t.post_with_meta("/v1/memory.get", {})
+    assert (out.status, out.attempts, answers) == (200, 2, [])
+
+    copies: list[dict[str, str]] = []
+
+    def counts(headers: Any) -> dict[str, str]:
+        copies.append(redact_headers(headers))
+        return copies[-1]
+
+    answers += [503, 200]
+    monkeypatch.setattr(tmod, "redact_headers", counts)
+    with caplog.at_level(logging.DEBUG, logger="loom"):
+        out = await t.post_with_meta("/v1/memory.get", {})
+    await t.close()
+    assert (out.attempts, len(copies)) == (2, 2)
+    assert [c["X-Loom-Retry-Count"] for c in copies] == ["0", "1"]
+
+
+async def test_a_header_value_that_is_not_text_is_refused_alike_for_a_credential_header_and_another() -> (
+    None
+):
+    """Fails when a value that is not text is refused in another class or text for a
+    credential header than for another."""
+    t = Transport("http://x", api_key=KEY)
+    _mock(t, lambda req: httpx.Response(200, json={}))
+    for name in ("X-Api-Key", "X-Team"):
+        extra: Any = {name: 12345678901}
+        with pytest.raises(LoomError) as refused:
+            await t.post_with_meta("/v1/memory.get", {}, extra_headers=extra)
+        assert type(refused.value) is LoomError
+        assert str(refused.value) == (
+            "/v1/memory.get: not sent: a header value of extra_headers must be printable "
+            "ASCII text with no space at either end"
+        )
+    await t.close()
 
 
 def test_a_basic_credential_in_free_text_shows_no_character_of_its_value() -> None:

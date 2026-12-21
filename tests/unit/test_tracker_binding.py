@@ -86,13 +86,13 @@ async def test_gate_failure_is_closed(bound, monkeypatch) -> None:
 def tracker_sources(monkeypatch):
     from tests.unit.test_tracker_binding_op import tracker_credentials_json, tracker_sources_json
 
-    monkeypatch.setattr(settings, "tracker_org", "clickhouse")
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
         tracker_sources_json(
             '{"ClickHouse/ClickHouse": "tracker-clickhouse", "ClickHouse/example-private": "tracker-priv"}',
             restricted="tracker-priv",
+            org="clickhouse",
         ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
@@ -179,7 +179,7 @@ async def test_each_caller_names_a_tracker_whose_grant_could_not_be_read(
     if caller == "code.history":
         from server.code.app import history
 
-        assert await history._tracker_facts(ORG, ns, [1]) == {}
+        assert await history._tracker_facts(ORG, ns, [1]) == ("", {})
     elif caller == "code.blame_range":
         from server.code.app import blame
 

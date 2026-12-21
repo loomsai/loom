@@ -13,6 +13,10 @@ user and assistant messages, with streaming or whole responses. The op accepts a
 and history. Callers provide history; Loom stores no conversation for these interfaces.
 A system message, file, tool result or model supplied by a client cannot override the
 server's runtime. The namespace header and existing op identity tuple keep their meaning.
+The chat route takes the caller's `X-Request-Id` as the answer's request id, as an op
+does: 1 to 64 letters, digits, `.`, `_` or `-`, else a fresh UUID. The answer's ledger
+row, its log lines and the route's ClickHouse statements carry it, and every response
+echoes it: a stream, a whole answer, a refusal and a 401 alike.
 
 ```mermaid
 flowchart LR
@@ -33,7 +37,9 @@ Admission checks the caller's viewer role, narrowed reads, expiry, org model-cal
 switch, namespace budget share and concurrency. Org-wide callers and answer tokens
 or their descendants cannot start an answer. A viewer token is delegated from the
 asker's own subject, for this namespace and answer lifetime, ending with the caller's
-session or revocation. No global service account authorizes a tool call.
+session or revocation. No global service account authorizes a tool call. Either
+answer token, delegated or minted with auth off, carries the answer's traffic class, so
+its tool calls run in the class the answer was classed in.
 
 With auth off, a request without a token asks as the server's single user, in the
 org it names (the chat route's is the sign-up org). The user has no token to delegate
@@ -45,7 +51,7 @@ holds a grant. An ask is admitted where its answer can read, and refused before 
 model spend elsewhere. A request that presents a token keeps the delegated path. In
 open mode MCP serves a request whose bearer fails verification as one with no token,
 but it refuses an answer token or one delegated from one: served with no token, a tool
-call would reach what the single user reaches.
+call would read any namespace it names.
 
 The namespace's active mirrored-source registrations mark the answer before budget,
 context or model work. Marked responses send the marker first and use private
@@ -58,7 +64,9 @@ child task with the answer's bearer and run id. It passes token verification,
 revocation, namespace and row-reach checks, role gates, idempotency and operation
 accounting. The existing assistant roster and forced arguments prevent writes,
 reinforcement, arbitrary run ids and recursive assistant calls. The model sees a
-bounded subset of schemas for relevant read operations, without provider overrides.
+bounded subset of schemas for relevant read operations, without provider overrides,
+each with one sentence on what the tool does that names no other tool, since the model
+may not be offered it.
 Tool results and history are untrusted data and confer no authority.
 
 ### Support
@@ -69,18 +77,44 @@ version; a code citation needs a returned path and line span; a document citatio
 a returned source and section; a help citation requires text from `help.get` for the
 page or section. An outline from a truncated or continuation read supplies no evidence
 for unread sections.
-A SQL block must match a successful `insights.query` statement. Unknown citations or
-operation and setting names refuse completion. Arbitrary result text cannot supply
+A SQL block must match a successful `insights.query` statement. A citation no receipt
+verifies does not withhold the answer: it ends with that citation marked `verified: false`
+and the reason, as the whole answer and `assistant.ask` return it and as the stream's last
+event sends it, and the answer's support is `unsupported` unless another citation verified.
+An operation or setting name the build neither serves nor documents is listed in
+`unknown_names` and makes the answer `unsupported`. Arbitrary result text cannot supply
 source identifiers for verification. A verified citation proves that evidence was
 returned, not that every sentence is entailed by it. Each citation check records
 whether that source was returned to this answer. Support for an uncited answer derives
 from its tool receipts.
 
+On a route that sends search results (`anthropic`), each document a `knowledge.search`
+or `knowledge.get` read returned with text goes to the model as a search-result block
+with native citations enabled, its text split into blocks of about 300 to 2,000
+characters that join back to it exactly, and the rest of the result follows as a text
+block with each sent document's text replaced by its index. A document whose citation
+would not parse back to its address and section keeps its text in that block. Each
+citation span the provider returns names a result of the request, a block range and the
+text it quotes. Loom checks the span against that result before the answer shows it: the
+address must be the result's, the range inside it, and the quoted text in those blocks
+once markup, runs of whitespace and case are folded away. The answer text carries no
+string of the provider's: where a span cites, Loom writes the result's own document
+citation, built from the read, which the receipt check verifies as any other. A span
+that holds gives that citation the read text of the blocks it cites as `snippet`, never
+the provider's quote, which only has to match once folded. One that fails marks that
+citation unverified with the reason `the cited text is not in what this answer read`,
+and one that names no result of the request adds an unverified `[doc:]` citation; either
+leaves the answer `unsupported` unless another citation verified, as an unread citation
+does. A malformed citation, one of another type, or more than 64 in one model turn fail
+the answer with `model_failed`. Spans and their quoted text live only in the answer:
+they never reach the ledger, a log or a table.
+
 History is never evidence. Text that only the caller's history holds is never a verified
 citation and never counted as support: the checks read this answer's own receipts, and
 its reads run under the answer's token against what the namespace holds now. This holds
 when the text was erased since it was first answered. An answer that repeats a citation
-from an earlier turn without reading its source is refused completion. Loom does not
+from an earlier turn without reading its source has that citation marked unverified and
+is `unsupported`. Loom does not
 compare an answer's text with erased content, so a model can repeat words its caller
 sent it, and such an answer carries no verified citation for them
 (`tests/unit/test_native_assistant.py::test_text_only_in_history_is_never_a_verified_citation_or_counted_as_support`,
@@ -92,6 +126,37 @@ that receipt; redacted rows cannot verify it. Current-value questions use curren
 reads. Population questions use `namespace.inventory`, keeping its read scope,
 observed-agent and member distinction, totals, bounded top lists and incomplete
 reasons. A complete count does not make a shorter top list exhaustive.
+
+### Citation fields
+
+A verified citation carries the display and evidence fields of the item its read
+returned, copied from that receipt alone and never from the citation's text. A field the
+item lacks is `""`, empty or false, and an unverified or help citation carries none. The
+stream's `loom.citations` event, the whole chat response and `assistant.ask` carry the
+same fields.
+
+| Field                       | What it holds                                                 |
+| --------------------------- | ------------------------------------------------------------- |
+| `title`, `link`             | The item's title, and its https link (`""` for none).         |
+| `modified_at`, `created_at` | When it last changed and was created at its source, ISO UTC.  |
+| `date`, `date_kind`         | The modified date, else the created one, and which one it is. |
+| `synced_at`                 | When its source last confirmed the copy current.              |
+| `source`, `source_kind`     | The source that wrote the copy, and its kind.                 |
+| `status`                    | Its lifecycle status, as its read served it.                  |
+| `authority`                 | How far readers may rely on its source, as graded.            |
+| `complete`                  | Whether the read covered the item whole.                      |
+| `origin`                    | Where the passage sits in the item: the hit's locator.        |
+| `namespace`                 | The namespace the read found it in.                           |
+| `tags`                      | Its tags, at most 20.                                         |
+| `snippet`                   | The cited passage, else its start, at most 200 characters.    |
+| `sql_digest`                | For `sql`: the digest of the statement the read ran.          |
+
+A document citation whose read carried no title, link or date, such as a
+`knowledge.grep` line, takes them from the document's live row, in one read per answer.
+That read runs only at addresses a verified receipt named and only in the answer's
+namespace, which is never a mirror's, so no mirror row is read. A failed read leaves the
+fields the receipt gave and notes the degradation; the citation stays verified. Nothing
+is stored: the snippet and tags leave only in the response, never on the ledger.
 
 ### Steps
 
@@ -129,16 +194,68 @@ What each of the three may change:
 A retry is the caller's choice. Model requests are sent once per logical turn; an
 uncertain stream is never replayed automatically. There is no fallback provider.
 
+### Failures and next steps
+
+Every error the assistant answers carries `detail.outcome`, what happened in the terms a
+client acts on, and `detail.next_step`, one fixed sentence for the person asking, with
+`detail.reason` where the refusal names one. That holds for `assistant.ask` over HTTP and
+MCP, the transports' own refusals included (the op's `error_detail`), and for the chat
+route before its headers and as its stream's last event. Loom keeps the one copy of the
+table, `server/assistant/domain/outcomes.py`: a client shows `next_step` as sent and maps
+no code to words of its own, and Ask AI shows it with the request id. Where a row names
+`retryable` and `category` they replace the error's own, on every surface alike; other
+rows keep the error's. A message is fixed text: no provider body, tool result, exception
+text, statement or path reaches a client.
+
+| Code                                                                                                       | `detail.reason`                                                                                                                   | `outcome`       | `next_step`                                                                                            | Retryable       |
+| ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------ | --------------- |
+| `RATE_LIMITED`                                                                                             | `daily_cap`                                                                                                                       | `rate_limited`  | Today's answer budget is spent; try again later.                                                       | yes             |
+| `RATE_LIMITED`                                                                                             | any other                                                                                                                         | `rate_limited`  | Too many questions right now; try again in N s.                                                        | yes             |
+| `OVERLOADED`                                                                                               | any, `answer_slots` for the assistant's own                                                                                       | `rate_limited`  | The assistant is busy; try again in N s.                                                               | yes             |
+| `ASSISTANT_UPSTREAM_FAILED`                                                                                | `step_budget`, `tool_budget`, `cost_ceiling`, `token_budget`, `context_bound`, `output_bound`, `output_token_cap`, `result_bound` | `too_broad`     | This question needs more reading than one answer allows; narrow it to a source, channel or date range. | no              |
+| `ASSISTANT_UPSTREAM_FAILED`                                                                                | `deadline`                                                                                                                        | `timeout`       | This answer took too long; narrow the question or try again.                                           | yes             |
+| `ASSISTANT_UPSTREAM_FAILED`                                                                                | `provider_refused`                                                                                                                | `misconfigured` | The assistant is misconfigured; the team has been told.                                                | no              |
+| `ASSISTANT_UPSTREAM_FAILED`                                                                                | `tool_failed`, `model_failed` or any other                                                                                        | `error`         | A search or the model failed; try again in a minute.                                                   | yes             |
+| `ASSISTANT_UNAVAILABLE`, `BACKEND_UNAVAILABLE`, `SCHEMA_PENDING`                                           | any, such as `not_configured` or `spend_unread`                                                                                   | `error`         | The assistant is unavailable right now; try again in a minute.                                         | the error's own |
+| `AUTH_INSUFFICIENT`                                                                                        | `subject_refused`                                                                                                                 | `refused`       | You don't have access to these sources.                                                                | no              |
+| `MODEL_CALLS_DISABLED`                                                                                     | any                                                                                                                               | `disabled`      | Answers are switched off right now.                                                                    | no              |
+| `AUTH_INSUFFICIENT`, over MCP `NAMESPACE_NOT_ACCESSIBLE`                                                   | `token_expires_soon`, `narrowed`, `org_wide`, `no_read` or any other                                                              | `misconfigured` | The assistant is misconfigured; the team has been told.                                                | no              |
+| `VALIDATION_FAILED`                                                                                        | `question_too_long`                                                                                                               | `too_long`      | Your message is over 20,000 characters; send the relevant part.                                        | no              |
+| `ASSISTANT_SELF_CALL`, `AUTH_INVALID`, `VALIDATION_FAILED`, over MCP `ORG_MISMATCH` and `UNKNOWN_ARGUMENT` | any other                                                                                                                         | `misconfigured` | The assistant is misconfigured; the team has been told.                                                | no              |
+| any other                                                                                                  | any                                                                                                                               | `error`         | The assistant is unavailable right now; try again in a minute.                                         | the error's own |
+
+N is the error's `retry_after_s`, at least 1; an `ASSISTANT_UPSTREAM_FAILED` names a wait
+only where it is retryable. An access refusal whose check ran and that names no reason
+reads as `no_read`, and a question over its length refused by the op's input model as
+`question_too_long`. An access check that could not run is the server's fault, not a
+missing grant: it names no reason, keeps `retryable: true` and reads as unavailable. A
+spend that could not be read (`spend_unread`) is refused before anything runs, so it is
+retryable on the op as on the chat route. The misconfigured sentence fits a client whose
+configured token cannot read; Ask AI shows a person missing their own read "You can't
+read this namespace; ask one of its admins for access." instead, as a line of the turn,
+and a refused credential (a 401) as its own session that ended. `loom.assistant.refusals`
+counts each error once by its reason
+([telemetry](../features/observability/telemetry.md)).
+
 ## The agent definition
 
 `server/assistant/domain/instructions.py` holds the instructions. The host selects
-bounded initial context before the first model request. Questions about what waits
-for a decision read `namespace.worklist`, and that rule is checked before the count
-rule; one that also asks for a count or a trend reads the analysis catalog after the
-worklist, because the SQL tools are offered only with the catalog and the worklist
-counts conflicts, disputed definitions, changed evidence, open reports, stale
-verifications, reviews, proposals, drafted answers, skill drafts and waiting corrections
-alone. Named code
+bounded initial context before the first model request, from the caller's questions
+(`server/assistant/domain/context.py`). The newest question alone decides the kind of
+read, so a change of topic is planned as asked. Each search sends the item the newest
+question names, the question, then the question before it alone (500 characters in all),
+so a follow-up searches with the subject asked about before and a change of topic carries
+one earlier question, not the conversation. The dashboard's leading line, the page a question is
+asked from and the item **Ask about this** named, reaches the model as sent; the plan
+leaves the page out and searches for the item, so a page's name never routes or fills a
+search, and an item's words never choose the kind of read. Questions about what waits
+for a decision, or about conflicts unless the question reads as help (how to settle
+one), read
+`namespace.worklist`, and that rule is checked before the count rule; one that also asks
+for a count or a trend reads the analysis catalog after the worklist, because the SQL
+tools are offered only with the catalog and the worklist counts conflicts, disputed
+definitions, changed evidence, open reports, stale verifications, reviews, proposals,
+drafted answers, skill drafts and waiting corrections alone. Named code
 questions use a symbol lookup;
 conceptual code questions use code search; Loom usage questions use help search;
 counts use the analysis catalog; other questions use memory and document search.
@@ -157,26 +274,29 @@ bound on one tool result, the tune card reads them itself, and no chat turn wait
 entity-type model call.
 
 An assistant call of `namespace.worklist` lists one kind at most, five rows of it, with
-every kind's total, so the widest answer stays under the default bound on one tool result
-(`LOOM_ASSISTANT_MAX_TOOL_RESULT_CHARS`, 20,000) however many kinds the worklist holds,
-and still says how many wait. The tool's one input is `kinds`, an array of at most one
-name. A call that names no kind is sent with an empty list and answers the totals alone,
-which is what the host's first call of a "what waits" question reads; the model lists a
-kind with a second call that names it. A call that names two kinds is refused before the
-handler: over MCP with `VALIDATION_FAILED`, ledgered under the assistant's consumer, and
-in the built-in chat as an input outside the tool's schema. The worklist tool is offered
-on every question, so one the rule misses can still read it. The op has no citation form:
-a row carries a key and a version and no value, so the instructions have the model name
-it by key and version in plain words, and a memory citation written from a row refuses
-completion. What an answer says from the op counts as uncited support. A call found
-something when a kind it read has a total above 0, so an answer of totals alone is a find
-where something waits; an answer whose kinds all have a total of 0 is a miss, and a kind
-that was not read is no find. The worklist names an open report by its id, kind and
-state and holds no word of it, and it holds decisions that wait, not the curator's
-findings, so for an admin the instructions end the answer with two fixed sentences:
-"Reports that a fact is missing, incorrect or outdated are on the Review queue's Reports
-tab. Facts reported as harmful or out of date are on the Review queue's Curator tab."
-The answer reads nothing for them.
+every kind's total. A row can still outgrow its share of the bound on one tool result
+(`LOOM_ASSISTANT_MAX_TOOL_RESULT_CHARS`, 20,000): an `upstream_changed` entry carries the
+upstream change and a ready keep call, and a `stale_section` entry its document's open
+drafts. So the connection drops listed rows from the end until the answer fits, and marks
+their kind `truncated`; every kind's total still says how many wait. A kind whose first
+row alone is over the bound comes back with no rows. The tool's one input is `kinds`, an
+array of at most one name. A call that names no kind is sent with an empty list and
+answers the totals alone, which is what the host's first call of a "what waits" question
+reads; the model lists a kind with a second call that names it. A call that names two
+kinds is refused before the handler: over MCP with `VALIDATION_FAILED`, ledgered under
+the assistant's consumer, and in the built-in chat as an input outside the tool's schema.
+The worklist tool is offered on every question, so one the rule misses can still read it.
+The op has no citation form: a row carries a key and a version and no value, so the
+instructions have the model name it by key and version in plain words, and a memory
+citation written from a row is marked unverified. What an answer says from the op counts
+as uncited support. A call found something when a kind it read has a total above 0, so an
+answer of totals alone is a find where something waits; an answer whose kinds all have a
+total of 0 is a miss, and a kind that was not read is no find. The worklist names an open
+report by its id, kind and state and holds no word of it, and it holds decisions that
+wait, not the curator's findings, so for an admin the instructions end the answer with
+two fixed sentences: "Reports that a fact is missing, incorrect or outdated are on the
+Review queue's Reports tab. Facts reported as harmful or out of date are on the Review
+queue's Curator tab." The answer reads nothing for them.
 
 ## Loom's documentation
 
@@ -322,16 +442,17 @@ changes it. It keeps the secrets out of what is logged instead:
   every table by design. So the key's two padded forms, the only places the key enters
   the HMAC, are written in the policy as `decrypt(encrypt(pad, key), key)` (AES-256-ECB),
   which ClickHouse evaluates to the pad and prints as `decrypt('aes-256-ecb', '[HIDDEN]')`
-  in an error message and in `SHOW CREATE ROW POLICY`. The HMAC is the same, so a
-  build N-1, which wrote the pads in clear, signs statements these policies accept.
+  in an error message, in `SHOW CREATE ROW POLICY` and, from ClickHouse 26.12, in
+  `system.row_policies`. The HMAC is the same, so a build N-1, which wrote the pads in
+  clear, signs statements these policies accept.
 
 The key is in ClickHouse's own access storage (on disk, or in Keeper when access is
 replicated), in a backup of the access entities, in the distributed DDL queue of a
-cluster that writes access `ON CLUSTER`, in `system.row_policies`, which shows the
-policy's arguments in full, and in any server log line other than the statement line
-the cut shortens. All of these are read only by whoever administers the ClickHouse host,
-who can read every row anyway, and by Loom's own user where it has `SHOW ROW POLICIES`;
-that user can already open the sealed row.
+cluster that writes access `ON CLUSTER`, in `system.row_policies` up to ClickHouse 26.11,
+which shows the policy's arguments in full there, and in any server log line other than
+the statement line the cut shortens. All of these are read only by whoever administers
+the ClickHouse host, who can read every row anyway, and by Loom's own user where it has
+`SHOW ROW POLICIES`; that user can already open the sealed row.
 
 **Why the model receives no ClickHouse credentials.** A ClickHouse login in the agent would
 read every org, skip the request ledger and the exposure records, and keep no link to
@@ -456,6 +577,16 @@ keeps:
   access management also writes them alone when the stored ones differ from its
   settings and the stored version is not newer than its own; nothing else does. Their
   own profile and digest keep them out of the version. They are read at boot, not live.
+- **The operator's profile first.** With `LOOM_CH_PROFILE_ANALYST` set, the main
+  profile's settings start with `INHERIT` of the operator's profile, so its workload,
+  priority and other settings apply and every pin and cap Loom writes after it wins. The
+  name is a setting, not part of the version: a write at the same version repairs a
+  profile written without it, and the probe reads the analyst's enabled profiles and
+  finds a missing one, which a write repairs. A profile that does not exist in
+  ClickHouse fails the write with code 180, named as the setting's profile; a pin in the
+  operator's profile that conflicts with Loom's (a `CONST` it cannot override) fails the
+  write too, and analysis stays unavailable until the operator's profile changes. Every
+  replica must hold the same value, or each repairs the profile to its own.
 - **No granted table without its policy.** By default ClickHouse lets a user with no
   policy on a table read every row of it, so each policy is replaced in place, every
   other user's before the analyst's, before any grant is given; then every grant and
@@ -501,10 +632,14 @@ After that check, a stored entity version newer than this build's skips the rema
 catalog and grant checks: the newer build checks its own entities. A current, older or
 absent version continues with these checks:
 
-- a signed read of each allowlisted table in that reserved scope must count no rows: no
-  extra policy widens what the analyst reads (under the server default a table with no
-  analyst policy counts rows too, which a write repairs; a write is never made over a
-  permissive policy Loom did not write, which is named instead);
+- a signed read of each allowlisted table in the probe's empty scope (the empty org and
+  a namespace one character longer than any call may name, so no row sits in it and the
+  read takes a granule or so however large the table) must count no rows: no extra
+  policy widens what the analyst reads (under the server default a table with no analyst
+  policy counts rows too, which a write repairs; a write is never made over a permissive
+  policy Loom did not write, which is named instead). The canary's scope would not do:
+  the deployment's own [outbound host](security.md#outbound-hosts) refusal rows sit in
+  it, and a count there would read every one;
 - a `system` table, and a column outside the allowlist (`memory.value`), must be refused;
 - an unsigned read of each allowlisted table and of the canary must fail for want of
   the scope settings (the table has a policy that reads them), and the analyst's own
@@ -512,7 +647,7 @@ absent version continues with these checks:
 
 A failed check answers `ANALYSIS_UNAVAILABLE`, which no client resends, and is a
 `loom doctor` problem. Every ClickHouse answer that is not a clean probe is a finding, a
-statement's own cap included (a count in the reserved scope that hits one was not
+statement's own cap included (a count in the probe's empty scope that hits one was not
 narrowed to nothing by a policy), and a repair that fails keeps the finding it was for:
 a replica whose problem no write could fix answers `ANALYSIS_UNAVAILABLE` with the
 problem in `loom doctor`. A probe that got no answer at all (a dropped connection, a
@@ -536,9 +671,9 @@ passed since the row's stored time, as `loom doctor` does, since a server still 
 a rotation looks the same), a grant outside the allowlist. A policy Loom did not write,
 which a write cannot remove, is left to an admin: `loom doctor` reports it, and the
 server log names it where Loom's user can list policies, or the table that admits rows
-in the reserved scope where it cannot. The canary shows only that its own policy has the
-key; a single table's policy under another key, which only a hand edit leaves, shows as
-empty answers from that table.
+in the probe's empty scope where it cannot. The canary shows only that its own policy has
+the key; a single table's policy under another key, which only a hand edit leaves, shows
+as empty answers from that table.
 
 On a server whose `LOOM_CH_USER` cannot manage access entities, a finding a write
 repairs adds that the server never writes the analyst user, and its fix names an admin's
@@ -572,9 +707,9 @@ copy: under the Postgres memory authority a statement can miss a commit ClickHou
 not hold yet ([knowledge documents](storage-authority.md#knowledge-documents)). The
 allowlist admits a table only when what the
 [erasure saga](memory-architecture.md#erasure-saga) removes from it is gone for the
-analyst too: its policy carries the census live predicate of a table the saga tombstones
-(`server/erasure/store/census.py`), the saga deletes or scrubs its rows in place (as
-`agent_events.scrub` does), or the census lists it as holding no memory content. So a
+analyst too: its policy filters out the rows the saga tombstones (the table's `live`
+filter in `server/insights/domain/analysis.py`), the saga deletes or scrubs its rows in
+place (as `agent_events.scrub` does), or the census lists it as holding no memory content. So a
 statement after an erasure cannot read what it removed.
 
 ### The catalog
@@ -593,11 +728,34 @@ analyst user, so fairness between orgs comes from Loom: `insights.query` and
 `assistant.ask` each get their own rate-limit class (`server/core/ratelimit.py`; the
 chat route draws from `assistant.ask`'s), so neither spends the budget of the ops filed
 under `default`, and the profile's `max_concurrent_queries_for_user` bounds the analyst
-user's share of ClickHouse. Each replica also runs at most a set number of statements
-per org at once (a catalog setting, default 2). That limit is per replica, so one org
-can hold that many times the replica count; with the defaults (8 for the user, 2 per
-org) an org holds half the share on two replicas and all of it on four, and a deployment
-with more replicas lowers the per-org setting or raises the user's.
+user's share of ClickHouse. Each replica also runs at most that many statements across
+orgs at once, and at most a set number per org (a catalog setting, default 2). The
+per-org limit is per replica, so one org can hold that many times the replica count; with
+the defaults (8 for the user, 2 per org) an org holds half the share on two replicas and
+all of it on four, and a deployment with more replicas lowers the per-org setting or
+raises the user's.
+
+The probe runs as the analyst too, so with the user's cap of statements running,
+ClickHouse refuses the probe's with code 202. The probe sends a refused step again every
+quarter second for up to one probe interval, and while it waits its replica admits one
+statement fewer, so the next of the replica's own statements to finish leaves it the slot.
+Only a refusal that outlasts the interval counts as no answer.
+
+The analyst's statements share the serving compute unless `LOOM_CH_ANALYST_HOST` names
+another: then every statement run as the analyst, the probe's and each `insights.query`
+statement, goes to that host over a client of its own with one slot past the analyst
+user's concurrency cap, for the probe's statement, while the entity writes and every
+other read and write stay on `LOOM_CH_HOST`. The host must share storage and access
+entities with the serving one (a second compute group on the same service), since the
+entities are written there once and the analyst reads the same tables. When that host
+refuses the analyst's login, the probe tries the same login on the serving ClickHouse: one
+it refuses too is a missing user or another password, which the probe's write repairs on
+both; one it accepts is a finding that names the setting, and the probe writes nothing for
+it. A host
+that does not answer makes `insights.query` answer 503 `BACKEND_UNAVAILABLE`, and
+`OVERLOADED` until a probe reaches it, both of which a client retries; the calls queued
+behind a failed connect fail with it rather than each trying the host again, and Loom
+never falls back to the serving compute.
 
 Each call writes one `agent_events` row with its row count and latency (identifier keys
 in `server/observability/event_args.py`) and the statement's digest and length. The
@@ -659,7 +817,15 @@ Retained provisioning metadata and database volumes are not erased by a code upg
 ## Model and cost
 
 OpenAI and Anthropic use the shared guarded HTTP model pool; Bedrock uses a signed
-Converse stream through that pool. The fake route is explicit and offline. Real
+Converse stream through that pool. The Anthropic route sends document reads as
+search-result blocks with native citations ([Support](#support)); every other route
+sends each tool result as text. An answer keeps the provider and model it started with
+for all its turns, so a live change of either applies from the next answer. Vertex AI
+calls `streamGenerateContent` through the same pool ([Vertex AI](llm-architecture.md#vertex-ai)) at the project and location in
+`LOOM_VERTEX_PROJECT` and `LOOM_VERTEX_LOCATION`, using Google Application Default
+Credentials, and is priced under its `vertex:<model>` key. Bedrock and Vertex AI
+refuse while model calls must go through the inference gateway. The fake route is
+explicit and offline. Real
 providers need configured credentials and a known price. `assistant_price_model`
 names a price-table reference for an alias; its operator must verify that rate for
 the selected route. A `local` server Loom sends no credential (no workload token, no
@@ -720,13 +886,20 @@ consumers enforce its publication boundaries. Do not restart a retired runtime t
 roll back: its durable queues may execute work. The [cutover procedure](../operations/assistant.md#retention-and-cutover)
 requires an approved maintenance window and a separately reviewed rollback plan.
 
+The analyst's main profile is at version 11, whose statements start with the operator's
+profile. A build at version 10 never writes over it, so during the roll the inherited
+profile stays in force, and that build's `insights.query` statements run on the serving
+compute until it is replaced, since it does not read `LOOM_CH_ANALYST_HOST`.
+
 ## Source entry points
 
 - `server/assistant/app/runtime.py`: admission, mirror marking and publication.
 - `server/assistant/app/agent.py`: bounded host and model orchestration.
 - `server/assistant/app/tools.py`: registry schemas and authenticated MCP dispatch.
 - `server/assistant/app/evidence.py`: citation receipts.
-- `server/llm/agent.py`, `agent_http.py`, `agent_bedrock.py`: streaming model protocol.
+- `server/assistant/app/search_results.py`: document reads as provider search results.
+- `server/llm/agent.py`, `agent_http.py`, `agent_bedrock.py`, `agent_vertex.py`:
+  streaming model protocol.
 - `server/assistant/app/routes.py`, `ask.py`: chat and op surfaces.
 
 ## Invariants

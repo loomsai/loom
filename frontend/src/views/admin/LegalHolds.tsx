@@ -4,6 +4,7 @@ import { Button } from "@clickhouse/click-ui/Button";
 import { ButtonGroup } from "@clickhouse/click-ui/ButtonGroup";
 import { Switch } from "@clickhouse/click-ui/Switch";
 import { Table } from "@clickhouse/click-ui/Table";
+import { Tabs } from "@clickhouse/click-ui/Tabs";
 import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import {
@@ -23,7 +24,7 @@ import { PageLink } from "../../components/PageLink";
 import { ScopeBadge } from "../../components/ScopeBadge";
 import { TableSkeleton } from "../../components/Skeleton";
 import { toast } from "../../components/Toast";
-import { Alert, ListTime, PageHeader, SectionHeading, Summary } from "../../components/ui";
+import { Alert, ListTime, PageHeader, SectionHeading, Summary, TabTrigger } from "../../components/ui";
 import { BusyButton } from "../../components/ui/BusyButton";
 import { ListState } from "../../components/ui/ListState";
 import { Modal, ModalFooter } from "../../components/ui/Modal";
@@ -39,15 +40,21 @@ import {
   conflictsLine,
   holdLink,
   letGoSentence,
+  MIRROR_KEPT,
   nothingRuns,
   rememberPlacement,
   runSentences,
+  TARGET_KIND_LABEL,
   usePlacement,
   waitingDeletions,
 } from "../../lib/legalHolds";
+import { NO_NAMESPACE_PICKED } from "../../lib/namespaceRole";
+import { oneOf } from "../../lib/oneOf";
 import { hasOrgAdminClaim } from "../../lib/role";
 import { useIdentity, useStore } from "../../lib/state";
+import { usePageTab } from "../../lib/usePageTab";
 import { useUrlParam } from "../../lib/useUrlParam";
+import { ErasuresPanel } from "./Erasures";
 
 const NOT_IN_RELEASE =
   "This Loom release can read and release legal holds but not place them; a later release turns placement on.";
@@ -74,23 +81,77 @@ function readFailure(err: unknown, all: boolean): string {
     err.code === "AUTH_INSUFFICIENT" &&
     err.detail.reason === "classification_unavailable"
   ) {
-    return "Loom couldn't check which namespaces are restricted, so it can't list holds across the organization. Try again, or pick one namespace.";
+    return "Loom couldn't check which namespaces you may read, so it can't list holds across the organization. Try again, or pick one namespace.";
   }
   return errorLine(err, { read: true });
 }
 
+// What Loom must keep and what it was asked to delete, one tab each: an erasure skips the
+// documents a hold keeps and finishes for them once no hold does. One name per tab, for its
+// trigger and the document title.
+const PAGE_TABS = { holds: "Legal holds", erasures: "Erasures" } as const;
+type PageTab = keyof typeof PAGE_TABS;
+const PAGE_TAB_IDS = Object.keys(PAGE_TABS) as PageTab[];
+
 /**
- * Legal holds: the namespace's holds (or, for an org admin, every namespace's it may read),
- * a hold's panel with what it covers, and its release. A hold is addressed by its
- * namespace and id (`?hold=H-7&hold_ns=eng`): hold numbers restart in each namespace.
+ * Holds and erasures. On Legal holds, the namespace's holds (or, for an org admin, every
+ * namespace's it may read), a hold's panel with what it covers, and its release. A hold is
+ * addressed by its namespace and id (`?hold=H-7&hold_ns=eng`): hold numbers restart in each
+ * namespace. On Erasures (`?tab=erasures`), the erasures and the controls that start one.
  */
 export function LegalHolds() {
   const hold = useUrlParam("hold");
   const holdNs = useUrlParam("hold_ns");
   const all = useUrlParam("all") === "1";
   const identity = useIdentity();
-  if (hold) return <HoldPanel holdId={hold} namespace={holdNs || identity.namespace} all={all} />;
-  return <HoldList all={all} />;
+  const whoami = useStore((s) => s.whoami);
+  const [tab, pickTab] = usePageTab(PAGE_TAB_IDS, "holds");
+  // The erasures are the org's, so the page opens with no namespace picked; a hold is read
+  // in its namespace, and the holds tab says why it lists none without one.
+  const holdNamespace = holdNs || identity.namespace;
+  if (hold && holdNamespace) return <HoldPanel holdId={hold} namespace={holdNamespace} all={all} />;
+  // The erasures are the org's; the holds are the namespace's, or every namespace's for an
+  // org admin who asked for all.
+  const wide = tab === "erasures" || (all && hasOrgAdminClaim(whoami));
+  return (
+    <PageContainer>
+      <PageHeader
+        title="Holds and erasures"
+        tab={PAGE_TABS[tab]}
+        description="A legal hold keeps documents from being deleted or moved while a matter is open; an erasure deletes a person's or a namespace's data and waits for the documents a hold keeps."
+      >
+        <span className="hidden sm:contents">
+          <ScopeBadge kind={wide ? "org" : "namespace"} value={wide ? identity.org : identity.namespace} />
+        </span>
+      </PageHeader>
+      <Tabs
+        value={tab}
+        onValueChange={(v) => {
+          const picked = oneOf(PAGE_TAB_IDS, v);
+          if (picked) pickTab(picked);
+        }}
+      >
+        <Tabs.TriggersList className="mb-5" aria-label="Holds and erasures">
+          <TabTrigger value="holds" icon="lock">
+            {PAGE_TABS.holds}
+          </TabTrigger>
+          <TabTrigger value="erasures" icon="trash">
+            {PAGE_TABS.erasures}
+          </TabTrigger>
+        </Tabs.TriggersList>
+        <Tabs.Content value="holds">
+          {identity.namespace ? (
+            <HoldList all={all} />
+          ) : (
+            <p className="m-0 text-sm text-text-muted">{NO_NAMESPACE_PICKED}</p>
+          )}
+        </Tabs.Content>
+        <Tabs.Content value="erasures">
+          <ErasuresPanel />
+        </Tabs.Content>
+      </Tabs>
+    </PageContainer>
+  );
 }
 
 function HoldList({ all }: { all: boolean }) {
@@ -146,22 +207,7 @@ function HoldList({ all }: { all: boolean }) {
   const refresh = () => setReload((n) => n + 1);
 
   return (
-    <PageContainer>
-      <PageHeader
-        title="Legal holds"
-        description="A legal hold keeps documents from being deleted or moved while a matter is open."
-        actions={
-          placeable && (
-            <Button type="primary" htmlType="button" iconLeft="plus" onClick={() => setPlacing(true)}>
-              New legal hold…
-            </Button>
-          )
-        }
-      >
-        <span className="hidden sm:contents">
-          <ScopeBadge kind={wide ? "org" : "namespace"} value={wide ? identity.org : identity.namespace} />
-        </span>
-      </PageHeader>
+    <>
       <div className="mb-3 flex flex-wrap items-center gap-3">
         {orgAdmin && (
           <ButtonGroup
@@ -175,6 +221,13 @@ function HoldList({ all }: { all: boolean }) {
           />
         )}
         <Switch checked={released} onCheckedChange={setReleased} label="Show released" />
+        {placeable && (
+          <span className="ml-auto flex">
+            <Button type="primary" htmlType="button" iconLeft="plus" onClick={() => setPlacing(true)}>
+              New legal hold…
+            </Button>
+          </span>
+        )}
       </div>
       {wide && page?.partial && (
         <p className="mb-3 text-sm text-text-muted">
@@ -275,7 +328,7 @@ function HoldList({ all }: { all: boolean }) {
           }}
         />
       )}
-    </PageContainer>
+    </>
   );
 }
 
@@ -370,6 +423,7 @@ function HoldPanel({ holdId, namespace, all }: { holdId: string; namespace: stri
   }
   const active = hold.state === "active";
   const covered = new Map(hold.coverage.map((c) => [c.target, c.documents]));
+  const mirrored = new Set(hold.coverage.filter((c) => c.mirrored).map((c) => c.target));
   const waiting = waitingDeletions(hold.deferred_deletions);
   return (
     <PageContainer>
@@ -404,7 +458,7 @@ function HoldPanel({ holdId, namespace, all }: { holdId: string; namespace: stri
       <ul className="mb-4 space-y-2">
         {hold.targets.map((t) => (
           <li key={`${t.kind}:${t.value}`} className="flex flex-wrap items-center gap-2">
-            <Badge text={t.kind === "source" ? "Source" : "Document"} state="neutral" size="sm" />
+            <Badge text={TARGET_KIND_LABEL[t.kind] ?? t.kind} state="neutral" size="sm" />
             {t.kind === "document" && t.title ? (
               <span className="flex flex-col">
                 <span>{t.title}</span>
@@ -416,6 +470,7 @@ function HoldPanel({ holdId, namespace, all }: { holdId: string; namespace: stri
             {t.source_state === "retired" && <Badge text="Retired" state="neutral" size="sm" />}
             <span className="text-xs text-text-muted">
               {plural(covered.get(`${t.kind}:${t.value}`) ?? 0, "document")}
+              {mirrored.has(`${t.kind}:${t.value}`) && ` · ${MIRROR_KEPT}`}
             </span>
             {active && hold.targets.length > 1 && (
               <Button
@@ -486,7 +541,7 @@ function HoldPanel({ holdId, namespace, all }: { holdId: string; namespace: stri
           <ul className="mb-4 space-y-1">
             {hold.waiting_erasures.map((e) => (
               <li key={e.erasure_id} className="text-sm">
-                <PageLink view="admin:activity" query={{ tab: "erasures" }} namespace={identity.namespace}>
+                <PageLink view="admin:legal_holds" query={{ tab: "erasures" }} namespace={identity.namespace}>
                   {e.reference || e.erasure_id}
                 </PageLink>{" "}
                 <span className="text-text-muted">

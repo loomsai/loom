@@ -56,9 +56,10 @@ async def project_stated_relations(
     """Write the `relations` a point write states, as a `memory.bulk_set` entry's are:
     linked to `row` (the `loom.memory` row holding `value`), and through the interval
     repair, which may close an older single-valued fact and, under `newest_wins`,
-    retire the rows behind it. A row that may not hold graph facts (`holds_graph_facts`)
-    states none: a proposal is one, and accepting it later projects nothing, so its
-    facts are stated again once it is established. Then, for a row `revised`
+    retire the rows behind it. A row that may not state graph facts (`states_graph_facts`:
+    a proposal, expired, deleted, or `'high'` sensitivity) states none, while a live
+    ended row (`valid_to` in the past) still states its historical interval as
+    `memory.bulk_set` does. Then, for a row `revised`
     (it held a value before this write), the facts it held are reconciled with its
     new value (`close_dropped_facts`). It runs after the same-key supersession and
     before the follow of the rows it retired (`auto_resolution.follow_beside_response`),
@@ -67,7 +68,7 @@ async def project_stated_relations(
     another write revised or retired the row, and is reconciled as a revision if that
     happened while it wrote. Fail-open: a failed write is recorded for the projection
     repair to replay."""
-    if relations and graph_holders.holds_graph_facts(row):
+    if relations and graph_holders.states_graph_facts(row):
         # A revision closes what it dropped itself, after these land.
         if revised or await _holds_its_value(row, ch=ch):
             await _write_stated_relations(row, value, relations, op=op, ch=ch)

@@ -553,3 +553,61 @@ def test_several_claims_share_one_wait_so_the_first_is_not_held_past_its_ttl(
     assert waits[0] <= 0.2 and all(
         later < earlier for earlier, later in zip(waits, waits[1:], strict=False)
     )
+
+
+_WRITE = "held-write"  # the name of the task the helper runs the write in
+_BOTH = {'account:["acme", "payroll"]', 'bot:"ci"'}
+
+
+async def _under_two_claims(write: Any) -> Any:
+    """`write()` run to its end within an account's claim and a bot's."""
+    async with grant_claims.account_change("acme", "payroll"), grant_claims.bot_change("ci"):
+        return await grant_claims.to_its_end_within_claims(write(), name=_WRITE)
+
+
+def test_a_write_whose_task_is_cancelled_leaves_its_claims_to_expire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancellation of the task that runs the write is a cut-off like the claims' end:
+    the write may still commit, so every claim the change holds is left to expire and
+    none is released."""
+    claims = MemoryClaims()
+    monkeypatch.setattr(grant_claims, "take", claims.take)
+
+    async def _run() -> None:
+        sent = asyncio.Event()
+
+        async def write() -> None:
+            sent.set()
+            await asyncio.Event().wait()  # sent, and never answered
+
+        change = asyncio.create_task(_under_two_claims(write))
+        await asyncio.wait_for(sent.wait(), 5)
+        assert claims.held == _BOTH
+        (held,) = [task for task in asyncio.all_tasks() if task.get_name() == _WRITE]
+        held.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await change
+
+    asyncio.run(_run())
+    assert claims.held == _BOTH  # a claim told to expire stays held; a released one is gone
+
+
+def test_a_write_that_returns_or_raises_by_itself_releases_its_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claims = MemoryClaims()
+    monkeypatch.setattr(grant_claims, "take", claims.take)
+
+    async def lands() -> str:
+        assert claims.held == _BOTH
+        return "landed"
+
+    async def refused() -> None:
+        raise ValueError("the write was refused")
+
+    assert asyncio.run(_under_two_claims(lands)) == "landed"
+    assert claims.held == set()
+    with pytest.raises(ValueError, match="the write was refused"):
+        asyncio.run(_under_two_claims(refused))
+    assert claims.held == set()

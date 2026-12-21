@@ -36,6 +36,7 @@ from server.core.errors import caller_text
 from server.knowledge.app import (
     anchoring,
     decision_gate,
+    decision_link_pass,
     link_effects,
     link_pass,
     link_targets,
@@ -94,25 +95,31 @@ async def focus(
     repo_id: str = "",
     documents: Sequence[tuple[str, str]] = (),
     live_only: bool = False,
+    settle: bool = False,
 ) -> None:
     """Ask the reconcile leg to page this namespace's documents, every document in this
     repository's scope, or these documents, before it pages on. Each item is its own
     row under a fresh key, so no setter's item replaces another's; documents go as items
     of at most FOCUS_DOCS_MAX. With `live_only`, only documents with a live head are
     named: no cursor then holds an address an erasure purged. Nothing with the worker
-    off, which reads no item: once on, its cycles parse every document behind."""
-    if not settings.code_doc_anchors_enabled:
+    off, which reads no item: once on, its cycles parse every document behind. With
+    `settle` (an erasure's or a decision purge's pages), each documents item also
+    settles its documents' decision marks (`decision_link_pass.settle_documents`), and
+    is written with the worker off too: its cycles would settle nothing."""
+    enabled = settings.code_doc_anchors_enabled
+    if not enabled and not settle:
         return
-    if namespace:
+    if namespace and enabled:
         await _focus_item(org, "n", {"namespace": namespace, "after": None})
-    if repo_id:
+    if repo_id and enabled:
         await _focus_item(org, "r", {"repo_id": repo_id, "after": None})
     keys = sorted(set(documents))
     if live_only:
         live = await link_targets.document_heads(org, keys)
         keys = [k for k in keys if k in live]
     for i in range(0, len(keys), FOCUS_DOCS_MAX):
-        await _focus_item(org, "d", {"docs": [list(k) for k in keys[i : i + FOCUS_DOCS_MAX]]})
+        item: dict[str, Any] = {"docs": [list(k) for k in keys[i : i + FOCUS_DOCS_MAX]]}
+        await _focus_item(org, "d", item | ({"settle": True} if settle else {}))
 
 
 async def _focus_item(org: str, kind: str, value: dict[str, Any]) -> None:
@@ -259,6 +266,9 @@ async def _focused(org: str, result: AnchorPassResult, *, until: float) -> bool:
             keys = [(str(ns), str(uri)) for ns, uri in item["docs"]]
             await _reconcile_rows(org, await documents.reconcile_rows(org, keys), result)
             await link_pass.observe_documents(org, keys, result)
+            if item.get("settle"):
+                closed = await decision_link_pass.settle_documents(org, keys)
+                result.decision_parts_closed += closed
             await code.delete_worker_cursors([name], namespace=CURSOR_NS)
         elif "namespace" in item or "repo_id" in item or "decisions_behind" in item:
             await _scope_page(org, name, item, result)

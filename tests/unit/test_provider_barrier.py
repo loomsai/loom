@@ -122,6 +122,27 @@ async def test_a_live_participant_must_ack_the_same_transition(setup, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_lite_reopened_during_a_rebuild_needs_its_own_acknowledgement(setup, monkeypatch):
+    identity, transition, _, _ = setup
+    previous = {**_row(uuid4(), expired=True), "host_proof": ""}
+    rows = [previous]
+    monkeypatch.setattr(settings, "storage", "chdb")
+    monkeypatch.setattr(barrier, "participants", AsyncMock(return_value=rows))
+    assert not await barrier.distributed_drain(transition)
+    rows.append(_row(identity))
+    assert not await barrier.distributed_drain(transition)
+    rows[1] = _row(identity, uuid4(), "drained")
+    assert not await barrier.distributed_drain(transition)
+    rows[1] = _row(identity, transition, "drained")
+    assert await barrier.distributed_drain(transition)
+    await barrier.sweep_stopped(end=monotonic() + 1)
+    assert barrier.stale_participants() == ()
+    barrier.record_retirement.assert_not_awaited()
+    monkeypatch.setattr(settings, "storage", "clickhouse")
+    assert not await barrier.distributed_drain(transition)
+
+
+@pytest.mark.asyncio
 async def test_an_expired_heartbeat_alone_never_lets_the_rebuild_through(setup, monkeypatch):
     """A participant that stopped beating may be paused with admitted work outside
     ClickHouse: the transition waits until it drains or an operator retires it."""

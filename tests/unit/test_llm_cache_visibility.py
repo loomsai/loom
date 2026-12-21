@@ -107,7 +107,7 @@ class _CH:
         self.cache_rows = cache_rows if cache_rows is not None else []
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def query_all(self, sql, params=None):
+    async def query_all(self, sql, params=None, *, external_data=None):
         flat = " ".join(sql.split())
         self.calls.append((flat, dict(params or {})))
         if "cache_hits" in flat and "agent_cost_rollup_daily" not in flat and "count()" not in flat:
@@ -137,6 +137,7 @@ def test_rollup_path_reads_the_cache_totals_in_one_bounded_statement(monkeypatch
                 "ops": 4,
                 "errors": 0,
                 "lat_q": [1.0, 2.0, 3.0],
+                "unpriced_ops": 0,
             }
         ],
         cache_rows=[{"cache_hits": 7, "cache_saved_usd": 0.35}],
@@ -170,6 +171,11 @@ def test_events_scan_path_folds_the_cache_columns_into_its_statement(monkeypatch
                 "lat_q": [1.0, 2.0, 3.0],
                 "cache_hits": 2,
                 "cache_saved_usd": 0.1,
+                "unpriced_ops": 0,
+                # Grouped by model, the ops each row's model was the costliest of.
+                "primary_ops": 2,
+                "primary_errors": 0,
+                "primary_unpriced_ops": 0,
             },
             {
                 "model": "m2",
@@ -181,6 +187,11 @@ def test_events_scan_path_folds_the_cache_columns_into_its_statement(monkeypatch
                 "lat_q": [1.0, 2.0, 3.0],
                 "cache_hits": 3,
                 "cache_saved_usd": 0.2,
+                "unpriced_ops": 0,
+                # Grouped by model, the ops each row's model was the costliest of.
+                "primary_ops": 2,
+                "primary_errors": 0,
+                "primary_unpriced_ops": 0,
             },
         ]
     )

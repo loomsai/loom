@@ -38,6 +38,16 @@ LOOM_OUTPUT_RE = re.compile(
     # What a save kept, reported at a later prompt. The kept lines match with
     # their count or colon, so a person's "the memory from your save" stays evidence.
     r"Loom kept 1 memory from your save|memories from your save: |"
+    # The Stop offer of suggestions, alone or with held memories; matched with the
+    # quoted phrase after it, so a person's "waiting for your review" stays evidence.
+    r"from your recent sessions\. Say \"|waiting for your review\. Say \"|"
+    # The review list's header, alone or after the held memories' header: a relayed
+    # list holds other rows' text and the model's reasons. Matched whole, from its
+    # count to its colon, so a person's "suggestions from your recent sessions" or
+    # "ready for review and 2 suggestions:" stays evidence.
+    r"Loom has \d+ suggestions? from your recent sessions(?: \(showing \d+\))?:|"
+    r"\d+ memor(?:y|ies) from your recent sessions (?:is|are) waiting for review"
+    r"(?: \(oldest first(?:, showing \d+)?\))? and \d+ suggestions?(?: \(showing \d+\))?:|"
     r"Loom: nothing new to keep from your save|"
     r"wait for your review; other sessions see them|waits for your review; other sessions see it|"
     r"Loom: your save is still being processed|Loom: the save failed \(|"

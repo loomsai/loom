@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
+from server.core import governance_journal
 from server.core.ch_names import split_table
 from server.core.ch_params import chunks, chunks_multi, rendered_width
 from server.core.ch_writes import async_insert_settings
@@ -354,7 +355,10 @@ async def delete_ends(
     ends: Sequence[int],
 ) -> None:
     """Delete the link rows of `table` in `scopes` that hold an endpoint of `ends`."""
-    await ch.execute(_DELETE_ENDS[table.name], params={"scopes": list(scopes), "ends": list(ends)})
+    with governance_journal.not_journalled("store.derived"):
+        await ch.execute(
+            _DELETE_ENDS[table.name], params={"scopes": list(scopes), "ends": list(ends)}
+        )
 
 
 _UNFINISHED = """

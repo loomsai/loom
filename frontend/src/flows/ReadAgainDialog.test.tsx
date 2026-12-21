@@ -9,7 +9,6 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { updateKnowledgeSource } from "../api/knowledgeSources";
 import { ApiError } from "../lib/errors";
-import { READ_AGAIN_NOT_APPLIED } from "../lib/knowledgeSources";
 import { useStore } from "../lib/state";
 import { axeViolations, unlabeledControls } from "../test/axe";
 import { ReadAgainDialog, readAgainBody } from "./ReadAgainDialog";
@@ -20,6 +19,7 @@ vi.mock("../api/knowledgeSources", async (importOriginal) => ({
 }));
 
 const NOTICE = "Loom now reads the public messages of this channel again.";
+const NOT_APPLIED = "Not applied by this server: reading the channel again. Try again after the upgrade.";
 const LEADERSHIP = { id: "C0123ABCD", name: "leadership", status: "channel_private", read_from: "" };
 const UPDATED = {
   name: "eng-slack",
@@ -128,12 +128,26 @@ describe("ReadAgainDialog", () => {
       .mockRejectedValueOnce(older());
     const { onDone, onClose } = open();
     await userEvent.click(screen.getByRole("button", { name: "Check" }));
-    expect(await screen.findByText(READ_AGAIN_NOT_APPLIED)).toBeInTheDocument();
+    expect(await screen.findByRole("status")).toHaveTextContent(NOT_APPLIED);
     expect(screen.queryByRole("checkbox")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Check again" }));
     await userEvent.click(await screen.findByRole("checkbox"));
     await userEvent.click(screen.getByRole("button", { name: "Read again" }));
-    expect(await screen.findByText(READ_AGAIN_NOT_APPLIED)).toBeInTheDocument();
+    expect(await screen.findByRole("status")).toHaveTextContent(NOT_APPLIED);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // Fails when a save an older build answered without `read_again` reads as done.
+  it("keeps the dialog open when the save's answer names read_again as ignored", async () => {
+    vi.mocked(updateKnowledgeSource)
+      .mockRejectedValueOnce(asked())
+      .mockResolvedValueOnce({ ...UPDATED, ignored_args: ["read_again"] });
+    const { onDone, onClose } = open();
+    await userEvent.click(screen.getByRole("button", { name: "Check" }));
+    await userEvent.click(await screen.findByRole("checkbox"));
+    await userEvent.click(screen.getByRole("button", { name: "Read again" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(NOT_APPLIED);
     expect(onDone).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });

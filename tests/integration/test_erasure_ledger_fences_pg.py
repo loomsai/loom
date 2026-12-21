@@ -204,7 +204,13 @@ async def test_a_running_saga_reopens_each_abandonment_and_its_completion_lands(
     requested = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
     row = _request(requested)
     erasure_id = str(row["id"])
-    stored = {**row, "pg_steps": [], "completed_at": None, "abandoned_at": None}
+    stored = {
+        **row,
+        "pg_steps": [],
+        "shared_erased": "{}",
+        "completed_at": None,
+        "abandoned_at": None,
+    }
     abandoned_at = requested + timedelta(minutes=5)
     completed_at = requested + timedelta(minutes=9)
     sql = "SELECT * FROM loom.erasure_ledger WHERE org = $1 AND id = $2"

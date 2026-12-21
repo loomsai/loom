@@ -29,7 +29,8 @@ from server.memory.domain.vector_index import MEMORY_INDEX
 # and how the purge removes it (tests/unit/test_decision_purge_coverage.py).
 DECISION_PURGE_TABLES: Final = {
     "pg:loom.memory_current": "heads, in delete_pg_memory_keys",
-    "pg:loom.memory_revisions": "history and their deliveries (ON DELETE CASCADE)",
+    # pinned to pg_followers.delete_deliveries_sql in tests/unit/test_pg_authority.py
+    "pg:loom.memory_deliveries": "the deliveries of the ids' revisions, in delete_pg_memory_keys",
     # by pg_followers.UNMARKED_CTE, checked in tests/integration/test_decision_purge.py
     "pg:loom.memory_unconfirmed": "the deleted revisions' markers, in delete_pg_memory_keys",
     "pg:loom.memory_usage_counters": "usage counters of the ids",
@@ -38,8 +39,17 @@ DECISION_PURGE_TABLES: Final = {
     "pg:loom.memory_vector_stage": "staged vectors of the ids, in delete_pg_memory_keys",
     "pg:loom.memory_redactions": "redaction rows of the ids, in delete_pg_memory_keys",
     # pinned to pg_followers.DELETE_CONTENT_KEYS_SQL in tests/unit/test_pg_authority.py
-    "pg:loom.content_keys": "the ids' content keys, in delete_pg_memory_keys",
-    "pg:loom.jobs": "a transfer payload's copy of an id, scrubbed (jobs.scrub_memories)",
+    "pg:loom.content_keys": (
+        "the ids' content keys, in delete_pg_memory_keys; the key partition's rewrite, before"
+        " any edge is written deleted, drops them from its file (key_rewrite, in"
+        " purge_decisions)"
+    ),
+    "pg:loom.records": "the extractor's decision heads of the keys, under each key's record lock",
+    "pg:loom.record_fields": "the heads' field rows (ON DELETE CASCADE)",
+    "pg:loom.jobs": (
+        "a transfer payload's copy of an id, and a record.publish payload's rows of the record"
+        " ids, scrubbed (jobs.scrub_memories)"
+    ),
     "loom.memory_embeddings": "lightweight delete by identity and key, then the vectors request",
     "loom.memory_vectors": (
         "request_purge_within or request_purge(MEMORY_INDEX), by `vectors`: a purge rebuild"
@@ -74,6 +84,7 @@ DECISION_PURGE_TABLES: Final = {
         "ALTER TABLE ... DELETE (projection by_key); never awaited; residue-checked before"
         " the edges"
     ),
+    "loom.decision_proposals": "every version of the keys' proposals, by identity and key",
     "loom.decision_reviews": (
         "review records of the purged decisions, by memory_id"
         " (decision_reviews.delete_by_memory_ids)"
@@ -180,6 +191,7 @@ _AFTER_GRAPH: Final = (
         "loom.memory_ask_precedents",
         _NS + " AND hasAny(arrayConcat(window_keys, cited_keys), {keys:Array(String)})",
     ),
+    ("loom.decision_proposals", _MINE),
 )
 # Each graph table, its key-link table and the columns of its graph key: constants, never
 # input.
@@ -428,8 +440,8 @@ async def delete_after_graph(
     *,
     ch: _CHClient | None = None,
 ) -> int:
-    """The extractor's entity vectors, the by-id refs and the cached answers and
-    precedents citing a key. Answers the statements sent."""
+    """The extractor's entity vectors, the by-id refs, the cached answers and precedents
+    citing a key, and the keys' proposals. Answers the statements sent."""
     client = ch or _default_client()
     params = {**_scope(org, namespace, keys), "ids": _all_ids(ids)}
     sent = 0
@@ -493,3 +505,24 @@ async def residue(
                     if (key := owner.get(str(r["id"]))) is not None:
                         left[key] += int(r["n"])
     return {key: n for key, n in left.items() if n}
+
+
+# The tables a speaker erasure's census counts a purged decision's rows in, by key.
+RESIDUE_TABLES: Final = ("loom.memory", "loom.memory_versions", "loom.decision_reviews")
+
+
+async def rows_left(
+    org: str, namespace: str, keys: Sequence[str], *, ch: _CHClient | None = None
+) -> dict[str, int]:
+    """Rows of these extractor keys still in each table of `RESIDUE_TABLES`, every
+    version (no FINAL), one count() each, read with sequential consistency; a table with
+    none is absent."""
+    client = ch or _default_client()
+    params = _scope(org, namespace, keys)
+    out: dict[str, int] = {}
+    with sequential_reads():
+        for table in RESIDUE_TABLES:
+            r = await client.query_one(f"SELECT count() AS n FROM {table} WHERE {_MINE}", params)
+            if n := int((r or {}).get("n") or 0):
+                out[table] = n
+    return out

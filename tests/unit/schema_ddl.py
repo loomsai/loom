@@ -55,8 +55,16 @@ def columns(name: str, *, materialized: bool = True) -> dict[str, str]:
     `materialized=False` leaves out MATERIALIZED columns, which no writer
     carries."""
     block = re.split(r"\n(?:ENGINE =|AS )", ddl(name), maxsplit=1)[0]
-    out: dict[str, str] = {}
+    # The dump writes a tuple's elements on lines of their own, indented under their
+    # column: each continues the type above it.
+    lines: list[str] = []
     for line in block.splitlines():
+        if line.startswith(" " * 8) and lines:
+            lines[-1] += ("" if lines[-1].endswith("(") else " ") + line.strip()
+        else:
+            lines.append(line)
+    out: dict[str, str] = {}
+    for line in lines:
         m = _COLUMN.match(line)
         if m and (materialized or " MATERIALIZED " not in f" {m.group(2)} "):
             out[m.group(1)] = m.group(2)

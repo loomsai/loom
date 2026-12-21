@@ -77,6 +77,11 @@ _DRAFTS = (
 )
 
 
+async def reminder_inbox(org: str, namespace: str) -> str:
+    """The reminder inbox the namespace names; "" when it names none."""
+    return await store.reminder_inbox(org, namespace)
+
+
 async def waiting(org: str, namespace: str, now: datetime) -> dict[str, int]:
     """The counts, beyond stewardship, of what waits in the namespace, by key: the one
     place a count joins the reminder. The pending proposals and the whole days the

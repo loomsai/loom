@@ -106,7 +106,7 @@ def _seed(ch: Any, db: str, *, embedded: int, stubs: int, prefix: str, months_ag
 
 
 def _stubs(ch: Any, env: dict[str, str], tag: str) -> list[str]:
-    # A cold read: from 26.8 the query condition cache lets a repeated read skip the
+    # A cold read: from 26.12 the query condition cache lets a repeated read skip the
     # granules an earlier one found without a stub, index or not.
     ch.command("SYSTEM DROP QUERY CONDITION CACHE")
     r = subprocess.run(

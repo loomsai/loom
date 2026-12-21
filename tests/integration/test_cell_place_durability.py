@@ -182,18 +182,18 @@ async def drill(monkeypatch):
         monkeypatch.setattr(settings, "cell", "first")
         monkeypatch.setattr(settings, "pg_statement_timeout_ms", 10_000)
         previous_expected = pg._expected
-        previous_orgs = cell._code_orgs
+        previous_orgs = cell._operator_orgs
         pg.expect_deployment(None)
-        from server.code.domain.index import repos
+        from server.boot import operator_orgs
 
-        cell.set_code_orgs(repos.operator_orgs)
+        cell.set_operator_orgs(operator_orgs)
         try:
             async with asyncio.timeout(60):
                 await _initialize(state)
             yield state
         finally:
             pg.expect_deployment(previous_expected)
-            cell._code_orgs = previous_orgs
+            cell._operator_orgs = previous_orgs
     except BaseException:  # Cleanup must not replace the setup failure.
         with contextlib.suppress(BaseException):
             await _cleanup_drill(state, observer)

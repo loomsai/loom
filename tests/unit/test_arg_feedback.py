@@ -17,16 +17,21 @@ import json
 import types
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError
 
 import server.transport.mcp_call as mcp_call
+from server.core.invisible_chars import strip_invisible
+from server.core.listed_names import quoted_name
+from server.knowledge.api.models_legal_holds import HoldTargetInput
 from server.memory.api.models_apply import ApplyTarget
-from server.observability.audit import is_credential, is_vocabulary
+from server.observability.audit import is_credential
 from server.operations.arguments import IDENTITY_KEYS
+from server.operations.base import EXAMPLE_HIDDEN
 from server.operations.registry import OPERATIONS_BY_NAME
+from server.tracker.api.models import TrackerSourceRotateInput, TrackerSourceRotateOutput
 from server.transport import arg_check, arg_feedback, mcp_op
 from server.transport._common import validation_errors
 from server.transport.arg_feedback import (
@@ -40,7 +45,9 @@ from server.transport.arg_feedback import (
     required_args,
 )
 from server.transport.lean_results import lean_result
+from tests.unit._credential_fields import credential_fields, models_in
 from tests.unit.nesting_transports import IDENT, probe, wire
+from tests.unit.test_repo_reference_fields import TYPED_FIELDS
 
 
 def _model(name: str) -> Any:
@@ -323,28 +330,16 @@ def _from_example(message: str) -> list[str]:
     return lines[next(n for n, line in enumerate(lines) if line.startswith("example: ")) :]
 
 
-def _models_in(annotation: Any) -> Iterator[type[BaseModel]]:
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        yield annotation
-    for arg in get_args(annotation):
-        yield from _models_in(arg)
-
-
-def _credential_calls(
-    model: type[BaseModel], seen: frozenset[type[BaseModel]]
-) -> Iterator[dict[str, Any]]:
-    """One call for each field of `model`, at any depth, whose name marks a credential and
-    whose type is no Literal or Enum, with the made-up value there. A field of a nested
-    model is sent both in an object and in an array of one."""
-    for name, info in model.model_fields.items():
-        if is_credential(name) and not is_vocabulary(info.annotation):
-            yield {name: _SECRET}
-        for sub in _models_in(info.annotation):
-            if sub in seen:
-                continue
-            for call in _credential_calls(sub, seen | {sub}):
-                yield {name: call}
-                yield {name: [call]}
+def _credential_calls(model: type[BaseModel]) -> Iterator[dict[str, Any]]:
+    """One call for each field of `model`, at any depth, that carries a credential
+    (`credential_fields`), with the made-up value there. A field of a nested model is sent
+    both in an object and in an array of one."""
+    for path in credential_fields(model):
+        *above, name = path.split(".")
+        calls: list[dict[str, Any]] = [{name: _SECRET}]
+        for key in reversed(above):
+            calls = [wrapped for call in calls for wrapped in ({key: call}, {key: [call]})]
+        yield from calls
 
 
 @pytest.mark.parametrize(
@@ -379,8 +374,12 @@ def test_the_example_over_the_endpoint_shows_a_placeholder_for_a_credential(
     """Fails when `POST /mcp` answers a refused call, sent by the op's listed tool or
     through `loom_op`, with an example that shows the value of a credential argument, in
     the text or in `structuredContent`, or without the line that says a value is hidden."""
-    op = dataclasses.replace(OPERATIONS_BY_NAME["tracker.source.rotate"], handler=_never_run)
+    # MCP serves no op that takes a credential: a probe with the rotate's input stands in.
+    op = probe(
+        "probe.tracker_rotate", TrackerSourceRotateInput, TrackerSourceRotateOutput, _never_run
+    )
     transports = wire(monkeypatch, [op])
+    monkeypatch.setitem(OPERATIONS_BY_NAME, op.name, op)  # `loom_op` routes by the registry
 
     async def _defaults(auth: Any, client_name: str | None = None) -> dict[str, str]:
         return dict(IDENT)
@@ -404,16 +403,16 @@ def test_the_example_over_the_endpoint_shows_a_placeholder_for_a_credential(
 
 def test_no_op_input_shows_a_credential_field_in_an_example() -> None:
     """Fails when the example would show the value of a registered op's field, at any
-    depth of its input model, whose name marks a credential and whose type is no Literal
-    or Enum."""
+    depth of its input model, that carries a credential: marked `CREDENTIAL`, or named as
+    one on a type that is no Literal or Enum."""
     checked: set[str] = set()
     for op in OPERATIONS_BY_NAME.values():
-        for call in _credential_calls(op.input_model, frozenset({op.input_model})):
+        for call in _credential_calls(op.input_model):
             checked.add(op.name)
             assert _SECRET not in json.dumps(masked(op.input_model, call)), (op.name, call)
     assert {"tracker.source.rotate", "knowledge.query_history.add"} <= checked
     # The walk reaches a nested model's fields, in an object and in an array.
-    nested = list(_credential_calls(_RotateInput, frozenset({_RotateInput})))
+    nested = list(_credential_calls(_RotateInput))
     assert {"login": {"password": _SECRET}} in nested
     assert {"logins": [{"password": _SECRET}]} in nested
     assert all(_SECRET not in json.dumps(masked(_RotateInput, call)) for call in nested)
@@ -486,7 +485,7 @@ def test_the_name_rule_reads_a_key_in_the_spelling_the_caller_chose(key: str, hi
 def _field_names(model: type[BaseModel], seen: frozenset[type[BaseModel]]) -> Iterator[str]:
     for name, info in model.model_fields.items():
         yield name
-        for sub in _models_in(info.annotation):
+        for sub in models_in(info.annotation):
             if sub not in seen:
                 yield from _field_names(sub, seen | {sub})
 
@@ -766,9 +765,15 @@ _WIDE_KEY = "\U0001f600" * 63 + "\n"
         (("tags", 0), "Input should be a valid string", "tags.0: Input should be a valid string"),
         (("filter", "a b-c"), "Field required", "filter.a b-c: Field required"),
         (("filter", "a\nb"), "Field required", "filter.'a\\nb': Field required"),
-        (("rules",), "Value error, no rule a\r\nb", "rules: 'no rule a\\r\\nb'"),
+        (("rules",), "no rule a\r\nb", "rules: 'no rule a\\r\\nb'"),
         (("filter", _WIDE_KEY), "Field required", f"filter.{_WIDE_KEY!r}: Field required"),
         (("rules",), "é" * 499 + "\n", "rules: (name not shown)"),
+        (
+            ("filter", "team\u3164al\ufe0fpha"),
+            "Field required",
+            "filter.'team\\u3164al\\ufe0fpha': Field required",
+        ),
+        (("rules",), "no rule a\u034fb", "rules: 'no rule a\\u034fb'"),
     ],
     ids=[
         "names-and-indexes",
@@ -777,11 +782,14 @@ _WIDE_KEY = "\U0001f600" * 63 + "\n"
         "a-line-break-in-the-message",
         "a-key-at-its-length-bound",
         "a-message-that-cannot-be-listed",
+        "a-key-that-renders-as-nothing",
+        "a-message-that-renders-as-nothing",
     ],
 )
 def test_an_error_is_one_line_of_the_text(loc: tuple[Any, ...], msg: str, line: str) -> None:
-    """Fails when an error makes more than one line of the text, or when a path or a
-    message whose characters are all printable is not written as it is."""
+    """Fails when an error makes more than one line of the text, when a path or a
+    message that holds a character that renders as nothing is written as it is, or when
+    one whose characters all print and render is not."""
     op = OPERATIONS_BY_NAME["memory.get"]
     arguments = {"org": "o", "namespace": "n", "agent": "a", "memory_key": "k"}
     message, _ = feedback(op, arguments, [{"type": "invalid", "loc": loc, "msg": msg}])
@@ -792,6 +800,17 @@ def test_an_error_is_one_line_of_the_text(loc: tuple[Any, ...], msg: str, line: 
         "required: memory_key",
     ]
     assert [text.partition(":")[0] for text in lines[3:]] == ["optional"]
+
+
+def test_an_unknown_key_is_written_as_a_quoted_name() -> None:
+    """Fails when the `unknown` line writes a key that holds a character that renders as
+    nothing as it is, or when the `unknown` field stops holding the key as sent."""
+    op = OPERATIONS_BY_NAME["memory.get"]
+    key = "memory_ke\u3164y2"
+    message, data = feedback(op, {"org": "o", "namespace": "n", "agent": "a", key: "k"}, [])
+    assert "unknown 'memory_ke\\u3164y2' — did you mean 'memory_key'?" in message.splitlines()
+    assert key not in message
+    assert data["unknown"] == {key: "memory_key"}
 
 
 def test_hidden_and_filled_identity_fields_are_never_named() -> None:
@@ -863,6 +882,278 @@ def test_deep_nested_misspelling_suggests_and_unknown_key_omits_example() -> Non
     near = guesses(_model("memory.apply"), conflict)
     assert near == {"target.filter.tag_any": "target.filter.tags_any"}
     assert example(OPERATIONS_BY_NAME["memory.apply"], conflict, near) is None
+
+
+# ----------------------------------------- a repository reference in the example
+
+# A made-up clone URL with user info, and the same URL as an op reads it.
+_CLONE_URL = "https://ci:made-up@git.example/acme/api.git"
+_URL_READ = "https://git.example/acme/api.git"
+
+
+@pytest.mark.parametrize("loom_op", [False, True], ids=["listed-tool", "wrapper-tool"])
+def test_the_example_over_the_endpoint_shows_a_repository_reference_as_it_is_read(
+    monkeypatch: pytest.MonkeyPatch, loom_op: bool
+) -> None:
+    """Fails when `POST /mcp` answers a `code.why` call that left out `end_line`, sent by
+    the op's listed tool or through `loom_op`, with an example that holds a part of the
+    user info of the URL sent as `repo`, in the text or in `structuredContent`, or with
+    the line that says a value is hidden: the reference is shown as the op reads it. The
+    422 of the same call over HTTP holds no part of the value."""
+    op = dataclasses.replace(OPERATIONS_BY_NAME["code.why"], handler=_never_run)
+    transports = wire(monkeypatch, [op])
+
+    async def _defaults(auth: Any, client_name: str | None = None) -> dict[str, str]:
+        return dict(IDENT)
+
+    monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    arguments = {"repo": _CLONE_URL, "path": "src/a.py", "start_line": 1}
+    response = transports.frames(op, arguments, batch=False, loom_op=loom_op)
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["isError"] is True
+    shown = {"repo": _URL_READ, "path": "src/a.py", "start_line": 1, "end_line": 1}
+    assert result["structuredContent"]["example"] == shown
+    text = result["content"][0]["text"]
+    assert _from_example(text)[0] == f"example: {json.dumps(shown)}"
+    assert HIDDEN_VALUE_LINE not in text
+    answered = json.dumps(response.json())
+    assert "made-up" not in answered and "ci:" not in answered
+    over_http = transports.post(op, arguments)
+    assert over_http.status_code == 422
+    assert "made-up" not in over_http.text and "git.example" not in over_http.text
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"repo": _CLONE_URL, "path": "src/a.py", "start_line": 1, "endline": 9},
+        {"repo_url": _CLONE_URL, "path": "src/a.py", "start_line": 1, "endline": 9},
+    ],
+    ids=["another-key-corrected", "its-own-key-corrected"],
+)
+def test_a_corrected_call_shows_a_repository_reference_as_it_is_read(
+    arguments: dict[str, Any],
+) -> None:
+    """Fails when the example that corrects a misspelled key holds a part of the user info
+    of a URL sent as `repo`, or sent under a misspelled name the example corrects to
+    `repo`, or is followed by the line that says a value is hidden."""
+    message, data = _fail("code.why", arguments)
+    shown = {"repo": _URL_READ, "path": "src/a.py", "start_line": 1, "end_line": 9}
+    assert data["example"] == shown
+    assert _from_example(message) == [f"example: {json.dumps(shown)}"]
+    assert "made-up" not in message and "made-up" not in json.dumps(data)
+
+
+def _reference_calls(
+    model: type[BaseModel], seen: frozenset[type[BaseModel]]
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """(`Model.field`, a call) for each field of `model`, at any depth, that the registry
+    guard lists as read by the rule (`TYPED_FIELDS`), with the made-up URL there: alone,
+    or as the one item of a list field. A field of a nested model is sent in an object
+    or, where the model is a list's item, in an array of one."""
+    for name, info in model.model_fields.items():
+        if f"{model.__name__}.{name}" in TYPED_FIELDS:
+            in_list = "list[" in str(info.annotation)
+            yield f"{model.__name__}.{name}", {name: [_CLONE_URL] if in_list else _CLONE_URL}
+        for sub in models_in(info.annotation):
+            if sub in seen:
+                continue
+            for field, call in _reference_calls(sub, seen | {sub}):
+                yield field, {name: [call] if "list[" in str(info.annotation) else call}
+
+
+def test_no_op_input_shows_the_user_info_of_a_repository_reference_in_an_example() -> None:
+    """Fails when the example would show a part of the user info of a URL under a field
+    of a registered op's input, at any depth, that the op reads by the rule, or when a
+    field the registry guard lists is not reached here. A credential beside it is still
+    hidden, and the call as sent is not changed."""
+    reached: set[str] = set()
+    for op in OPERATIONS_BY_NAME.values():
+        for field, call in _reference_calls(op.input_model, frozenset({op.input_model})):
+            reached.add(field)
+            shown = json.dumps(masked(op.input_model, call))
+            assert "made-up" not in shown and "ci:" not in shown, (op.name, call)
+            assert _URL_READ in shown, (op.name, call)
+    assert reached == TYPED_FIELDS
+    call = {"repos": [_CLONE_URL, 7], "token": _SECRET}
+    assert masked(_model("code.repos"), call) == {"repos": [_URL_READ, 7], "token": "…"}
+    assert call == {"repos": [_CLONE_URL, 7], "token": _SECRET}
+
+
+def test_a_reference_as_sent_is_not_read_before_its_key_is_corrected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the read of the arguments as sent, which counts no character of a
+    string, hands a string to the rule: a value of any length would be read whole."""
+    read: list[str] = []
+
+    def _read(value: str) -> str:
+        read.append(value)
+        return value
+
+    monkeypatch.setattr(arg_feedback, "without_user_info", _read)
+    call = {"repo": _CLONE_URL, "repos": [_CLONE_URL]}
+    assert masked(_model("code.repos"), call, as_sent=True) == call
+    assert read == []
+    with pytest.raises(TooLongToShow):
+        masked(_model("code.repos"), {"repo": "https://ci:" + "made-up" * 60 + "@git.example/a/b"})
+    assert read == []
+
+
+# ------------------------------------------- a legal hold target in the example
+
+# Made-up targets, a repository and a document, and the two as an example shows them.
+_HOLD_TARGETS = [
+    {"kind": "repository", "value": _CLONE_URL},
+    {"kind": "document", "value": "https://ci:made-up@git.example/acme/api"},
+]
+_TARGETS_SHOWN = '[{"kind": "repository", "value": "…"}, {"kind": "document", "value": "…"}]'
+
+
+@pytest.mark.parametrize(
+    ("op_name", "arguments", "shown"),
+    [
+        (
+            "knowledge.legal_hold.place",
+            {"targets": _HOLD_TARGETS},
+            f'{{"targets": {_TARGETS_SHOWN}, "reason": "…"}}',
+        ),
+        (
+            "knowledge.legal_hold.get",
+            {"if_removed": _HOLD_TARGETS},
+            f'{{"if_removed": {_TARGETS_SHOWN}, "hold_id": "…"}}',
+        ),
+        (
+            "knowledge.legal_hold.place",
+            {"targets": _HOLD_TARGETS, "reson": "Matter 14"},
+            f'{{"targets": {_TARGETS_SHOWN}, "reason": "Matter 14"}}',
+        ),
+        (
+            "knowledge.legal_hold.place",
+            {"target": _HOLD_TARGETS, "reason": "Matter 14"},
+            f'{{"targets": {_TARGETS_SHOWN}, "reason": "Matter 14"}}',
+        ),
+        (
+            "knowledge.legal_hold.place",
+            {"targets": [{"kind": "document", "value": "https://git.example/" + "a" * 2028}]},
+            '{"targets": [{"kind": "document", "value": "…"}], "reason": "…"}',
+        ),
+    ],
+    ids=[
+        "place-without-reason",
+        "get-without-hold-id",
+        "another-key-corrected",
+        "its-own-key-corrected",
+        "a-value-at-the-bound",
+    ],
+)
+def test_the_example_shows_a_placeholder_for_the_value_of_a_legal_hold_target(
+    op_name: str, arguments: dict[str, Any], shown: str
+) -> None:
+    """Fails when the example of a refused legal hold call shows the value of a target,
+    in the text or in the typed parts, as the caller wrote the key or as the example
+    corrects it, when a target's `kind` loses its value, when a value of the longest
+    length the field takes leaves the example out, or when the line that says a value is
+    hidden is missing or there twice."""
+    message, data = _fail(op_name, arguments)
+    assert _from_example(message) == [f"example: {shown}", HIDDEN_VALUE_LINE]
+    assert message.count(HIDDEN_VALUE_LINE) == 1
+    assert data["example"] == json.loads(shown)
+    answered = message + json.dumps(data)
+    assert not [part for part in ("made-up", "ci:", "git.example") if part in answered]
+
+
+@pytest.mark.parametrize("loom_op", [False, True], ids=["listed-tool", "wrapper-tool"])
+def test_the_example_over_the_endpoint_shows_a_placeholder_for_the_value_of_a_legal_hold_target(
+    monkeypatch: pytest.MonkeyPatch, loom_op: bool
+) -> None:
+    """Fails when `POST /mcp` answers a `knowledge.legal_hold.place` call that left out
+    `reason`, sent by the op's listed tool or through `loom_op`, with an example that
+    shows the value of a target, in the text or in `structuredContent`, or without the
+    line that says a value is hidden."""
+    op = dataclasses.replace(OPERATIONS_BY_NAME["knowledge.legal_hold.place"], handler=_never_run)
+    transports = wire(monkeypatch, [op])
+
+    async def _defaults(auth: Any, client_name: str | None = None) -> dict[str, str]:
+        return dict(IDENT)
+
+    monkeypatch.setattr(mcp_call, "_caller_defaults", _defaults)
+    response = transports.frames(op, {"targets": _HOLD_TARGETS}, batch=False, loom_op=loom_op)
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["isError"] is True
+    shown = f'{{"targets": {_TARGETS_SHOWN}, "reason": "…"}}'
+    assert result["structuredContent"]["example"] == json.loads(shown)
+    text = result["content"][0]["text"]
+    assert _from_example(text)[:2] == [f"example: {shown}", HIDDEN_VALUE_LINE]
+    assert text.count(HIDDEN_VALUE_LINE) == 1
+    answered = json.dumps(response.json())
+    assert not [part for part in ("made-up", "ci:", "git.example") if part in answered]
+
+
+def _marked_calls(
+    model: type[BaseModel], seen: frozenset[type[BaseModel]]
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """(`Model.field`, a call) for each field of `model`, at any depth, whose metadata
+    holds `EXAMPLE_HIDDEN`, with the made-up URL there. A field of a nested model is sent
+    in an object or, where the model is a list's item, in an array of one."""
+    for name, info in model.model_fields.items():
+        if any(mark is EXAMPLE_HIDDEN for mark in info.metadata):
+            yield f"{model.__name__}.{name}", {name: _CLONE_URL}
+        for sub in models_in(info.annotation):
+            if sub in seen:
+                continue
+            for field, call in _marked_calls(sub, seen | {sub}):
+                yield field, {name: [call] if "list[" in str(info.annotation) else call}
+
+
+def test_the_fields_an_example_hides_by_their_mark_are_the_legal_hold_targets() -> None:
+    """Fails when a field of a registered op's input, at any depth, carries
+    `EXAMPLE_HIDDEN` and is not the value of a legal hold target, when one of the four
+    target lists does not reach that field, or when the example would show a value sent
+    there."""
+    reached: set[str] = set()
+    for op in OPERATIONS_BY_NAME.values():
+        for field, call in _marked_calls(op.input_model, frozenset({op.input_model})):
+            assert field == "HoldTargetInput.value", (op.name, field)
+            (under,) = call
+            reached.add(f"{op.input_model.__name__}.{under}")
+            assert masked(op.input_model, call) == {under: [{"value": "…"}]}, (op.name, call)
+    assert reached == {
+        "KnowledgeLegalHoldPlaceInput.targets",
+        "KnowledgeLegalHoldUpdateInput.add_targets",
+        "KnowledgeLegalHoldUpdateInput.remove_targets",
+        "KnowledgeLegalHoldGetInput.if_removed",
+    }
+
+
+def test_a_legal_hold_target_keeps_what_its_example_does_not_hide() -> None:
+    """Fails when the example hides an empty value or a target's `kind`, shows a
+    credential sent beside the value, or changes the call as sent, when a call with more
+    members than an example has characters gets one, or when the schema of a target's
+    value holds a key beside its type, its bounds and its title."""
+    call = {
+        "targets": [
+            {"kind": "source", "value": ""},
+            {"kind": "repository", "value": _CLONE_URL, "token": _SECRET},
+        ]
+    }
+    as_sent = copy.deepcopy(call)
+    empty, beside = masked(_model("knowledge.legal_hold.place"), call)["targets"]
+    assert empty == {"kind": "source", "value": ""}
+    assert beside["kind"] == "repository" and beside["token"] == "…"
+    assert call == as_sent
+    message, data = _fail(
+        "knowledge.legal_hold.place", {"targets": [{"kind": "source", "value": "docs"}] * 320}
+    )
+    assert "example" not in data and "example:" not in message
+    assert HoldTargetInput.model_json_schema()["properties"]["value"] == {
+        "maxLength": 2048,
+        "minLength": 1,
+        "title": "Value",
+        "type": "string",
+    }
 
 
 # ---------------------------------------------------- over the MCP transport
@@ -954,6 +1245,57 @@ def test_a_refused_write_names_its_args(monkeypatch: pytest.MonkeyPatch) -> None
     assert result["isError"] is True and not ran
     text = result["content"][0]["text"]
     assert "'block' → 'block_key'" in text and "optional: block_key" in text
+
+
+_SET_CALL = {"org": "o", "namespace": "n", "agent": "a", "memory_key": "k"}
+
+
+@pytest.mark.parametrize(
+    ("key", "written"),
+    [
+        ("valu\u3164e", "'valu\\u3164e'"),
+        ("va'lue", "'va\\x27lue'"),
+        ('va"lue', "'va\\x22lue'"),
+        ("value\u115f", "'value\\u115f'"),
+    ],
+    ids=[
+        "a-character-that-renders-as-nothing",
+        "a-quote-mark",
+        "a-double-quote-mark",
+        "a-filler-at-the-end",
+    ],
+)
+def test_an_unknown_argument_is_named_as_a_quoted_name(key: str, written: str) -> None:
+    """Fails when the refusal of a write writes an unknown key that holds a quote mark or
+    a character that renders as nothing as it is, or when `ignored_args` or
+    `did_you_mean` stops holding the key as sent."""
+    op = OPERATIONS_BY_NAME["memory.set"]
+    refused = arg_check.refusal(op, arg_check.ignored_block(op, {**_SET_CALL, key: "v"}))
+    assert refused is not None
+    message = refused["message"]
+    assert written == quoted_name(key)
+    assert message == (
+        f"memory.set has no argument {written}; did you mean {written} → 'value'? "
+        "Nothing was written."
+    )
+    assert strip_invisible(message) == message and '"' not in message
+    assert refused["ignored_args"] == [key]
+    assert refused["did_you_mean"] == {key: "value"}
+
+
+def test_an_unknown_argument_too_long_to_quote_is_not_shown() -> None:
+    """Fails when the refusal of a write holds an unknown key whose quoted form is past
+    the bound on a listed name, or when `ignored_args` stops holding the key as sent."""
+    op = OPERATIONS_BY_NAME["memory.set"]
+    key = "value_" + "'" * 600
+    refused = arg_check.refusal(op, arg_check.ignored_block(op, {**_SET_CALL, key: "v"}))
+    assert refused is not None
+    assert refused["message"] == (
+        "memory.set has no argument (name not shown); did you mean "
+        "(name not shown) → 'value'? Nothing was written."
+    )
+    assert refused["ignored_args"] == [key]
+    assert refused["did_you_mean"] == {key: "value"}
 
 
 # ------------------------------------------------------------ loom_op help

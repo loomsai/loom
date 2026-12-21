@@ -110,7 +110,7 @@ from itertools import groupby
 from typing import Any
 
 from server.code.app.anchor_reads import Cursor
-from server.core import ch_params
+from server.core import ch_params, governance_journal
 from server.core.ch import set_query_tag
 from server.core.datetimes import naive_utc_now
 from server.core.past_time import record_bound_ns
@@ -267,6 +267,7 @@ async def _purge_namespace(
     uris = sorted({k[3] for k in keys})
     purgeable: dict[str, store.Purgeable] = {}
     try:
+        holds = await legal_holds.held_params_of(org, [namespace]) if held else None
         for addresses in ch_params.chunks(uris):
             purgeable |= await store.purgeable_documents(
                 ch,
@@ -275,7 +276,7 @@ async def _purge_namespace(
                 addresses,
                 deleted_before=bounds.deleted_before,
                 written_before=bounds.written_before,
-                held=held,
+                holds=holds,
             )
     # With `held` the statement reads the holds: unread, the namespace's versions stay.
     except Exception as e:
@@ -434,6 +435,7 @@ async def purge_document_tombstones(ch: _CHClient, *, until: float) -> int:
     for org in orgs[first:] + orgs[:first]:
         try:
             held_ns = sorted(await legal_holds.namespaces_with_active_holds(org))
+            holds = await legal_holds.held_params_of(org, held_ns) if held_ns else None
         except HoldsUnreadable as e:  # the org's tombstones stay until its holds read
             pass_context.note_failure(e, "legal holds")
             continue
@@ -446,11 +448,11 @@ async def purge_document_tombstones(ch: _CHClient, *, until: float) -> int:
                 pass_context.check_stop()
                 try:
                     after, n = await document_purge.purge_page(
-                        org, table, after, held_ns=held_ns, ch=ch
+                        org, table, after, holds=holds, ch=ch
                     )
-                # With held_ns the statement reads the holds: unread, the org's tombstones stay.
+                # With holds the statement reads them: unread, the org's tombstones stay.
                 except Exception as e:
-                    if not held_ns:
+                    if not holds:
                         raise
                     pass_context.note_failure(e, "legal holds")
                     after, holds_read = start, False
@@ -500,7 +502,7 @@ async def run_pass(ch: _CHClient | None = None) -> dict[str, Any]:
     window_s = int(settings.knowledge_retired_version_purge_seconds)
     until = time.monotonic() + pass_deadline_seconds(WORKER) * _BUDGET_SHARE
     ch = ch or _default_client()
-    with record_pass(WORKER) as rec:
+    with record_pass(WORKER) as rec, governance_journal.not_journalled("knowledge.retired_purge"):
         if not window_s:
             result = Purged(swept=True)  # every version is kept: no statement
         else:

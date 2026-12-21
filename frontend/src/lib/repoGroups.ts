@@ -1,6 +1,8 @@
-import type { CodeRepoSummary } from "../api";
+import type { CodeRepoSummary, WhoAmI } from "../api";
 import { GROUP_NAME_PATTERN, MAX_GROUP_MEMBERS, MIN_GROUP_MEMBERS, type RepositoryGroup } from "../api/repoGroups";
 import { needsMaintainer } from "./callReason";
+import { serverDecides } from "./namespaceRole";
+import { rolePerRow } from "./role";
 import { andList } from "./format";
 import type { JoinState } from "./joinActions";
 import { branchOrder, branchState } from "./repositoryCard";
@@ -62,14 +64,18 @@ function notMaintained(members: readonly string[], byNs: ReposByNamespace): stri
 export const repositories = (n: number) => `${n} repositor${n === 1 ? "y" : "ies"}`;
 
 /** Why the caller cannot edit or delete `g`, or null when the server says it maintains
- *  every member. */
-export function changeReason(g: RepositoryGroup, byNs: ReposByNamespace): string | null {
+ *  every member. A token whose role is its own on each repository (`rolePerRow`) is told the
+ *  server decides, as `needsRole` tells it where its role there is not read. */
+export function changeReason(g: RepositoryGroup, byNs: ReposByNamespace, whoami: WhoAmI | null): string | null {
   if (g.maintainer) return null;
   if (g.hidden_members > 0)
     return `This group holds ${repositories(g.hidden_members)} you cannot see; only someone who maintains every member can change it.`;
   const labels = notMaintained(g.members, byNs);
-  if (labels.length === 1) return needsMaintainer(labels[0]);
-  if (labels.length > 1) return `Needs maintainer on ${andList(labels)}. A maintainer of each can grant that.`;
+  if (labels.length === 1) return needsMaintainer(labels[0], whoami);
+  if (labels.length > 1)
+    return whoami && rolePerRow(whoami)
+      ? serverDecides(andList(labels))
+      : `Needs maintainer on ${andList(labels)}. A maintainer of each can grant that.`;
   // The page's rows say every named member is maintained; the server counts one no longer
   // indexed, or read a newer grant.
   return "Only someone who maintains every member of this group can change it.";

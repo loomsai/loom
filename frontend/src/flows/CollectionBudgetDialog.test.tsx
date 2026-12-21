@@ -199,7 +199,11 @@ it.each(["viewer", "writer"] as const)(
     const trigger = screen.getByRole("button", { name: "Actions for col-a" });
     trigger.focus();
     await userEvent.keyboard("{ArrowDown}");
-    const budget = await screen.findByRole("menuitem", { name: "Budget…" });
+    // Settings… comes first, unavailable too; the next arrow reaches Budget….
+    const settings = await screen.findByRole("menuitem", { name: "Settings…" });
+    await waitFor(() => expect(settings).toHaveFocus());
+    await userEvent.keyboard("{ArrowDown}");
+    const budget = screen.getByRole("menuitem", { name: "Budget…" });
     await waitFor(() => expect(budget).toHaveFocus());
     expect(budget).toHaveAttribute("aria-disabled", "true");
     expect(budget).toHaveAccessibleDescription("Needs admin on col-a. An admin of it can grant that.");

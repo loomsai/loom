@@ -11,10 +11,19 @@ import json
 import pytest
 
 import server.identity.app.namespace_membership as membership
+from server.identity.app.namespace_autoregister import AUTO_REGISTER_TAG
 from server.settings import settings
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
 
 _PARAMS = {"org": "acme", "subs": ["kim", "kim@acme.dev"], "visitors": ["kim", "kim@acme.dev"]}
+_OWNED = {**_PARAMS, "owner": "kim@acme.dev", "marker": AUTO_REGISTER_TAG}
+# The membership read alone, and with its owned arm as `namespace.list_mine` sends it: the
+# grant rows each answers are the same.
+_STATEMENTS = pytest.mark.parametrize(
+    ("sql", "params"),
+    [(membership._MEMBERSHIP_SQL, _PARAMS), (membership._MEMBERSHIP_OWNED_SQL, _OWNED)],
+    ids=["grants", "with-owned"],
+)
 
 
 def _grant(namespace: str, role: str) -> str:
@@ -26,7 +35,10 @@ def _grant(namespace: str, role: str) -> str:
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
-def test_a_grant_on_a_namespace_without_a_directory_row_is_listed() -> None:
+@_STATEMENTS
+def test_a_grant_on_a_namespace_without_a_directory_row_is_listed(
+    sql: str, params: dict[str, object]
+) -> None:
     setup = [
         ddl("namespace_grants"),
         ddl("namespaces"),
@@ -38,7 +50,7 @@ def test_a_grant_on_a_namespace_without_a_directory_row_is_listed() -> None:
         "('acme', 'team-private', 'kim@acme.dev', true, 'memory'), "
         "('acme', 'retired', 'kim@acme.dev', false, 'memory')",
     ]
-    rows = run(setup, membership._MEMBERSHIP_SQL, _PARAMS)
+    rows = run(setup, sql, params)
     by_ns = {r["namespace"]: r for r in rows}
     # The deactivated namespace stays out; the one with no directory row is in.
     assert set(by_ns) == {"team-private", "code-acme-private"}
@@ -48,18 +60,18 @@ def test_a_grant_on_a_namespace_without_a_directory_row_is_listed() -> None:
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
-def test_without_join_use_nulls_the_grant_is_dropped() -> None:
+@_STATEMENTS
+def test_without_join_use_nulls_the_grant_is_dropped(sql: str, params: dict[str, object]) -> None:
     setup = [ddl("namespace_grants"), ddl("namespaces"), ddl("namespace_visits")]
     setup.append(_grant("code-acme-private", "viewer"))
-    plain = membership._MEMBERSHIP_SQL.replace("SETTINGS join_use_nulls = 1", "")
-    assert run(setup, plain, _PARAMS) == []
-    assert [r["namespace"] for r in run(setup, membership._MEMBERSHIP_SQL, _PARAMS)] == [
-        "code-acme-private"
-    ]
+    plain = sql.replace("SETTINGS join_use_nulls = 1", "")
+    assert run(setup, plain, params) == []
+    assert [r["namespace"] for r in run(setup, sql, params)] == ["code-acme-private"]
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
-def test_a_visit_under_another_spelling_clears_is_new() -> None:
+@_STATEMENTS
+def test_a_visit_under_another_spelling_clears_is_new(sql: str, params: dict[str, object]) -> None:
     setup = [
         ddl("namespace_grants"),
         ddl("namespaces"),
@@ -71,12 +83,13 @@ def test_a_visit_under_another_spelling_clears_is_new() -> None:
         "INSERT INTO loom.namespace_visits (org, namespace, subject, last_seen_at) VALUES "
         "('acme', 'team-a', 'kim', now())",
     ]
-    rows = {r["namespace"]: r["is_new"] for r in run(setup, membership._MEMBERSHIP_SQL, _PARAMS)}
+    rows = {r["namespace"]: r["is_new"] for r in run(setup, sql, params)}
     assert rows == {"team-a": 0, "team-b": 1}
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
-def test_a_grant_stored_in_another_case_is_listed() -> None:
+@_STATEMENTS
+def test_a_grant_stored_in_another_case_is_listed(sql: str, params: dict[str, object]) -> None:
     setup = [
         ddl("namespace_grants"),
         ddl("namespaces"),
@@ -85,7 +98,7 @@ def test_a_grant_stored_in_another_case_is_listed() -> None:
         "granted_by, version, status) VALUES "
         "('acme', 'team-public', 'Kim@Acme.dev', 'viewer', now(), 'op', 1, 'active')",
     ]
-    rows = run(setup, membership._MEMBERSHIP_SQL, _PARAMS)
+    rows = run(setup, sql, params)
     assert [r["namespace"] for r in rows] == ["team-public"]
 
 
@@ -178,7 +191,8 @@ async def test_a_repository_listed_only_in_the_config_is_never_where_a_token_sav
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
-def test_a_grant_row_carries_the_directory_title() -> None:
+@_STATEMENTS
+def test_a_grant_row_carries_the_directory_title(sql: str, params: dict[str, object]) -> None:
     setup = [
         ddl("namespace_grants"),
         ddl("namespaces"),
@@ -188,6 +202,35 @@ def test_a_grant_row_carries_the_directory_title() -> None:
         "INSERT INTO loom.namespaces (org, namespace, owner_email, active, kind, title) VALUES "
         "('acme', 'col-research', 'kim@acme.dev', true, 'collection', 'Research')",
     ]
-    by_ns = {r["namespace"]: r for r in run(setup, membership._MEMBERSHIP_SQL, _PARAMS)}
+    by_ns = {r["namespace"]: r for r in run(setup, sql, params)}
     assert by_ns["col-research"]["title"] == "Research"
     assert by_ns["team-private"]["title"] == ""  # no directory row
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
+def test_the_owned_arm_lists_the_owners_live_marked_rows_alone() -> None:
+    """The owned arm adds a row (`owned = 1`, no role) for each live namespace whose newest
+    version names the caller, as spelled, as its owner and carries the first write's marker,
+    while the grant arm still lists a grant on a namespace with no directory row."""
+    marked = f"['{AUTO_REGISTER_TAG}']"
+    setup = [
+        ddl("namespace_grants"),
+        ddl("namespaces"),
+        ddl("namespace_visits"),
+        _grant("code-acme-private", "viewer"),
+        "INSERT INTO loom.namespaces (org, namespace, owner_email, active, tags, updated_at) "
+        "VALUES "
+        f"('acme', 'mine', 'kim@acme.dev', true, {marked}, now()), "
+        f"('acme', 'theirs', 'ann@acme.dev', true, {marked}, now()), "
+        "('acme', 'plain', 'kim@acme.dev', true, [], now()), "
+        f"('acme', 'gone', 'kim@acme.dev', false, {marked}, now()), "
+        f"('acme', 'spelled', 'Kim@Acme.dev', true, {marked}, now()), "
+        f"('beta', 'other-org', 'kim@acme.dev', true, {marked}, now()), "
+        f"('acme', 'changed', 'kim@acme.dev', true, {marked}, now() - 60)",
+        "INSERT INTO loom.namespaces (org, namespace, owner_email, active, tags, updated_at) "
+        "VALUES ('acme', 'changed', 'kim@acme.dev', true, [], now())",
+    ]
+    rows = run(setup, membership._MEMBERSHIP_OWNED_SQL, _OWNED)
+    owned = [(r["namespace"], r["role"], r["owner_email"]) for r in rows if r["owned"]]
+    assert owned == [("mine", "", "kim@acme.dev")]
+    assert [r["namespace"] for r in rows if not r["owned"]] == ["code-acme-private"]

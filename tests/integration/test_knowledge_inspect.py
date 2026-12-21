@@ -283,9 +283,9 @@ async def test_inspect_reports_formats_revisions_chunks_and_decisions(
     # The namespace total counts the guide's decisions whether or not it is listed.
     decided = out["decisions"]["all_documents"]["decided"]
     proposed = out["decisions"]["all_documents"]["proposed"]
-    counts = ("total", "confirmed", "unconfirmed", "source_changed", "outcome_known")
-    assert tuple(decided[k] for k in counts) == (3, 1, 2, 1, 0)
-    assert tuple(proposed[k] for k in counts) == (1, 0, 1, 0, 0)
+    counts = ("total", "confirmed", "pinned", "unconfirmed", "source_changed", "outcome_known")
+    assert tuple(decided[k] for k in counts) == (3, 0, 1, 2, 1, 0)
+    assert tuple(proposed[k] for k in counts) == (1, 0, 0, 1, 0, 0)
     assert [m["code"] for m in out["memory_findings"]] == ["oversized_values", "episodic_blobs"]
 
     # With room for every document, each carries its own chunks and decisions.
@@ -316,7 +316,7 @@ async def test_inspect_reports_formats_revisions_chunks_and_decisions(
     g = listed[guide]
     assert (g["title"], g["retired_versions"], g["chunks"]["versions"]) == ("Guide", 1, 1)
     assert g["chunks"]["unembedded"] == 1 and g["chunks"]["searchable"] == 1
-    assert tuple(g["decisions"]["decided"][k] for k in counts) == (3, 1, 2, 1, 0)
+    assert tuple(g["decisions"]["decided"][k] for k in counts) == (3, 0, 1, 2, 1, 0)
     assert g["decisions"]["proposed"]["total"] == 1
     assert listed["docs/notes.md"]["chunks"]["versions"] == 2
     assert listed["docs/notes.md"]["decisions"]["decided"]["total"] == 0

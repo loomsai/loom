@@ -90,7 +90,10 @@ async def test_a_source_s_copy_names_the_topic_of_its_map_in_the_mirror(
     copy = source_listing._public({**stored, "ingested_format": "transcript"}, _Item())  # type: ignore[arg-type]
     # Served as text no extraction checks, read where it is stored.
     assert copy["ingested_format"] == ""
+    assert copy["stored_at"] == ("mirror", "zoom://m/1")
+    assert copy["stored_format"] == "transcript"
     pdf = source_listing._public({**stored, "ingested_format": "pdf"}, _Item())  # type: ignore[arg-type]
+    assert pdf["stored_format"] == "pdf"
     topics = await document_reads._list_topics("acme", [copy, pdf])
     assert topics == {("team", "zoom://m/copy"): "Weekly sync"}
     assert reads == [[("mirror", "zoom://m/1", 2)]]

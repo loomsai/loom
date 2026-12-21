@@ -18,13 +18,14 @@ import httpx
 import pytest
 from loom_source_worker import service_backend
 from loom_source_worker._mcp_transport import resolve_public_address
+from loom_source_worker.loom_client import HttpLoom, LoomOps
 from loom_source_worker.readers import table as table_reader
 from loom_source_worker.readers.table import TableSource, kept_tags
 from loom_source_worker.service_backend import Profile, ServiceBackend, parse_profile
 from loom_source_worker.sync import SyncLimits, TurnReport, run_turn
 from loom_source_worker.sync_types import Page, ReaderError, SourceReader
 from table_fakes import BINDING, ORIGIN, PIN, START_MS, Row, Table, document, profile, secret
-from turn_fakes import Loom
+from turn_fakes import Loom, over_http
 
 _LIMITS = {
     "max_execution_time": "30",
@@ -109,20 +110,36 @@ class _Held(Loom):
         return {"status": "ok", "next_due_s": 900, "source_id": "source-1", "retired": len(gone)}
 
 
-async def _turn(loom: _Held, table: Table, held: Profile, **limits: int) -> TurnReport:
-    """One turn of the engine over the reader class the backend builds for `held`."""
+async def _turn(
+    loom: _Held, table: Table, held: Profile, *, http: bool = False, **limits: int
+) -> TurnReport:
+    """One turn of the engine over the reader class the backend builds for `held`. With
+    `http`, its ops reach `loom` through the worker's HTTP client, which writes each as
+    the JSON it sends the server."""
     backend = ServiceBackend(
         [held], {"table": partial(TableSource, transport=table, resolve=table.resolve)}
     )
     loom.digest = held.digest
-    return await run_turn(
-        loom,
-        backend,
-        readers=backend.readers,
-        digests=backend.digests,
-        limits=SyncLimits(**limits),
-        now=asyncio.get_running_loop().time,
-    )
+    ops: LoomOps = loom
+    if http:
+        ops = HttpLoom(
+            origin="https://loom.example",
+            org=loom.org,
+            token=lambda: "token",
+            transport=over_http(loom),
+        )
+    try:
+        return await run_turn(
+            ops,
+            backend,
+            readers=backend.readers,
+            digests=backend.digests,
+            limits=SyncLimits(**limits),
+            now=asyncio.get_running_loop().time,
+        )
+    finally:
+        if isinstance(ops, HttpLoom):
+            await ops.aclose()
 
 
 async def test_a_binding_outside_the_profiles_namespaces_or_items_is_refused_before_any_request(
@@ -489,7 +506,8 @@ async def test_a_cut_body_or_an_exception_in_the_body_is_upstream_unavailable(
 ) -> None:
     """Fails when an answer that was cut, that an exception ended, that names another
     count of rows than it holds or that is no success lists a row, when a redirect is
-    followed, or when an origin that asks for a wait is not reported as one."""
+    followed, or when an origin that asks for a wait is not reported as one, a removal
+    check's included."""
     table = Table(_rows(1))
     table.instead[("listing", 1)] = answer
     reader = table.reader(profile(password))
@@ -502,6 +520,17 @@ async def test_a_cut_body_or_an_exception_in_the_body_is_upstream_unavailable(
     table = Table(_rows(1))
     table.instead[("body", 1)] = answer
     assert await _refused(table.reader(profile(password)).fetch("row-1", deadline=_soon())) == code
+
+    # A removal check reads it as `unknown`, but for a wait, which ends the turn.
+    table = Table(_rows(1))
+    reader = table.reader(profile(password, "deleted"))
+    await _pages(reader)
+    table.instead[("marks", 1)] = answer
+    checked = reader.removed("row-1", deadline=_soon())
+    if code == "rate_limited":
+        assert await _refused(checked) == code
+    else:
+        assert await checked == "unknown"
 
 
 @pytest.mark.parametrize(
@@ -761,6 +790,175 @@ async def test_a_row_over_the_upload_bound_is_counted_and_the_turn_goes_on(
     assert puts["row-3"]["modified_at"] == "2026-01-06T00:00:00+00:00"
     # A link the put stores is uploaded as the row has it.
     assert table_reader._link("https://example.com/a?b=c#d") == "https://example.com/a?b=c#d"
+
+
+_CONTACT = {"email": "Pat@Example.com", "phone": "+1 555 0100"}
+
+
+async def test_a_row_profile_reads_and_sends_only_the_columns_it_keeps(password: Path) -> None:
+    """Fails when a column the field profile does not keep is read from the table or
+    reaches a put, when a kept value leaves unredacted, or when a row without a kept
+    body is not sent as the rendering of its record."""
+    rows = _rows(2, title="Row title", extra={"contact": _CONTACT, "notes": "call back"})
+    fields = {"keep": ["item_id", "title", "contact.email"], "redact": {"contact.email": "domain"}}
+    table, loom = Table(rows), _Held()
+    report = await _turn(loom, table, profile(password, "tags", fields=fields))
+    assert (report.error, report.counts["uploaded"]) == ("", 2)
+    # The phone of each row; a column the profile does not keep is never read.
+    assert (report.counts["fields_dropped"], report.counts["redactions_domain"]) == (2, 2)
+    statement = next(text for kind, text, _ in table.sent if kind == "body")
+    for column in ("`body`", "`link`", "`tags`", "`notes`"):
+        assert column not in statement, column
+    puts = {put["document_id"]: put for put in loom.sent("put")}
+    # The record's columns in the sorted order of the columns the keep paths name, which
+    # the statement selects them in, not the order the paths are written in.
+    assert puts["row-1"]["payload"] == (
+        "contact.email: example.com\nitem_id: row-1\ntitle: Row title"
+    )
+    assert (puts["row-1"]["title"], puts["row-1"]["mime_type"]) == ("Row title", "text/plain")
+    assert puts["row-1"]["tags"] == []
+    sent = json.dumps(loom.sent("put"))
+    for left_out in ("Pat@", "555", "call back", "whole text"):
+        assert left_out not in sent, left_out
+
+
+async def test_a_kept_body_is_the_text_and_a_row_the_profile_refuses_is_not_sent(
+    password: Path,
+) -> None:
+    """Fails when a kept body column is not the copy's text, a redacted title leaves as
+    it was, or a row the profile cannot be applied to is sent or ends the turn."""
+    rows = _rows(2, title="Row title", extra={"contact": {"email": "Pat@Example.com"}})
+    rows[1].extra = {"contact": "Pat@Example.com"}
+    fields = {
+        "keep": ["item_id", "title", "body", "contact"],
+        "redact": {"title": "mask", "contact.email": "mask"},
+    }
+    table, loom = Table(rows), _Held()
+    report = await _turn(loom, table, profile(password, body_format="markdown", fields=fields))
+    assert (report.error, report.counts["uploaded"], report.counts["failed"]) == ("", 1, 0)
+    assert report.counts["profile_refused"] == 1
+    (put,) = loom.sent("put")
+    assert (put["document_id"], put["payload"]) == ("row-1", "The whole text of row 1.")
+    assert (put["title"], put["mime_type"]) == ("masked", "text/markdown")
+    assert "Pat@" not in json.dumps(put)
+
+
+@pytest.mark.parametrize("left", ["notes", "body"])
+async def test_a_row_whose_kept_columns_pass_the_text_bound_is_too_large_alone(
+    password: Path, monkeypatch: pytest.MonkeyPatch, left: str
+) -> None:
+    """Fails when a row whose kept columns take more than the text bound together as JSON
+    is read whole, which an answer past MAX_RESULT_BYTES turns into `upstream_unavailable`
+    at that row on every turn, instead of counting that one row `too_large` with the turn
+    going on: a kept column other than the body past the bound alone, or the body and
+    another kept column each under it alone. The bound is the JSON the answer writes,
+    not the bytes the columns hold: an array of an enum with a long name holds a byte an
+    element and writes that name."""
+    monkeypatch.setattr(table_reader, "MAX_TEXT_BYTES", 100)
+    rows = _rows(2, extra={"notes": "A note."})
+    rows[0].extra = {"notes": "n" * (101 if left == "notes" else 50)}
+    if left == "body":
+        rows[0].body = "b" * 50
+    table, loom = Table(rows), _Held()
+    held = profile(password, fields={"keep": ["item_id", "body", "notes"]})
+    report = await _turn(loom, table, held)
+    assert (report.error, report.listing) == ("", "complete")
+    assert (report.counts["too_large"], report.counts["uploaded"]) == (1, 1)
+    assert [put["document_id"] for put in loom.sent("put")] == ["row-2"]
+    statement = next(text for kind, text, _ in table.sent if kind == "body")
+    assert statement.count("defaultValueOfArgumentType(") == 3
+    kept = ", ".join(f"`feed`.`documents`.`{name}`" for name in ("body", "item_id", "notes"))
+    bound = f"length(toJSONString(tuple({kept}))) > {{text_bytes:UInt64}}"
+    assert statement.count(bound) == 4 and "byteSize(" not in statement
+    assert {values["text_bytes"] for values in table.of("body")} == {"100"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [None, {"keep": ["item_id", "body"]}, {"keep": ["item_id", "notes"]}],
+    ids=["body", "kept-body", "rendered"],
+)
+async def test_a_row_whose_text_is_not_utf8_fails_alone(
+    password: Path, fields: dict[str, Any] | None
+) -> None:
+    """Fails when half of a surrogate pair in a row's text, which ClickHouse's answer
+    carries as the bytes the table holds, ends the turn instead of failing that one row:
+    in the body, in a kept body column, or in a kept column the text is rendered from."""
+    rows = _rows(2, extra={"notes": "A note."})
+    rows[0].body = "half \ud800 of a pair"
+    rows[0].extra = {"notes": "half \ud800 of a pair"}
+    table, loom = Table(rows), _Held()
+    held = profile(password) if fields is None else profile(password, fields=fields)
+    report = await _turn(loom, table, held)
+    assert (report.error, report.listing) == ("", "complete")
+    assert (report.counts["failed"], report.counts["uploaded"]) == (1, 1)
+    assert [put["document_id"] for put in loom.sent("put")] == ["row-2"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [None, {"keep": ["item_id", "title", "body", "link", "tags"]}],
+    ids=["unprofiled", "profiled"],
+)
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("title", "half \ud800 of a pair"),
+        ("link", "https://docs.example.com/\ud800"),
+        ("tags", ["area/\ud800"]),
+        ("revision", "sha-\ud800"),
+    ],
+    ids=["title", "link", "tag", "revision"],
+)
+@pytest.mark.parametrize("stored", [None, "sha-0"], ids=["new", "held"])
+async def test_a_row_whose_title_link_tag_or_revision_is_not_utf8_fails_alone(
+    password: Path, fields: dict[str, Any] | None, column: str, value: Any, stored: str | None
+) -> None:
+    """Fails when half of a surrogate pair in a row's title, link, tag or revision, which
+    ClickHouse's answer carries as the bytes the table holds, ends the turn instead of
+    failing that one row: the put's JSON cannot write it, and the engine folds a field
+    profile into a listed revision before any fetch. A listed revision that is no UTF-8
+    is none, and a copy the source holds of the row stays as it is: the removal check
+    finds the row present."""
+    rows = _rows(2, revision="sha-1", tags=["area/search"])
+    setattr(rows[0], column, value)
+    table, loom = Table(rows), _Held()
+    if stored is not None:
+        # Older than any revision the row lists, so the row is fetched.
+        loom.copies["row-1"] = stored
+    held = profile(password, "revision", "tags", **({} if fields is None else {"fields": fields}))
+    report = await _turn(loom, table, held, http=True)
+    assert (report.error, report.listing) == ("", "complete")
+    assert (report.counts["failed"], report.counts["uploaded"]) == (1, 1)
+    assert [put["document_id"] for put in loom.sent("put")] == ["row-2"]
+    assert (loom.retired, loom.copies.get("row-1")) == ([], stored)
+    (page,) = await _pages(table.reader(held))
+    listed = "" if column == "revision" else "sha-1"
+    assert [item.revision for item in page.items] == [listed, "sha-1"]
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf")])
+async def test_a_row_whose_rendering_would_write_a_non_finite_number_fails_alone(
+    password: Path, number: float
+) -> None:
+    """Fails when NaN or an infinity in a kept column the text is rendered from, which
+    an answer's JSON may carry as a token, ends the turn instead of failing that one
+    row."""
+    rows = _rows(2, extra={"notes": "A note."})
+    rows[0].extra = {"notes": number}
+    table, loom = Table(rows), _Held()
+    report = await _turn(loom, table, profile(password, fields={"keep": ["item_id", "notes"]}))
+    assert (report.error, report.listing) == ("", "complete")
+    assert (report.counts["failed"], report.counts["uploaded"]) == (1, 1)
+    assert [put["document_id"] for put in loom.sent("put")] == ["row-2"]
+
+
+@pytest.mark.parametrize("keep", [["item_id", "contact-info"], ["item_id", "1st.email"]])
+def test_a_row_profile_keeps_columns_by_their_names(password: Path, keep: list[str]) -> None:
+    held = profile(password, fields={"keep": keep})
+    with pytest.raises(ValueError):
+        TableSource(held)
+    TableSource(profile(password, fields={"keep": ["item_id", "contact.email"]}))
 
 
 async def test_a_private_address_is_refused_unless_the_profile_allows_it(password: Path) -> None:

@@ -530,6 +530,12 @@ def render(category: str, template: str, relations: Any, rng: random.Random) -> 
     return Note("", category, text, entities, rels, (Relation(spans[h], t, spans[o]),), form)
 
 
+def note_slug(note: Note) -> str:
+    """The note's id as a namespace name takes it: `cue_free-person-001` as
+    `cue-free-person-001`."""
+    return note.id.replace("_", "-")
+
+
 def _unique(
     category: str, templates: Any, count: int, rng: random.Random, seen: set[str], label: str
 ) -> list[Note]:
@@ -1420,7 +1426,8 @@ class LoomExtractArm:
     def extract(self, text: str) -> Extraction:
         note = self._by_text[text]
         # Per arm too: arms run in one invocation must not read each other's triples.
-        namespace = f"{self._run}-{self.name}" + ("" if self._shared else f"-{note.id}")
+        # A note id such as `cue_free-person-001` takes hyphens, as a namespace name does.
+        namespace = f"{self._run}-{self.name}" + ("" if self._shared else f"-{note_slug(note)}")
         if namespace not in self._registered:
             self._registered.append(namespace)
             self.register(namespace)
@@ -1662,7 +1669,7 @@ def check_retire(notes: list[Note], args: argparse.Namespace) -> dict[str, Any]:
     # The block erases the namespace of a note the check stops inside, before its last step.
     with loom.erasing():
         for note in (n for n in notes if len(n.relations) >= 2):
-            namespace, key = f"{args.loom_run}-retire-{note.id}", f"note-{note.id}"
+            namespace, key = f"{args.loom_run}-retire-{note_slug(note)}", f"note-{note.id}"
             written, dropped = list(note.relations), [note.relations[0]]
             seed = note.text[note.relations[0].head.start : note.relations[0].head.end]
             reads: dict[str, GraphRead] = {}

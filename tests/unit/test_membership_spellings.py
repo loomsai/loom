@@ -33,6 +33,7 @@ def _wired(
         tmp_path,
         ddl("namespaces"),
         ddl("sso_links"),
+        ddl("person_aliases"),
         ddl("namespace_grants"),
         "INSERT INTO loom.namespaces (org, namespace, kind, join_policy, active, created_at,"
         f" updated_at) VALUES ('{ORG}', '{NS}', 'memory', '{policy}', 1, now(), now())",

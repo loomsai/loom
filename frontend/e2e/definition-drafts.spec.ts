@@ -19,7 +19,7 @@ test("disconnecting with the connect form open returns focus to the disclosure",
     connected = false;
     await route.fulfill({ json: { removed: true } });
   });
-  await page.goto("/library");
+  await page.goto("/documents");
   const disclosure = page.getByRole("button", { name: "Query history", exact: true });
   await disclosure.click();
   await page.getByRole("button", { name: "Connect query history", exact: true }).click();
@@ -82,7 +82,7 @@ for (const width of [1400, 375]) {
       connected = false;
       await route.fulfill({ json: { removed: true } });
     });
-    await page.goto("/library");
+    await page.goto("/documents");
     await page.getByRole("button", { name: "Draft definition for How is revenue measured?" }).click();
     await expect(page.getByRole("button", { name: "Draft definition for How is revenue measured?" })).toBeDisabled();
     await expect(page.getByRole("status").filter({ hasText: "Review the draft" })).toBeVisible();

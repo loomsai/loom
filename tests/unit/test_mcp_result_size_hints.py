@@ -21,7 +21,7 @@ import pytest
 
 from server.cli import install
 from server.code.domain.scope import reset_code_scope, set_code_scope
-from server.code.domain.units import LARGE_REPLY_TOOLS, RESULT_SIZE_HINT_CHARS
+from server.code.domain.units import LARGE_REPLY_TOOLS, result_size_hint_chars
 from server.identity.app import token_clients
 from server.settings import settings
 from server.transport import mcp_tools as mt
@@ -60,7 +60,7 @@ def test_only_the_long_reply_tools_carry_the_size_hint(
     tools = _listing(toolset, code, profile)
     hinted = {t["name"] for t in tools if HINT in t.get("_meta", {})}
     assert hinted == {t["name"] for t in tools} & set(LARGE_REPLY_TOOLS)
-    assert all(t["_meta"][HINT] == RESULT_SIZE_HINT_CHARS for t in tools if t["name"] in hinted)
+    assert all(t["_meta"][HINT] == result_size_hint_chars() for t in tools if t["name"] in hinted)
 
 
 # A run of backticked tool names in prose: "`a`", "`a` or `b`", "`a`, `b` and `c`".
@@ -88,7 +88,7 @@ def test_the_coding_listing_hints_every_long_reply_tool():
 
 
 # Listed code tools left at the client's default output limit: their replies are not paged
-# to MCP_REPLY_MAX_CHARS.
+# to `mcp_reply_max_chars`.
 DEFAULT_LIMIT_CODE_TOOLS = {
     "loom_code_ask",
     "loom_code_bisect_candidates",
@@ -112,7 +112,7 @@ def test_each_listed_code_tool_is_a_long_reply_tool_or_left_at_the_default_limit
     listed = _listing("coding") + _listing(plugin_toolset)
     code = {t["name"] for t in listed if t["name"].startswith("loom_code_")}
     assert code - set(LARGE_REPLY_TOOLS) == DEFAULT_LIMIT_CODE_TOOLS, (
-        "a tool whose reply pages to MCP_REPLY_MAX_CHARS goes on the coding roster and joins "
+        "a tool whose reply pages to mcp_reply_max_chars goes on the coding roster and joins "
         "LARGE_REPLY_TOOLS; any other joins DEFAULT_LIMIT_CODE_TOOLS; a tool that leaves the "
         "listings leaves the set too"
     )
@@ -125,13 +125,13 @@ def test_the_listing_of_code_tools_alone_hints_code_read():
     finally:
         reset_code_scope(bound)
     by_name = {t["name"]: t for t in tools}
-    assert by_name["loom_code_read"]["_meta"][HINT] == RESULT_SIZE_HINT_CHARS
+    assert by_name["loom_code_read"]["_meta"][HINT] == result_size_hint_chars()
 
 
 def test_the_size_hint_keeps_the_loading_hint():
     tools = _listing("core")
     loom_op = next(t for t in tools if t["name"] == "loom_op")
-    assert loom_op["_meta"] == {"anthropic/alwaysLoad": True, HINT: RESULT_SIZE_HINT_CHARS}
+    assert loom_op["_meta"] == {"anthropic/alwaysLoad": True, HINT: result_size_hint_chars()}
     loaded = [t for t in tools if t.get("_meta", {}).get("anthropic/alwaysLoad")]
     assert len(loaded) > 1, "the other tools loaded up front keep their hint"
     assert all(HINT not in t["_meta"] for t in loaded if t["name"] not in LARGE_REPLY_TOOLS)

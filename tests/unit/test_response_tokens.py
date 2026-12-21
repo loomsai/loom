@@ -1,5 +1,5 @@
 """An operation row says how much the agent had to read
-(`agent_events.response_tokens`), and an MCP tool call the
+(`agent_events.response_tokens`, estimated by content class), and an MCP tool call the
 limiter refuses waits out its own Retry-After once before the client sees it."""
 
 from __future__ import annotations
@@ -11,38 +11,13 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from server.observability.event_args import response_tokens_of
 from server.observability.events import AgentEvent
+from server.observability.token_estimate import estimate_value
 
 
 class _Out(BaseModel):
     answer: str = ""
     results: list[dict[str, Any]] = []
-
-
-def test_response_tokens_is_json_length_over_four() -> None:
-    body = {"results": [{"memory_key": "k", "content_excerpt": "x" * 400}]}
-    import json
-
-    expect = len(json.dumps(body, separators=(",", ":"), ensure_ascii=False)) // 4
-    assert response_tokens_of(body) == expect
-    assert expect > 100
-
-
-def test_response_tokens_dumps_a_model_and_is_zero_for_none() -> None:
-    assert response_tokens_of(None) == 0
-    out = _Out(answer="Blue.", results=[{"memory_key": "m1"}])
-    assert response_tokens_of(out) == response_tokens_of(out.model_dump(mode="json"))
-    assert response_tokens_of(out) > 0
-
-
-def test_response_tokens_never_raises() -> None:
-    class _Bad:
-        def model_dump(self, **_: Any) -> Any:
-            raise RuntimeError("no")
-
-    assert response_tokens_of(_Bad()) == 0
-    assert response_tokens_of({"ts": datetime.now(UTC)}) > 0  # default=str
 
 
 def test_event_row_carries_response_tokens_default_zero() -> None:
@@ -99,7 +74,19 @@ def test_emit_sets_response_tokens_from_the_result(emitted: _FakeEmitter) -> Non
     out = _Out(answer="Blue.", results=[{"memory_key": "m1", "content_excerpt": "y" * 200}])
     _emit(True, out)
     assert len(emitted.events) == 1
-    assert emitted.events[0].response_tokens == response_tokens_of(out) > 0
+    assert emitted.events[0].response_tokens == estimate_value(out) > 0
+
+
+def test_a_model_result_counts_as_its_dump(emitted: _FakeEmitter) -> None:
+    out = _Out(answer="Blue.", results=[{"memory_key": "m1", "content_excerpt": "y" * 200}])
+    _emit(True, out)
+    _emit(True, out.model_dump(mode="json"))
+    assert [e.response_tokens for e in emitted.events] == [estimate_value(out)] * 2
+
+
+def test_emit_counts_a_result_that_holds_a_datetime(emitted: _FakeEmitter) -> None:
+    _emit(True, {"ts": datetime.now(UTC)})
+    assert emitted.events[0].response_tokens > 0
 
 
 def test_emit_zero_response_tokens_on_failure(emitted: _FakeEmitter) -> None:

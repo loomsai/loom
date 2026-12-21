@@ -180,6 +180,10 @@ test("a tool of the plugin-installed server is not observed", async (t) => {
   for (const tool of ["loom_search", "loom_memory_set", "loom_code_search", "loom_op"]) {
     assert.equal(shouldObserve(LOOM + tool, ""), false, tool);
   }
+  // A client that names the server's tools without a prefix: the document fetch is one.
+  for (const tool of ["loom_search", "loom_fetch", "loom_memory_set"]) {
+    assert.equal(shouldObserve(tool, ""), false, tool);
+  }
   // A call that serves no keys either is handed to no copy of the hook.
   withTmp((tmp) => {
     for (const LOOM_MODE of ["memory", "both"]) {

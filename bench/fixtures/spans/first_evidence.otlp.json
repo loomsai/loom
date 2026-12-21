@@ -1,0 +1,551 @@
+{
+ "resourceSpans": [
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "agent-a"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "scope": {
+      "name": "example-agent"
+     },
+     "spans": [
+      {
+       "traceId": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+       "spanId": "000000000000001f",
+       "name": "invoke_agent",
+       "kind": 1,
+       "startTimeUnixNano": "1772528400000000000",
+       "endTimeUnixNano": "1772528402700000000",
+       "attributes": [
+        {
+         "key": "session.id",
+         "value": {
+          "stringValue": "q-first-evidence"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+       "spanId": "0000000000000020",
+       "name": "chat claude-sonnet-5-5",
+       "kind": 1,
+       "startTimeUnixNano": "1772528400000000000",
+       "endTimeUnixNano": "1772528400500000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "800"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "50"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+       "spanId": "0000000000000021",
+       "name": "execute_tool search_notes",
+       "kind": 1,
+       "startTimeUnixNano": "1772528400600000000",
+       "endTimeUnixNano": "1772528400800000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "execute_tool"
+         }
+        },
+        {
+         "key": "gen_ai.tool.name",
+         "value": {
+          "stringValue": "search_notes"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.id",
+         "value": {
+          "stringValue": "call_fe_1"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.result",
+         "value": {
+          "stringValue": "No match for the query."
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+       "spanId": "0000000000000022",
+       "name": "chat claude-sonnet-5-5",
+       "kind": 1,
+       "startTimeUnixNano": "1772528400900000000",
+       "endTimeUnixNano": "1772528401400000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "1200"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "60"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+       "spanId": "0000000000000023",
+       "name": "execute_tool search_notes",
+       "kind": 1,
+       "startTimeUnixNano": "1772528401500000000",
+       "endTimeUnixNano": "1772528401700000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "execute_tool"
+         }
+        },
+        {
+         "key": "gen_ai.tool.name",
+         "value": {
+          "stringValue": "search_notes"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.id",
+         "value": {
+          "stringValue": "call_fe_2"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.result",
+         "value": {
+          "stringValue": "Nothing relevant was found."
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+       "spanId": "0000000000000024",
+       "name": "execute_tool loom_fetch",
+       "kind": 1,
+       "startTimeUnixNano": "1772528401500000000",
+       "endTimeUnixNano": "1772528402000000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "execute_tool"
+         }
+        },
+        {
+         "key": "gen_ai.tool.name",
+         "value": {
+          "stringValue": "loom_fetch"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.id",
+         "value": {
+          "stringValue": "call_fe_3"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.result",
+         "value": {
+          "stringValue": "Retention note note-0042 says ninety days."
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+       "spanId": "0000000000000025",
+       "name": "chat claude-sonnet-5-5",
+       "kind": 1,
+       "startTimeUnixNano": "1772528402100000000",
+       "endTimeUnixNano": "1772528402600000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "1500"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "80"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+       "spanId": "0000000000000026",
+       "name": "chat claude-sonnet-5-5",
+       "kind": 1,
+       "startTimeUnixNano": "1772528405000000000",
+       "endTimeUnixNano": "1772528405500000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "700"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "40"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+       "spanId": "0000000000000027",
+       "name": "execute_tool search_notes",
+       "kind": 1,
+       "startTimeUnixNano": "1772528405600000000",
+       "endTimeUnixNano": "1772528405900000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "execute_tool"
+         }
+        },
+        {
+         "key": "gen_ai.tool.name",
+         "value": {
+          "stringValue": "search_notes"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.id",
+         "value": {
+          "stringValue": "call_fe_4"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.result",
+         "value": {
+          "stringValue": "Two notes about onboarding."
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+       "spanId": "0000000000000028",
+       "name": "chat claude-sonnet-5-5",
+       "kind": 1,
+       "startTimeUnixNano": "1772528406000000000",
+       "endTimeUnixNano": "1772528406400000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "900"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "50"
+         }
+        }
+       ],
+       "status": {}
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "agent-b-web"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "scope": {
+      "name": "example-agent"
+     },
+     "spans": [
+      {
+       "traceId": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+       "spanId": "0000000000000029",
+       "name": "invoke_agent",
+       "kind": 1,
+       "startTimeUnixNano": "1772528405000000000",
+       "endTimeUnixNano": "1772528406500000000",
+       "attributes": [
+        {
+         "key": "session.id",
+         "value": {
+          "stringValue": "q-no-cite"
+         }
+        }
+       ],
+       "status": {}
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "reporting-job"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "scope": {
+      "name": "example-agent"
+     },
+     "spans": [
+      {
+       "traceId": "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3",
+       "spanId": "000000000000002a",
+       "name": "invoke_agent",
+       "kind": 1,
+       "startTimeUnixNano": "1772528408000000000",
+       "endTimeUnixNano": "1772528409000000000",
+       "attributes": [
+        {
+         "key": "session.id",
+         "value": {
+          "stringValue": "q-no-entry"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3",
+       "spanId": "000000000000002b",
+       "name": "chat claude-sonnet-5-5",
+       "kind": 1,
+       "startTimeUnixNano": "1772528408000000000",
+       "endTimeUnixNano": "1772528408400000000",
+       "attributes": [
+        {
+         "key": "session.id",
+         "value": {
+          "stringValue": "q-no-entry"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "500"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "30"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3",
+       "spanId": "000000000000002c",
+       "name": "execute_tool loom_search",
+       "kind": 1,
+       "startTimeUnixNano": "1772528408500000000",
+       "endTimeUnixNano": "1772528408800000000",
+       "attributes": [
+        {
+         "key": "session.id",
+         "value": {
+          "stringValue": "q-no-entry"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "execute_tool"
+         }
+        },
+        {
+         "key": "gen_ai.tool.name",
+         "value": {
+          "stringValue": "loom_search"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.id",
+         "value": {
+          "stringValue": "call_fe_5"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.result",
+         "value": {
+          "stringValue": "note-0042"
+         }
+        }
+       ],
+       "status": {}
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

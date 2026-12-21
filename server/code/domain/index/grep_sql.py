@@ -16,7 +16,7 @@ FINAL, then tombstoned keys dropped. That equals FINAL-then-filter because every
 admits all versions of a key or none, so the newest admitted version is the newest version. The pick
 is by `(embedding_model, path, chunk_id)` — the sorting key after the `(org, namespace)` the WHERE
 fixes — so a chunk under two labels stays two rows, as under FINAL. A FINAL-free statement also
-rides the query condition cache, which FINAL reads do not.
+rides the query condition cache from 26.12 (`condition_cache_unsafe`), which FINAL reads do not.
 
 Every builder takes the already-rendered WHERE fragments of the caller:
 `cond` (a content predicate without leading AND), `prefix_clause` and

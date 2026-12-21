@@ -41,12 +41,12 @@ import { VerticalStepper } from "@clickhouse/click-ui/VerticalStepper";
 import { PageContainer } from "../layout/PageContainer";
 import { useNamespaceRoleRead } from "../lib/namespaceRole";
 import { repoRoleWord } from "../lib/namespace";
-import { restrictedReason } from "../lib/namespaceUpdate";
+import { holdsAdminGrant, restrictedReason } from "../lib/namespaceUpdate";
 import { useGrantRows } from "../lib/useGrantRows";
 import { setViewParam, urlParam, useStore, useIdentity } from "../lib/state";
 import { useUrlParam } from "../lib/useUrlParam";
 import { isSessionId } from "../lib/sessionId";
-import { hasPlatformAdminClaim, holdsAdminGrant } from "../lib/role";
+import { hasPlatformAdminClaim } from "../lib/role";
 import { fmtInt, relativeTime, listTime } from "../lib/format";
 import { parseChTime } from "../lib/chTime";
 import { refreshDetail } from "../lib/refreshDetail";
@@ -115,9 +115,10 @@ import {
   type CodeRepoRemoteBranches,
   type CodeWorkerStatus,
   isAuthDisabled,
+  codeIndexStatus,
 } from "../api";
 import { joinMembership, leaveMembership, withdrawRequest } from "../lib/membership";
-import { invalidateShared, sharedHealth, sharedIndexStatus } from "../lib/sharedReads";
+import { invalidateShared, shared, sharedHealth } from "../lib/sharedReads";
 import { NamespaceSettingsDialog } from "../flows/NamespaceSettingsDialog";
 import { CodeReindexDialog } from "../flows/CodeReindexDialog";
 import { joinTarget, withdrawTarget, leaveTarget, LEAVE_HELD, type JoinTarget } from "../lib/joinActions";
@@ -131,6 +132,8 @@ import {
   leavable,
   maintainsOutOfScope,
   retireAllMessage,
+  documentsPlaced,
+  DOCUMENTS_PLACED_STEPS,
   retireAllSummary,
   retireAllTargets,
   retiredBy,
@@ -184,6 +187,11 @@ const SessionTimelinePage = lazy(() => import("./code/AgentUse").then((m) => ({ 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/** One repository's index status, shared between the Health and Access tabs. */
+function sharedIndexStatus(id: { org: string; namespace: string }): Promise<CodeIndexStatus> {
+  return shared(`index_status:${id.org}/${id.namespace}`, 60_000, () => codeIndexStatus(id));
+}
 
 const short = (sha: string) => (sha || "").slice(0, 12);
 
@@ -552,6 +560,8 @@ function RepositoriesHome({
   // The deployment's own settings are named only to whoever runs it.
   const operator = useStore((s) => isAuthDisabled() || hasPlatformAdminClaim(s.whoami));
   const [query, setQuery] = useState("");
+  // The repository whose Documents panel a refused removal asked to open, and when.
+  const [documentsOf, setDocumentsOf] = useState<{ repo: string; at: number } | null>(null);
   // Most orgs hold a handful of repositories: the pager draws once there are more than fit
   // the smallest page.
   const [page, setPage] = useState(0);
@@ -652,10 +662,19 @@ function RepositoriesHome({
         );
         onChanged();
       } catch (e) {
-        toastError(`Couldn't retire ${b.namespace}`, e);
+        if (documentsPlaced(e)) placedSteps(b.repo);
+        else toastError(`Couldn't retire ${b.namespace}`, e);
       }
     });
   };
+  // A removal the server refused because the documents are in a collection: the two steps,
+  // and the action that opens the repository's Documents panel.
+  const placedSteps = (repo: string) =>
+    toast(DOCUMENTS_PLACED_STEPS, "error", {
+      key: `documents-placed:${repo}`,
+      stays: true,
+      action: { label: "Open Documents", run: () => setDocumentsOf({ repo, at: Date.now() }) },
+    });
   const removeRepository = async (g: CodeFacet) => {
     const mine = retireAllTargets(g.branches, selfService);
     const anchor = mine[0];
@@ -676,9 +695,11 @@ function RepositoriesHome({
           mine.map((b) => b.namespace),
         );
         toast(retireAllSummary(out), out.refused.length ? "error" : "ok");
+        if (out.refused.some(documentsPlaced)) placedSteps(anchor.repo);
         onChanged();
       } catch (e) {
-        toastError(`Couldn't remove ${anchor.repo}`, e);
+        if (documentsPlaced(e)) placedSteps(anchor.repo);
+        else toastError(`Couldn't remove ${anchor.repo}`, e);
       }
     });
   };
@@ -906,6 +927,7 @@ function RepositoriesHome({
               record={cardRecord}
               adminOpsPresent={tracker.selfService}
               trackerNote={trackerNote}
+              openDocuments={documentsOf?.repo === c.repo ? documentsOf.at : 0}
             />
           ))}
         </div>
@@ -1282,13 +1304,14 @@ const LABEL = "block text-xs font-medium text-text-muted mb-1";
 /** The Select value standing for "detect the producer from the tree" (an empty producer). */
 const DETECT = "detect";
 
-type Producer = "" | "go" | "typescript" | "clang" | "python";
+type Producer = "" | "go" | "typescript" | "clang" | "python" | "jvm";
 const PRODUCERS: ReadonlyArray<{ value: Producer; label: string }> = [
   { value: "", label: "Detect from the tree" },
   { value: "go", label: "Go (scip-go)" },
   { value: "typescript", label: "TypeScript / JavaScript (scip-typescript)" },
   { value: "clang", label: "C / C++ (scip-clang)" },
   { value: "python", label: "Python (scip-python)" },
+  { value: "jvm", label: "Java / Kotlin / Scala (scip-java)" },
 ];
 
 /** Two questions a person keeps apart: whether the Git host lets the indexer fetch the source
@@ -1753,7 +1776,8 @@ export function AddRepositoryDialog({
                 </Select>
                 <div className="text-xs text-text-muted mt-1">
                   A parser indexes the repository's files; a compiler tier adds exact cross-file calls on top. Left to
-                  the tree, the tier is detected from go.mod, tsconfig, CMakeLists, pyproject or pom.xml.
+                  the tree, the tier is detected from go.mod, tsconfig, CMakeLists, pyproject, pom.xml, a Gradle build
+                  file or build.sbt.
                 </div>
               </div>
             </div>
@@ -3499,7 +3523,9 @@ export function AccessTab({
   const gateReason = restricted
     ? restrictedReason(grantRows, whoami, id, { name: repoName, adminWord: "maintainer", what: "its access" })
     : null;
-  const canManage = holdsAdminGrant(whoami, myGrant) && gateReason === null;
+  // A scoped or delegated token's own role here, which the grant list does not carry.
+  const held = useNamespaceRoleRead(id.namespace).role;
+  const canManage = holdsAdminGrant(whoami, myGrant, held) && gateReason === null;
   // A maintainer's controls stay in view for anyone else once the readers are read, with what
   // they need, named by the repository's label; grants.list is a viewer read.
   const lockedId = useId();
@@ -3507,11 +3533,11 @@ export function AccessTab({
     if (canManage) return null;
     if ((grants !== null || refused) && gateReason) return gateReason;
     if (grants === null) {
-      if (refused && repoRow?.classification !== "restricted") return needsMaintainer(repoName);
+      if (refused && repoRow?.classification !== "restricted") return needsMaintainer(repoName, whoami);
       return error ? unreadLine(false, repoName) : null;
     }
     if (!whoami) return loadingLine(repoName, id.namespace);
-    return manageLine(whoami, !!myGrant, true, repoName);
+    return manageLine(whoami, !!myGrant, true, repoName, held);
   };
   const manageReason = manageNeeds();
   const active = (grants || []).filter((g) => g.status === "active");
@@ -4046,7 +4072,8 @@ export function AccessTab({
                     {repoRow.repo} @ {repoRow.branch}
                   </b>
                   : readers lose access, tokens naming it stop working, the index and the memories and documents Loom
-                  stores in its namespace are erased in the background, which you can follow under Audit log → Erasures
+                  stores in its namespace are erased in the background, which you can follow under Holds and erasures →
+                  Erasures
                   {repoRow.source === "registry" ? ", and the mirror is deleted when no other branch uses it" : ""}.
                   Adding it again re-indexes from scratch.
                   {repoRow.source !== "registry" && ` ${CONFIGURED_NOTE}`}
@@ -4090,7 +4117,9 @@ export function AccessTab({
                     );
                     onRetired?.();
                   } catch (err) {
-                    toastError("Couldn't retire the repository", err);
+                    // The Documents panel is on the repository's card, on the Repositories page.
+                    if (documentsPlaced(err)) toast(DOCUMENTS_PLACED_STEPS, "error", { stays: true });
+                    else toastError("Couldn't retire the repository", err);
                   }
                 });
                 setBusy(null);
@@ -4125,13 +4154,15 @@ export function AccessTab({
                         retirable.map((b) => b.namespace),
                       );
                       toast(retireAllSummary(out), out.refused.length ? "error" : "ok");
+                      if (out.refused.some(documentsPlaced)) toast(DOCUMENTS_PLACED_STEPS, "error", { stays: true });
                       // The page leaves only an index that is gone, erased or not; otherwise it
                       // re-reads its siblings.
                       const gone = retiredBy(out);
                       if (gone.includes(id.namespace)) onRetired?.();
                       else if (gone.length > 0) onChanged?.();
                     } catch (err) {
-                      toastError(`Couldn't remove ${repoRow.repo}`, err);
+                      if (documentsPlaced(err)) toast(DOCUMENTS_PLACED_STEPS, "error", { stays: true });
+                      else toastError(`Couldn't remove ${repoRow.repo}`, err);
                     }
                   });
                   setBusy(null);

@@ -161,7 +161,6 @@ async def test_the_supervisor_sleeps_the_idle_interval_after_an_idle_pass_and_th
 
 
 def test_mark_idle_outside_a_pass_is_quiet_and_inside_sets_the_flag() -> None:
-    pass_context.clear()
     pass_context.mark_idle()  # no context: a debug line, never an error
     ctx = pass_context.begin("w")
     try:
@@ -493,7 +492,7 @@ async def test_a_failed_embed_bumps_attempts_and_poisons_at_the_cap(
         async def embed_many(self, texts):
             raise RuntimeError("provider down")
 
-    async def _shrink(embedder, text):
+    async def _shrink(embedder, text, *, path):
         raise RuntimeError("provider down")
 
     from server.embedding import documents

@@ -11,21 +11,25 @@ the profile names, read before each request and sent only to the profile's `orig
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
-import json
+import ipaddress
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
+from pydantic import ValidationError
 
-from ._startup import read_file, read_token, unique_pairs
-from ._syntax import https_origin, loopback_http_origin
-from .mapping import canonical
-from .readers.sitemap import SitemapSite
+from ._startup import read_file, read_token
+from ._syntax import canonical, https_origin, loads_once, loopback_http_origin
+from .conformance.fake_upstream import Faults, Recorded
+from .conformance.harness import Subject
+from .conformance.spec import Conformance
+from .readers.sitemap import Resolver, SitemapSite
 from .readers.table import TableSource
 from .sync_binding import SyncBinding
 from .sync_types import ReaderError, SourceReader
@@ -33,9 +37,15 @@ from .sync_types import ReaderError, SourceReader
 # The profiles one claim names at most, and the reader names.
 MAX_PROFILES = 64
 MAX_READERS = 16
-_PROFILE_BYTES = 1024 * 1024
+# The bytes of one profile file read at most.
+PROFILE_BYTES = 1024 * 1024
 # A reader's name, as an assignment may spell it.
 _READER = re.compile(r"[a-z][a-z0-9_]{0,31}")
+# The profile's own keys: every other key is its reader's configuration.
+PROFILE_OWN_KEYS = frozenset({"reader", "origin", "credential_file", "conformance"})
+# The address a recorded origin's name resolves to. A reader asks only a public address,
+# and no request reaches this one: the recorded epoch's transport answers each itself.
+_RECORDED_ADDRESS = ipaddress.IPv6Address("2600::10")
 
 
 class Upstream:
@@ -54,17 +64,34 @@ class Upstream:
     ) -> None:
         self.origin = origin
         self._credential_file = credential_file
-        self._client = httpx.AsyncClient(
-            base_url=origin, transport=transport, follow_redirects=False, trust_env=False
-        )
+        self._transport = transport
+        # Built on the first request, so a profile that `--check` or `spec-check` only
+        # parses builds no client and leaves nothing to close.
+        self._client: httpx.AsyncClient | None = None
 
     @property
     def sends_credential(self) -> bool:
         """Whether the profile names a credential file."""
         return self._credential_file is not None
 
+    def over(self, transport: httpx.AsyncBaseTransport) -> Upstream:
+        """This origin and credential file, with every request sent through `transport`:
+        the upstream of a reader that reads a recording. The caller closes it."""
+        return Upstream(self.origin, self._credential_file, transport=transport)
+
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._client is not None:
+            await self._client.aclose()
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                base_url=self.origin,
+                transport=self._transport,
+                follow_redirects=False,
+                trust_env=False,
+            )
+        return self._client
 
     async def get(self, path: str, *, deadline: float) -> httpx.Response:
         """The answer to a GET of `path`, which starts with one `/`. `deadline` is on
@@ -82,7 +109,8 @@ class Upstream:
         if left <= 0:
             raise ReaderError("timeout")
         try:
-            request = self._client.build_request("GET", path, headers=headers, timeout=left)
+            client = self._http()
+            request = client.build_request("GET", path, headers=headers, timeout=left)
         except (httpx.InvalidURL, UnicodeError):
             # `InvalidURL`: a control character, or a path over the client's bound.
             # `UnicodeError`: a lone surrogate, which has no UTF-8 form.
@@ -93,7 +121,7 @@ class Upstream:
             # The request's timeout bounds each read; the deadline bounds the call, so an
             # upstream that sends its answer a few bytes at a time does not hold the turn.
             async with asyncio.timeout_at(deadline):
-                return await self._client.send(request)
+                return await client.send(request)
         except (TimeoutError, httpx.TimeoutException):
             raise ReaderError("timeout") from None
         except httpx.HTTPError:
@@ -103,13 +131,14 @@ class Upstream:
 @dataclass(frozen=True, repr=False)
 class Profile:
     """One approved profile. `config` holds the reader's own keys: the file without
-    `reader`, `origin` and `credential_file`. `upstream` is None for a profile that
-    names no origin."""
+    `reader`, `origin`, `credential_file` and `conformance`. `upstream` is None for a
+    profile that names no origin, `conformance` for one that claims no word."""
 
     reader: str
     digest: str
     config: Mapping[str, Any]
     upstream: Upstream | None
+    conformance: Conformance | None = None
 
 
 class ProfileReader(Protocol):
@@ -122,43 +151,85 @@ class ProfileReader(Protocol):
         ...
 
 
-# A reader a service runs: called with a profile, it answers that profile's reader or
-# raises `ValueError` for a profile it does not admit.
-ReaderClass = Callable[[Profile], ProfileReader]
+class ReaderClass(Protocol):
+    """A reader a service runs: called with a profile, it answers that profile's reader
+    or raises `ValueError` for a profile it does not admit. `transport`, `resolve` and
+    `sleep` take the network's place: what every request is sent with, the origin's
+    name resolved with and any delay between requests waited with. The conformance
+    harness passes all three to read a recording, which reaches no origin to wait for."""
+
+    def __call__(
+        self,
+        profile: Profile,
+        *,
+        transport: httpx.AsyncBaseTransport | None = ...,
+        resolve: Resolver = ...,
+        sleep: Callable[[float], Awaitable[None]] = ...,
+    ) -> ProfileReader: ...
+
+
 # The readers a service runs, by the name a profile and an assignment give them.
 READERS: dict[str, ReaderClass] = {"sitemap": SitemapSite, "table": TableSource}
 
 
+class ProfileRefused(ValueError):
+    """A profile `parse_profile` refuses: `where` is the JSON path of the key at fault,
+    `$` for the whole file. The message names no value."""
+
+    def __init__(self, message: str, where: str) -> None:
+        super().__init__(message)
+        self.where = where
+
+
 def parse_profile(raw: bytes, *, transport: httpx.AsyncBaseTransport | None = None) -> Profile:
-    """The profile `raw` holds; `ValueError` for bytes that are no profile."""
-    document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+    """The profile `raw` holds. Bytes `loads_once` refuses raise as it raises them, a key
+    written twice as `WrittenTwice` at its key path, and JSON that is no profile raises
+    `ProfileRefused`, naming the key."""
+    document = loads_once(raw.decode("utf-8"))
     if not isinstance(document, dict):
-        raise ValueError("a profile is a JSON object")
+        raise ProfileRefused("a profile is a JSON object", "$")
     reader, origin = document.get("reader"), document.get("origin")
     credential = document.get("credential_file")
     if not isinstance(reader, str) or not _READER.fullmatch(reader):
-        raise ValueError("a profile names its reader")
+        raise ProfileRefused("a profile names its reader", "$.reader")
     encrypted = isinstance(origin, str) and https_origin(origin)
     if origin is not None and not (
         encrypted or (isinstance(origin, str) and loopback_http_origin(origin))
     ):
-        raise ValueError("a profile's origin is https, or http at a loopback address")
+        raise ProfileRefused(
+            "a profile's origin is https, or http at a loopback address", "$.origin"
+        )
     # A credential file is sent as a bearer token, so never over plain text.
     if credential is not None and not (
         isinstance(credential, str) and Path(credential).is_absolute() and encrypted
     ):
-        raise ValueError("a credential file is an absolute path beside an https origin")
+        raise ProfileRefused(
+            "a credential file is an absolute path beside an https origin", "$.credential_file"
+        )
+    conformance = None
+    if "conformance" in document:
+        try:
+            conformance = Conformance.model_validate_json(canonical(document["conformance"]))
+        except (ValidationError, ValueError, TypeError):
+            raise ProfileRefused(
+                "a profile's conformance block is malformed", "$.conformance"
+            ) from None
     upstream = None
     if origin is not None:
         upstream = Upstream(
             origin, Path(credential) if credential is not None else None, transport=transport
         )
-    config = {
-        key: value
-        for key, value in document.items()
-        if key not in ("reader", "origin", "credential_file")
-    }
-    return Profile(reader, hashlib.sha256(canonical(document)).hexdigest(), config, upstream)
+    config = {key: value for key, value in document.items() if key not in PROFILE_OWN_KEYS}
+    digest = hashlib.sha256(canonical(document)).hexdigest()
+    return Profile(reader, digest, config, upstream, conformance)
+
+
+async def _recorded_address(host: str) -> ipaddress.IPv6Address:
+    return _RECORDED_ADDRESS
+
+
+async def _no_delay(seconds: float) -> None:
+    """A recorded epoch answers each request itself, so a replay waits for no origin."""
 
 
 def load_profiles(directory: Path) -> dict[str, Profile]:
@@ -168,7 +239,7 @@ def load_profiles(directory: Path) -> dict[str, Profile]:
     # `os.listdir` raises for a path that is absent, no directory or not readable; a
     # glob answers nothing for one, which would start a worker that claims nothing.
     profiles = {
-        name: parse_profile(read_file(directory / name, _PROFILE_BYTES))
+        name: parse_profile(read_file(directory / name, PROFILE_BYTES))
         for name in sorted(os.listdir(directory))
         if name.endswith(".json")
     }
@@ -188,6 +259,7 @@ class ServiceBackend:
         self, profiles: Iterable[Profile], readers: Mapping[str, ReaderClass] = READERS
     ) -> None:
         self._profiles = {profile.digest: profile for profile in profiles}
+        self._readers = readers
         self._built = {
             digest: readers[profile.reader](profile)
             for digest, profile in self._profiles.items()
@@ -225,3 +297,51 @@ class ServiceBackend:
 
     async def still_bound(self, binding: SyncBinding) -> bool:
         return binding.profile_digest in self._profiles
+
+    def qualification_plan(self, binding: SyncBinding) -> Subject | None:
+        """The bound profile as the conformance harness qualifies it: over a recorded
+        epoch, a new reader of the profile whose requests the epoch answers with no delay
+        between them, bound to the container item the recording lists; live, the reader
+        `bind` answers. A replayed reader's profile has an `upstream` that sends to the
+        recording too, so a reader that sends its credential through it reaches no
+        origin. None for a profile with no `conformance` block, or whose reader this
+        service does not run."""
+        profile = self._profiles.get(binding.profile_digest)
+        if profile is None or profile.conformance is None or profile.digest not in self._built:
+            return None
+        replayed = self._readers[profile.reader]
+        # What the replayed readers hold, closed once the harness is done with them.
+        held: list[Upstream | ProfileReader] = []
+
+        async def make_reader(upstream: Recorded | None, faults: Faults) -> SourceReader:
+            if upstream is None:
+                return await self.bind(binding)
+            transport = upstream.transport(faults)
+            replay = profile
+            if profile.upstream is not None:
+                recorded = profile.upstream.over(transport)
+                held.append(recorded)
+                replay = dataclasses.replace(profile, upstream=recorded)
+            built = replayed(
+                replay, transport=transport, resolve=_recorded_address, sleep=_no_delay
+            )
+            held.append(built)
+            # The recording lists its own container item.
+            scope = (upstream.scope,) if upstream.scope else binding.items
+            return built.reader(dataclasses.replace(binding, items=scope))
+
+        async def aclose() -> None:
+            # A reader class closes before the upstream it was built on.
+            while held:
+                close = getattr(held.pop(), "aclose", None)
+                if close is not None:
+                    await close()
+
+        service = profile.upstream is not None and profile.upstream.sends_credential
+        return Subject(
+            spec_digest=profile.digest,
+            conformance=profile.conformance,
+            make_reader=make_reader,
+            credential_mode="service" if service else "none",
+            aclose=aclose,
+        )

@@ -160,6 +160,8 @@ _KNOWN_STAGES: frozenset[str] = frozenset(
         "ask_synthesize_deep",
         # The background conflict resolver's one call per marked row.
         "conflict_resolver",
+        # The suggestion pass: one call per coding capture's job, for its kinds and links.
+        "link_suggestions",
         # The curator's `assist` pass: the namespace's guide and one pending proposal.
         "curator_advice",
         # The curator's `assist` pass: one repeated question and passages of one shared
@@ -253,15 +255,12 @@ def current_operation() -> str:
     return str((ident or {}).get("operation") or "")
 
 
-def request_org() -> str:
-    """The org of the request this context serves, as the transport recorded
-    it once the token was verified; "" outside a request. A worker's identity
-    is not one: a pass stamps the org of the row it last worked on, which says
-    nothing about whose the next text is."""
-    from server.core.diagnostics import codes_only
-
-    if codes_only():
-        return ""
+def admitted_org() -> str:
+    """The org the request this context serves was admitted for, as the transport
+    recorded it once the token was verified; "" outside a request. A worker's identity
+    is not one: a pass stamps the org of the row it last worked on, which says nothing
+    about whose the next text is. Private work reads the same org: whom its model calls
+    are for, and whether they may be made, are its request's (`server.llm.customer`)."""
     ident = _identity.get() or {}
     op = str(ident.get("operation") or "")
     org = str(ident.get("org") or "")
@@ -270,10 +269,21 @@ def request_org() -> str:
     return org
 
 
-def request_identity() -> dict[str, str]:
-    """The identity the transport recorded for the request this context serves
-    (its org, namespace and user_id), under `request_org`'s rule; {} outside one."""
-    return dict(_identity.get() or {}) if request_org() else {}
+def admitted_identity() -> dict[str, str]:
+    """The whole identity the transport recorded for the request this context serves
+    (org, namespace, agent, user, session, operation and capture level), under
+    `admitted_org`'s rule; {} outside one."""
+    return dict(_identity.get() or {}) if admitted_org() else {}
+
+
+def cache_org() -> str:
+    """The org the embedding, query-entity and verb-synonym caches scope their keys by:
+    `admitted_org`, but "" under private work (`codes_only`), whose vectors and answers they
+    keep none of, since a later hit or a row of the shared table would carry what a mirror
+    holds. "" scopes nothing: the caller skips its cache."""
+    from server.core.diagnostics import codes_only
+
+    return "" if codes_only() else admitted_org()
 
 
 def set_worker_identity(
@@ -731,9 +741,9 @@ def generation_span(
     """Wrap one provider call in a span Langfuse will read as a generation.
 
     The span covers the whole retry loop, so its duration is the latency the
-    caller actually paid — both providers wrap the POST in `tenacity`
-    `stop_after_attempt(4)` and return only the last attempt's usage, so timing
-    a single attempt would under-report by up to 4x.
+    caller actually paid: the providers retry the POST within their retry budget
+    (`server/clients/_retry.py`) and return only the last attempt's usage, so
+    timing a single attempt would under-report it.
 
     Streamed calls can close in another task. Set `attach=False` to inherit the
     request span without changing the active context.

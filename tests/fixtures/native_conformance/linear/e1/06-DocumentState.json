@@ -1,0 +1,14 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/graphql",
+    "body": "{\"query\":\"\\nquery DocumentState($id: String!) {\\n  document(id: $id) { id trashed archivedAt project { id } updatedAt url }\\n}\\n\",\"variables\":{\"id\":\"5f1c2a3b-4d5e-4f60-8a1b-000000000003\"}}"
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"errors\":[{\"message\":\"Entity not found: Document\",\"extensions\":{\"code\":\"INVALID_INPUT\"}}],\"data\":null}"
+  }
+}

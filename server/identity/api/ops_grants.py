@@ -79,9 +79,10 @@ grants_pending_for_me = Operation(
     handler=handle_grants_pending_for_me,
     idempotent=True,
     # Org-level: the caller's own admin grants decide which namespaces'
-    # queues are read, and for an org admin the per-namespace gate decides
-    # which namespaces with no admin are added; the transport's role gate is
-    # the floor, the query and that gate are the scope.
+    # queues are read, and for a flat token holding admin or above the
+    # per-namespace gate decides which namespaces with no admin are added;
+    # the transport's role gate is the floor, the query and that gate are
+    # the scope.
     required_role=Role.VIEWER,
     audit=False,
     deployment_scoped=True,
@@ -144,6 +145,8 @@ grants_invite = Operation(
     required_role=Role.ADMIN,
     audit=True,
     audit_subject=invite_audit_subject,
+    # The answer carries the invite link: the idempotency cache never keeps it.
+    replays=False,
 )
 
 grants_list_invites = Operation(

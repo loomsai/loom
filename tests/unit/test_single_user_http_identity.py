@@ -1,7 +1,8 @@
 """A single-user server's HTTP call with no token, to one of the everyday memory and
 search ops, runs under the install's identity where it names none: the org and
 namespace MCP and the dashboard use, and the op's own default agent. Every other
-op, any token, and every other identity mode names its own identity as before."""
+op, any token, and every other identity mode names its own namespace and agent; a
+token call's missing org is the token's (`gates.with_resolved_org`)."""
 
 from __future__ import annotations
 
@@ -75,7 +76,7 @@ def test_the_quickstart_calls_need_only_their_own_fields(seen: Seen) -> None:
     _post("memory.search", {"query": "when can we deploy?"})
     assert seen == [
         ("MemorySetInput", "dev", "local", "http"),
-        ("MemoryGetInput", "dev", "local", "http"),
+        ("MemoryGetInput", "dev", "local", _default_agent("memory.get")),
         ("MemorySearchInput", "dev", "local", _default_agent("memory.search")),
     ]
 
@@ -165,7 +166,7 @@ def test_every_filled_op_takes_the_fields_it_fills() -> None:
 
 
 def test_a_call_with_a_token_names_its_own_identity(seen: Seen) -> None:
-    """A token is a caller of its own, so nothing is filled for it."""
+    """A token is a caller of its own, so no namespace or agent is filled for it."""
     token = mint_token(
         subject="probe", org="dev", namespaces=["local"], roles=["writer"], ttl_seconds=300
     )
@@ -173,6 +174,9 @@ def test_a_call_with_a_token_names_its_own_identity(seen: Seen) -> None:
         _post("memory.set", {"memory_key": "k", "value": "v"}, token=token)
     )
     assert seen == []
+    # memory.get's agent is optional: left out, the call runs under none ('-').
+    _post("memory.get", {"org": "dev", "namespace": "local", "memory_key": "k"}, token=token)
+    assert seen == [("MemoryGetInput", "dev", "local", "-")]
 
 
 def test_another_identity_mode_without_a_token_is_not_filled(
@@ -182,6 +186,39 @@ def test_another_identity_mode_without_a_token_is_not_filled(
     monkeypatch.setattr(settings, "identity_provider", "gateway")
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: False)
     _missing(_post("memory.set", {"memory_key": "k", "value": "v"}))
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("org", "status", "code"),
+    [
+        (None, 422, "VALIDATION_FAILED"),
+        ("", 400, "IDENTITY_INCOMPLETE"),
+        ("-", 400, "IDENTITY_INCOMPLETE"),
+    ],
+)
+def test_another_identity_modes_call_naming_no_org_is_refused_on_both_transports(
+    seen: Seen, monkeypatch: pytest.MonkeyPatch, org: str | None, status: int, code: str
+) -> None:
+    """Fails when a call without a token on a server that is not single-user runs with no
+    org. Left out, a required org fails validation; sent blank or `-`, the gate refuses it.
+    MCP answers the same code as an error result, and no handler runs."""
+    from server.transport import mcp_call
+
+    monkeypatch.setattr(settings, "identity_provider", "gateway")
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: False)
+    op = OPERATIONS_BY_NAME["memory.set"]
+    monkeypatch.setitem(
+        mcp_call.TOOLS_BY_NAME, op.mcp_tool_name, dataclasses.replace(op, handler=_record)
+    )
+    body = {"namespace": "n", "agent": "a", "memory_key": "k", "value": "v"}
+    if org is not None:
+        body["org"] = org
+    http = _post(op.name, body)
+    assert (http.status_code, http.json()["detail"]["code"]) == (status, code), http.text
+    params = {"name": op.mcp_tool_name, "arguments": dict(body)}
+    mcp = asyncio.run(mcp_call._call_tool(1, params, auth=None))["result"]
+    assert mcp["isError"] and mcp["structuredContent"]["code"] == code
     assert seen == []
 
 
@@ -225,27 +262,27 @@ def test_an_org_wide_op_runs_in_the_installs_org(seen: Seen) -> None:
     assert seen == [("AuditListInput", "dev", None, None)]
 
 
-def test_a_code_or_tracker_op_keeps_its_plane_org(seen: Seen) -> None:
-    """Their org defaults to the plane's in the gate, not to the install's."""
+def test_a_code_op_keeps_its_plane_org_and_a_tracker_op_takes_the_installs(seen: Seen) -> None:
+    """A code op's org defaults to the plane's in the gate, not to the install's. A tracker
+    op acts in the install's org, as other ops do, and never gets its memory namespace."""
     from server.transport.gates import with_single_user_identity
 
-    for name in ("tracker.item", "code.search"):
-        args = {"number": 1, "query": "q"}
-        filled = asyncio.run(with_single_user_identity(OPERATIONS_BY_NAME[name], args, None))
-        assert filled == args
+    args = {"number": 1, "query": "q"}
+    code = asyncio.run(with_single_user_identity(OPERATIONS_BY_NAME["code.search"], args, None))
+    assert code == args
+    item = OPERATIONS_BY_NAME["tracker.item"]
+    assert asyncio.run(with_single_user_identity(item, args, None)) == {**args, "org": "dev"}
 
 
-@pytest.mark.parametrize("tracker_org", ["", "acme"])
 @pytest.mark.parametrize("body", [{"numbers": [1]}, {"namespace": "tracker-x", "numbers": [1]}])
 def test_a_tracker_call_reaches_its_handler_over_mcp_as_over_http(
-    seen: Seen, monkeypatch: pytest.MonkeyPatch, tracker_org: str, body: dict[str, Any]
+    seen: Seen, monkeypatch: pytest.MonkeyPatch, body: dict[str, Any]
 ) -> None:
-    """A tracker call with no token keeps the plane's identity on both transports: MCP
-    fills in neither the install's org nor its memory namespace, so the handler gets the
-    same input, and a call naming no namespace fails validation naming it on both."""
+    """A tracker call with no token acts in the install's org on both transports, and
+    neither fills in its memory namespace, so the handler gets the same input, and a call
+    naming no namespace fails validation naming it on both."""
     from server.transport import mcp_call
 
-    monkeypatch.setattr(settings, "tracker_org", tracker_org)
     monkeypatch.setattr(settings, "code_org", "")
     op = OPERATIONS_BY_NAME["tracker.item"]
     monkeypatch.setitem(
@@ -257,7 +294,9 @@ def test_a_tracker_call_reaches_its_handler_over_mcp_as_over_http(
     params = {"name": op.mcp_tool_name, "arguments": dict(body)}
     mcp = asyncio.run(mcp_call._call_tool(1, params, auth=None))
     assert seen == over_http
-    if not over_http:
+    if over_http:
+        assert over_http == [("TrackerItemInput", "dev", "tracker-x", None)]
+    else:
         assert _missing(http) == {"namespace"}
         refused = mcp["result"]["structuredContent"]
         assert refused["code"] == "VALIDATION_FAILED"
@@ -265,13 +304,11 @@ def test_a_tracker_call_reaches_its_handler_over_mcp_as_over_http(
 
 
 @pytest.mark.parametrize("op_name", ["tracker.contract", "tracker.source.list"])
-@pytest.mark.parametrize(("tracker_org", "org"), [("acme", "acme"), ("", "dev")])
-def test_a_tracker_op_whose_org_is_required_runs_over_mcp_where_the_tracker_lives(
-    seen: Seen, monkeypatch: pytest.MonkeyPatch, op_name: str, tracker_org: str, org: str
+def test_a_tracker_op_whose_org_is_required_runs_in_the_installs_org(
+    seen: Seen, monkeypatch: pytest.MonkeyPatch, op_name: str
 ) -> None:
-    """Over HTTP a call to a tracker op whose org is required names it. MCP hides `org`
-    from the tool, so a call with no token gets the org the tracker's sources live in,
-    where its other ops act: the tracker org, else the install's."""
+    """A call with no token to a tracker op whose org is required that leaves the org out
+    runs in the install's org over HTTP and over MCP, which hides `org` from the tool."""
     from server.transport import mcp_call
 
     ran: list[str] = []
@@ -280,16 +317,28 @@ def test_a_tracker_op_whose_org_is_required_runs_over_mcp_where_the_tracker_live
         ran.append(inp.org)
         raise RuntimeError("recorded; the handler's answer is not under test")
 
-    monkeypatch.setattr(settings, "tracker_org", tracker_org)
     monkeypatch.setattr(settings, "code_org", "")
     op = OPERATIONS_BY_NAME[op_name]
     monkeypatch.setitem(
         mcp_call.TOOLS_BY_NAME, op.mcp_tool_name, dataclasses.replace(op, handler=_org_of)
     )
-    assert _missing(_post(op.name, {})) == {"org"}
+    from server.transport import http as http_mod
+
+    ops = [dataclasses.replace(o, handler=_org_of) if o is op else o for o in ALL_OPERATIONS]
+    monkeypatch.setattr(http_mod, "ALL_OPERATIONS", ops)
+    _post(op.name, {})
     params = {"name": op.mcp_tool_name, "arguments": {}}
     asyncio.run(mcp_call._call_tool(1, params, auth=None))
-    assert ran == [org]
+    assert ran == ["dev", "dev"]
+
+
+@pytest.mark.parametrize("key", ["Org", "organization"])
+def test_a_key_that_names_an_org_is_not_filled_with_the_installs(seen: Seen, key: str) -> None:
+    """A call that names an org under another key meant that org: validation names `org`
+    rather than the write landing in the install's org."""
+    body = {key: "acme", "memory_key": "k", "value": "v"}
+    assert _missing(_post("memory.set", body)) == {"org"}
+    assert seen == []
 
 
 @pytest.mark.parametrize("value", [0, False, [], {}])
@@ -382,7 +431,7 @@ def test_a_blank_namespace_beside_a_misspelled_one_is_refused(seen: Seen) -> Non
 def test_a_blank_agent_beside_a_misspelled_one_is_refused(seen: Seen) -> None:
     """`agnet` named the agent: the blank one is not run as every agent."""
     body = {"agent": "", "agnet": "bot", "memory_key": "k"}
-    assert "agent" in _missing(_post("memory.get", body))
+    assert "agent" in _missing(_post("memory.history", body))
     assert seen == []
 
 

@@ -1107,8 +1107,13 @@ func TestKnowledgeUploadReturnedRedirectIsUncertain(t *testing.T) {
 				}
 				client := New(Config{BaseURL: server.URL, Org: "org", Namespace: "docs", HTTPClient: httpClient})
 				_, err := client.Knowledge.UploadBytes(context.Background(), []byte("stored"), "x")
+				// The body's code is read for the timeout alone: a redirect's body is not read.
+				code := "TEMPORARY"
+				if status != http.StatusRequestTimeout {
+					code = ""
+				}
 				var e *Error
-				if !errors.As(err, &e) || e.Status != status || e.Code != "TEMPORARY" || e.Retryable ||
+				if !errors.As(err, &e) || e.Status != status || e.Code != code || e.Retryable ||
 					e.RequestID != "uncertain" || calls.Load() != 1 {
 					t.Fatalf("returned redirect/timeout: %v calls=%d", err, calls.Load())
 				}

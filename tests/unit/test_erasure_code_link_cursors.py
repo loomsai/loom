@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from server.core.ch import sequential_reads_active
 from server.erasure.store import steps_memory as steps
 
 _QUEUE = [17, 3, "o", "ns", "agent", "alice", "s1", "k"]
@@ -60,9 +61,11 @@ class _CH:
         self.queue = queue
         self.sql: list[tuple[str, dict[str, Any]]] = []
         self.inserted: list[dict[str, Any]] = []
+        self.sequential: list[bool] = []  # whether each read ran under sequential_reads()
 
     async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
         self.sql.append((sql, dict(params or {})))
+        self.sequential.append(sequential_reads_active())
         if "code_index_state" in sql:
             return [{"state_key": "queue", "state_value": json.dumps(self.queue), "version": 9}]
         return []
@@ -103,3 +106,96 @@ async def test_the_scrub_deletes_older_versions_when_the_current_one_names_someo
     # and each cursor read costs a synchronous delete
     assert "startsWith(state_key, {seen:String})" in read
     assert params["seen"] == f"{steps._SEEN_PREFIX}o/"
+    # a stale read sees an older version, and the delete leaves the worker's newer one
+    assert ch.sequential == [True]
+
+
+class _RescanCH(_CH):
+    """The cursors of `_CH` and, under Postgres, the org's rescan entries."""
+
+    def __init__(self, entries: dict[str, Any]) -> None:
+        super().__init__()
+        self.entries = entries
+
+    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        if "{entries:String}" in sql:
+            self.sql.append((sql, dict(params or {})))
+            self.sequential.append(sequential_reads_active())
+            return [
+                {"state_key": k, "state_value": json.dumps(v), "version": 5}
+                for k, v in self.entries.items()
+            ]
+        return await super().query_all(sql, params)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("namespaces", "user"), [({"ns"}, ""), (set(), "alice")])
+async def test_under_postgres_a_rescan_entry_naming_an_erased_memory_reads_from_its_start(
+    monkeypatch: pytest.MonkeyPatch, namespaces: set[str], user: str
+) -> None:
+    # Fails on main: nothing reads the rescan entries, whose `after` names a memory.
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    entries = {
+        "rescan/o/": {"after": _BACKFILL["after"]},
+        "rescan/o/other": {"after": ["o", "other", "agent", "bob", "s1", "k"]},
+    }
+    ch = _RescanCH(entries)
+    await steps._scrub_link_cursors("o", namespaces, user, ch)  # type: ignore[arg-type]
+    assert [(r["state_key"], r["state_value"], r["version"]) for r in ch.inserted[-1:]] == [
+        ("rescan/o/", "{}", 6)
+    ]
+    read = next(params for sql, params in ch.sql if "{entries:String}" in sql)
+    assert read["entries"] == "rescan/o/"  # the erasing org's entries only
+    # both reads, the cursors' and the entries', are sequential: a stale one would keep an
+    # older version, and the delete drop the worker's last write
+    assert ch.sequential == [True, True]
+    # every entry read drops its older versions, the one naming bob too, in one delete
+    (params,) = [p for sql, p in ch.sql if sql.startswith("DELETE") and "current" in p]
+    assert params["keys"] == ["rescan/o/", "rescan/o/other"]
+    assert params["current"] == [("rescan/o/", 6), ("rescan/o/other", 5)]
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_thousands_of_rescan_entries_cost_one_insert_and_few_deletes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    entries: dict[str, Any] = {f"rescan/o/n{i:04}": {} for i in range(5000)}
+    entries["rescan/o/n0007"] = {"after": ["o", "n0007", "agent", "alice", "s1", "k"]}
+    ch = _RescanCH(entries)
+    await steps._scrub_link_cursors("o", set(), "alice", ch)  # type: ignore[arg-type]
+    assert [r["state_key"] for r in ch.inserted] == ["queue", "rescan/o/n0007"]
+    deletes = [p for sql, p in ch.sql if sql.startswith("DELETE") and "current" in p]
+    assert 1 < len(deletes) <= 10  # one a parameter's worth of entries
+    assert sum(len(p["keys"]) for p in deletes) == 5000
+    assert ("rescan/o/n0007", 6) in [c for p in deletes for c in p["current"]]
+
+
+@pytest.mark.asyncio
+async def test_clickhouse_only_scrubs_no_rescan_entry() -> None:
+    ch = _RescanCH({"rescan/o/": {"after": _BACKFILL["after"]}})
+    await steps._scrub_link_cursors("o", {"ns"}, "", ch)  # type: ignore[arg-type]
+    assert not any("{entries:String}" in sql for sql, _ in ch.sql)
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_namespace_erasure_deletes_its_cursor_and_rescan_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    ch = _RescanCH({})
+
+    async def counted(*args: Any, **kwargs: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(steps, "count_then_mutate", counted)
+    await steps.delete_code_links_by_namespace("o", ["ns", "ns2"], ch=ch)  # type: ignore[arg-type]
+    (delete, params), *_ = [(s, p) for s, p in ch.sql if "state_key IN" in s and "DELETE" in s]
+    assert params["keys"] == ["rescan/o/ns", "rescan/o/ns2", "seq/o/ns", "seq/o/ns2"]
+    assert "lightweight_deletes_sync = 2" in delete

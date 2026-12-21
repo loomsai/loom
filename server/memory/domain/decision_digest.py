@@ -43,3 +43,8 @@ def outcome_digest(record: Mapping[str, Any]) -> str:
     return _digest(
         [normalize(record.get("realized_outcome")), success if isinstance(success, bool) else None]
     )
+
+
+# The outcome digest of a record with no outcome: a re-record that drops an outcome marks
+# nothing.
+NO_OUTCOME: Final = outcome_digest({})

@@ -19,12 +19,13 @@ from server.knowledge.api.models_knowledge import (
 from server.knowledge.app import writes as kh
 from server.knowledge.store import chunks as chunks_repo
 from server.knowledge.store import documents as documents_repo
+from tests.unit.embedder_tokens import CountsTokens
 from tests.unit.source_claims_fake import claims as claims  # the fixture
 
 DOC = "# Deploy\n\nRoll forward first.\n\n## Rollback\n\nRevert the image tag."
 
 
-class _Embedder:
+class _Embedder(CountsTokens):
     model_name = "fake-e"
     dim = 3
 
@@ -98,6 +99,28 @@ async def test_every_writer_sets_every_chunk_column(written: list[dict[str, Any]
         assert r["embedding"][0] == float(len(r["context"] + "\n\n" + r["content"]))
     assert [r["chunk_idx"] for r in written] == list(range(len(written)))
     assert [r["context"] for r in written[:2]] == ["T\nDeploy", "T\nDeploy > Rollback"]
+
+
+@pytest.mark.parametrize("write", [_add, _upsert, _bulk_add])
+async def test_every_chunk_records_its_content_class_and_tokens(
+    written: list[dict[str, Any]], write, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chunk's metadata names the content class its window was sized by and the tokens
+    its context and text hold by the embedder's count; the write counts its windows once,
+    by that class."""
+    import json
+
+    from server.observability import metrics
+
+    counted: list[tuple[str, int]] = []
+    monkeypatch.setattr(metrics, "record_knowledge_windows", lambda *a: counted.append(a))
+    await write()
+    count = _Embedder().count_tokens
+    for r in written:
+        meta = json.loads(r["chunk_metadata"])
+        assert meta["content_class"] == "prose"
+        assert meta["tokens"] == count(r["context"] + "\n\n" + r["content"])
+    assert counted == [("prose", len(written))]
 
 
 async def test_the_three_writers_write_the_same_rows(written: list[dict[str, Any]]) -> None:

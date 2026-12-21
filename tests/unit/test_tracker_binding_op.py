@@ -25,13 +25,13 @@ PUB, PRIV = "tracker-clickhouse", "tracker-example-private"
 
 @pytest.fixture(autouse=True)
 def _cfg(monkeypatch):
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
         tracker_sources_json(
             f'{{"ClickHouse/ClickHouse": "{PUB}", "ClickHouse/example-private": "{PRIV}"}}',
             restricted=PRIV,
+            org=ORG,
         ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())

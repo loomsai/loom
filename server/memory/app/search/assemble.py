@@ -16,6 +16,7 @@ from server.memory.app.search.digest_descent import (
     _run_digest_descent,
     digest_descent_enabled,
 )
+from server.memory.app.search.evidence import keep_one_hint
 from server.memory.app.search.review_filter import enforce_reviewed_only
 from server.memory.app.search.scoring import rows_per_key
 from server.memory.app.search.telemetry import _staged, record_page
@@ -71,12 +72,13 @@ async def _drop_excluded_and_duplicates(ctx: SearchContext) -> None:
     the caller's `exclude_keys`, one hit per row (`collapse_rows`), the quality filter when
     asked, the `duplicate` rows and their canonicals, the memories an instruction file of
     the request's repository already carries (`drop_stated`, after the exchange, so a
-    seated canonical is judged too), then the hard tag belt — last, because the canonical
-    a duplicate is exchanged for entered the pool through no leg's WHERE and is the row
-    the belt exists to judge — then the date check under `since` or `until`, the
-    agent-scope drop, the review check under `reviewed_only` and the code-removed note.
-    On the whole fused pool, so a dropped row leaves no hole in top_k and a parked page's
-    tail is as clean as the first page."""
+    seated canonical is judged too), then the hard tag belt — after the exchange, because
+    the canonical a duplicate is exchanged for entered the pool through no leg's WHERE and
+    is the row the belt exists to judge — then the date check under `since` or `until`, the
+    agent-scope drop, the review check under `reviewed_only`, the code-removed note, and
+    then, under the quality filter, the hint cap (`keep_one_hint`), so no earlier drop
+    takes the hint it kept. On the whole fused pool, so a dropped row leaves no hole in
+    top_k and a parked page's tail is as clean as the first page."""
     _drop_excluded_keys(ctx)
     pooled = len(ctx.all_hits)
     ctx.all_hits = collapse_rows(ctx.all_hits, ctx.input.namespace)
@@ -114,6 +116,8 @@ async def _drop_excluded_and_duplicates(ctx: SearchContext) -> None:
     await annotate_hits(ctx.input, ctx.all_hits)
     if pooled != len(ctx.all_hits):
         ctx.actual_work["code_removed_dropped"] = pooled - len(ctx.all_hits)
+    if getattr(ctx.input, "quality_filter", False):
+        ctx.all_hits = keep_one_hint(ctx.all_hits, ctx.actual_work)
 
 
 def _ledger_key_axis(ctx: Any, input: Any, settings_obj: Any) -> None:

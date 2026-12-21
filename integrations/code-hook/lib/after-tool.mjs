@@ -22,7 +22,7 @@ import { readPrivateFile, writeJsonFile } from "./tmp-state.mjs";
 // LOOM_OBSERVE_SKIP_TOOLS overrides the list (comma-separated names; a
 // trailing * matches a prefix).
 const DEFAULT_SKIP_TOOLS =
-  "mcp__loom__*,mcp__plugin_clickhouse-loom*,mcp__plugin_loom*,loom_memory_*,loom_knowledge_*,loom_search,loom_observe*,loom_procedure_*," +
+  "mcp__loom__*,mcp__plugin_clickhouse-loom*,mcp__plugin_loom*,loom_memory_*,loom_knowledge_*,loom_search,loom_fetch,loom_observe*,loom_procedure_*," +
   "loom_context_*,loom_ask,ToolSearch,ListAgents,ListMcpResourcesTool,ReadMcpResourceTool," +
   "ReadMcpResourceDirTool,AskUserQuestion,TodoWrite,Skill,EnterPlanMode,ExitPlanMode," +
   "EnterWorktree,ExitWorktree";

@@ -887,6 +887,24 @@ test("plan exits 2 on no_namespace, not_readable, an unknown op and a target out
   assert.match(outside.stdout, /README.md is not a file Claude Code or Codex loads; pass --target/);
 });
 
+test("a checkout with no remote that names a repository exits 2 and asks nothing", async (t) => {
+  const home = tempDir(t, "loom-instr-home-");
+  const server = await stub(t);
+  // No remote, and a remote with no repository identity.
+  for (const remotes of [[], [["origin", "https://git.example/acme/api@v2"]]]) {
+    const dir = checkout(t, { "AGENTS.md": "a\n" }, { remotes, track: "origin" });
+    for (const args of [["plan"], ["sync"]]) {
+      const out = await run(dir, home, args, { LOOM_BASE_URL: server.url });
+      assert.equal(out.code, 2, args.join(" "));
+      assert.equal(
+        out.stdout,
+        "Loom: this checkout has no git remote that names a repository; Loom files rules per repository.\n",
+      );
+    }
+  }
+  assert.deepEqual(server.calls, []);
+});
+
 test("plan --ci exits 1 on out_of_date_unread and writes nothing", async (t) => {
   const home = tempDir(t, "loom-instr-home-");
   const dir = checkout(t, { "AGENTS.md": "# Rules\n" });

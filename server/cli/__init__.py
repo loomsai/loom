@@ -39,7 +39,7 @@ module and registers its own subcommands:
                  instance_transfers worker that runs them for `instance.*`
   maintenance    reconcile-status, period-digest, demote-activity-narration,
                  reextract, reembed
-  okf            export-okf, import-okf, okf-lint
+  okf            export, import, lint
   ops            recalibrate, sensitivity, integrity, rechunk, lexical stats
   participant    participant
   provider_lock  provider-lock

@@ -19,6 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from server.core import cell, cell_triggers, pg
+from server.core.background import retrieve_task
 from server.core.cell import ATTACH_LOCK_KEY
 from server.core.cell_ch import Refusal, Refused
 
@@ -130,7 +131,7 @@ async def supervise[T](conn: Any, work: Coroutine[Any, Any, T], *, end: float) -
             pass
         if not task.done():
             task.cancel()
-        task.add_done_callback(pg.retrieve_task)
+        task.add_done_callback(retrieve_task)
         try:
             await asyncio.wait({task}, timeout=max(0.0, end - time.monotonic()))
         except BaseException:  # noqa: BLE001 — repeated cancellation preserves the first failure.

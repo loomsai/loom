@@ -287,27 +287,30 @@ async def _owe(
     *,
     lease: str = "now() + interval '1 hour'",
     fence: str = "now()",
-    error: str = "",
     targets: int = 4,
 ) -> None:
 
     audit = {"migrated": True} if ts is None else _encoded(_row(org, ts, seq))
+    memory_id, committed_at = uuid.uuid4(), await pg.fetchval("SELECT now()")
+    # The journal row the delivery points at, which holds the audit row it sends.
     await pg.execute(
-        "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, version, "
-        "content_sha256, actor, source_class, row, audit) VALUES ($1, 'n', $2, '-', $3, 1, "
-        "'', 'a', 'user', '{}'::jsonb, $4::jsonb)",
+        "INSERT INTO loom.memory_journal (org, namespace, seq, committed_at, user_id, agent, "
+        "session_id, memory_key, memory_id, version, content_sha256, actor, source_class, "
+        "payload) VALUES ($1, 'n', $2, $3, '-', '', '', '', $4, 1, '', 'a', 'user', "
+        "jsonb_build_object('row', '{}'::jsonb, 'audit', $5::jsonb))",
         org,
         seq,
-        uuid.uuid4(),
+        committed_at,
+        memory_id,
         audit,
     )
     await pg.execute(
         "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until, "
-        f"fenced_until, last_error) VALUES ($1, 'n', $2, $3, {lease}, {fence}, $4)",
+        f"fenced_until, committed_at) VALUES ($1, 'n', $2, $3, {lease}, {fence}, $4)",
         org,
         seq,
         targets,
-        error,
+        committed_at,
     )
 
 
@@ -317,7 +320,6 @@ def _encoded(row: dict[str, Any]) -> dict[str, Any]:
 
 async def test_the_hold_counts_only_rows_postgres_will_still_publish(own_pg: Any) -> None:
 
-    from server.core import pg_lease
     from server.memory.app import pg_delivery
 
     pg = own_pg
@@ -336,8 +338,8 @@ async def test_the_hold_counts_only_rows_postgres_will_still_publish(own_pg: Any
         _encoded(_row(org, x + 12, 12)),
     )
     assert await pg_delivery.oldest_owed_audit_ts() is None
-    # Each of these holds: an outbox row due later, a leased delivery, one held by
-    # reconcile, one parked while its last send may still land.
+    # Each of these holds: an outbox row due later, a leased delivery, one parked while its
+    # last send may still land.
     await pg.execute(
         "INSERT INTO loom.audit_outbox (org, namespace, row_hash, audit, due_at) "
         "VALUES ($1, 'n', 'q', $2::jsonb, now() + interval '1 hour')",
@@ -345,7 +347,6 @@ async def test_the_hold_counts_only_rows_postgres_will_still_publish(own_pg: Any
         _encoded(_row(org, x + 5 * L, 13)),
     )
     await _owe(pg, org, 4, x + 4 * L)
-    await _owe(pg, org, 5, x + 3 * L, lease="'infinity'", error=pg_lease.HELD_BY_RECONCILE)
     await _owe(pg, org, 6, x + 2 * L + 7, lease="'infinity'", fence="now()")
     owed = await pg_delivery.oldest_owed_audit_ts()
     assert owed is not None and owed.timestamp() == x + 2 * L + 7

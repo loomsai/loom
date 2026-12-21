@@ -28,8 +28,21 @@ export const CORRECTIONS_ABSENT = "Corrections are not available on this deploym
 
 /** The preset of the corrections that are no longer open. */
 export const CLOSED = "Closed";
+/** A page that holds no match and still has a next one: the server reads a bounded stretch of
+ *  the list a page. */
+export const NONE_ON_PAGE = "No correction on this page matches the filter. Load more to read on.";
 /** The chip of the report the list is filtered to: the head of its id. */
 export const reportChip = (reportId: string) => `Report ${reportId.slice(0, 12)}`;
+/** A correction opened on no report, named the same way: the head of its id. */
+export const correctionChip = (correctionId: string) => `Correction ${correctionId.slice(0, 12)}`;
+
+/** One name per correction, `names[i]` for `ids[i]`, with the head of its id added where
+ *  two would read the same: two rows or links to different corrections never share a name. */
+export function distinctNames(names: string[], ids: string[]): string[] {
+  return names.map((name, i) =>
+    names.indexOf(name) === names.lastIndexOf(name) ? name : `${name} · ${ids[i].slice(0, 12)}`,
+  );
+}
 export const REMOVE_REPORT_FILTER = "Remove the report filter";
 
 // The rows of an opened correction's facts.

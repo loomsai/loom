@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from server.core import governance_journal
 from server.core.error_summary import error_summary
 from server.settings import settings
 from server.workers import pass_context
@@ -29,7 +30,10 @@ async def run_pass() -> KnowledgeDeliveryResult:
     from server.knowledge.app.pg_delivery import publish_due
 
     result = KnowledgeDeliveryResult()
-    with record_pass("knowledge_pg_delivery") as rec:
+    with (
+        record_pass("knowledge_pg_delivery") as rec,
+        governance_journal.not_journalled("pg.delivery"),
+    ):
         await _read_backlog()
         result.claimed, result.published, result.failed = await publish_due(
             settings.pg_delivery_batch_rows

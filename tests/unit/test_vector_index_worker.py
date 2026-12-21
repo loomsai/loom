@@ -8,12 +8,13 @@ A defect these fail on: a stamp written for an index a newer reset replaced, a
 partition dropped while a fill statement can still commit or while a search may still
 read the index under the state it holds, a walk that goes on after an
 erasure's reset, an index called ready before a catch-up walk copied nothing, a part
-without a graph counted as if it had one, a duplicate key, a graph larger than
-ClickHouse's cache or a recall under the floor called ready, an index vouched for after
+without a graph counted as if it had one, a duplicate key, a graph past the memory
+budget or its org's share or a recall under the floor called ready, an index vouched for after
 a process below the migration was live, a stale stamp renewed without a catch-up or
 sent through the build's checks again, a build called ready in the room of an index
-that is catching up, a failed build written `building` by a pass with no budget for
-its check, a walk whose row counts a copied row read as one that copied nothing after
+that is catching up, a held build written `building` by a pass with no budget for
+its check, more builds in flight than their bounds or a queued build passed by a
+newer one, an observed growth outside the band of the model kept, a walk whose row counts a copied row read as one that copied nothing after
 a pass ended in the middle of it, a missing chunk the audit does not copy or
 count, dead rows left past their bound or past the last address that holds a chunk, a
 count that reads the whole partition in one statement, a recall check that starts at
@@ -44,6 +45,7 @@ import pytest
 
 from server.core.ch import statement_timeout_var
 from server.core.schema import vector_index_ddl
+from server.core.vectors.index import budget
 from server.core.vectors.index import build as engine
 from server.core.vectors.index import domain as vi
 from server.core.vectors.index import state as index_state
@@ -52,6 +54,7 @@ from server.knowledge.app import vector_index_build as build
 from server.knowledge.domain import vector_index as docs
 from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.knowledge.store import vector_index as repo
+from server.memory.domain.vector_index import MEMORY_INDEX
 from server.settings import settings
 from server.workers import pass_context, registry
 from tests.unit.clickhouse_local import CLICKHOUSE, VECTOR, ddl, run
@@ -91,7 +94,14 @@ class _CH:
         self.below: tuple[int, bool] | Exception = (EPOCH_MS, False)
         self.width = WIDTH
         self.cache_bytes = 5 << 30
+        # Each namespace's graph bytes: the rows of its one part, which the fake's model
+        # (`_install`) counts at a byte a row. A namespace without one counts its rows.
         self.graph_bytes: dict[tuple[str, str], int] = {}
+        # The vector index cache's bytes on its one replica, and what a load probe adds.
+        self.cache_used = 0
+        self.load_growth = 0
+        # The memory index's state rows, whose graphs share the budget.
+        self.memory_states: list[dict[str, Any]] = []
         self.estimate: int | None = None  # None: no part holds a graph
         self.blind_index = False  # the candidate statement finds nothing
         self.twice = False  # the next fill inserts every row twice
@@ -198,6 +208,8 @@ class _CH:
         scope = (p.get("org", ""), p.get("ns", ""))
         if sql == S.build_states:
             return [self._shown(s) for s in sorted(self.rows)]
+        if sql == index_state.sql(MEMORY_INDEX).build_states:
+            return list(self.memory_states)
         if sql == S.build_state:
             return [self._shown(scope)] if scope in self.rows else []
         if sql == repo.ORPHANS:
@@ -248,6 +260,13 @@ class _CH:
             if self.after_search:
                 self.after_search()
             return [self._neighbour(scope, k) for k in [k for k in kept if k != own][: p["k"]]]
+        if sql in (budget.CACHE_BYTES, budget.CACHE_BYTES_ALL_REPLICAS):
+            return [{"replica": "ch-1", "bytes": self.cache_used}]
+        if sql == repo.LOAD_PROBE:
+            own = (p["of_uri"], p["of_idx"], p["of_v"])
+            assert own in self.index.get(scope, []), "the reference vector is a stored one"
+            self.cache_used += self.load_growth
+            return [{"replica": "ch-1", "n": min(p["c"], len(self.index.get(scope, [])))}]
         if sql == repo.EXACT_NEIGHBOURS:
             own = (p["of_uri"], p["of_idx"], p["of_v"])
             live = sorted(k for k, alive in self.chunks.get(scope, {}).items() if alive)
@@ -286,15 +305,15 @@ class _CH:
             scopes = [sorted(self.index)[int(i, 16)] for i in p["ids"]]
             held = sum(len(self.index[s]) for s in scopes)
             estimate = held if self.estimate is None else self.estimate
-            graphs = sum(self.graph_bytes.get(s, 0) for s in scopes)
+            part_rows = [self.graph_bytes.get(s, len(self.index[s])) for s in scopes]
             return {
                 "parts": 1,
                 "n": held,
                 "estimate": estimate,
-                "graph_bytes": graphs,
+                "part_rows": part_rows,
                 "disk_bytes": 0,
             }
-        if sql == engine.INDEX_CACHE:
+        if sql == budget.INDEX_CACHE:
             return {"bytes": self.cache_bytes}
         if sql == repo.HELD_KEYS:
             return {"n": len(set(p["keys"]) & set(self.index.get(scope, [])))}
@@ -335,6 +354,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, client: _CH) -> _CH:
 
     hooks = replace(build.HOOKS, delete_build_row=delete_build_row)
     monkeypatch.setattr(build, "DOCUMENTS", replace(build.DOCUMENTS, hooks=hooks))
+    # The fake's model: a part's graph takes a byte a row, so a test sets a graph's
+    # loaded bytes as its part's rows. tests/unit/test_vector_budget.py checks the model.
+    monkeypatch.setattr(budget, "graph_model_bytes", lambda part_rows, dim: sum(part_rows))
+    monkeypatch.setattr(settings, "vector_index_memory_budget_bytes", None)
+    budget.reset_levels()
     return client
 
 
@@ -526,8 +550,9 @@ async def test_a_namespace_with_no_build_is_built_and_called_ready(ch: _CH) -> N
     d = state.detail
     assert (d["rows"], d["missing"], d["dead"], d["checked_recall"]) == (6, 0, 0, 1.0)
     assert "phase" not in d and "cursor" not in d and "inserted" not in d
-    assert set(state.ages_ms) == set(vi.BUILD_TIMES)
-    assert set(ch.times[SCOPE]) == set(engine._TIMES)  # the fill start is kept beside them
+    assert set(state.ages_ms) == set(vi.BUILD_TIMES) - {vi.QUEUED_AT}  # it never waited
+    # The fill start is kept beside them.
+    assert set(ch.times[SCOPE]) == set(engine._TIMES) - {vi.QUEUED_AT}
     assert ch.statements("INSERT INTO loom.chunk_vectors")[0] == {
         "org": ORG,
         "ns": NS,
@@ -763,8 +788,13 @@ async def test_a_duplicate_key_rebuilds(ch: _CH) -> None:
     await _until(ch, vi.READY)
 
 
-async def test_a_graph_larger_than_the_cache_fails_with_both_figures(ch: _CH) -> None:
-    """The graphs of every ready namespace plus this one must fit 80% of the cache."""
+BUDGET = "vector_index_memory_budget_bytes"
+
+
+async def test_a_graph_past_the_budget_is_held_with_its_setting(ch: _CH) -> None:
+    """The loaded bytes of every ready graph plus this one must fit the budget, 80% of
+    the cache while the setting is unset. Past it the build is held, drops nothing,
+    and goes on once there is room."""
     ch.add(1)
     ch.method(vi.HNSW)
     ch.method(vi.HNSW, scope=(ORG, "other"))
@@ -777,26 +807,56 @@ async def test_a_graph_larger_than_the_cache_fails_with_both_figures(ch: _CH) ->
     ch.ready(scope=other, graph_bytes=500)
     ch.cache_bytes, ch.graph_bytes = 1000, {SCOPE: 301, other: 500}
 
-    await _until(ch, vi.FAILED, step_s=120)
+    await _until(ch, vi.HELD, step_s=120)
 
     d = ch.state().detail
-    assert (d["reason"], d["graph_bytes"], d["cache_bytes"]) == (vi.CACHE_TOO_SMALL, 801, 1000)
-    # The check is taken again on every pass: while the graphs do not fit, the row
-    # says `failed` with the figures of the last check, and the recall check is not run.
+    assert (d["reason"], d["limit"], d["graph_bytes"]) == (vi.REASON_BUDGET, BUDGET, 301)
+    assert d["loaded_by"] == budget.BLOCK_CAPACITY
+    assert sorted(ch.index[SCOPE]) == sorted(_doc(1))
+    drops = _drops(ch)
+    # Each pass takes the check again and writes nothing while the row says so, and
+    # the recall check is not run.
+    written = _written_of(ch, NS)
     ch.elapse(300)
     ch.cache_bytes = 1001
     await build.run_once()
     state = ch.state()
-    assert (state.build, state.build_age_ms) == (vi.FAILED, 0)
-    assert (state.detail["graph_bytes"], state.detail["cache_bytes"]) == (801, 1001)
+    assert (state.build, state.build_age_ms) == (vi.HELD, 300_000)
+    assert _written_of(ch, NS) == written
     assert [c for c in ch.calls if c[1] == repo.NEAREST_KEYS] == []
     # A larger cache is room no reset announces: the build goes on.
     ch.cache_bytes = 1002
     await build.run_once()
     state = ch.state()
     assert state.build == vi.READY and state.detail["graph_bytes"] == 301
-    assert "reason" not in state.detail and "cache_bytes" not in state.detail
+    assert "reason" not in state.detail and "limit" not in state.detail
     assert state.detail["checked_recall"] == 1.0 and state.ages_ms[vi.READY_AT] == 0
+    assert _drops(ch) == drops  # held, it kept its partition
+
+
+async def test_a_graph_past_its_orgs_share_is_held_and_another_org_builds(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Org `o` past its share holds only its own build; org `o2`, under its share,
+    builds in the same pass. The held row names the share's setting."""
+    monkeypatch.setattr(settings, BUDGET, 1000)
+    monkeypatch.setattr(settings, "vector_index_memory_org_share_max", 0.5)
+    mine, theirs = (ORG, "ready"), ("o2", "docs")
+    ch.add(7, scope=mine)
+    ch.method(vi.HNSW, scope=mine)
+    ch.ready(scope=mine, graph_bytes=400)
+    for scope in (SCOPE, theirs):
+        ch.add(1, scope=scope)
+        ch.method(vi.HNSW, scope=scope)
+        ch.settling(scope=scope)
+    ch.graph_bytes = {mine: 400, SCOPE: 200, theirs: 200}
+
+    await build.run_once()
+
+    held = ch.state(SCOPE)
+    assert (held.build, held.detail["limit"]) == (vi.HELD, "vector_index_memory_org_share_max")
+    assert ch.state(theirs).build == vi.READY
+    assert "limit" not in ch.state(theirs).detail
 
 
 def _written_of(ch: _CH, namespace: str) -> list[str]:
@@ -805,20 +865,21 @@ def _written_of(ch: _CH, namespace: str) -> list[str]:
     return [p["value"] for p in written if p["ns"] == namespace]
 
 
-async def test_a_failed_build_is_left_as_it_is_by_a_pass_with_no_budget_for_the_check(
+async def test_a_held_build_is_left_as_it_is_by_a_pass_with_no_budget_for_the_check(
     ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The check is work a pass starts only inside its budget. When an earlier
-    namespace's fill used it, the row that failed for the cache is not written: it
-    keeps `failed`, its reason and both figures of the last check."""
+    namespace's fill used it, the held row is not written and keeps its setting. The
+    org's bound in flight leaves a slot for the held build beside the fill."""
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight_per_org", 2)
     filling = (ORG, "a")  # its turn comes first, in the order of the read
     ch.add(1)
     ch.method(vi.HNSW)
     ch.settling()
     ch.cache_bytes, ch.graph_bytes = 1000, {SCOPE: 801}
     await build.run_once()
-    failed = ch.state()
-    assert (failed.build, failed.detail["reason"]) == (vi.FAILED, vi.CACHE_TOO_SMALL)
+    held = ch.state()
+    assert (held.build, held.detail["limit"]) == (vi.HELD, BUDGET)
     ch.add(1, 2, scope=filling)
     ch.method(vi.HNSW, scope=filling)
     ch.begun(scope=filling)
@@ -826,24 +887,24 @@ async def test_a_failed_build_is_left_as_it_is_by_a_pass_with_no_budget_for_the_
     monkeypatch.setattr(engine.time, "monotonic", clock.monotonic)
     ch.after_fill = lambda: clock.advance(1000)
     ch.elapse(60)
+    ch.cache_bytes = 2000  # room the pass has no budget to find
 
     await build.run_once()
 
     assert ch.index[filling] == _doc(1) + _doc(2)  # the fill that used the budget
-    assert _written_of(ch, NS) == [vi.FAILED]
+    assert _written_of(ch, NS) == [vi.HELD]
     state = ch.state()
-    assert (state.build, state.build_age_ms, state.detail) == (vi.FAILED, 60_000, failed.detail)
-    # A pass with budget takes the check again.
+    assert (state.build, state.build_age_ms, state.detail) == (vi.HELD, 60_000, held.detail)
+    # A pass with budget takes the check again, and finds the room.
     ch.after_fill = None
     await build.run_once()
-    assert _written_of(ch, NS) == [vi.FAILED, vi.FAILED] and ch.state().build_age_ms == 0
+    assert _written_of(ch, NS) == [vi.HELD, vi.READY]
 
 
-async def test_each_build_written_as_failed_is_counted_by_index_and_reason(ch: _CH) -> None:
-    """`loom.vector_index.failed_builds_total` exports these counts. Each reason of the
-    index reads 0 from its first pass, so the first failure moves the rule's increase,
-    and every pass that fails the check again adds one."""
-    room = (DOCUMENT_INDEX.index_name, vi.CACHE_TOO_SMALL)
+async def test_a_held_build_is_no_failure(ch: _CH) -> None:
+    """`loom.vector_index.failed_builds_total` counts the builds that failed their own
+    check: a build held for the budget moves no count, and each reason of the index
+    reads 0 from its first pass."""
     recall = (DOCUMENT_INDEX.index_name, vi.RECALL_CHECK_FAILED)
     before = engine.failed_builds()
     ch.add(1)
@@ -854,25 +915,21 @@ async def test_each_build_written_as_failed_is_counted_by_index_and_reason(ch: _
     await build.run_once()
 
     counts = engine.failed_builds()
-    assert ch.state().build == vi.FAILED
-    assert counts[room] == before.get(room, 0) + 1
+    assert ch.state().build == vi.HELD
     assert counts[recall] == before.get(recall, 0)
-    ch.elapse(60)
-    await build.run_once()
-    assert engine.failed_builds()[room] == before.get(room, 0) + 2
-    ch.cache_bytes = 1002
-    ch.elapse(60)
-    await build.run_once()
-    assert ch.state().build == vi.READY
-    assert engine.failed_builds()[room] == before.get(room, 0) + 2
+    assert {reason for index, reason in counts if index == DOCUMENT_INDEX.index_name} == {
+        vi.RECALL_CHECK_FAILED
+    }
 
 
-async def test_a_build_failed_for_room_an_index_built_again_gives_back_goes_on(
-    ch: _CH,
+async def test_a_build_held_for_room_an_index_built_again_gives_back_goes_on(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The cache check counts every ready index, among them a stale one whose turn
-    comes later in the pass and builds it again. The build that failed for its graph
-    takes the check again on the next pass, with no reset of its own."""
+    """The budget counts every ready index, among them a stale one whose turn comes
+    later in the pass and builds it again. The build held for its graph takes the
+    check again on the next pass, with no reset of its own, in the slot the org's bound
+    leaves beside the index built again."""
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight_per_org", 2)
     early, late = (ORG, "a"), (ORG, "b")  # the turns of one pass, in the order of the read
     ch.add(1, scope=early)
     ch.method(vi.HNSW, scope=early)
@@ -884,30 +941,30 @@ async def test_a_build_failed_for_room_an_index_built_again_gives_back_goes_on(
     ch.cache_bytes, ch.graph_bytes = 1000, {early: 300, late: 700}
 
     await build.run_once()
-    assert ch.state(early).build == vi.FAILED and ch.state(late).build == vi.BUILDING
-    assert ch.state(early).detail["reason"] == vi.CACHE_TOO_SMALL
+    assert ch.state(early).build == vi.HELD and ch.state(late).build == vi.BUILDING
     ch.elapse(60)
     await build.run_once()
 
     state = ch.state(early)
     assert state.build == vi.READY and "reason" not in state.detail
-    assert _written_of(ch, "a") == [vi.FAILED, vi.READY]
-    # The index built again finds the cache taken: the two never are ready together.
+    assert _written_of(ch, "a") == [vi.HELD, vi.READY]
+    # The index built again finds the budget taken: the two never are ready together.
     ch.elapse(120)
     for _ in range(3):
         await build.run_once()
         ch.elapse(60)
-    assert ch.state(late).build == vi.FAILED and ch.state(early).build == vi.READY
-    assert ch.state(late).detail["graph_bytes"] == 1000
+    assert ch.state(late).build == vi.HELD and ch.state(early).build == vi.READY
+    assert ch.state(late).detail["graph_bytes"] == 700
     assert vi.READY not in _written_of(ch, "b")
 
 
-async def test_two_builds_that_together_pass_the_cache_share_are_not_both_ready(
+async def test_two_builds_that_together_pass_the_budget_are_not_both_ready(
     ch: _CH,
 ) -> None:
     """Each graph fits alone and the two do not: the first to reach its checks is
-    ready, the other fails and stays failed on every pass while the first is ready,
-    and goes on once the first is turned off: no search reads its graph any more."""
+    ready, the other is held and stays held, unwritten, on every pass while the first
+    is ready, and goes on once the first is turned off: no search reads its graph any
+    more."""
     first, second = (ORG, "a"), (ORG, "b")
     for scope in (first, second):
         ch.add(1, scope=scope)
@@ -918,8 +975,8 @@ async def test_two_builds_that_together_pass_the_cache_share_are_not_both_ready(
     for _ in range(3):
         await build.run_once()
         ch.elapse(60)
-        assert (ch.state(first).build, ch.state(second).build) == (vi.READY, vi.FAILED)
-    assert vi.READY not in _written_of(ch, "b")
+        assert (ch.state(first).build, ch.state(second).build) == (vi.READY, vi.HELD)
+    assert _written_of(ch, "b") == [vi.HELD]
     ch.method(vi.BRUTE_FORCE, scope=first)
     await build.run_once()
 
@@ -928,13 +985,13 @@ async def test_two_builds_that_together_pass_the_cache_share_are_not_both_ready(
 
 
 @pytest.mark.parametrize("stale", ["a", "b"])
-async def test_a_stale_index_keeps_its_room_in_the_cache_while_it_catches_up(
+async def test_a_stale_index_keeps_its_room_in_the_budget_while_it_catches_up(
     ch: _CH, stale: str
 ) -> None:
     """An index that has been ready says `ready` again when its catch-up ends, with no
-    cache check. Its graph is the one it had, so the row that says `building` in
-    between still takes its room: a build that failed for that room stays failed,
-    whether its turn comes before the stale index's or after it."""
+    budget check. Its graph is the one it had, so the row that says `building` in
+    between still takes its room: a build held for that room stays held, whether its
+    turn comes before the stale index's or after it."""
     # The turns of one pass come in the order of the read: `a`, then `b`.
     building, caught_up = (ORG, "b" if stale == "a" else "a"), (ORG, stale)
     ch.add(1, scope=building)
@@ -947,22 +1004,20 @@ async def test_a_stale_index_keeps_its_room_in_the_cache_while_it_catches_up(
     ch.cache_bytes, ch.graph_bytes = 1000, {building: 300, caught_up: 700}
 
     await build.run_once()
-    assert (ch.state(building).build, ch.state(caught_up).build) == (vi.FAILED, vi.BUILDING)
-    assert ch.state(building).detail["graph_bytes"] == 1000
+    assert (ch.state(building).build, ch.state(caught_up).build) == (vi.HELD, vi.BUILDING)
     assert set(_doc(8)) <= set(ch.index[caught_up])
     for _ in range(3):
         ch.elapse(60)
         await build.run_once()
-        assert (ch.state(building).build, ch.state(caught_up).build) == (vi.FAILED, vi.READY)
-        assert ch.state(building).detail["graph_bytes"] == 1000
+        assert (ch.state(building).build, ch.state(caught_up).build) == (vi.HELD, vi.READY)
 
-    assert vi.READY not in _written_of(ch, building[1])
+    assert _written_of(ch, building[1]) == [vi.HELD]
     assert _written_of(ch, caught_up[1])[:3] == [vi.BUILDING, vi.BUILDING, vi.READY]
 
 
-async def test_an_index_being_built_again_takes_no_room_in_the_cache(ch: _CH) -> None:
-    """The cache check counts the graphs of ready indexes. One that a reset sent back
-    to `building` earlier in the pass no longer counts, so it cannot fail a namespace
+async def test_an_index_being_built_again_takes_no_room_in_the_budget(ch: _CH) -> None:
+    """The budget counts the graphs of ready indexes. One that a reset sent back to
+    `building` earlier in the pass no longer counts, so it cannot hold a namespace
     whose own graph fits."""
     first = (ORG, "a")  # ready indexes take their turn first, in the order of the read
     ch.add(7, scope=first)
@@ -978,6 +1033,354 @@ async def test_an_index_being_built_again_takes_no_room_in_the_cache(ch: _CH) ->
 
     assert ch.state(first).build == vi.BUILDING
     assert ch.state().build == vi.READY and "reason" not in ch.state().detail
+
+
+async def test_a_ready_graph_past_the_budget_keeps_serving_and_holds_new_builds(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An index that has been ready keeps its room when its graphs grow past the
+    budget: it stays ready and vouched for with its new figure, the pass's used bytes
+    pass the budget, and a new build at its checks is held."""
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.ready(graph_bytes=100)
+    later = (ORG, "later")  # its turn comes after the ready index's
+    _eligible(ch, later)
+    ch.settling(scope=later)
+    monkeypatch.setattr(settings, BUDGET, 1000)
+    ch.graph_bytes = {SCOPE: 1001, later: 1}
+
+    await build.run_once()
+
+    state = ch.state()
+    assert (state.build, state.build_age_ms) == (vi.READY, 0) and _vouched(state)
+    assert state.detail["graph_bytes"] == 1001
+    assert ch.state(later).build == vi.HELD
+    levels = budget.levels()[DOCUMENT_INDEX.index_name]
+    assert (levels.limit, levels.used) == (1000, 1001)
+
+
+async def test_an_observed_growth_inside_the_band_replaces_the_model(ch: _CH) -> None:
+    """Before the first recall read the build measures the cache's growth while one
+    candidate read loads the graphs, on the replica that answered it. Within the band
+    of the model it is the graph's count, kept while the parts stay as they are."""
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.settling()
+    ch.graph_bytes = {SCOPE: 1000}
+    ch.cache_used, ch.load_growth = 5000, 1100
+
+    await build.run_once()
+
+    d = ch.state().detail
+    assert ch.state().build == vi.READY
+    assert (d["graph_bytes"], d["loaded_by"]) == (1100, budget.OBSERVED)
+    probes = [c for c in ch.calls if c[1] == repo.LOAD_PROBE]
+    reads = [i for i, c in enumerate(ch.calls) if c[1] in (repo.LOAD_PROBE, repo.NEAREST_KEYS)]
+    assert len(probes) == 1 and ch.calls[reads[0]][1] == repo.LOAD_PROBE
+    # The next pass reads the same parts: the measurement stays, and nothing loads again.
+    await build.run_once()
+    d = ch.state().detail
+    assert (d["graph_bytes"], d["loaded_by"]) == (1100, budget.OBSERVED)
+    assert len([c for c in ch.calls if c[1] == repo.LOAD_PROBE]) == 1
+    # A merge that changes the parts sends the count back to the model.
+    ch.graph_bytes = {SCOPE: 900}
+    await build.run_once()
+    d = ch.state().detail
+    assert (d["graph_bytes"], d["loaded_by"]) == (900, budget.BLOCK_CAPACITY)
+
+
+@pytest.mark.parametrize("growth", [2000, 0])
+async def test_a_growth_outside_the_band_keeps_the_model(ch: _CH, growth: int) -> None:
+    """A growth past the band is another load's or an eviction's: the model counts and
+    the disagreement is counted. No growth is a graph loaded already: nothing to count."""
+    budget.reset_levels()
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.settling()
+    ch.graph_bytes = {SCOPE: 1000}
+    ch.cache_used, ch.load_growth = 5000, growth
+
+    await build.run_once()
+
+    d = ch.state().detail
+    assert ch.state().build == vi.READY
+    assert (d["graph_bytes"], d["loaded_by"]) == (1000, budget.BLOCK_CAPACITY)
+    expected = {DOCUMENT_INDEX.index_name: 1} if growth else {}
+    assert budget.disagreed() == expected
+
+
+async def test_an_observed_growth_past_the_budget_holds_the_build(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model fits and the measured growth, inside the band, does not: the build is
+    held at the measured figure."""
+    monkeypatch.setattr(settings, BUDGET, 1050)
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.settling()
+    ch.graph_bytes = {SCOPE: 1000}
+    ch.cache_used, ch.load_growth = 5000, 1100
+
+    await build.run_once()
+
+    d = ch.state().detail
+    assert ch.state().build == vi.HELD
+    assert (d["graph_bytes"], d["loaded_by"], d["limit"]) == (1100, budget.OBSERVED, BUDGET)
+
+
+async def test_a_held_build_records_each_new_figure_of_its_graphs(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A held build's row follows its figure under the same setting: a model that
+    merges changed, and the growth the load measured once the model fit. That growth
+    still refused, the next pass reads the observed figure and stays held, where the
+    model would fit and a load of the graph, cached by then, would measure nothing."""
+    monkeypatch.setattr(settings, BUDGET, 1050)
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.settling()
+    ch.graph_bytes = {SCOPE: 1100}
+    await build.run_once()
+    held = ch.state()
+    assert (held.build, held.detail["limit"], held.detail["graph_bytes"]) == (vi.HELD, BUDGET, 1100)
+    ch.graph_bytes = {SCOPE: 1060}  # merges changed the parts
+    await build.run_once()
+    assert ch.state().detail["graph_bytes"] == 1060
+    ch.graph_bytes = {SCOPE: 1000}
+    ch.cache_used, ch.load_growth = 5000, 1100
+
+    await build.run_once()
+
+    state = ch.state()
+    assert (state.build, state.detail["limit"]) == (vi.HELD, BUDGET)
+    assert (state.detail["graph_bytes"], state.detail["loaded_by"]) == (1100, budget.OBSERVED)
+    written = _written_of(ch, NS)
+    ch.load_growth = 0  # the graph is cached now
+    for _ in range(2):
+        ch.elapse(60)
+        await build.run_once()
+    assert ch.state().build == vi.HELD and _written_of(ch, NS) == written
+    assert len([c for c in ch.calls if c[1] == repo.LOAD_PROBE]) == 1
+    assert [c for c in ch.calls if c[1] == repo.NEAREST_KEYS] == []
+
+
+async def test_a_row_the_release_before_failed_for_the_cache_is_read_as_held(ch: _CH) -> None:
+    """A build of the release before this one wrote `failed` with `cache_too_small`,
+    the cache's size and the sum of every graph of the deployment. It is held, with the
+    model of its own parts and not that sum: each pass takes the checks again, and once
+    there is room the build goes on and the old figures leave the row."""
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.settling()
+    old = {**json.loads(ch.rows[SCOPE]["build_detail"]), "reason": vi.CACHE_TOO_SMALL}
+    old.update(graph_bytes=5000, cache_bytes=1000)
+    ch.rows[SCOPE].update(build=vi.FAILED, build_detail=json.dumps(old))
+    assert ch.state().held() and ch.state().loaded_bytes() is None
+    ch.cache_bytes, ch.graph_bytes = 1000, {SCOPE: 801}
+
+    await build.run_once()
+    state = ch.state()
+    assert (state.build, state.detail["limit"]) == (vi.HELD, BUDGET)
+    assert "cache_bytes" not in state.detail
+    assert state.loaded_bytes() == 801 and state.detail["loaded_by"] == budget.BLOCK_CAPACITY
+
+    ch.cache_bytes = 2000
+    ch.elapse(60)
+    await build.run_once()
+    state = ch.state()
+    assert state.build == vi.READY and "reason" not in state.detail
+
+
+async def test_an_unread_budget_writes_nothing_for_a_build_at_its_checks(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail closed: with no cache size to take 80% of, no build is called ready, held
+    or begun, and the pass notes the failure."""
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.settling()
+    ch.add(2, scope=(ORG, "new"))
+    ch.method(vi.HNSW, scope=(ORG, "new"))
+    ch.cache_bytes = 0
+
+    outcome = await build.run_once()
+
+    assert {value for value, _, _ in ch.builds} == {vi.BUILDING}  # the checks wait
+    assert outcome.get("waiting") == 1 and ch.state((ORG, "new")).build == ""
+    assert [c for c in ch.calls if c[1] in (repo.NEAREST_KEYS, repo.LOAD_PROBE)] == []
+
+
+def _eligible(ch: _CH, *scopes: tuple[str, str]) -> None:
+    for scope in scopes:
+        ch.add(1, scope=scope)
+        ch.method(vi.HNSW, scope=scope)
+
+
+async def test_builds_in_flight_are_bounded_per_deployment_and_per_org(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Five new builds of two orgs: two begin, one an org, and the others write
+    `queued` once, naming the bound that keeps them, and not again while it does."""
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight", 2)
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight_per_org", 1)
+    scopes = [(ORG, "a"), (ORG, "b"), (ORG, "c"), ("o2", "a"), ("o2", "b")]
+    _eligible(ch, *scopes)
+
+    await build.run_once()
+
+    built = {s: ch.state(s) for s in scopes}
+    assert [s for s, st in built.items() if st.build == vi.BUILDING] == [(ORG, "a"), ("o2", "a")]
+    queued = {s: st.detail["limit"] for s, st in built.items() if st.build == vi.QUEUED}
+    assert queued == dict.fromkeys(
+        [(ORG, "b"), (ORG, "c"), ("o2", "b")], "vector_index_builds_in_flight_per_org"
+    )
+    assert all(vi.QUEUED_AT in st.ages_ms for st in built.values() if st.build == vi.QUEUED)
+    writes = len(ch.builds)
+    ch.elapse(10)
+    await build.run_once()
+    assert [b for b in ch.builds[writes:] if b[0] == vi.QUEUED] == []
+    # A larger per-org bound leaves the deployment's binding: the queued rows say so.
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight_per_org", 8)
+    await build.run_once()
+    for scope in [(ORG, "b"), (ORG, "c"), ("o2", "b")]:
+        assert ch.state(scope).detail["limit"] == "vector_index_builds_in_flight"
+    assert [b[0] for b in ch.builds[writes:]].count(vi.QUEUED) == 3
+
+
+async def test_the_oldest_queued_build_takes_the_next_free_slot(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight", 1)
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight_per_org", 1)
+    _eligible(ch, (ORG, "a"))
+    await build.run_once()
+    _eligible(ch, (ORG, "z"))
+    await build.run_once()
+    ch.elapse(30)
+    _eligible(ch, (ORG, "b"))
+    await build.run_once()
+    assert ch.state((ORG, "z")).build == ch.state((ORG, "b")).build == vi.QUEUED
+    assert ch.state((ORG, "z")).ages_ms[vi.QUEUED_AT] > ch.state((ORG, "b")).ages_ms[vi.QUEUED_AT]
+
+    for _ in range(12):
+        ch.elapse(60)
+        await build.run_once()
+        if ch.state((ORG, "a")).build == vi.READY:
+            break
+    assert ch.state((ORG, "a")).build == vi.READY
+    assert ch.state((ORG, "z")).build == vi.QUEUED  # the slot was counted before `a` was ready
+    await build.run_once()
+    assert (ch.state((ORG, "z")).build, ch.state((ORG, "b")).build) == (vi.BUILDING, vi.QUEUED)
+
+
+def _slots_taken(ch: _CH, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both build slots are held by two builds of another org."""
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight", 2)
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight_per_org", 2)
+    for scope in (("o2", "a"), ("o2", "b")):
+        _eligible(ch, scope)
+        ch.begun(scope=scope)
+        ch.times[scope][vi.STARTED_AT] = 0  # it may not drop yet: it stays in flight
+
+
+async def test_a_held_build_whose_fit_comes_back_waits_held_for_a_slot(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A held build holds no slot. Once it fits it goes on to the recall check only
+    in a free slot, so a check the pass cuts, which leaves it `building`, never runs
+    one build more than the bound. With every slot taken it stays held, its row
+    written once to name the bound in flight in place of the memory budget."""
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.settling()
+    ch.cache_bytes, ch.graph_bytes = 1000, {SCOPE: 801}
+    await build.run_once()
+    assert ch.state().build == vi.HELD
+    _slots_taken(ch, monkeypatch)
+    ch.cache_bytes = 2000
+
+    for _ in range(2):
+        await build.run_once()
+
+    assert _written_of(ch, NS) == [vi.HELD, vi.HELD]
+    d = ch.state().detail
+    assert (d["limit"], d["graph_bytes"]) == ("vector_index_builds_in_flight", 801)
+    assert [c for c in ch.calls if c[1] in (repo.NEAREST_KEYS, repo.LOAD_PROBE)] == []
+    ch.method(vi.BRUTE_FORCE, scope=("o2", "a"))  # a slot frees
+    await build.run_once()
+    assert _written_of(ch, NS) == [vi.HELD, vi.HELD, vi.READY]
+    assert "limit" not in ch.state().detail
+
+
+@pytest.mark.parametrize("build_value", [vi.HELD, vi.FAILED])
+@pytest.mark.parametrize("unread", [False, True])
+async def test_a_purge_of_a_held_or_failed_build_drops_its_copies_with_every_slot_taken(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch, build_value: str, unread: bool
+) -> None:
+    """Writers copy rows into a held or a failed build, which has never been ready. A
+    purge request newer than its start begins the build again once that start is an
+    audit period old, with both slots taken or the budget unread, and a later turn
+    drops the partition: the copies of the purged rows outlive the request by at most
+    an audit period and the waits before the drop."""
+    reasons = _counted(monkeypatch)
+    ch.add(1, 2)
+    ch.method(vi.HNSW)
+    ch.settling()
+    detail = json.loads(ch.rows[SCOPE]["build_detail"])
+    detail.update(reason=vi.REASON_BUDGET if build_value == vi.HELD else vi.RECALL_CHECK_FAILED)
+    ch.rows[SCOPE].update(build=build_value, build_detail=json.dumps(detail))
+    _slots_taken(ch, monkeypatch)
+    if unread:
+        ch.cache_bytes = 0
+    ch._row(SCOPE)["purge_age_ms"] = 0
+    ch.times[SCOPE][vi.STARTED_AT] = vi.AUDIT_SECONDS * 1000
+
+    await build.run_once()
+
+    assert ch.state().build == vi.BUILDING and reasons == [vi.BEGAN_PURGE]
+    ch.elapse(vi.SEARCH_HOLD_SECONDS)
+    for scope in (("o2", "a"), ("o2", "b")):
+        ch.times[scope][vi.STARTED_AT] = 0
+    await build.run_once()
+    assert _drops(ch) == 1
+
+
+async def test_a_held_build_begun_again_by_a_reset_drops_its_copies_with_every_slot_taken(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new reset of a held build begins it at once: queued, it would keep copies
+    that no writer adds to and no purge request reaches until a slot frees."""
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.settling()
+    ch.rows[SCOPE]["build"] = vi.HELD
+    _slots_taken(ch, monkeypatch)
+    ch.rows[SCOPE]["reset"] = 9
+
+    await build.run_once()
+
+    assert ch.state().build == vi.BUILDING and ch.state().detail["reset"] == 9
+    assert vi.QUEUED not in _written_of(ch, NS)
+
+
+async def test_a_rebuild_of_an_index_that_has_been_ready_takes_no_slot(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An erasure's reset of a ready index begins its build at once, with every slot
+    taken: it answers the erasure, and is never kept waiting."""
+    monkeypatch.setattr(settings, "vector_index_builds_in_flight", 1)
+    _eligible(ch, (ORG, "a"))
+    await build.run_once()
+    assert ch.state((ORG, "a")).build == vi.BUILDING
+    ch.add(1)
+    ch.method(vi.HNSW)
+    ch.ready()
+    ch.rows[SCOPE]["reset"] = 9  # an erasure reset it
+
+    await build.run_once()
+
+    assert ch.state().build == vi.BUILDING and ch.state().detail["reset"] == 9
 
 
 async def test_a_recall_check_below_the_floor_fails_with_the_value(ch: _CH) -> None:
@@ -1017,7 +1420,7 @@ async def test_a_stale_index_is_not_sent_through_the_checks_again(ch: _CH) -> No
     ch.add(*range(20), live=False)  # 40 retired rows, under the dead-row bound
     ch.index[SCOPE] += [key for n in range(20) for key in _doc(n)]
     ch.blind_index = True  # a recall check would read 0.0
-    ch.cache_bytes, ch.graph_bytes = 1000, {SCOPE: 900}  # a cache check would fail
+    ch.cache_bytes, ch.graph_bytes = 1000, {SCOPE: 900}  # a budget check would hold it
 
     await build.run_once()
 
@@ -1026,7 +1429,7 @@ async def test_a_stale_index_is_not_sent_through_the_checks_again(ch: _CH) -> No
     assert (state.detail["missing"], state.detail["dead"]) == (0, 40)
     assert "reason" not in state.detail and "phase" not in state.detail
     assert state.ages_ms[vi.AUDITED_AT] == 0 and state.ages_ms[vi.READY_AT] >= 600_000
-    checks = (repo.NEAREST_KEYS, repo.EXACT_NEIGHBOURS, engine.INDEX_CACHE)
+    checks = (repo.NEAREST_KEYS, repo.EXACT_NEIGHBOURS, repo.LOAD_PROBE)
     assert [c for c in ch.calls if c[1] in checks] == []
     # The parts and the one candidate read, as every pass that vouches runs them.
     assert len([c for c in ch.calls if c[1] == repo.CANDIDATES_OF_STORED]) == 1
@@ -1527,6 +1930,21 @@ def _counted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return reasons
 
 
+async def test_a_build_begun_on_a_restore_reset_is_counted_as_a_restore(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`loom reconcile` asks every document index to be built again with the reason
+    `restore`: the build that answers counts itself under it."""
+    reasons = _counted(monkeypatch)
+    ch.add(1, 2)
+    ch.method(vi.HNSW)
+    ch.ready(reset=5)
+    ch._row(SCOPE).update(reset=9, reset_reason=vi.RESET_RESTORE)
+    await build.run_once()
+    assert ch.written()[0] == vi.BUILDING
+    assert reasons == [vi.RESET_RESTORE]
+
+
 async def test_a_purge_request_newer_than_the_build_rebuilds_at_the_audit(
     ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1750,6 +2168,9 @@ async def test_a_pass_with_no_indexed_namespace_is_the_state_read(ch: _CH) -> No
         # The cursor names the last sweep: a pass that does not sweep sets none, and
         # the supervisor keeps the one it holds.
         assert ctx.cursor == ("" if len(expected) == 1 else str(int(now)))
+    # It read neither the budget nor the graphs, and records neither for the gauges.
+    levels = budget.levels()[DOCUMENT_INDEX.index_name]
+    assert (levels.limit, levels.used, levels.loaded) == (None, None, 0)
 
 
 async def test_the_worker_issues_only_inserts_and_partition_drops_on_the_index_table(
@@ -2141,7 +2562,7 @@ def test_the_rescoring_estimate_counts_a_part_without_a_graph_at_its_full_size(
     parts = ch.run(repo.PARTS, table="chunk_vectors", ids=ids, graph_rows=2)[0]
 
     assert (int(parts["parts"]), int(parts["n"])) == (2, 9)
-    assert int(parts["estimate"]) == 2 + 4 and int(parts["graph_bytes"]) > 0
+    assert int(parts["estimate"]) == 2 + 4 and sorted(parts["part_rows"]) == [4, 5]
     assert int(ch.run(repo.PARTS, table="chunk_vectors", ids=ids, graph_rows=9)[0]["estimate"]) == 9
     assert vi.RESCORED_ROWS_PER_GRAPH == 2560
 
@@ -2224,17 +2645,14 @@ def test_the_orphans_are_the_namespaces_with_index_rows_and_no_method_row(
     ]
 
 
-CAP = "knowledge_vector_index_max_namespaces_per_org"
-
-
-async def test_the_cap_at_zero_drops_a_ready_index_after_the_wait(
+async def test_the_budget_at_zero_drops_a_ready_index_after_the_wait(
     ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With the index turned off for the deployment a ready index gets no stamp. The
     pass writes a `building` row, which vouches for nothing, keeps the partitions
     while a search or a write that began before that row may still run and a fill
     statement can still commit, then drops them and writes `off`."""
-    monkeypatch.setattr(settings, CAP, 0)
+    monkeypatch.setattr(settings, BUDGET, 0)
     ch.add(1)
     ch.method(vi.HNSW)
     ch.ready(fill_started_at=3600)
@@ -2254,7 +2672,7 @@ async def test_the_cap_at_zero_drops_a_ready_index_after_the_wait(
 
     assert _drops(ch) == 1 and ch.index[SCOPE] == []
     assert ch.written() == [vi.BUILDING, vi.OFF] and ch.state().method == vi.HNSW
-    # Off is where it stays: no fleet read, no fill, no stamp and no drop while the cap is 0.
+    # Off is where it stays: no fleet read, no fill, no stamp and no drop at a budget of 0.
     held = len(ch.calls)
     await build.run_once()
     issued = [sql for _, sql, _, _ in ch.calls[held:]]
@@ -2262,12 +2680,12 @@ async def test_the_cap_at_zero_drops_a_ready_index_after_the_wait(
     assert not any("loom.instances" in sql or sql in (S.write_build, repo.FILL) for sql in issued)
 
 
-async def test_the_cap_at_zero_waits_from_the_row_a_build_began_with(
+async def test_the_budget_at_zero_waits_from_the_row_a_build_began_with(
     ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A build that was waiting to drop wrote the row no search trusts already: the
     wait counts from it, and no second row is written."""
-    monkeypatch.setattr(settings, CAP, 0)
+    monkeypatch.setattr(settings, BUDGET, 0)
     ch.add(1)
     ch.method(vi.HNSW)
     ch.index[SCOPE] = _doc(1)
@@ -2283,29 +2701,29 @@ async def test_the_cap_at_zero_waits_from_the_row_a_build_began_with(
 async def test_an_index_turned_on_again_is_built_from_an_empty_partition(
     ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The cap raised above 0: a namespace whose method stayed `hnsw` is built again."""
-    monkeypatch.setattr(settings, CAP, 0)
+    """The budget unset again: a namespace whose method stayed `hnsw` is built again."""
+    monkeypatch.setattr(settings, BUDGET, 0)
     ch.add(1, 2)
     ch.method(vi.HNSW)
     ch.ready()
     await _until(ch, vi.OFF)
 
-    monkeypatch.setattr(settings, CAP, 4)
+    monkeypatch.setattr(settings, BUDGET, None)
     await _until(ch, vi.READY)
 
     assert sorted(ch.index[SCOPE]) == sorted(_doc(1) + _doc(2)) and _vouched(ch.state())
 
 
-async def test_the_cap_at_zero_drops_again_what_a_late_writer_left(
+async def test_the_budget_at_zero_drops_again_what_a_late_writer_left(
     ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Hourly: index rows written after the drop, by a process that had not read the
-    setting, are dropped. At any other cap an index that is off is left to its build."""
+    setting, are dropped. At any other budget an index that is off is left to its build."""
     ch.add(1)
     ch.method(vi.HNSW)
     ch.rows[SCOPE]["build"] = vi.OFF
     ch.index[SCOPE] = _doc(1)
-    monkeypatch.setattr(settings, CAP, 0)
+    monkeypatch.setattr(settings, BUDGET, 0)
 
     assert await build.run_once() == {"swept": 0}
 

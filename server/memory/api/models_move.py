@@ -15,10 +15,11 @@ raises nor settles an upstream note.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_common import _Identity
 from server.memory.api.models_upstream import Relation
 
@@ -33,17 +34,21 @@ class MemoryMoveInput(_Identity):
     redirect answers 409 `ALREADY_REDIRECTED`. A requirement, hypothesis, experiment or
     decision source that holds a kind status or set-aside tag answers 503 `OVERLOADED`
     (`retry_after_s` 30, nothing written) while a replica runs a build that drops them.
+    An `agent` of `*` answers 422: name the agent the source row was written under.
 
-    The source's `depends_on` and `derived_from` edges are copied to `to_key` with their
-    write times and declaring authors. An edge belongs to a key pair: other live rows at
-    `to_key` rest on the copies too, and the edges stay at `from_key` while another live
-    row is there; with none left, they are removed from it. Edges into `from_key` stay
-    where they are: a row resting on the old key keeps resting on the moved row, under
-    its new key, and its notes neither appear nor clear. Without a `value` override the
-    moved row keeps its notes; a `value` override is a revision, which reads `revised`
-    on the rows resting on it and settles the moved row's own notes. A write that merges
-    into a row the store already held writes nothing at `to_key`: no edge moves, and the
-    rows resting on the old key read the source as `retired`.
+    The source's `depends_on` and `derived_from` edges, and an experiment's `supports`,
+    `validates`, `refutes` and `tests` edges, are copied to `to_key` with their write times
+    and declaring authors; the answer lists the first two, and a hypothesis an experiment
+    assessed keeps its status, naming the new key. An edge belongs to a key pair: other
+    live rows at `to_key` rest on the copies too, and the edges stay at `from_key` while
+    another live row is there; with none left, they are removed from it. Edges into
+    `from_key` stay where they are: a row resting on the old key keeps resting on the
+    moved row, under its new key, and its notes neither appear nor clear. Without a
+    `value` override the moved row keeps its notes; a `value` override is a revision,
+    which reads `revised` on the rows resting on it and settles the moved row's own
+    notes. A write that merges into a row the store already held writes nothing at
+    `to_key`: no edge moves, and the rows resting on the old key read the source as
+    `retired`.
     """
 
     from_key: str = Field(..., description="The key to rename.")
@@ -119,12 +124,13 @@ class MemoryMoveOutput(BaseModel):
     memory_type: str = ""
     # Dry run only: the first 200 chars of the destination value; "" for a high source,
     # whose value is read by key (memory.get).
-    value_preview: str = ""
+    value_preview: Annotated[str, CONTENT] = ""
     # Dry run only: the source's sensitivity tier ('' | low | medium | high).
     sensitivity: str = ""
     # The `depends_on` and `derived_from` edges out of the old key, each copied to the new
-    # key with its write time and declaring author, or found there already. Empty when the
-    # write merged into a row the store already held.
+    # key with its write time and declaring author, or found there already. An edge into the
+    # new key itself is neither copied nor listed: a key never links to itself. Empty when
+    # the write merged into a row the store already held.
     edges_carried: list[CarriedEdge] = Field(default_factory=list)
     # The carried edges the new key had removed at or after their own write time: each is
     # written one second after that removal, so it reads as a fresh re-link that settles

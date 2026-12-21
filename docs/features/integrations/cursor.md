@@ -1,7 +1,7 @@
 ---
 description: Connect Cursor to Loom over MCP. Share project decisions across sessions, use indexed code, and choose a local or team MCP setup.
 seo:
-  title: Shared agent memory for Cursor with MCP
+  title: "Memory MCP for Cursor: shared project memory with ClickHouse Loom"
 ---
 
 # Cursor
@@ -103,7 +103,7 @@ files, with the project entry taking priority when both use the same server name
    A restricted repository must be named explicitly: `*` does not cover it, and a
    service account does not inherit its creator's direct grant. Minting from your own
    identity writes the token subject's direct grant, capped at your access. If an
-   existing service-account token answers `cannot delegate access on <namespace>`,
+   existing service-account token answers `cannot delegate access on '<namespace>'`,
    use your own dashboard identity to mint the token. See
    [restricted namespaces](../../guides/tokens-and-grants.md#restricted-namespaces-classificationrestricted).
 2. Create `.cursor/mcp.json` in the checkout root, or merge this `loom` entry into its

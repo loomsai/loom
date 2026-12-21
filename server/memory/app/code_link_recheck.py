@@ -196,6 +196,7 @@ async def _write_covered(org: str, rows: Sequence[LinkRow], head: str) -> None:
         (*store.key_of(a), a["version"])
         for a in await store.for_memories(org, sorted({a["memory_id"] for a in rows}))
     }
+    now = naive_utc_now()
     await store.insert(
         [
             store.link_row(
@@ -203,7 +204,7 @@ async def _write_covered(org: str, rows: Sequence[LinkRow], head: str) -> None:
                 follows=a["version"],
                 covered=1,
                 checked_commit=anchor_follow.checked_at(a, a["state"], head),
-                checked_at=naive_utc_now(),
+                checked_at=anchor_follow.check_time(a["state"], a["checked_at"], now),
             )
             for a in rows
             if (*store.key_of(a), a["version"]) in live

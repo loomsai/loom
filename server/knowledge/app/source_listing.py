@@ -18,7 +18,7 @@ from server.knowledge.app.source_list_proofs import ListProofs
 from server.knowledge.domain import list_order
 from server.knowledge.domain.access_list import candidate_keys
 from server.knowledge.domain.date_range import date_range
-from server.knowledge.domain.document_access import public_tags
+from server.knowledge.domain.document_access import public_tags, source_id
 from server.knowledge.domain.list_order import Position
 from server.knowledge.store import document_parses
 from server.knowledge.store import source_documents as store
@@ -148,7 +148,9 @@ class _Selection:
         admitted = {}
         if not self.plan.failed and not self.plan.unread:
             try:
-                selected = await self.plan.check(batch)
+                # A copy search and listing leave out is never staged; a fetch by address
+                # still serves it.
+                selected = [p for p in await self.plan.check(batch) if self.plan.discoverable(p)]
                 wanted = {(row["namespace"], row["source_uri"]) for row in batch}
                 for proof in selected:
                     key = (proof.candidate["namespace"], proof.candidate["source_uri"])
@@ -259,7 +261,9 @@ async def renew(plan: ReadPlan, items: list[Admitted]) -> list[Admitted] | None:
             if now is None or not _same(item, now):
                 return None
             refreshed.append(now)
-    return refreshed if all(plan.current(item) for item in refreshed) else None
+    # As `take` stages them: current, and shown by search and listing.
+    shown = all(plan.current(item) and plan.discoverable(item) for item in refreshed)
+    return refreshed if shown else None
 
 
 async def finish(
@@ -353,6 +357,7 @@ def _public(row: dict[str, Any], item: Admitted) -> DocumentListRow:
         "repo_path": row.get("repo_path") or "",
         "code_doc_meta": "",  # a copy's text is fixed at its source, never redrafted
         "stored_at": (item.candidate["namespace"], item.candidate["source_uri"]),
+        "source_id": source_id(item.candidate["source_uri"], row["tags"]),
         # A mirrored copy stores no protection of its own.
         "protected_by": "",
         "protected_at": None,

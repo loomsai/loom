@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../../api";
 import { curatorOpinionsRequest, curatorStatus, type CuratorOpinion, type CuratorRequest } from "../../api/curator";
-import { toast, toastError } from "../../components/Toast";
+import { toast, toastError, toastErrorLine, toastWithId } from "../../components/Toast";
 import type { MemoryById, MemoryProposal, ProposalCitationCheck, ProposalDecision, SuiteChecks } from "../../api";
 import { FOUND_NOTE } from "../../lib/citationReasons";
 import { errorLine } from "../../lib/errorWords";
@@ -15,7 +15,13 @@ import { opNames, repositoryText } from "../../test/opNames";
 import { ProposalsPanel } from "./Proposals";
 import { getSuiteAt, readSuiteResults, type SuiteResults } from "../../api/suiteResults";
 
-vi.mock("../../components/Toast", () => ({ toast: vi.fn(), toastError: vi.fn(), ToastViewport: () => null }));
+vi.mock("../../components/Toast", () => ({
+  toast: vi.fn(),
+  toastError: vi.fn(),
+  toastErrorLine: vi.fn(),
+  toastWithId: vi.fn(),
+  ToastViewport: () => null,
+}));
 vi.mock("../../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api")>();
   return {
@@ -352,7 +358,30 @@ describe("ProposalsPanel", () => {
     await open();
     await userEvent.click(screen.getByRole("button", { name: "Reject" }));
     await waitFor(() => expect(useStore.getState().reviewDecisions).toBe(before + 1));
-    expect(toast).toHaveBeenCalledWith("Rejected", "ok");
+    expect(toast).toHaveBeenCalledWith("Rejected", "ok", expect.objectContaining({ action: expect.anything() }));
+  });
+
+  // Fails if a rejection offers no Undo, or its Undo reopens another key or under another
+  // hash than the one the rejection sent: a rejection is undone in one click.
+  it("a rejection's toast offers Undo, which reopens the key at the hash it was rejected with", async () => {
+    const shown = "c".repeat(64);
+    vi.mocked(api.getMemoryById).mockResolvedValueOnce(whole(P, { content_sha256: shown, version: 2 }));
+    await show([P]);
+    vi.mocked(api.listProposals).mockResolvedValue({ proposals: [], total: 0 });
+    await open();
+    await userEvent.click(screen.getByRole("button", { name: "Reject" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Rejected", "ok", expect.anything()));
+    const undo = vi.mocked(toast).mock.calls.find(([msg]) => msg === "Rejected")?.[2]?.action;
+    expect(undo?.label).toBe("Undo");
+    const before = useStore.getState().reviewDecisions;
+    undo?.run();
+    await waitFor(() =>
+      expect(api.decideProposals).toHaveBeenLastCalledWith(SCOPE, ["deploy_window"], "reopen", {
+        deploy_window: shown,
+      }),
+    );
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Back in the queue", "ok"));
+    expect(useStore.getState().reviewDecisions).toBe(before + 1);
   });
 
   it("shows a high proposal as sensitive, and the toolbar says the list is cut", async () => {
@@ -896,6 +925,7 @@ describe("ProposalsPanel", () => {
   });
 
   it("says so when the reader proposed it", async () => {
+    vi.mocked(api.getNamespace).mockResolvedValue({ review_policy: "independent" } as never);
     await show([{ ...P, actor: "human:Alice" }]);
     const dialog = await open();
     const by = fact(dialog, "Proposed by");
@@ -903,6 +933,17 @@ describe("ProposalsPanel", () => {
     expect(by).toHaveTextContent("You proposed this, so another administrator accepts it.");
     // A hint: the server's answer decides, so the decision stays available.
     expect(screen.getByRole("button", { name: "Accept reviewed fact" })).not.toHaveAttribute("aria-disabled");
+  });
+
+  // Fails if the reader is told another administrator accepts their own proposal where the
+  // namespace does not require independent review, and so they accept it themselves.
+  it("says nothing of another administrator where the namespace requires no independent review", async () => {
+    vi.mocked(api.getNamespace).mockResolvedValue({ review_policy: "off" } as never);
+    await show([{ ...P, actor: "human:Alice" }]);
+    const dialog = await open();
+    const by = fact(dialog, "Proposed by");
+    expect(by).toHaveTextContent("a person");
+    expect(by).not.toHaveTextContent("another administrator");
   });
 
   it("shows no proposer for a server that sends none", async () => {
@@ -983,6 +1024,15 @@ describe("ProposalsPanel", () => {
     );
   });
 
+  // Fails when a rule named without its source reads as no copy, or names a source.
+  it("says the source is withheld when the server names the rule alone", async () => {
+    await show([{ ...P, copied_from: "", copy_rule: "shared@3" }]);
+    const dialog = await open();
+    expect(within(dialog).queryByText("Copied from")).toBeNull();
+    expect(fact(dialog, "Copied by")).toHaveTextContent(/^copy rule shared, revision 3; source withheld$/);
+    expect(fact(dialog, "Key").nextElementSibling).toHaveTextContent(/^Copied by$/);
+  });
+
   it("omits the line when the server names no rule's run", async () => {
     // A server a release behind sends neither field, and a proposal no rule's run wrote has
     // both empty. A source without a rule is no answer of the server: no line either.
@@ -992,6 +1042,7 @@ describe("ProposalsPanel", () => {
     for (const key of [P.memory_key, "standup_time", "pager_rota"]) {
       const dialog = await open(key);
       expect(within(dialog).queryByText("Copied from")).toBeNull();
+      expect(within(dialog).queryByText("Copied by")).toBeNull();
       expect(fact(dialog, "Key").nextElementSibling).toHaveTextContent(/^Proposed by$/);
       await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -1005,9 +1056,7 @@ describe("ProposalsPanel", () => {
     vi.mocked(api.listProposals).mockResolvedValue({ proposals: [], total: 0 });
     await open();
     const reason = screen.getByRole("textbox", { name: "Reason for rejecting" });
-    expect(reason).toHaveAccessibleDescription(
-      "Optional. Kept on the rejected fact. This tab cannot undo a rejection: an API call puts a rejected fact back in the queue.",
-    );
+    expect(reason).toHaveAccessibleDescription("Optional. Kept on the rejected fact.");
     expect(reason).toHaveAttribute("maxlength", "512");
     await userEvent.type(reason, "  Out of date ");
     await userEvent.click(screen.getByRole("button", { name: "Reject" }));
@@ -1559,9 +1608,6 @@ describe("a batch of proposals", () => {
     expect(item(dialog, "standup_time")).toHaveTextContent("Standup is at ten");
     expect(item(dialog, "standup_time")).toHaveTextContent("bob@example.com");
     expect(within(dialog).queryByText("rollback_rule")).toBeNull();
-    expect(
-      within(dialog).getByText("This tab cannot undo a rejection: an API call puts a rejected fact back in the queue."),
-    ).toBeInTheDocument();
     const reason = within(dialog).getByRole("textbox", { name: "Reason for rejecting" });
     expect(reason).toHaveAccessibleDescription("Optional. Kept on each rejected fact.");
     expect(reason).toHaveAttribute("maxlength", "512");
@@ -1580,6 +1626,257 @@ describe("a batch of proposals", () => {
       ),
     );
     expect(api.decideProposals).toHaveBeenCalledTimes(1);
+  });
+
+  // Fails if a batch rejection's Undo is a toast behind the plan, reopens a key the server
+  // did not reject or under another hash, counts what came back wrongly, words a key the
+  // reopen left in the Mine view's words, or leaves the list as it was.
+  it("a batch rejection's result offers Undo, which reopens the rejected rows and reads the list again", async () => {
+    vi.mocked(api.decideProposals)
+      .mockResolvedValueOnce({
+        decided: 2,
+        results: [
+          { memory_key: "deploy_window", decided: true, status: "rejected", reason: "" },
+          { memory_key: "standup_time", decided: true, status: "rejected", reason: "" },
+          { memory_key: "rollback_rule", decided: false, status: "proposed", reason: "", code: "changed" },
+        ],
+      })
+      .mockResolvedValueOnce({
+        decided: 1,
+        results: [
+          { memory_key: "deploy_window", decided: true, status: "proposed", reason: "" },
+          // Accepted since: not waiting, and not rejected either.
+          { memory_key: "standup_time", decided: false, status: "active", reason: "", code: "not_rejected" },
+        ],
+      });
+    await show([P, SECOND, THIRD]);
+    await pick("deploy_window", "standup_time", "rollback_rule");
+    const dialog = await plan("Reject");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Reject 3 proposals" }));
+    const undo = await within(dialog).findByRole("button", { name: "Undo" });
+    expect(toast).not.toHaveBeenCalledWith(expect.stringMatching(/^Rejected/), "ok", expect.anything());
+    const reads = vi.mocked(api.listProposals).mock.calls.length;
+    await userEvent.click(undo);
+    await waitFor(() => expect(api.decideProposals).toHaveBeenCalledTimes(2));
+    expect(api.decideProposals).toHaveBeenLastCalledWith(SCOPE, ["deploy_window", "standup_time"], "reopen", {
+      deploy_window: P.content_sha256,
+      standup_time: SECOND.content_sha256,
+    });
+    expect(
+      await within(dialog).findByText(
+        "Back in the queue: 1 of 2. Not reopened: standup_time: Not rejected, so there is nothing to bring back.",
+      ),
+    ).toBeInTheDocument();
+    // The rejection's own result stays above its list of what it left undecided.
+    expect(within(dialog).getByText("Rejected 2 of 3")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Undo" })).toBeNull();
+    expect(document.activeElement?.textContent).toBe("Close");
+    await waitFor(() => expect(vi.mocked(api.listProposals).mock.calls.length).toBeGreaterThan(reads));
+  });
+
+  // Fails if a batch Undo that may pass (retryable, a rate limit, a sign-in in another tab)
+  // takes its Undo away or the focus from it, a running Undo does not say so or lets Escape
+  // close the plan, or a 422 that is not an older server's refusal of `reopen` reads as one.
+  it("a batch Undo that may pass stays offered, and a 422 of this build is an error", async () => {
+    let answer: (e: unknown) => void = () => {};
+    vi.mocked(api.decideProposals)
+      .mockResolvedValueOnce({
+        decided: 1,
+        results: [{ memory_key: "deploy_window", decided: true, status: "rejected", reason: "" }],
+      })
+      .mockRejectedValueOnce(
+        new ApiError({ status: 409, code: "CONFLICT", message: "busy", detail: { retryable: true } }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            answer = reject;
+          }),
+      )
+      .mockRejectedValueOnce(new ApiError({ status: 401, code: "SIGNED_IN_ELSEWHERE", message: "signed in again" }))
+      .mockRejectedValueOnce(
+        new ApiError({
+          status: 422,
+          code: "VALIDATION_FAILED",
+          message: "memory_keys hold more than 500 pending proposals; send fewer keys",
+        }),
+      );
+    await show([P, SECOND, THIRD]);
+    await pick("deploy_window");
+    const dialog = await plan("Reject");
+    await userEvent.click(within(dialog).getByRole("button", { name: /^Reject 1 proposal/ }));
+    await userEvent.click(await within(dialog).findByRole("button", { name: "Undo" }));
+    const failed = await within(dialog).findByText(/^Undo failed: /);
+    const undo = within(dialog).getByRole("button", { name: "Undo" });
+    expect(undo).toHaveFocus();
+    // While the retry runs the line says so and the plan stays open; a rate limit may pass too.
+    await userEvent.click(undo);
+    expect(failed).toHaveTextContent("Undoing…");
+    await userEvent.keyboard("{Escape}");
+    expect(dialog).toBeInTheDocument();
+    await act(async () => answer(new ApiError({ status: 429, code: "RATE_LIMITED", message: "slow down" })));
+    expect(failed).toHaveTextContent(/^Undo failed: /);
+    expect(within(dialog).getByRole("button", { name: "Undo" })).toHaveFocus();
+    // So may a sign-in in another tab.
+    await userEvent.click(within(dialog).getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(api.decideProposals).toHaveBeenCalledTimes(4));
+    expect(await within(dialog).findByRole("button", { name: "Undo" })).toHaveFocus();
+    expect(failed).toHaveTextContent(/^Undo failed: /);
+    // A 422 of the current build is an error: no Undo again, and the reason is said.
+    await userEvent.click(within(dialog).getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(within(dialog).queryByRole("button", { name: "Undo" })).toBeNull());
+    expect(within(dialog).getByText(/^Undo failed: /)).not.toHaveTextContent("this deployment");
+    expect(document.activeElement?.textContent).toBe("Close");
+  });
+
+  // Fails if a failure that may have written takes its Undo away.
+  it.each([
+    ["a 502", new ApiError({ status: 502, code: "", message: "Bad Gateway" })],
+    ["a 504", new ApiError({ status: 504, code: "", message: "Gateway Timeout" })],
+    ["an unreadable answer", new ApiError({ status: 200, code: "ANSWER_UNREADABLE" })],
+  ])("a batch Undo after %s is offered again", async (_case, error) => {
+    vi.mocked(api.decideProposals)
+      .mockResolvedValueOnce({
+        decided: 1,
+        results: [{ memory_key: "deploy_window", decided: true, status: "rejected", reason: "" }],
+      })
+      .mockRejectedValueOnce(error);
+    await show([P, SECOND, THIRD]);
+    await pick("deploy_window");
+    const dialog = await plan("Reject");
+    await userEvent.click(within(dialog).getByRole("button", { name: /^Reject 1 proposal/ }));
+    await userEvent.click(await within(dialog).findByRole("button", { name: "Undo" }));
+    expect(await within(dialog).findByText(/^Undo failed: /)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Undo" })).toHaveFocus();
+  });
+
+  // Fails if a retry after a failure that wrote nothing (a rate limit) counts as back a key
+  // that waits again under a proposal written since.
+  it("a batch Undo retried after a rate limit leaves a newer proposal of a key out", async () => {
+    vi.mocked(api.decideProposals)
+      .mockResolvedValueOnce({
+        decided: 1,
+        results: [{ memory_key: "deploy_window", decided: true, status: "rejected", reason: "" }],
+      })
+      .mockRejectedValueOnce(new ApiError({ status: 429, code: "RATE_LIMITED", message: "slow down" }))
+      .mockResolvedValueOnce({
+        decided: 0,
+        results: [
+          { memory_key: "deploy_window", decided: false, status: "proposed", reason: "", code: "not_rejected" },
+        ],
+      });
+    await show([P, SECOND, THIRD]);
+    await pick("deploy_window");
+    const dialog = await plan("Reject");
+    await userEvent.click(within(dialog).getByRole("button", { name: /^Reject 1 proposal/ }));
+    await userEvent.click(await within(dialog).findByRole("button", { name: "Undo" }));
+    await within(dialog).findByText(/^Undo failed: /);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Undo" }));
+    expect(
+      await within(dialog).findByText("Not reopened: deploy_window: Not rejected, so there is nothing to bring back."),
+    ).toBeInTheDocument();
+  });
+
+  // Fails if, on a retry after a lost answer, a key that answer already brought back reads
+  // as not reopened, or the count of the reasons not shown is not after the last one.
+  it("a retried batch Undo counts a key already waiting as back, and names three reasons then the rest", async () => {
+    const rows = ["k1", "k2", "k3", "k4", "k5", "k6"].map((key, n) => ({
+      ...P,
+      memory_id: `m${n}`,
+      memory_key: key,
+      content_sha256: String(n).repeat(64),
+    }));
+    vi.mocked(api.decideProposals)
+      .mockResolvedValueOnce({
+        decided: 6,
+        results: rows.map((row) => ({ memory_key: row.memory_key, decided: true, status: "rejected", reason: "" })),
+      })
+      .mockRejectedValueOnce(new Error("Failed to fetch"))
+      .mockResolvedValueOnce({
+        decided: 1,
+        results: [
+          { memory_key: "k1", decided: true, status: "proposed", reason: "" },
+          { memory_key: "k2", decided: false, status: "proposed", reason: "", code: "not_rejected" },
+          ...["k3", "k4", "k5", "k6"].map((key) => ({
+            memory_key: key,
+            decided: false,
+            status: "rejected",
+            reason: "",
+            code: "changed",
+          })),
+        ],
+      });
+    await show(rows);
+    await pick(...rows.map((row) => row.memory_key));
+    const dialog = await plan("Reject");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Reject 6 proposals" }));
+    await userEvent.click(await within(dialog).findByRole("button", { name: "Undo" }));
+    await within(dialog).findByText(/^Undo failed: /);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Undo" }));
+    const gone = "The rejected text has changed since, so there is nothing to bring back";
+    expect(
+      await within(dialog).findByText(
+        `Back in the queue: 2 of 6. Not reopened: k3: ${gone}; k4: ${gone}; k5: ${gone}; and 1 more.`,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  // Fails if a single Undo blames "decided again" for a key the server left for another
+  // reason, a failure that may pass loses its Undo, an older server's refusal of `reopen`
+  // reads as a failure, or a cancelled call is offered again.
+  it("a single Undo words a key it did not reopen, offers Undo again only for a failure that may pass", async () => {
+    vi.mocked(api.decideProposals)
+      .mockResolvedValueOnce({
+        decided: 1,
+        results: [{ memory_key: "deploy_window", decided: true, status: "rejected", reason: "" }],
+      })
+      .mockResolvedValueOnce({
+        decided: 0,
+        results: [{ memory_key: "deploy_window", decided: false, status: "proposed", reason: "", code: "changed" }],
+      })
+      .mockRejectedValueOnce(new Error("Failed to fetch"))
+      .mockRejectedValueOnce(
+        new ApiError({
+          status: 422,
+          code: "VALIDATION_FAILED",
+          message: "Input validation failed",
+          detail: {
+            errors: [{ loc: ["decision"], type: "literal_error", msg: "Input should be 'accept' or 'reject'" }],
+          },
+        }),
+      )
+      .mockRejectedValueOnce(new DOMException("The operation was aborted.", "AbortError"));
+    await show([P]);
+    vi.mocked(api.listProposals).mockResolvedValue({ proposals: [], total: 0 });
+    await open();
+    await userEvent.click(screen.getByRole("button", { name: "Reject" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Rejected", "ok", expect.anything()));
+    const undo = vi.mocked(toast).mock.calls.find(([msg]) => msg === "Rejected")?.[2]?.action;
+    undo?.run();
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        "Not reopened: deploy_window: The rejected text has changed since, so there is nothing to bring back.",
+        "info",
+      ),
+    );
+    undo?.run();
+    await waitFor(() => expect(toastWithId).toHaveBeenCalledTimes(1));
+    const [line, kind, , opts] = vi.mocked(toastWithId).mock.calls[0];
+    expect(line).toMatch(/^Undo failed: /);
+    expect(kind).toBe("info");
+    expect(opts?.action?.label).toBe("Undo");
+    opts?.action?.run();
+    await waitFor(() => expect(toastWithId).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(toastWithId).mock.calls[1]).toEqual([
+      "Not reopened: this deployment does not undo a rejection yet.",
+      "info",
+      expect.anything(),
+      {},
+    ]);
+    undo?.run();
+    await waitFor(() =>
+      expect(toastErrorLine).toHaveBeenCalledWith(expect.stringMatching(/^Undo failed: /), expect.anything()),
+    );
   });
 
   it("the accept plan reads each text whole and sends each read's hash", async () => {
@@ -2125,7 +2422,7 @@ describe("a batch of proposals", () => {
     );
     expect(item(dialog, "key_not_proposed")).toHaveTextContent("Already rejected.");
     expect(item(dialog, "key_not_independent")).toHaveTextContent(
-      "You proposed this. Another administrator accepts it.",
+      "You proposed this, and this namespace requires independent review. Another administrator accepts it.",
     );
   });
 
@@ -3709,6 +4006,80 @@ describe("a request for opinions on the Proposals tab", () => {
     expect(screen.queryByRole("dialog", { name: "Get opinions" })).toBeNull();
     expect(curatorOpinionsRequest).not.toHaveBeenCalled();
   });
+
+  it("Get an opinion is unavailable while the curator is off on the deployment, saying what it needs", async () => {
+    // Fails when the review opens a request the server refuses for a prerequisite that
+    // curator.status already answered, or reads the prerequisite as one that holds.
+    const setup = (code: string, needed_for: string, met: boolean, changed_by = "operator") => ({
+      code,
+      title: code === "deployment_on" ? "The curator is turned on for this deployment" : code,
+      needed_for,
+      met,
+      changed_by,
+    });
+    vi.mocked(curatorStatus).mockResolvedValue({
+      mode: "assist",
+      setup: [
+        setup("deployment_on", "pass", false),
+        setup("provider", "opinions", true),
+        setup("gaps_on", "repeated_questions", false),
+      ],
+      opinions: { items: [] },
+    });
+    await show([P]);
+    const ask = within(await open()).getByRole("button", { name: "Get an opinion" });
+    await waitFor(() => expect(ask).toHaveAttribute("aria-disabled", "true"));
+    expect(ask).toHaveAccessibleDescription(
+      "Opinions need this first: The curator is turned on for this deployment. An operator of this deployment can change this.",
+    );
+    await userEvent.click(ask);
+    expect(screen.queryByRole("dialog", { name: "Get opinions" })).toBeNull();
+    expect(curatorOpinionsRequest).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "outside assist mode",
+      { mode: "findings", setup: [["mode", "pass", true]] },
+      "Opinions are asked for in assist mode. A namespace admin can change the namespace's curator mode.",
+    ],
+    // A failed read lists its prerequisite as not met and names it in `degraded`: it gates
+    // nothing, and the next prerequisite that does not hold does.
+    [
+      "past a prerequisite the answer could not read",
+      {
+        mode: "assist",
+        setup: [
+          ["guide", "opinions", false],
+          ["model_on", "opinions", false],
+        ],
+        degraded: ["curator.status: prerequisite_unread (guide)"],
+      },
+      "Opinions need this first: model_on. A namespace admin can change this.",
+    ],
+  ] as const)("Get opinions… is unavailable %s, saying why", async (_, status, reason) => {
+    // Fails when the toolbar opens a request the server refuses, or names a prerequisite
+    // whose read failed as one that does not hold.
+    vi.mocked(curatorStatus).mockResolvedValue({
+      ...status,
+      setup: status.setup.map(([code, needed_for, met]) => ({
+        code,
+        title: code,
+        needed_for,
+        met,
+        changed_by: "namespace_admin",
+      })),
+      degraded: "degraded" in status ? [...status.degraded] : undefined,
+      opinions: { items: [] },
+    });
+    await show([P]);
+    await pick(P.memory_key);
+    const ask = screen.getByRole("button", { name: "Get opinions…" });
+    await waitFor(() => expect(ask).toHaveAttribute("aria-disabled", "true"));
+    expect(ask).toHaveAccessibleDescription(reason);
+    await userEvent.click(ask);
+    expect(curatorOpinionsRequest).not.toHaveBeenCalled();
+  });
 });
 
 describe("the session memories waiting for the caller's review", () => {
@@ -3778,20 +4149,12 @@ describe("the session memories waiting for the caller's review", () => {
     expect(mineSwitch()).toBeNull();
   });
 
-  it("a writer elsewhere opens on Mine, decides nothing there, and can list every proposal", async () => {
-    // Fails when a writer of a shared namespace opens on proposals it cannot decide, is
-    // offered a decision the server refuses, or cannot leave Mine.
+  it("a writer elsewhere opens on every proposal, as the Review queue counts them, and decides none", async () => {
+    // Fails when a writer of a shared namespace opens on fewer proposals than the tab's
+    // count, is offered a decision the server refuses, or cannot list its own.
     signIn("writer");
-    await show([CAPTURE]);
-    expect(askedMine()).toEqual([true]);
-    expect(mineSwitch()).toBeChecked();
-    expect(screen.queryByRole("checkbox", { name: `Select ${CAPTURE.memory_key}` })).toBeNull();
-
-    listed = [CAPTURE, P];
-    vi.mocked(api.listProposals).mockResolvedValueOnce({ proposals: [P], total: 1 });
-    await userEvent.click(screen.getByRole("switch", { name: MINE }));
-    await screen.findAllByText(P.memory_key);
-    expect(askedMine()).toEqual([true, false]);
+    await show([CAPTURE, P]);
+    expect(askedMine()).toEqual([false]);
     expect(mineSwitch()).not.toBeChecked();
     const dialog = await open();
     for (const name of ["Reject", "Accept reviewed fact"]) {
@@ -3799,6 +4162,15 @@ describe("the session memories waiting for the caller's review", () => {
       expect(decision).toHaveAttribute("aria-disabled", "true");
       expect(decision).toHaveAccessibleDescription(NEEDS_ADMIN);
     }
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    listed = [CAPTURE];
+    vi.mocked(api.listProposals).mockResolvedValueOnce({ proposals: [CAPTURE], total: 1 });
+    await userEvent.click(screen.getByRole("switch", { name: MINE }));
+    await waitFor(() => expect(askedMine()).toEqual([false, true]));
+    expect(mineSwitch()).toBeChecked();
+    expect(screen.queryByRole("checkbox", { name: `Select ${CAPTURE.memory_key}` })).toBeNull();
   });
 
   it("a writer in its own namespace keeps a session memory it wrote, which records no reviewer", async () => {
@@ -3872,6 +4244,41 @@ describe("the session memories waiting for the caller's review", () => {
     });
     await userEvent.click(within(dialog).getByRole("button", { name: "Keep 1 memory" }));
     expect(await within(dialog).findByText("Kept 1 of 1")).toBeInTheDocument();
+  });
+
+  // Fails if a drop's Undo under Mine speaks of rejecting, or a first Undo counts as back a
+  // key that waits again under a proposal written since the drop.
+  it("a writer's Undo of a drop under Mine speaks of memories and leaves a newer proposal out", async () => {
+    signIn("writer");
+    ownIs(true);
+    const other = { ...CAPTURE, memory_id: "c2", memory_key: "lint_rule", content_sha256: "e".repeat(64) };
+    await show([CAPTURE, other]);
+    await pick(CAPTURE.memory_key, other.memory_key);
+    vi.mocked(api.decideProposals)
+      .mockResolvedValueOnce({
+        decided: 2,
+        results: [
+          { memory_key: "test_runner", decided: true, status: "rejected", reason: "" },
+          { memory_key: "lint_rule", decided: true, status: "rejected", reason: "" },
+        ],
+      })
+      .mockResolvedValueOnce({
+        decided: 1,
+        results: [
+          { memory_key: "test_runner", decided: true, status: "proposed", reason: "" },
+          { memory_key: "lint_rule", decided: false, status: "proposed", reason: "", code: "not_rejected" },
+        ],
+      });
+    await userEvent.click(screen.getByRole("button", { name: "Drop…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Drop memories" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Drop 2 memories" }));
+    expect(await within(dialog).findByText("Dropped 2 of 2")).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Undo" }));
+    expect(
+      await within(dialog).findByText(
+        "Back in the queue: 1 of 2. Not reopened: lint_rule: Not dropped, so there is nothing to bring back.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("an empty Mine says so in the words of memories and keeps the switch", async () => {
@@ -4043,7 +4450,7 @@ describe("the session memories waiting for the caller's review", () => {
     expect(item(dialog, "deploy_window")).toHaveTextContent(
       "Only its writer decides this here; an administrator decides the rest.",
     );
-    expect(item(dialog, "standup_time")).toHaveTextContent("Not dropped, so there is nothing to bring back.");
+    expect(item(dialog, "standup_time")).toHaveTextContent("Not rejected, so there is nothing to bring back.");
     await userEvent.click(within(dialog).getAllByRole("button", { name: "Close" }).at(-1) as HTMLElement);
     await waitFor(() => expect(dialog).not.toBeInTheDocument());
 

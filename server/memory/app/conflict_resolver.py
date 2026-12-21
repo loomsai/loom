@@ -8,7 +8,7 @@ import asyncio
 import calendar
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -17,6 +17,7 @@ from typing import Any, NamedTuple
 import httpx
 
 import server.memory.store as memory_repo
+from server.core import shielded
 from server.core.datetimes import naive_utc_now, to_naive_utc
 from server.core.errors import ModelCallRefused, PreconditionFailedError, ProviderUnavailableError
 from server.core.leases import LeaseUnavailable
@@ -182,10 +183,8 @@ async def _head(org: str, namespace: str, memory_id: str) -> Any:
     )
 
 
-def _eligible(row: Any) -> bool:
-    """Whether a row may be judged or acted on: live, not deleted, not expired, its
-    fact not ended, and not labelled 'high' (the rule `_PEER_ROWS_SQL` applies to
-    peers). The content hash does not cover the label, so this is read every time."""
+def _live(row: Any) -> bool:
+    """Whether a row is live: not retired or deleted, not expired, its fact not ended."""
     now = naive_utc_now()
 
     def ended(t: Any) -> bool:
@@ -197,8 +196,14 @@ def _eligible(row: Any) -> bool:
         and row.tombstoned_at is None
         and not ended(row.expires_at)
         and not ended(row.valid_to)
-        and str(row.sensitivity or "") != "high"
     )
+
+
+def _eligible(row: Any) -> bool:
+    """Whether a row may be judged or acted on: live and not labelled 'high' (the rule
+    `_PEER_ROWS_SQL` applies to peers). The content hash does not cover the label, so this
+    is read every time."""
+    return _live(row) and str(row.sensitivity or "") != "high"
 
 
 def _holds(row: Any, namespace: str, sha: str) -> bool:
@@ -733,6 +738,24 @@ async def resolve_row(
     if row is not None and sha and str(row.content_sha256 or "") != sha:
         counts.skipped_changed += 1
         return None
+    if row is not None and memory_stage.is_distilled_event(row.source_trace):
+        # An event distilled from a run disputes nothing: it is never judged, whatever the
+        # namespace's policy, and every pair it is in is released, however it was flagged
+        # or judged before. Stamped released, so a pair it keeps (a pinned row's) stays
+        # for a person and the row is not read again.
+        try:
+            await _release_dead_flags(org, namespace, row, counts)
+            await _release_event_pairs(org, namespace, row, row.conflict_with, counts)
+        except PreconditionFailedError:
+            counts.skipped_changed += 1  # a key is busy: the row is read again
+            return None
+        await queue.stamp_judged(q, mark=queue.RELEASED_MARK)
+        return None
+    if q.get("event_arm"):
+        # Read by the recheck's arm for judged events: its vector row looks like an
+        # event's and its memory row is not one. Never judged again.
+        await queue.stamp_judged(q, mark=queue.RELEASED_MARK)
+        return None
     if not _eligible(row) or policy == "append_only":
         await queue.stamp_judged(q)
         return None
@@ -743,8 +766,11 @@ async def resolve_row(
     if row.conflict_with:
         try:
             await _release_dead_flags(org, namespace, row, counts)
+            events = await queue.event_flags(org, namespace, queue.key_identity(row))
+            if events:
+                await _release_event_pairs(org, namespace, row, events, counts)
         except PreconditionFailedError:
-            counts.skipped_changed += 1  # the key is busy: the row stays owed
+            counts.skipped_changed += 1  # a key is busy: the row stays owed
             return None
     if judged_alone(row):
         # A definition, requirement, hypothesis or experiment is judged against no row
@@ -817,6 +843,69 @@ async def _release_dead_flags(org: str, namespace: str, row: Any, counts: Counts
     acted = [{"peer_id": x, "action": cr.CLEAR, "reason": "peer_not_live"} for x in dead]
     if not await queue.under_erasure(org):
         await _audit(org, namespace, head, acted, "")
+
+
+async def _release_event_pairs(
+    org: str, namespace: str, row: Any, peer_ids: Sequence[Any], counts: Counts
+) -> None:
+    """Clear the pairs of `row` and each flagged peer in `peer_ids`, pairs with an event
+    distilled from a run in them, both sides: the event disputes nothing, so no judgement
+    settles such a pair, and left alone both rows stay `conflicted` on the review queue.
+    Pair by pair under both keys' locks, both rows read again there; a peer no longer live
+    is left to `_release_dead_flags`, and a pinned row keeps its flags, as `_unlink` keeps
+    them. The clears write one audit row, against the head the last was written under;
+    when a later pair stops or fails, the pairs done still get it. Each pair runs to its
+    end through a cancellation (the pass deadline, a shutdown), as a verdict's pairs do:
+    cut between its two writes it would stay half cleared, with no audit row. Between
+    pairs the release stops, and the event's next turn goes on."""
+    sha = str(row.content_sha256 or "")
+    acted: list[dict[str, Any]] = []
+    written = row
+
+    async def release(peer: Any) -> bool:
+        """Clear one pair; False once `row` no longer holds or an erasure began."""
+        nonlocal written
+        peer_id = str(peer.memory_id)
+        async with _pair_locks(org, namespace, row, peer):
+            head = await _head(org, namespace, str(row.memory_id))
+            peer = await _head(org, namespace, peer_id)
+            if not (
+                _live(head)
+                and str(head.namespace) == namespace
+                and str(head.content_sha256 or "") == sha
+            ):
+                return False
+            if await queue.under_erasure(org):
+                return False
+            # A peer no longer live, or a pair rewritten with no event in it since its flag
+            # was read (the pair is judged), is left.
+            event = memory_stage.is_distilled_event
+            if (
+                _live(peer)
+                and (event(head.source_trace) or event(peer.source_trace))
+                and await _clear(org, head, peer)
+            ):
+                written = head
+                counts.cleared += 1
+                acted.append({"peer_id": peer_id, "action": cr.CLEAR, "reason": "disputes_nothing"})
+        return True
+
+    try:
+        for peer_id in [str(x) for x in peer_ids]:
+            peer = await _head(org, namespace, peer_id)
+            if not _live(peer):
+                continue
+            if not await shielded.to_its_end(release(peer), name="conflict_resolver.release"):
+                break
+    except BaseException:
+        # The pairs done still get their audit row, and the error raised is the one that
+        # stopped them, not one from the audit.
+        try:
+            await _audit_unless_erasing(org, namespace, written, acted, "")
+        except Exception as e:  # noqa: BLE001 — the pairs' own failure is raised below
+            log.warning("conflict_resolver: audit after a failed release not written: %s", e)
+        raise
+    await _audit_unless_erasing(org, namespace, written, acted, "")
 
 
 async def _still_unprotected(

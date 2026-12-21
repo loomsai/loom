@@ -15,6 +15,7 @@ from server.core.ch_params import FIELD_BYTES, chunks
 from server.core.repo_base import _CHClient
 from server.erasure.store.predicates import (
     SUMMARY_ROWS_FROM,
+    USER_DOCS_SUBQ,
     USER_KEYS_SUBQ,
     USER_QUOTED_KEY_LIST,
 )
@@ -27,6 +28,16 @@ async def user_key_pairs(org: str, user_id: str, *, ch: _CHClient) -> list[tuple
         params={"org": org, "uid": user_id},
     )
     return sorted((str(r["namespace"]), str(r["memory_key"])) for r in rows)
+
+
+async def user_doc_hashes(org: str, user_id: str, *, ch: _CHClient) -> list[int]:
+    """The `cityHash64(namespace, source_uri)` of each document the user wrote, every
+    version: a stored URI can outgrow a form field."""
+    rows = await ch.query_all(
+        f"SELECT DISTINCT cityHash64(namespace, source_uri) AS h FROM {USER_DOCS_SUBQ}",
+        params={"org": org, "uid": user_id},
+    )
+    return hashes(rows)
 
 
 async def consolidated_slices(org: str, user_id: str, *, ch: _CHClient) -> list[dict[str, Any]]:

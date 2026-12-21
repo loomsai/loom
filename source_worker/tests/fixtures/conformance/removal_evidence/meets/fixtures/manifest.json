@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "transport": "mcp",
+  "scope": "scope-0001",
+  "expect": {
+    "ids": ["doc-0001", "doc-0002", "doc-0003", "doc-0004"],
+    "deleted": "doc-0003",
+    "unchanged": ["doc-0001"]
+  }
+}

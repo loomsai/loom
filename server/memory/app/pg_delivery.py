@@ -27,12 +27,14 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, NamedTuple
 
-from server.core import ch_errors, org_registry, pg, pg_lease, unconfirmed, write_stamps
+from server.core import ch_errors, org_registry, pg, pg_lease, unconfirmed
 from server.core.ch_writes import Partition, partition_blocks
 from server.core.error_summary import error_summary
+from server.memory.app import record_publish
 from server.memory.store import pg_memory, pg_publish, refusals, visibility
 from server.memory.store.pg_memory import Claimed
 from server.memory.store.rows import (
+    ROW_SIGNALS,
     IdentityKey,
     identity_key,
     parse_memory_value,
@@ -44,20 +46,27 @@ from server.settings import settings
 log = logging.getLogger(__name__)
 
 
-# The row's fields a writer's search document carries beyond `search_document_row`'s.
-_CARRIED = ("concepts", "temporal_anchor", "temporal_confidence", "mentioned_at")
-
-
 def _search_documents(claims: list[Claimed], *, stub: bool = False) -> list[dict[str, Any]]:
-    """The search documents of these claims, built from their revisions with the vectors
-    their writers staged; `stub`, or a claim with none staged under the embedder's model:
-    with no vector (`embedding_dim = 0`), for the embedding worker to fill."""
+    """The search documents of these claims (`search_document`); `stub`: each with no
+    vector, whatever its writer staged."""
     from server.embedding import get_embedder
-    from server.memory.domain.embed_text import embedding_texts
 
     if not claims:
         return []
     model = get_embedder().model_name
+    return [search_document(c.row, None if stub else c.staged, model) for c in claims]
+
+
+def search_document(
+    row: dict[str, Any], staged: pg_memory.Staged | None, model: str
+) -> dict[str, Any]:
+    """The search document a lane sends for a revision's `row`, with the vectors its writer
+    `staged` when they are of `model`, the embedder's; otherwise a stub with no vector
+    (`embedding_dim = 0`), for the embedding worker to fill. A search scores the same
+    document before the lane sends it (`server.memory.app.search.overlay`)."""
+    from server.memory.domain.embed_text import embedding_texts
+
+    s = staged if staged is not None and staged.embedding_model == model else None
     # A stub built here never had its writer's resolver mark: it owes the resolver a
     # judgement whenever it runs.
     owed_mark = None
@@ -65,33 +74,22 @@ def _search_documents(claims: list[Claimed], *, stub: bool = False) -> list[dict
         from server.memory.store.conflict_resolver import OWED_MARK
 
         owed_mark = OWED_MARK
-    docs = []
-    for c in claims:
-        raw = str(c.row.get("value") or "")
-        excerpt, _, key = embedding_texts(
-            c.row["memory_type"], parse_memory_value(raw), raw, c.row["memory_key"]
-        )
-        s = None if stub else _usable(c, model)
-        embedding = s.embedding if s else []
-        key_embedding = (s.key_embedding or [0.0] * len(embedding)) if s and key else []
-        doc = search_document_row(
-            c.row,
-            conflict_checked_at=s.mark if s else owed_mark,
-            embedding_model=model,
-            embedding=embedding,
-            key_embedding=key_embedding,
-            key_text=key,
-            excerpt=excerpt,
-        )
-        docs.append({**doc, **{f: c.row.get(f, doc[f]) for f in _CARRIED}})
-    return docs
-
-
-def _usable(c: Claimed, model: str) -> pg_memory.Staged | None:
-    """The vectors `c`'s writer staged, when they are of `model`, the embedder's."""
-    if c.staged is None or c.staged.embedding_model != model:
-        return None
-    return c.staged
+    raw = str(row.get("value") or "")
+    excerpt, _, key = embedding_texts(
+        row["memory_type"], parse_memory_value(raw), raw, row["memory_key"]
+    )
+    embedding = s.embedding if s else []
+    key_embedding = (s.key_embedding or [0.0] * len(embedding)) if s and key else []
+    doc = search_document_row(
+        row,
+        conflict_checked_at=s.mark if s else owed_mark,
+        embedding_model=model,
+        embedding=embedding,
+        key_embedding=key_embedding,
+        key_text=key,
+        excerpt=excerpt,
+    )
+    return {**doc, **{f: row.get(f, doc[f]) for f in ROW_SIGNALS}}
 
 
 def _stage_late(c: Claimed) -> bool:
@@ -240,8 +238,7 @@ async def _publish(claims: list[Claimed], *, stub: bool = False, confirm: bool =
             for c in claims
             if c.targets & pg_memory.DECISION_RECORD
         ],
-        deadline=deadline,
-        ch=ch,
+        send=record_publish.send_held,
     )
     failed = refused or old_vectors or unretired
     if failed is not None:
@@ -431,12 +428,18 @@ async def _still_heads(claims: list[Claimed], deadline: float) -> list[Claimed]:
 
 def _served(c: Claimed, heads: dict[IdentityKey, dict[str, Any]]) -> dict[str, Any] | None:
     """The row `c`'s document is built from (`_still_heads`), None for none."""
-    head = heads.get(identity_key(c.row))
+    return served_row(c.row, heads.get(identity_key(c.row)))
+
+
+def served_row(row: dict[str, Any], head: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The row the search document of revision `row` is built from, given its key's
+    `head`: `row` while it is the head, the head when that is a newer copy of it, else
+    None. A search overlay builds the same (`server.memory.app.search.overlay`)."""
     if head is None or head.get("redacted_at") is not None:
         return None
-    if int(head["version"]) <= int(c.row["version"]):
-        return c.row
-    return head if pg_memory.newer_copy(head, c.row) else None
+    if int(head["version"]) <= int(row["version"]):
+        return row
+    return head if pg_memory.newer_copy(head, row) else None
 
 
 async def _retire_old_vectors(
@@ -864,15 +867,16 @@ async def _try(batch: list[Claimed], run: _Pass, *, may_count: bool = False) -> 
 
 async def _release_unanswered(run: _Pass) -> None:
     """Hand back the claims sends left with no outcome (`pg_memory.release_unanswered`),
-    uncounted unless the evidence rule says otherwise. A lane's: a namespace's write stamp
-    raised since the claim's send started (`write_stamps.newest_age`) shows that ClickHouse
-    took rows from some process meanwhile. Then a claim sent alone counts an attempt: the
-    claim after its last one parks it or sends its stub (`pg_memory.claim_due`), and a stub
-    past the limit parks here. A suspect silent again adds one to its `silent_sends`, and is
-    isolated from now on when its send held only it or at its `_ISOLATE_AFTER`th; until then
-    it stays a suspect, split again next pass. Without that evidence (ClickHouse down or
-    hung for every insert) none counts or is isolated. An admission's or a reconcile's never
-    count nor isolate."""
+    uncounted unless the evidence rule says otherwise. A lane's: another send of the pass
+    that landed, or a send of this process that landed since the claim's send started
+    (`_landed_since`), shows that ClickHouse takes this process's inserts. Then a claim sent
+    alone counts an attempt: the claim after its last one parks it or sends its stub
+    (`pg_memory.claim_due`), and a stub past the limit parks here. A suspect silent again
+    adds one to its `silent_sends`, and is isolated from now on when its send held only it
+    or at its `_ISOLATE_AFTER`th; until then it stays a suspect, split again next pass.
+    Without that evidence (ClickHouse down, hung for every insert, or out of this process's
+    reach) none counts or is isolated. An admission's or a reconcile's never count nor
+    isolate."""
     unanswered = [u for u in run.to_release if run.serves(u.claim)]
     run.to_release = []
     if not unanswered:
@@ -883,18 +887,15 @@ async def _release_unanswered(run: _Pass) -> None:
             [u.claim for u in unanswered], isolate=none, silent=none, counted=none
         )
         return
-    # Read only when it can count or isolate a claim; the clock read before it, so a stamp
-    # newer than the send's start by Postgres's clock is newer by this one too.
-    now, age = time.monotonic(), None
-    if any(u.may_count or u.claim.suspect for u in unanswered):
-        age = await write_stamps.newest_age()
     limit = settings.pg_delivery_max_attempts
     claims: list[Claimed] = []
     isolate: list[bool] = []
     silent: list[bool] = []
     counted: list[bool] = []
     for u in unanswered:
-        seen = age is not None and age < now - u.started
+        # The pass's fresh send lands before its suspects go, so a landing of the pass
+        # counts whenever it came.
+        seen = run.landed > 0 or _landed_since(u.started)
         if u.may_count and seen and u.claim.attempts >= limit:
             await _park(u.claim, u.error, run)
             continue
@@ -948,10 +949,20 @@ async def drain_alone(timeout_s: float) -> None:
     await asyncio.gather(*pending, return_exceptions=True)
 
 
+# When a send of this process last landed (monotonic), for the evidence rule.
+_last_landed = -math.inf
+
+
+def _landed_since(started: float) -> bool:
+    """Whether a send of this process landed after `started` (monotonic)."""
+    return _last_landed > started
+
+
 async def _publish_marked(claims: list[Claimed], run: _Pass, *, stub: bool = False) -> int:
     """`_publish`, cut at the claims' deadline or an admission's wait (`TimeoutError`),
     with the claims marked as running while it does: a lane's pass cancelled in it keeps
     them held. A publish that ends, either way, or is cut, clears the mark."""
+    global _last_landed
     keys = {_key(c) for c in claims} if run.worker else set()
     run.running |= keys
     try:
@@ -963,6 +974,8 @@ async def _publish_marked(claims: list[Claimed], run: _Pass, *, stub: bool = Fal
         run.running -= keys
         raise
     run.running -= keys
+    if landed:
+        _last_landed = time.monotonic()
     if run.worker and landed:
         # A lane's statements name no org: usage_cost_rollup splits their ClickHouse work
         # in an hour by each org's revisions published in it.

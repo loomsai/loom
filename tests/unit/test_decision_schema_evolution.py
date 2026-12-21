@@ -27,7 +27,25 @@ SID = "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70"
 NAMES = [f["name"] for f in SCHEMA_FIELDS]
 # The fields a build before decision provenance registered.
 OLD = NAMES[:10]
-NEW = ["answered_via", "addressed_to", "question_id"]
+PROVENANCE = ["answered_via", "addressed_to", "question_id"]
+# The people fields and the version keys, after the provenance fields.
+LINEAGE = [
+    "decision_maker_basis",
+    "decision_maker_ref",
+    "owner",
+    "owner_basis",
+    "owner_ref",
+    "due",
+    "due_basis",
+    "due_text",
+    "scope",
+    "origin_item",
+    "source_gone",
+    "rederived_from",
+    "scrubbed",
+    "revision",
+]
+NEW = [*PROVENANCE, *LINEAGE]
 
 
 def _store(monkeypatch: pytest.MonkeyPatch, stored: list[str] | None) -> RecordingCH:
@@ -42,12 +60,19 @@ def _store(monkeypatch: pytest.MonkeyPatch, stored: list[str] | None) -> Recordi
     return ch.install(monkeypatch, "server.memory.app.records")
 
 
-def test_the_provenance_fields_are_appended_optional() -> None:
+def test_the_later_fields_are_appended_optional() -> None:
     """A writer of a build that predates them omits them, so none may be required, and an
-    identity field would change every key."""
+    identity field would change every key. Each is a scalar: a person's ref is a JSON
+    string."""
     assert NAMES[10:] == NEW
     assert all(not f.get("required") and not f.get("identity") for f in SCHEMA_FIELDS[10:])
-    assert all(f["type"] == "string" for f in SCHEMA_FIELDS[10:])
+    types = {f["name"]: f["type"] for f in SCHEMA_FIELDS[10:]}
+    assert {n for n, t in types.items() if t != "string"} == {"source_gone", "scrubbed", "revision"}
+    assert (types["source_gone"], types["scrubbed"], types["revision"]) == (
+        "boolean",
+        "boolean",
+        "integer",
+    )
 
 
 @pytest.mark.asyncio
@@ -96,7 +121,7 @@ async def test_a_fresh_namespace_registers_every_field(monkeypatch: pytest.Monke
     (schema,) = ch.inserted("loom.memory_schemas")
     assert schema["name"] == "decision" and schema["status"] == "active"
     rows = ch.inserted("loom.memory_schema_fields")
-    assert sorted(r["field_name"] for r in rows) == sorted(NAMES) and len(rows) == 13
+    assert sorted(r["field_name"] for r in rows) == sorted(NAMES) and len(rows) == len(NAMES)
     assert {r["schema_id"] for r in rows} == {schema["schema_id"]}
 
 
@@ -126,7 +151,7 @@ async def test_a_schema_in_use_gains_optional_fields_only(
     ch = _store(monkeypatch, OLD)
     field = SchemaFieldInput(name="urgency", type="string", **{flag: True})
     with pytest.raises(ValueError, match="optional fields only"):
-        await hrec.add_schema_fields("o", "n", SID, [field])
+        await hrec.add_schema_fields("o", "n", {"schema_id": SID, "name": "decision"}, [field])
     assert ch.inserted("loom.memory_schema_fields") == []
 
 
@@ -144,24 +169,26 @@ def test_an_outcome_in_an_old_namespace_evolves_before_its_record_write(
         events.append(("schema", sequential_reads_active()))
         return {"status": "active", "schema_id": SID}
 
-    async def old_fields(org: str, ns: str, schema_id: str) -> list[dict[str, Any]]:
+    async def old_fields(org: str, ns: str, schema: dict[str, Any]) -> list[dict[str, Any]]:
         events.append(("fields", sequential_reads_active()))
         return [{"field_name": n} for n in OLD]
 
-    async def evolve(org: str, ns: str, schema_id: str, fields: list[SchemaFieldInput]) -> int:
+    async def evolve(
+        org: str, ns: str, schema: dict[str, Any], fields: list[SchemaFieldInput]
+    ) -> int:
         events.append(("evolve", [f.name for f in fields]))
         return len(fields)
 
-    write = hrec.handle_memory_record_write
+    write = hrec.write_record
 
-    async def record_write(inp: Any) -> Any:
+    async def record_write(inp: Any, **kw: Any) -> Any:
         events.append(("record", sequential_reads_active()))
-        return await write(inp)
+        return await write(inp, **kw)
 
     monkeypatch.setattr(hrec, "_schema_by_name", old_schema)
     monkeypatch.setattr(hrec, "_schema_fields", old_fields)
     monkeypatch.setattr(hrec, "add_schema_fields", evolve)
-    monkeypatch.setattr(hrec, "handle_memory_record_write", record_write)
+    monkeypatch.setattr(hrec, "write_record", record_write)
     asyncio.run(
         h.handle_decision_outcome(
             DecisionOutcomeInput(

@@ -6,9 +6,12 @@ from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, Field
 
+from server.code.domain.index.remote import RepoReference
 from server.code.domain.run_links import PR_NUMBER_MAX
+from server.core.content_tag import CONTENT
 from server.memory.domain.pr_block import MAX_BODY_CHARS, Stage
 from server.memory.domain.pr_block_select import ELSEWHERE_PRS_MAX, RemovedWhy, RunsFrom
+from server.operations.reply_shape import ReplyChars
 from server.tasks.domain.repo_ref import REF_MAX
 from server.tasks.domain.run_states import BRANCH_CHARS
 
@@ -19,7 +22,7 @@ PRIVATE_KEYS_MAX: Final = 10  # not a setting: the private keys an answer names
 Forge = Literal["github", "forgejo", ""]
 
 
-class DecisionPrBlockInput(BaseModel):
+class DecisionPrBlockInput(ReplyChars):
     """Render the Loom decisions block of a pull request's description: the current
     decisions of the runs linked to the PR that the caller may read, spliced into `body`.
     Nothing is stored; the caller writes the description to the forge."""
@@ -30,7 +33,7 @@ class DecisionPrBlockInput(BaseModel):
     namespace: str
     # The repository, `host/owner/name` or `repo:<id>`; default the request's X-Loom-Repo
     # header.
-    repo: str = Field(default="", max_length=REF_MAX)
+    repo: RepoReference = Field(default="", max_length=REF_MAX)
     # The PR's number; 0 before the PR exists.
     pr_number: int = Field(default=0, ge=0, le=PR_NUMBER_MAX)
     # A run whose decisions go in; default the run the X-Loom-Run-Id header claims.
@@ -61,18 +64,18 @@ class PrBlockDecision(BaseModel):
     # decided, or proposed (undecided).
     stage: Stage
     # Its outcome on one line, cut at 100 characters, credentials masked.
-    line: str
+    line: Annotated[str, CONTENT]
 
 
 class PrBlockRemoved(BaseModel):
     # The key of a decision the sent block shows that the new block leaves out.
     key: str
     # Its line as the sent block shows it.
-    line: str
+    line: Annotated[str, CONTENT]
     # Why it leaves: superseded, retired (withdrawn), expired, or private (now kept private).
     why: RemovedWhy
     # The superseding decision's line when the caller may read it and it is public; else "".
-    successor_line: str = ""
+    successor_line: Annotated[str, CONTENT] = ""
 
 
 class PrBlockElsewhere(BaseModel):
@@ -109,14 +112,14 @@ class PrBlockNotCurrent(BaseModel):
 
 class DecisionPrBlockOutput(BaseModel):
     # The block; "" when there is nothing to show and the sent body holds no block.
-    block: str = ""
+    block: Annotated[str, CONTENT] = ""
     # The block's hash (its marker's sha256=); "" for no block.
     hash: str = ""
     # The hash the same call answers from the PR's linked runs and `run_id` alone: what an
     # offer compares and stores.
     offer_hash: str = ""
     # The block as reviewers read it, plain text, every decision expanded.
-    preview: str = ""
+    preview: Annotated[str, CONTENT] = ""
     # The sent body with the block spliced in; null when no body was sent.
     body: str | None = None
     # The spliced body differs from the sent one.

@@ -2,11 +2,14 @@
 ranking, which reads the two lower-case text columns and no vector, and the read that
 orders one tie group by distance. The exact-key leg's two statements of the same kind:
 its ranking reads the chunks' keys and no vector. The rows of a page are read at their
-keys (`source_candidates.chunks_at`). Also the terms of the two exact matches every leg
-filters by: every word of the query, and a literal string."""
+keys (`source_candidates.chunks_at`). Also the terms of the exact match on every word of
+the query, which every leg filters by; a literal string's are the document-set filter's
+(`server.knowledge.domain.docset`)."""
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from typing import Any, Protocol
 
 from server.core import bm25
@@ -20,10 +23,18 @@ CANDIDATE = "hasAny(words, {toks:Array(String)})"
 # A chunk with no text is left out of the corpus statistics and the document
 # frequencies, so it is no lexical candidate either, whatever its context.
 HAS_TEXT = "content_lc != ''"
+# The text indexes' tokenizer splits at every ASCII byte that is not a letter or a digit.
+# The score's `splitByNonAlpha` keeps `~`, DEL and the control bytes other than whitespace
+# inside a word, so a query token can hold them.
+_INDEX_SPLIT = re.compile(r"[\x00-/:-@\[-`{-\x7f]+")
+# A candidate holds one of the query's index tokens (`index_tokens`) in its text or its
+# context, so a part or granule the text indexes say holds none is skipped. It keeps
+# every row `CANDIDATE` keeps: `CANDIDATE` still decides.
+TOKEN_GUARD = (
+    "(hasAnyTokens(content_lc, {itoks:Array(String)}) "
+    "OR hasAnyTokens(context_lc, {itoks:Array(String)}))"
+)
 KEY = "namespace, source_uri, chunk_idx, doc_version"
-# A chunk holds the needle when its lower-case text does, so the match ignores case and
-# ClickHouse folds both sides. The needle is a bound parameter.
-HOLDS_NEEDLE = "position(content_lc, lowerUTF8({needle:String})) > 0"
 # The exact-key leg. A chunk is a candidate when its `keys` hold one of the query's
 # keys, and it is scored by how many of them it holds. The query's keys are not bound
 # as `keys`: the row read binds a page's chunk keys under that name
@@ -64,16 +75,27 @@ def every_token(tokens: list[str]) -> tuple[list[str], dict[str, Any]]:
     return where, {f"every{i}": [token] for i, token in enumerate(tokens)}
 
 
-def holds(needle: str, inner: list[str]) -> tuple[list[str], dict[str, Any]]:
-    """The terms that keep the chunks whose text holds `needle` in any case, with their
-    parameters. `inner` are the needle's whole inner tokens
-    (`search_match.inner_tokens`): a text that holds the needle holds each, so with any
-    the statement also asks the text index for all of them and a part that has the
-    index is pruned. A part without the index reads `content_lc` of the scope."""
-    if not inner:
-        return [HOLDS_NEEDLE], {"needle": needle}
-    guard = "hasAllTokens(content_lc, {inner:Array(String)})"
-    return [guard, HOLDS_NEEDLE], {"needle": needle, "inner": list(inner)}
+def index_tokens(tokens: Sequence[str]) -> list[str]:
+    """Each of `tokens` as the text indexes split it, each once, in order. A chunk whose
+    words hold a token holds each of its pieces as an index token, so a guard on them
+    drops no candidate. [] when a token is all separators: no index token stands for
+    it, and a guard without it would drop the chunks that hold it."""
+    pieces: list[str] = []
+    for token in tokens:
+        parts = [part for part in _INDEX_SPLIT.split(token) if part]
+        if not parts:
+            return []
+        pieces += parts
+    return list(dict.fromkeys(pieces))
+
+
+def guarded(where: list[str], params: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """`where` and `params` with `TOKEN_GUARD` on the tokens `params["toks"]`, unless no
+    index token stands for one of them."""
+    itoks = index_tokens(params["toks"])
+    if not itoks:
+        return where, params
+    return [*where, TOKEN_GUARD], {**params, "itoks": itoks}
 
 
 def text_index_settings(where: list[str]) -> dict[str, Any]:
@@ -96,24 +118,34 @@ def score_sql() -> str:
 
 
 async def ranked(
-    ch: _Reader, where: list[str], params: dict[str, Any], *, window: int
+    ch: _Reader,
+    where: list[str],
+    params: dict[str, Any],
+    *,
+    window: int,
+    counted: tuple[str, str] = ("", ""),
 ) -> list[dict[str, Any]]:
     """The first `window` candidate keys under `where` by score, then by key: each
     one's key, its score and the score's bits, which say whether two keys tie. The
     table is a plain MergeTree, so one key can hold several rows; the statement keeps
     the best-scored row of each, so a key takes one place of the window. It names
-    neither the vector nor `content`, and a text-index function only in a `match` or
-    `contains` term of `where`."""
+    neither the vector nor `content`; the token guard lets the text indexes skip the
+    parts and granules that hold no query token. `counted` is what a statement that
+    counts withheld copies adds: its columns and its LIMIT's factor
+    (`assigned_source.counted_columns`, or `stale_column` for one whose `where` keeps
+    the withheld copies only)."""
+    where, params = guarded(where, params)
+    columns, rows = counted
     return await ch.query_all(
         f"""
         WITH {WORDS} AS words
         SELECT {KEY}, {score_sql()} AS lexical,
-            reinterpretAsUInt64(lexical) AS lexical_bits
+            reinterpretAsUInt64(lexical) AS lexical_bits{columns}
         FROM loom.chunks
         WHERE {" AND ".join([*where, CANDIDATE, HAS_TEXT])}
         ORDER BY lexical DESC, {KEY}
         LIMIT 1 BY {KEY}
-        LIMIT {{window:UInt32}}
+        LIMIT {{window:UInt32}}{rows}
         """,
         # The ranking names no vector: the query's is not sent with it.
         params={**_without(params, "q", "top_k"), "window": int(window)},
@@ -130,7 +162,8 @@ async def tie_group(
     that read's short list, and the vector leg's order otherwise. It returns rows, not
     keys: a `LIMIT 1 BY` the key between the order and the limit is a shape that read
     does not serve, so a key that holds several rows among the nearest is returned
-    once a row and its caller keeps the first."""
+    once a row and its caller keeps the first. It carries the ranking's token guard."""
+    where, params = guarded(where, params)
     tied = f"reinterpretAsUInt64({score_sql()}) = {{bits:UInt64}}"
     return await ch.query_all(
         f"""

@@ -101,7 +101,9 @@ def _set_into(ch: KeptCH, monkeypatch: pytest.MonkeyPatch, before: Any = None) -
             tags=list(inp.tags),
         )
         await ch.insert("loom.memory", [row])
-        return SimpleNamespace(version=row["version"], noop=False)
+        return SimpleNamespace(
+            version=row["version"], noop=False, memory_id=row["memory_id"], _row=row
+        )
 
     monkeypatch.setattr("server.memory.app.write.handle_memory_set", _set)
     return seen
@@ -118,6 +120,20 @@ _UNSTATED = (
     "answered_via",
     "addressed_to",
     "question_id",
+    "decision_maker_basis",
+    "decision_maker_ref",
+    "owner",
+    "owner_basis",
+    "owner_ref",
+    "due",
+    "due_basis",
+    "due_text",
+    "scope",
+    "origin_item",
+    "source_gone",
+    "rederived_from",
+    "scrubbed",
+    "revision",
 )
 
 # The record `_write_decision_rows` seeds under _KEY: the four required fields.
@@ -196,11 +212,9 @@ async def _search_hits_the_key(_inp: Any) -> Any:
 
 
 async def _seed_decision() -> Any:
-    from server.memory.api.models_decision import DecisionChainInput
-    from server.memory.app import decision as h
+    from server.memory.app.decision import seed_decision
 
-    out = await h.handle_decision_chain(DecisionChainInput(org="o", namespace="n", memory_key=_KEY))
-    return out.seed_decision
+    return await seed_decision("o", "n", _KEY)
 
 
 @pytest.mark.asyncio
@@ -353,7 +367,6 @@ async def test_a_memory_apply_delete_retires_the_record(local: KeptCH) -> None:
 async def test_a_move_without_a_redirect_retires_the_record(
     local: KeptCH, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from server.memory.api.models_decision import DecisionChainInput
     from server.memory.api.models_move import MemoryMoveInput
     from server.memory.app import decision as h
     from server.memory.app.move import handle_memory_move
@@ -372,10 +385,7 @@ async def test_a_move_without_a_redirect_retires_the_record(
     )
     assert await _history() == ["tombstoned", "active"]
     # The new key has no record; recording the decision again lands on its derived key.
-    chain = await h.handle_decision_chain(
-        DecisionChainInput(org="o", namespace="n", memory_key="decision:moved")
-    )
-    assert chain.seed_decision is None
+    assert await h.seed_decision("o", "n", "decision:moved") is None
     again = await h.handle_decision_record(
         record_input(
             category="deploy",
@@ -403,6 +413,70 @@ async def test_a_decision_row_written_above_the_tombstone_keeps_the_record(
         "o", "n", [_KEY], schema="decision", version=version + 1
     )
     assert await _history() == ["active"]
+
+
+@pytest.mark.asyncio
+async def test_a_supersede_closes_the_record_once_its_writers_row_stands_no_more(
+    local: KeptCH,
+) -> None:
+    # decision.record `supersedes` retired the writer's row behind another decision. A
+    # superseded row keeps its record for a delete (conflicts.resolve's loser), never for
+    # a supersede, which closes it `superseded` and not deleted.
+    from server.memory import store as memory_repo
+
+    version = await _write_decision_rows(local, "claude")
+    await memory_repo.tombstone_kind_records(
+        "o", "n", [_KEY], schema="decision", version=version + 1, status="superseded"
+    )
+    assert await _history() == ["active"]
+    retired = _memory_row("claude", "decision", version + 1)
+    retired["status"] = "superseded"
+    await local.insert("loom.memory", [retired])
+    await memory_repo.tombstone_kind_records(
+        "o", "n", [_KEY], schema="decision", version=version + 2
+    )
+    assert await _history() == ["active"]
+    await memory_repo.tombstone_kind_records(
+        "o", "n", [_KEY], schema="decision", version=version + 2, status="superseded"
+    )
+    assert await _history() == ["superseded", "active"]
+    (record,) = await local.query_all(
+        "SELECT status, tombstoned_at, valid_to FROM loom.memory_records FINAL"
+        " WHERE record_id = {rid:UUID}",
+        {"rid": _RECORD_ID},
+    )
+    assert record["status"] == "superseded" and record["tombstoned_at"] is None
+    assert record["valid_to"] is not None
+
+
+@pytest.mark.asyncio
+async def test_the_supersede_read_takes_live_rows_and_those_behind_the_new_row(
+    local: KeptCH,
+) -> None:
+    # decision.record `supersedes` sent again reads the rows its first call retired behind
+    # its decision's row; a row retired behind another row is none of them.
+    from server.identity.domain.read_scope import WHOLE_NAMESPACE
+    from server.memory.app import key_supersession
+
+    rows = []
+    for agent, status, by in (
+        ("live", "active", ""),
+        ("behind", "superseded", "new-row"),
+        ("other", "superseded", "another-row"),
+    ):
+        row = _memory_row(agent, "decision", 1)
+        row.update(status=status, superseded_by=by)
+        rows.append(row)
+    await local.insert("loom.memory", rows)
+
+    async def read(superseded_by: str = "") -> set[tuple[str, str]]:
+        found = await key_supersession.live_rows(
+            "o", "n", [_KEY], ch=local, scope=WHOLE_NAMESPACE, superseded_by=superseded_by
+        )
+        return {(r["agent"], r["status"]) for r in found}
+
+    assert await read() == {("live", "active")}
+    assert await read("new-row") == {("live", "active"), ("behind", "superseded")}
 
 
 @pytest.mark.asyncio
@@ -574,7 +648,7 @@ async def test_a_delete_between_the_row_and_the_record_leaves_the_new_record_tom
     async def _set_then_delete(inp: Any) -> Any:
         await local.insert("loom.memory", [_memory_row(inp.agent, inp.memory_type, time.time_ns())])
         await _delete(inp.agent)
-        return SimpleNamespace(version=0)
+        return SimpleNamespace(version=0, memory_id="", _row={})
 
     monkeypatch.setattr("server.memory.app.write.handle_memory_set", _set_then_delete)
     out = await h.handle_decision_record(
@@ -850,16 +924,16 @@ async def test_an_outcome_after_a_re_record_before_its_write_writes_nothing(
     scenario = {"category": "deploy", "scenario": "Roll back or hotfix the image?"}
     _set_into(local, monkeypatch)
     await h.handle_decision_record(record_input(**scenario, caused_by=[], influenced_by=[]))
-    checked = h._checked_statement
+    checked = h.checked_text
 
-    async def _re_record_then_check(org: str, namespace: str, payload: Any, tags: Any) -> Any:
-        if payload.get("realized_outcome"):
+    async def _re_record_then_check(org: str, namespace: str, statement: str, **kw: Any) -> Any:
+        if "Realized: " in statement:
             await h.handle_decision_record(
                 record_input(**scenario, run_id="r2", caused_by=[], influenced_by=[])
             )
-        return await checked(org, namespace, payload, tags)
+        return await checked(org, namespace, statement, **kw)
 
-    monkeypatch.setattr(h, "_checked_statement", _re_record_then_check)
+    monkeypatch.setattr(h, "checked_text", _re_record_then_check)
     with pytest.raises(PreconditionFailedError):
         await h.handle_decision_outcome(
             DecisionOutcomeInput(org="o", namespace="n", memory_key=_KEY, realized_outcome="ok")
@@ -890,14 +964,14 @@ async def test_a_delete_before_the_outcome_writes_answers_not_found(
             influenced_by=[],
         )
     )
-    checked = h._checked_statement
+    checked = h.checked_text
 
-    async def _delete_then_check(org: str, namespace: str, payload: Any, tags: Any) -> Any:
-        if payload.get("realized_outcome"):
+    async def _delete_then_check(org: str, namespace: str, statement: str, **kw: Any) -> Any:
+        if "Realized: " in statement:
             await _delete("claude")
-        return await checked(org, namespace, payload, tags)
+        return await checked(org, namespace, statement, **kw)
 
-    monkeypatch.setattr(h, "_checked_statement", _delete_then_check)
+    monkeypatch.setattr(h, "checked_text", _delete_then_check)
     with pytest.raises(NotFoundError):
         await h.handle_decision_outcome(
             DecisionOutcomeInput(org="o", namespace="n", memory_key=_KEY, realized_outcome="ok")
@@ -1010,7 +1084,9 @@ async def test_an_outcome_keeps_nothing_of_another_active_record(
     async def _other_record(*_a: Any, **_k: Any) -> Any:
         from server.memory.store import ActiveRecord
 
-        return ActiveRecord("00000000-0000-0000-0000-0000000000e1", None, json.dumps(other))
+        return ActiveRecord(
+            "00000000-0000-0000-0000-0000000000e1", None, json.dumps(other), datetime(2026, 1, 1)
+        )
 
     monkeypatch.setattr(hrec, "active_record", _other_record)
     _set_into(local, monkeypatch)
@@ -1139,7 +1215,7 @@ def _set_with_pin_guard(ch: KeptCH, monkeypatch: pytest.MonkeyPatch) -> None:
         row = _memory_row(inp.agent, inp.memory_type, time.time_ns())
         row.update(pinned=inp.pinned, value=json.dumps(inp.value), memory_key=inp.memory_key)
         await ch.insert("loom.memory", [row])
-        return SimpleNamespace(version=row["version"])
+        return SimpleNamespace(version=row["version"], memory_id=row["memory_id"], _row=row)
 
     monkeypatch.setattr("server.memory.app.write.handle_memory_set", _set)
 

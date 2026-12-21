@@ -35,10 +35,13 @@ class _AnalystClient(_CHClient, Protocol):
     ) -> tuple[list[str], list[str], list[tuple[Any, ...]]]: ...
 
 
-def _analyst_client() -> _AnalystClient:
-    from server.core.ch import get_client
+async def _analyst_client() -> _AnalystClient:
+    """The client of the compute insights.query runs on (LOOM_CH_ANALYST_HOST, else the
+    serving one). The entity writes stay on the serving client: access entities are
+    replicated, and only the serving user holds access management."""
+    from server.core.ch import analyst_client
 
-    return get_client()
+    return await analyst_client()
 
 
 async def setting_prefix(*, ch: _CHClient | None = None) -> str | None:
@@ -231,7 +234,7 @@ async def own_version(
     ch: _AnalystClient | None = None,
 ) -> int:
     """The version stamped on the analyst's profile, read as the analyst (0 for none)."""
-    ch = ch or _analyst_client()
+    ch = ch or await _analyst_client()
     with as_analyst(boundary.ANALYST_USER, password, extra):
         try:
             _, _, rows = await ch.query_columns(f"SELECT toString(getSetting('{names.version}'))")
@@ -240,6 +243,17 @@ async def own_version(
                 return 0  # no stamp yet: the setting is unknown
             raise
     return int(str(rows[0][0]).strip("'"))
+
+
+async def own_profiles(
+    *, password: str, extra: dict[str, Any], ch: _AnalystClient | None = None
+) -> frozenset[str]:
+    """The settings profiles in force for the analyst, inherited ones included, read as
+    the analyst (`currentProfiles()` would leave the inherited ones out)."""
+    ch = ch or await _analyst_client()
+    with as_analyst(boundary.ANALYST_USER, password, extra):
+        _, _, rows = await ch.query_columns("SELECT enabledProfiles()")
+    return frozenset(str(name) for name in rows[0][0])
 
 
 _GRANT = re.compile(
@@ -266,7 +280,7 @@ async def own_grants(
     """The (table, column) pairs the analyst's own SHOW GRANTS names; any grant
     of another shape (a whole table, another privilege) comes back as
     ("*", <the grant>) so it can never match the allowlist."""
-    ch = ch or _analyst_client()
+    ch = ch or await _analyst_client()
     with as_analyst(boundary.ANALYST_USER, password, extra):
         _, _, rows = await ch.query_columns("SHOW GRANTS")
     out: set[tuple[str, str]] = set()
@@ -327,10 +341,13 @@ REFUSED_READS = {
 }
 
 
-async def count_rows(table: str, *, password: str, extra: dict[str, Any]) -> int:
-    """`count()` of one of Loom's tables as the analyst, under `extra`."""
+async def count_rows(
+    table: str, *, password: str, extra: dict[str, Any], ch: _AnalystClient | None = None
+) -> int:
+    """`count()` of one of Loom's tables as the analyst, under `extra`, on `ch` (the
+    analyst compute's client unless named)."""
     _, _, rows = await run_statement(
-        f"SELECT count() FROM {target_database()}.{table}", password=password, extra=extra
+        f"SELECT count() FROM {target_database()}.{table}", password=password, extra=extra, ch=ch
     )
     return int(rows[0][0])
 
@@ -355,6 +372,6 @@ async def run_statement(
 ) -> tuple[list[str], list[str], list[tuple[Any, ...]]]:
     """Column names, column types and rows of one statement run as the analyst
     user with `extra` (the signed scope and the caps) as its settings."""
-    ch = ch or _analyst_client()
+    ch = ch or await _analyst_client()
     with as_analyst(boundary.ANALYST_USER, password, extra):
         return await ch.query_columns(sql)

@@ -394,7 +394,8 @@ async def test_the_worker_reads_from_its_cursor_and_moves_it(
         "deletions": 0,
         "merge_commit_sha": shas["late"],
         "merged_at": datetime(2026, 1, 6),
-        "opened_at": None,
+        # Unknown, as the column's default: the column is not Nullable, so None fails the insert.
+        "opened_at": datetime(1970, 1, 1),
         "lexemes": "late",
         "linked_issues": [],
         "target_branch": "main",

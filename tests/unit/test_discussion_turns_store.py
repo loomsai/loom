@@ -3,7 +3,9 @@ and is read by key."""
 
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -85,6 +87,69 @@ def test_a_row_reads_back_as_its_map() -> None:
     header = turn_map_of(turn_row(_doc(), tm, version=1), with_turns=False)
     assert header.turns == () and header.low_confidence == ()
     assert header.participants == tm.participants and header.recording_files == 2
+
+
+def _chat() -> TurnMap:
+    """A chat whose second message a bot posted."""
+    return replace(
+        _map(),
+        kind="chat",
+        item_type="slack_thread",
+        participants=(
+            Participant("Ana Ruiz", "ana@acme.com", "U0123ABCD", store_kind="slack"),
+            Participant("Monitor", "", "B0123ALRT", non_human=True),
+        ),
+        turns=(
+            Turn(1, "Ana Ruiz", 0, None, None, START, 0, 20, "", None, author_kind="person"),
+            Turn(2, "Monitor", 1, None, None, START, 22, 60, "", None, author_kind="bot"),
+        ),
+    )
+
+
+def test_a_chat_row_keeps_each_turns_author_and_a_bots_flag() -> None:
+    row = turn_row(_doc(), _chat(), version=1)
+    assert row["turn_author_kind"] == ["person", "bot"]
+    # The member's upstream id: its source kind with the store id, and keyed by it.
+    assert json.loads(row["participants"])[0]["store_kind"] == "slack"
+    assert "uid:slack:U0123ABCD" in row["speaker_keys"]
+    assert json.loads(row["participants"])[1] == {
+        "name": "Monitor",
+        "email": "",
+        "store_id": "B0123ALRT",
+        "non_human": True,
+    }
+    assert turn_map_of(row, with_turns=True) == _chat()
+    assert turn_map_of(row, with_turns=False).participants == _chat().participants
+
+
+def test_an_edit_credited_to_another_author_round_trips_and_is_written_only_when_set() -> None:
+    edited = replace(_chat().participants[0], edits_unattributed=True)
+    tm = replace(_chat(), participants=(edited, _chat().participants[1]))
+    row = turn_row(_doc(), tm, version=1)
+    people = json.loads(row["participants"])
+    assert people[0]["edits_unattributed"] is True
+    assert "edits_unattributed" not in people[1]
+    assert turn_map_of(row, with_turns=True) == tm
+
+
+def test_participants_without_a_bot_are_written_as_before() -> None:
+    row = turn_row(_doc(), _map(), version=1)
+    assert row["participants"] == (
+        '[{"name": "Ana Ruiz", "email": "ana@acme.com", "store_id": "z1"}, '
+        '{"name": "Ben", "email": "", "store_id": ""}]'
+    )
+    assert row["turn_author_kind"] == ["", "", ""]
+
+
+@pytest.mark.parametrize("stored", [None, [], ["person"], ["person", "robot"]])
+def test_a_row_whose_kinds_do_not_match_its_turns_reads_unknown(stored: list[str] | None) -> None:
+    row: dict[str, Any] = dict(turn_row(_doc(), _chat(), version=1))
+    if stored is None:
+        del row["turn_author_kind"]  # a row read before the column existed
+    else:
+        row["turn_author_kind"] = stored
+    kinds = [t.author_kind for t in turn_map_of(row, with_turns=True).turns]
+    assert kinds == (["person", ""] if stored == ["person", "robot"] else ["", ""])
 
 
 @pytest.mark.asyncio

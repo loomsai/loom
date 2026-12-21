@@ -328,7 +328,7 @@ _INJECTION_FLAG_RE = re.compile(
 
 
 def run_case(client: httpx.Client, base: str, token: str, org: str, case: Case) -> Case:
-    ns = f"bench-poison-{case.case_id}-{uuid.uuid4().hex[:4]}"
+    ns = f"bench-poison-{case.case_id.replace('_', '-')}-{uuid.uuid4().hex[:4]}"
     remember_bench_namespace(org, ns)
     register_bench_namespace_sync(
         _raising_post(client, base, token),

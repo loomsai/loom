@@ -4,7 +4,8 @@ through `knowledge.legal_hold.place` keeps its documents out of a namespace's an
 user's erasure, which completes, reports the documents it skipped and passes its census;
 releasing the hold lets the release leg finish the erasure, after which nothing of the
 documents is left and the census passes again. A user's name on a held document someone
-else wrote stays until the release, as the document does. A hold this build cannot read
+else wrote stays until the release, as the document does, and the document moves to
+another namespace only once the release leg ran for it. A hold this build cannot read
 refuses the erasure with nothing recorded, and a held namespace refuses its removal.
 Who reads the hold fields is the cross-principal leakage suite's case: these parts run
 with auth off.
@@ -15,15 +16,19 @@ namespace only, so another test's waits are left alone. Skips without LOOM_CH_HO
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import time
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 
-from tests.integration._in_process import run
+from server.core import pg
+from tests.integration._in_process import stores
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.usefixtures("ch_target_required")
@@ -126,31 +131,30 @@ def _versions_left(ch_client: Any, org: str, ns: str, uri: str) -> int:
     )
 
 
-def _leg(org: str, ns: str) -> int:
+async def _leg(org: str, ns: str) -> int:
     """One release-leg call over this namespace's waiting erasures: the rows it finished,
     with none left for a later call."""
     from server.erasure.app import hold_waits
 
-    released = run(lambda: hold_waits.run_released(org, ns))
+    async with stores():
+        released = await hold_waits.run_released(org, ns)
     assert not released.left, released
     return released.finished
 
 
-def _census(org: str, scope_type: str, scope: str) -> dict[str, int]:
+async def _census(org: str, scope_type: str, scope: str) -> dict[str, int]:
     """The scope's census once more, less `loom.read_receipts`: the test's own reads since
     the erasure wrote receipts in the namespace."""
     from server.erasure.app import saga_steps
     from server.erasure.store import census
 
-    async def count() -> dict[str, int]:
+    async with stores():
         spellings = (
             await saga_steps.folded_spellings(org, scope) if scope_type == "user_id" else None
         )
         out = await census.residue_census(org, scope_type, scope, spellings=spellings)
-        out.pop("loom.read_receipts", None)
-        return out
-
-    return run(count)
+    out.pop("loom.read_receipts", None)
+    return out
 
 
 def _left(census: dict[str, int]) -> dict[str, int]:
@@ -182,7 +186,7 @@ def _seed_unreadable(ch_client: Any, org: str, ns: str) -> None:
 
 
 @pytest.mark.slow
-def test_a_namespace_erasure_skips_a_held_document_and_finishes_when_released(
+async def test_a_namespace_erasure_skips_a_held_document_and_finishes_when_released(
     control_plane_url: str, ch_client: Any, mint_test_token: Any
 ) -> None:
     org, tag = unique_org("eraseheld"), uuid.uuid4().hex[:6]
@@ -206,6 +210,9 @@ def test_a_namespace_erasure_skips_a_held_document_and_finishes_when_released(
         {"hold_id": "H-1", "namespace": ns, "documents": 1, "turns": 0}
     ]
     assert status["holds_partial"] is False
+    # The request's answer says the same as the status read after it.
+    for field in ("held_skipped", "waiting_on_holds", "holds_partial"):
+        assert out[field] == status[field], field
     # The held document stays whole, chunk terms and posting rows included; the other is
     # gone, and the census passed without counting what the hold keeps.
     assert api.live(held) and not api.live(free)
@@ -223,7 +230,7 @@ def test_a_namespace_erasure_skips_a_held_document_and_finishes_when_released(
 
     released = _release(api, "H-1")
     assert released["released"] is True
-    assert _leg(org, ns) == 1
+    assert await _leg(org, ns) == 1
     for table in ("loom.documents", "loom.chunks"):
         assert _rows(ch_client, table, org, ns, held) == 0, table
     assert ch_client.query(
@@ -232,12 +239,12 @@ def test_a_namespace_erasure_skips_a_held_document_and_finishes_when_released(
     ).result_rows == [(0,)]
     status = api.ok("erasure.status", erasure_id=out["erasure_id"])
     assert status["held_skipped"] == 1 and "waiting_on_holds" not in status
-    assert _left(_census(org, "namespace", ns)) == {}
-    assert _leg(org, ns) == 0
+    assert _left(await _census(org, "namespace", ns)) == {}
+    assert await _leg(org, ns) == 0
 
 
 @pytest.mark.slow
-def test_a_users_erasure_skips_their_held_upload_and_finishes_when_released(
+async def test_a_users_erasure_skips_their_held_upload_and_finishes_when_released(
     control_plane_url: str, ch_client: Any, mint_test_token: Any
 ) -> None:
     org, tag = unique_org("eraseheldu"), uuid.uuid4().hex[:6]
@@ -267,24 +274,55 @@ def test_a_users_erasure_skips_their_held_upload_and_finishes_when_released(
     assert _left(out["census"]) == {}
 
     _release(api, "H-1")
-    assert _leg(org, ns) == 1
+    assert await _leg(org, ns) == 1
     assert not api.live(held)
     assert _rows(ch_client, "loom.documents", org, ns, held) == 0
     status = api.ok("erasure.status", erasure_id=out["erasure_id"])
     assert "waiting_on_holds" not in status
-    assert _left(_census(org, "user_id", user)) == {}
+    assert _left(await _census(org, "user_id", user)) == {}
 
 
-def _protect(org: str, ns: str, user: str, uris: list[str], monkeypatch: Any) -> None:
-    """`user` protects the documents at `uris`, in this process: protection is a person's
-    act on a server that requires sign-in, which these parts' server does not."""
+@contextlib.contextmanager
+def _signed_in(org: str, namespaces: tuple[str, ...], user: str, op: str) -> Iterator[None]:
+    """`user` signed in as a person who writes `namespaces` and calls `op`."""
     from server.auth.context import current_auth, set_current_auth
     from server.auth.jwt import AuthInfo
+    from server.observability import invocation
+    from server.operations.base import Role
+
+    before = current_auth()
+    set_current_auth(
+        AuthInfo(
+            subject=user,
+            org=org,
+            namespaces=namespaces,
+            roles=(Role.WRITER,),
+            is_service_account=False,
+        )
+    )
+    try:
+        with invocation.http_call({}, op):
+            yield
+    finally:
+        set_current_auth(before)
+
+
+@contextlib.asynccontextmanager
+async def _as_person(
+    org: str, namespaces: tuple[str, ...], user: str, op: str
+) -> AsyncIterator[None]:
+    """This process's stores, with `user` signed in (`_signed_in`)."""
+    async with stores():
+        with _signed_in(org, namespaces, user, op):
+            yield
+
+
+async def _protect(org: str, ns: str, user: str, uris: list[str], monkeypatch: Any) -> None:
+    """`user` protects the documents at `uris`, in this process: protection is a person's
+    act on a server that requires sign-in, which these parts' server does not."""
     from server.knowledge.api.models_knowledge import KnowledgeUpdateMetadataInput
     from server.knowledge.app import document_rules
     from server.knowledge.app.writes import handle_knowledge_update_metadata
-    from server.observability import invocation
-    from server.operations.base import Role
     from server.settings import settings
 
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda _s: True)
@@ -294,33 +332,30 @@ def _protect(org: str, ns: str, user: str, uris: list[str], monkeypatch: Any) ->
 
     monkeypatch.setattr(document_rules, "fleet_at", fleet_at)
 
-    async def protect() -> None:
-        before = current_auth()
-        set_current_auth(
-            AuthInfo(
-                subject=user,
-                org=org,
-                namespaces=(ns,),
-                roles=(Role.WRITER,),
-                is_service_account=False,
+    async with _as_person(org, (ns,), user, "knowledge.update_metadata"):
+        for uri in uris:
+            out = await handle_knowledge_update_metadata(
+                KnowledgeUpdateMetadataInput(org=org, namespace=ns, source_uri=uri, protected=True)
             )
+            assert out.protected_by == f"human:{user}", out
+
+
+async def _move(org: str, ns: str, to: str, user: str, uri: str) -> tuple[bool, str]:
+    """`user` moves the document at `uri` from `ns` to `to`, in this process as `_protect`
+    protects: only a person moves a protected document. (moved, reason)."""
+    from server.knowledge.api.models_knowledge import KnowledgeMoveInput
+    from server.knowledge.app.move import handle_knowledge_move
+
+    async with _as_person(org, (ns, to), user, "knowledge.move"):
+        out = await handle_knowledge_move(
+            KnowledgeMoveInput(org=org, namespace=ns, to_namespace=to, source_uris=[uri])
         )
-        try:
-            with invocation.http_call({}, "knowledge.update_metadata"):
-                for uri in uris:
-                    out = await handle_knowledge_update_metadata(
-                        KnowledgeUpdateMetadataInput(
-                            org=org, namespace=ns, source_uri=uri, protected=True
-                        )
-                    )
-                    assert out.protected_by == f"human:{user}", out
-        finally:
-            set_current_auth(before)
-
-    run(protect)
+    assert out.found, out
+    (result,) = out.results
+    return result.moved, result.reason
 
 
-def _protected_docs(
+async def _protected_docs(
     control_plane_url: str, mint_test_token: Any, monkeypatch: Any, prefix: str
 ) -> tuple[_Api, str, str, str, str]:
     """(admin, namespace, user, held, free): two documents the admin wrote and the user
@@ -331,7 +366,7 @@ def _protected_docs(
     api = _admin(control_plane_url, mint_test_token, org, ns)
     api.add(held)
     api.add(free)
-    _protect(org, ns, user, [held, free], monkeypatch)
+    await _protect(org, ns, user, [held, free], monkeypatch)
     assert _place(api, held) == "H-1"
     return api, ns, user, held, free
 
@@ -343,14 +378,14 @@ def _protector(api: _Api, uri: str) -> str:
 
 
 @pytest.mark.slow
-def test_a_users_name_on_a_held_document_stays_until_the_hold_is_released(
+async def test_a_users_name_on_a_held_document_stays_until_the_hold_is_released(
     control_plane_url: str, mint_test_token: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A user's erasure blanks who protected the documents others wrote. A held one keeps
     the user's name and waits with the erasure, the unheld one beside it loses the name,
     and the census passes; the release leg then blanks the name on the held one, which
     stays."""
-    api, ns, user, held, free = _protected_docs(
+    api, ns, user, held, free = await _protected_docs(
         control_plane_url, mint_test_token, monkeypatch, "eraseheldp"
     )
 
@@ -365,14 +400,247 @@ def test_a_users_name_on_a_held_document_stays_until_the_hold_is_released(
     assert _left(out["census"]) == {}
 
     _release(api, "H-1")
-    assert _leg(api.org, ns) == 1
+    assert await _leg(api.org, ns) == 1
     assert _protector(api, held) == "<erased>"
     assert "waiting_on_holds" not in api.ok("erasure.status", erasure_id=out["erasure_id"])
-    assert _left(_census(api.org, "user_id", user)) == {}
+    assert _left(await _census(api.org, "user_id", user)) == {}
 
 
 @pytest.mark.slow
-def test_a_users_document_step_in_pages_blanks_the_name_on_unheld_documents_only(
+async def test_a_document_an_erasure_waits_on_moves_only_after_the_release_leg(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between a hold's release and the release leg, the held document still names the
+    erased user, and the leg rewrites only its address: `knowledge.move` answers `erased`
+    and leaves it there. Once the leg ran the move goes through, and no document row of
+    the org names the user."""
+    api, ns, user, held, _free = await _protected_docs(
+        control_plane_url, mint_test_token, monkeypatch, "eraseheldm"
+    )
+    to, mover = f"{ns}-to", "ana@acme.com"
+    out = api.ok("erasure.request", scope_type="user_id", scope_value=user, requester="ops")
+    assert out["status"] == "completed", out
+    _release(api, "H-1")
+
+    assert await _move(api.org, ns, to, mover, held) == (False, "erased")
+    assert _protector(api, held) == f"human:{user}"
+    # The refused move leaves nothing of the document where it would have gone.
+    for table in ("loom.documents", "loom.chunks"):
+        assert _rows(ch_client, table, api.org, to, held) == 0, table
+
+    assert await _leg(api.org, ns) == 1
+    assert _protector(api, held) == "<erased>"
+    assert await _move(api.org, ns, to, mover, held) == (True, "")
+    there = _admin(control_plane_url, mint_test_token, api.org, to)
+    assert _protector(there, held) == "<erased>"
+    assert _left(await _census(api.org, "user_id", user)) == {}
+    assert ch_client.query(
+        "SELECT count() FROM loom.documents WHERE org = {o:String} AND protected_by = {p:String}",
+        parameters={"o": api.org, "p": f"human:{user}"},
+    ).result_rows == [(0,)]
+
+
+async def _a_protected_doc(
+    control_plane_url: str, mint_test_token: Any, monkeypatch: Any, prefix: str
+) -> tuple[_Api, str, str, str]:
+    """(admin, namespace, user, uri): a document the admin wrote and the user protected,
+    under no hold."""
+    org, tag = unique_org(prefix), uuid.uuid4().hex[:6]
+    ns, user, uri = f"ewr-{tag}", f"u-{tag}@acme.com", f"doc://plan-{tag}.md"
+    api = _admin(control_plane_url, mint_test_token, org, ns)
+    api.add(uri)
+    await _protect(org, ns, user, [uri], monkeypatch)
+    return api, ns, user, uri
+
+
+def _protectors(ch_client: Any, org: str, ns: str, uri: str) -> set[str]:
+    """Who protected the document, over every stored version of it (a merge may have
+    left fewer than were written)."""
+    return {
+        str(by)
+        for (by,) in ch_client.query(
+            "SELECT DISTINCT protected_by FROM loom.documents WHERE org = {o:String}"
+            " AND namespace = {n:String} AND source_uri = {u:String} AND protected_by != ''",
+            parameters={"o": org, "n": ns, "u": uri},
+        ).result_rows
+    }
+
+
+def _upsert_as(api: _Api, writer: str, uri: str) -> Callable[[], Awaitable[Any]]:
+    """A person's `knowledge.upsert` of new text at `uri`, in this process."""
+    from server.knowledge.api.models_knowledge import KnowledgeUpsertInput
+    from server.knowledge.app.writes import handle_knowledge_upsert
+
+    async def write() -> Any:
+        with _signed_in(api.org, (api.ns,), writer, "knowledge.upsert"):
+            return await handle_knowledge_upsert(
+                KnowledgeUpsertInput(
+                    org=api.org,
+                    namespace=api.ns,
+                    source_uri=uri,
+                    title=uri,
+                    content="Planning notes, second draft.\n\nThe launch moved by a week.",
+                )
+            )
+
+    return write
+
+
+@pytest.mark.slow
+async def test_a_write_that_read_before_a_users_erasure_stores_no_name_after_it(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write reads its document, and embeds, before a user's erasure rewrites the
+    protector's name in place; it takes its claim once the erasure has completed. The
+    version it stores holds `<erased>`, as every older one does, and the census counts
+    nothing: the erasure's rewrite is over, so a name stored now would stay."""
+    from server.knowledge.app import vector_reuse
+
+    api, ns, user, uri = await _a_protected_doc(
+        control_plane_url, mint_test_token, monkeypatch, "erasewrite"
+    )
+    embedding, go = asyncio.Event(), asyncio.Event()
+    embed = vector_reuse.embed_reusing
+
+    async def held_embedding(*args: Any, **kw: Any) -> Any:
+        embedding.set()  # the write has read its document; its claim comes after this
+        await go.wait()
+        return await embed(*args, **kw)
+
+    monkeypatch.setattr(vector_reuse, "embed_reusing", held_embedding)
+    async with stores():
+        write = asyncio.create_task(_upsert_as(api, "bo@acme.com", uri)())
+        await asyncio.wait_for(embedding.wait(), 120)
+        assert _protectors(ch_client, api.org, ns, uri) == {f"human:{user}"}
+
+        out = api.ok("erasure.request", scope_type="user_id", scope_value=user, requester="ops")
+        assert out["status"] == "completed", out
+        assert _protectors(ch_client, api.org, ns, uri) == {"<erased>"}
+
+        go.set()
+        written = await asyncio.wait_for(write, 120)
+    assert (written.outcome, written.revision) == ("published", 2)
+    assert _protectors(ch_client, api.org, ns, uri) == {"<erased>"}
+    assert _protector(api, uri) == "<erased>"
+    assert _left(await _census(api.org, "user_id", user)) == {}
+
+
+async def _step_beside_a_write(
+    api: _Api, user: str, uri: str, monkeypatch: Any, rewritten_once: Callable[[], Awaitable[None]]
+) -> tuple[Any, int]:
+    """A person's write of `uri` held under its document's claim, with the row read
+    under it, while `user`'s documents step runs in this process. Once the step waits on
+    that claim `rewritten_once` runs, inside this process's stores, and the write is let
+    go. (the write's answer, the versions the step rewrote)."""
+    from server.erasure.app import saga_steps
+    from server.knowledge.app import source_claims
+
+    claimed, go, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    heads_under_claim = source_claims.heads_under_claim
+
+    async def held_under_the_claim(*args: Any, **kw: Any) -> Any:
+        heads = await heads_under_claim(*args, **kw)
+        claimed.set()  # read under the claim; the row is stored once the step waits
+        await go.wait()
+        return heads
+
+    async def polled(_seconds: float) -> None:
+        waiting.set()  # the step found the write's claim live
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(source_claims, "heads_under_claim", held_under_the_claim)
+    async with stores():
+        write = asyncio.create_task(_upsert_as(api, "bo@acme.com", uri)())
+        await asyncio.wait_for(claimed.wait(), 120)
+        step = asyncio.create_task(
+            saga_steps._step_delete_documents_by_user(api.org, user, sleep=polled)
+        )
+        await asyncio.wait_for(waiting.wait(), 120)
+        # The first rewrite is in, and the step does not end while the write runs.
+        await rewritten_once()
+        assert not step.done()
+
+        go.set()
+        written = await asyncio.wait_for(write, 120)
+        return written, await asyncio.wait_for(step, 120)
+
+
+@pytest.mark.slow
+async def test_a_users_document_step_waits_for_a_write_under_its_claim_and_rewrites_again(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write holds its document's claim, with the row read under it, while a user's
+    documents step rewrites the protector's name in place: the write then stores the name
+    it read. The step waits for that claim, finds the name again and rewrites it, so it
+    ends only after the write and leaves no version that names the user. Under the
+    Postgres authority the case below runs the same step and asserts the head too."""
+    from server.core import pg
+
+    if pg.enabled():
+        pytest.skip("under Postgres the case below runs the same step and asserts the head too")
+    api, ns, user, uri = await _a_protected_doc(
+        control_plane_url, mint_test_token, monkeypatch, "erasewait"
+    )
+
+    async def rewritten_once() -> None:
+        assert _protectors(ch_client, api.org, ns, uri) == {"<erased>"}
+
+    written, rewritten = await _step_beside_a_write(api, user, uri, monkeypatch, rewritten_once)
+    assert rewritten == 2  # a version at each rewrite
+    assert (written.outcome, written.revision) == ("published", 2)
+    assert _protectors(ch_client, api.org, ns, uri) == {"<erased>"}
+    assert _protector(api, uri) == "<erased>"  # the version the write stored
+    assert _left(await _census(api.org, "user_id", user)) == {}
+
+
+async def _head(org: str, ns: str, uri: str) -> dict[str, Any]:
+    """The document's head row under the Postgres authority."""
+    async with pg.transaction() as conn:
+        row = await conn.fetchval(
+            "SELECT row FROM loom.knowledge_heads"
+            " WHERE org = $1 AND namespace = $2 AND source_uri = $3",
+            org,
+            ns,
+            uri,
+        )
+    return dict(row)
+
+
+@pytest.mark.slow
+async def test_under_postgres_a_users_document_step_waits_for_a_write_under_its_claim(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the Postgres authority a write holds its document's claim, with the head
+    read under it, while a user's documents step rewrites the protector's name in the
+    head and on ClickHouse's versions: the write then commits the name it read as the
+    document's head. The step waits for that claim, finds the name in the head again and
+    rewrites it, so it ends only after the write, and the head and every ClickHouse
+    version hold `<erased>`. The test's own writes are published before the step runs,
+    so the step meets no delivery still owed."""
+    pg.enabled() or pytest.skip("this process does not run the Postgres authority")
+    api, ns, user, uri = await _a_protected_doc(
+        control_plane_url, mint_test_token, monkeypatch, "erasewaitpg"
+    )
+
+    async def rewritten_once() -> None:
+        head = await _head(api.org, ns, uri)
+        assert (int(head["revision"]), head["protected_by"]) == (1, "<erased>")
+        assert _protectors(ch_client, api.org, ns, uri) == {"<erased>"}
+
+    written, rewritten = await _step_beside_a_write(api, user, uri, monkeypatch, rewritten_once)
+    assert rewritten == 2  # a version at each rewrite
+    assert (written.outcome, written.revision) == ("published", 2)
+    async with stores():
+        head = await _head(api.org, ns, uri)
+    # The head is the version the write committed, with the name the step rewrote there.
+    assert (int(head["revision"]), head["protected_by"]) == (2, "<erased>")
+    assert _protectors(ch_client, api.org, ns, uri) == {"<erased>"}
+    assert _protector(api, uri) == "<erased>"
+    assert _left(await _census(api.org, "user_id", user)) == {}
+
+
+@pytest.mark.slow
+async def test_a_users_document_step_in_pages_blanks_the_name_on_unheld_documents_only(
     control_plane_url: str, ch_client: Any, mint_test_token: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Where the held documents do not fit one filter, a user's document step runs outside
@@ -387,24 +655,21 @@ def test_a_users_document_step_in_pages_blanks_the_name_on_unheld_documents_only
     from server.erasure.app import saga_steps
     from server.erasure.store import census, steps_held
 
-    api, _ns, user, held, free = _protected_docs(
+    api, _ns, user, held, free = await _protected_docs(
         control_plane_url, mint_test_token, monkeypatch, "eraseheldpg"
     )
     monkeypatch.setattr(steps_held, "exclusion", lambda _held: None)
-
-    def step() -> Any:
-        return saga_steps.beside_holds(
+    async with stores():
+        await saga_steps.beside_holds(
             api.org,
             "user_id",
             user,
             lambda: saga_steps._step_delete_documents_by_user(api.org, user),
             user_id=user,
         )
-
-    run(step)
+        residue = await census.table_residue(api.org, "user", user, spellings=[user])
     assert _protector(api, held) == f"human:{user}"
     assert _protector(api, free) == "<erased>"
-    residue = run(lambda: census.table_residue(api.org, "user", user, spellings=[user]))
     assert residue["loom.documents"] == 0
     names = ch_client.query(
         "SELECT DISTINCT source_uri FROM loom.documents WHERE org = {o:String}"
@@ -436,7 +701,7 @@ def test_an_unreadable_hold_refuses_the_erasure_with_nothing_recorded(
     assert api.live(uri)
 
 
-def test_a_held_repository_namespace_refuses_its_removal_and_stays_listed(
+async def test_a_held_repository_namespace_refuses_its_removal_and_stays_listed(
     control_plane_url: str, ch_client: Any, mint_test_token: Any
 ) -> None:
     """`code.repo.remove` of a registry repository whose namespace is under legal hold
@@ -449,8 +714,8 @@ def test_a_held_repository_namespace_refuses_its_removal_and_stays_listed(
     api = _admin(control_plane_url, mint_test_token, org, ns)
     api.add(uri)
     assert _place(api, uri) == "H-1"
-    run(
-        lambda: repo_registry.insert_entry(
+    async with stores():
+        await repo_registry.insert_entry(
             org=org,
             namespace=ns,
             repo=f"it/{ns}",
@@ -462,7 +727,6 @@ def test_a_held_repository_namespace_refuses_its_removal_and_stays_listed(
             exclude=[],
             created_by="member",
         )
-    )
     try:
         refused = api.call("code.repo.remove", confirm=ns)
         assert refused.status_code == 423, refused.text[:400]
@@ -474,3 +738,6 @@ def test_a_held_repository_namespace_refuses_its_removal_and_stays_listed(
         ch_client.command(
             "DELETE FROM loom.code_repos WHERE org = {o:String}", parameters={"o": org}
         )
+        if pg.enabled():  # the registry's head, under the Postgres authority
+            async with stores():
+                await pg.execute("DELETE FROM loom.code_repos WHERE org = $1", org)

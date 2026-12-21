@@ -3,12 +3,12 @@ no org-wide scope or export lists one (docs/architecture/document-sources.md, Th
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import json
 import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -18,6 +18,7 @@ from server.auth import context as auth_context
 from server.auth.context import resolve_org_scope, set_current_auth
 from server.auth.jwt import AuthInfo
 from server.core.errors import AuthInsufficientError, ValidationError
+from server.core.listed_names import NAME_NOT_SHOWN, quoted_scope
 from server.core.naming import is_mirror_name, not_reserved_sql
 from server.core.paths import MIGRATIONS_DIR
 from server.core.schema import migrate, prechecks
@@ -29,7 +30,7 @@ from server.insights.app.admin_models import AuditSummaryInput, EventsTailInput
 from server.operations.base import Role
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.transport import gates
-from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH
+from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, migration_client
 from tests.unit.clickhouse_local import ddl as local_ddl
 
 if TYPE_CHECKING:
@@ -146,11 +147,21 @@ async def test_a_platform_admin_s_org_wide_scope_leaves_out_the_mirrors(
     assert not_reserved_sql() in (await resolve_org_scope("o")).where
 
 
+@pytest.mark.parametrize("postgres", [False, True])
 async def test_the_namespaces_listed_with_auth_off_leave_out_a_mirror(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
 ) -> None:
+    """A ClickHouse-only deployment reads alice's grants on each request, the Postgres mode
+    from her grant map: neither lists the mirror."""
+    from server.core import grant_cache, pg
+
     async def _granted(org: str, subjects: Any) -> set[str]:
+        assert not postgres, "the Postgres mode reads no grant of its own"
         return {"team", MIRROR}
+
+    async def _read(org: str, subject: str) -> grant_cache.GrantMap:
+        ranks = {"team": 1, MIRROR: 1} if (org, subject) == ("o", "alice") else {}
+        return grant_cache.GrantMap(ranks=ranks)
 
     async def _aliases(org: str, subject: str) -> list[str]:
         return [subject]
@@ -161,6 +172,8 @@ async def test_the_namespaces_listed_with_auth_off_leave_out_a_mirror(
     monkeypatch.setattr(auth_context, "_granted_namespaces", _granted)
     monkeypatch.setattr("server.auth.aliases.subject_aliases", _aliases)
     monkeypatch.setattr("server.auth.service_accounts.inheriting_creator", _no_creator)
+    monkeypatch.setattr(grant_cache, "_read", _read)
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
     assert await auth_context.resolve_my_namespaces("o", "alice") == ["team"]
 
 
@@ -192,27 +205,12 @@ async def test_restore_refuses_a_mirror_as_its_target() -> None:
         await namespace_snapshot.handle_namespace_restore(restore)
 
 
-class _Result:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self.result_rows = [tuple(r.values()) for r in rows]
-
-
-class _LocalServer:
-    """The migration client's `query`, run on a clickhouse-local fake."""
-
-    def __init__(self, local: LocalCH) -> None:
-        self.local = local
-
-    def query(self, sql: str, parameters: Any = None) -> _Result:
-        return _Result(asyncio.run(self.local.query_all(sql, parameters or {})))
-
-
 def _server(*rows: str, tables: Iterable[str] = tuple(prechecks._LIVE_ROWS)) -> Client:
     """The tables the check reads (every one by default, so each liveness condition
     runs) holding `rows`, as the migration client the checks take."""
     made = [local_ddl(t) for t in tables]
     local = LocalCH("SET enable_quantized_codec = 1", *made, *rows)
-    return cast("Client", _LocalServer(local))
+    return migration_client(local)
 
 
 def _live_row(table: str, ns: str) -> str:
@@ -236,7 +234,7 @@ def test_the_migration_refuses_while_a_namespace_of_the_form_holds_rows() -> Non
     rows = [_live_row(table, MIRROR) for table in prechecks._LIVE_ROWS]
     with pytest.raises(RuntimeError) as refused:
         check(_server(*rows))
-    named = re.search(rf"o/{MIRROR} \(([^)]*)\)", str(refused.value))
+    named = re.search(rf"'o/{MIRROR}' \(([^)]*)\)", str(refused.value))
     assert named, refused.value
     assert sorted(named.group(1).split(", ")) == sorted(prechecks._LIVE_ROWS)
 
@@ -304,7 +302,7 @@ class _Runner:
         self.commands: list[str] = []
 
     def query(self, sql: str, parameters: Any = None, settings: Any = None) -> Any:
-        return _Result([])
+        return SimpleNamespace(result_rows=[])
 
     def command(self, sql: str, settings: Any = None) -> None:
         self.commands.append(sql)
@@ -339,6 +337,94 @@ def test_the_runner_checks_a_file_before_it_dry_runs_or_applies_it(
         assert ch.commands == []
     else:
         assert ch.commands
+
+
+class _Held:
+    """The migration client as a check reads it: every table it asks for exists, named in
+    the order asked, and each holds the `(org, namespace)` pairs given for it."""
+
+    def __init__(self, pairs: dict[str, list[tuple[str, str]]]) -> None:
+        self.pairs = pairs
+
+    def query(self, sql: str, parameters: Any = None) -> Any:
+        if "system.tables" in sql:
+            return SimpleNamespace(result_rows=[(name,) for name in parameters["names"]])
+        table = re.findall(r"FROM loom\.(\w+)", sql)[0]
+        return SimpleNamespace(result_rows=self.pairs.get(table, []))
+
+
+STORE = "crs-0123456789abcdef01234567"
+
+
+def _listed(refusal: str) -> str:
+    """The namespaces a refusal lists, with their tables."""
+    return refusal.split("these exist: ", 1)[1].split(". With the build", 1)[0]
+
+
+@pytest.mark.parametrize(
+    ("check", "name"),
+    [("mirror_names_reserved.sql", MIRROR), ("store_names_reserved.sql", STORE)],
+)
+@pytest.mark.parametrize(
+    "org",
+    [
+        pytest.param("o", id="plain"),
+        pytest.param("o\nnext", id="line-break"),
+        pytest.param("o'x", id="quote-mark"),
+        pytest.param("a (memory), b", id="punctuation"),
+        pytest.param("o\x1b[2Kx", id="control-character"),
+        pytest.param("o\x00x", id="nul"),
+        pytest.param("o\u202ex", id="renders-as-nothing"),
+    ],
+)
+def test_the_refusal_lists_a_namespace_as_one_quoted_name_of_its_org_and_namespace(
+    check: str, name: str, org: str
+) -> None:
+    with pytest.raises(RuntimeError) as refused:
+        prechecks.PRECHECKS[check](cast("Client", _Held({"memory": [(org, name)]})))
+    text = str(refused.value)
+    assert _listed(text) == f"{quoted_scope(org, name)} (memory)"
+    assert len(text.splitlines()) == 1
+    assert not any(c in text for c in "\x1b\x00\u202e")
+
+
+def test_names_that_cannot_be_listed_stand_together_and_name_each_table_once() -> None:
+    first, second = "a" * 2048, "b" * 2048
+    held = {
+        "namespaces": [("o", STORE)],
+        "memory": [(first, STORE), (second, STORE)],
+        "documents": [(first, STORE)],
+    }
+    with pytest.raises(RuntimeError) as refused:
+        prechecks.PRECHECKS["store_names_reserved.sql"](cast("Client", _Held(held)))
+    text = str(refused.value)
+    # `memory` stands before `documents` because `_Held` names the tables in the order
+    # asked; a server names them in its own.
+    assert _listed(text) == f"'o/{STORE}' (namespaces), {NAME_NOT_SHOWN} (memory, documents)"
+    assert first not in text and second not in text
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_the_runner_prints_a_refusal_on_one_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str], dry: bool
+) -> None:
+    held = cast("Client", _Held({"memory": [("o\nnext", MIRROR)]}))
+    monkeypatch.setitem(
+        migrate.PRECHECKS, "checked.sql", lambda ch: prechecks.no_mirror_names(held)
+    )
+    monkeypatch.setattr(migrate, "_nlp_available", lambda ch: True)
+    monkeypatch.setattr(migrate, "_codec_settings", lambda ch: migrate.NO_CODEC)
+    monkeypatch.setattr(migrate, "_sync_settings_accepted", lambda ch: frozenset())
+    monkeypatch.setattr(migrate, "_sync_level", lambda ch: 2)
+    f = tmp_path / "1999_checked.sql"
+    f.write_text("CREATE TABLE IF NOT EXISTS loom.t (x UInt8) ENGINE = Memory;\n")
+    ch = _Runner()
+    rc = migrate._apply_pending(ch, [f], dry=dry, lease=None)
+    assert rc == 1 and ch.commands == []
+    printed = capsys.readouterr().err.splitlines()
+    assert len(printed) == 1, printed
+    assert printed[0].startswith("  ✗ 1999_checked.sql: RuntimeError: ")
+    assert printed[0].endswith("then migrate again")
 
 
 _VIOLATION = json.dumps({"operation": "memory.get"})

@@ -40,14 +40,14 @@ impl CallOptions {
         self
     }
 
-    pub(crate) fn validate(&self, replayable: bool) -> Result<(), Error> {
+    pub(crate) fn validate(&self, resendable: bool) -> Result<(), Error> {
         if self.timeout.is_some_and(|timeout| timeout.is_zero()) {
             return Err(Error::Input("call timeout must be positive".into()));
         }
         if let Some(retry) = &self.retry {
             retry.validate()?;
         }
-        if self.idempotency_key.is_some() && !replayable {
+        if self.idempotency_key.is_some() && !resendable {
             return Err(Error::Input(
                 "idempotency_key requires a declared idempotent write".into(),
             ));

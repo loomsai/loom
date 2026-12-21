@@ -21,10 +21,11 @@ from typing import Any
 from server.auth.fanout import knowledge_search_reads_collections
 from server.code.domain.scope import current_code_scope
 from server.core import request_work
+from server.core.listed_names import quoted_name
+from server.core.request_ids import bind_request
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.operations.toolsets import resolve_toolset, toolset_parts
-from server.transport._common import begin_call, bind_request
-from server.transport.arg_check import quoted_name
+from server.transport._common import begin_call
 from server.transport.mcp_config import (
     _LOOM_PRIMER_RESOURCE_URI,
     _LOOM_PROMPT_NAME,
@@ -898,13 +899,13 @@ async def _mentor_line(
         org = str(defaults.get("org") or "")
         namespace = str(defaults.get("namespace") or "")
         agent = str(defaults.get("agent") or "-")
-        line = _mentor.top_hint_line(org, namespace, agent)
+        line = _mentor.top_hint_line(org, namespace, agent, auth=auth)
         if line:
             line = mentor_text_for_toolset(line, toolset)
         else:
             # Nothing cached: start the read now so the next handshake of
             # this agent carries the line. Never awaited here.
-            _mentor.warm_profile(org, namespace, agent)
+            _mentor.warm_profile(org, namespace, agent, auth=auth)
         return f"\n\n{line}" if line else ""
     except Exception:  # noqa: BLE001 — the handshake never fails on a hint
         return ""

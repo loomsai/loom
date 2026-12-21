@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { ButtonGroup } from "@clickhouse/click-ui/ButtonGroup";
 import { Icon } from "@clickhouse/click-ui/Icon";
@@ -15,7 +15,8 @@ import { PageHeader, Unavailable } from "../../components/ui";
  * matches first, then substring, each with its mention count). Enter walks the highlighted
  * suggestion or the typed text; `a → b` / `a -> b` (or the Path button)
  * finds a path instead. The trail is the seeds walked this session,
- * newest last, each a button, backed by the same `history.pushState` entries.
+ * newest last, each a button, backed by the same `history.pushState` entries. Under the
+ * header, a walk offers Follow one relation (`follow`, `FollowRelation`).
  */
 
 export interface BarProps {
@@ -32,6 +33,8 @@ export interface BarProps {
   patternsAvailable: boolean;
   patterns: boolean;
   onPatterns: (on: boolean) => void;
+  /** Follow one relation, offered while a walk is drawn. */
+  follow?: ReactNode;
 }
 
 type Suggestion = { value: string; count: number; how: "prefix" | "substring" };
@@ -49,6 +52,7 @@ export function Bar({
   patternsAvailable,
   patterns,
   onPatterns,
+  follow,
 }: BarProps) {
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(0);
@@ -261,6 +265,7 @@ export function Bar({
           Patterns again to return to the entity graph.
         </span>
       </PageHeader>
+      {follow}
       {trail.length > 0 && (
         <div className="text-xs text-text-muted flex items-center gap-1 flex-wrap">
           <span>walked:</span>

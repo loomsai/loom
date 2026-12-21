@@ -15,7 +15,7 @@ A namespace can be a member of several groups. `code.repos` and `code.index_stat
 
 ## Who sees a group
 
-`code.repo_group.list` answers every group of the org with a member you read, with the gate `code.repos` uses for each repository ([who can read](repositories.md#who-can-read)). With `member`, a code namespace, it answers only the groups holding it, and none when you do not read it. A token of another org is refused with 403 `token is for another org`, whether or not the org holds groups.
+`code.repo_group.list` answers every group of the org with a member you read, with the gate `code.repos` uses for each repository ([who can read](repositories.md#who-can-read)). With `member`, a code namespace, it answers only the groups holding it, and none when you do not read it. A token of another org is refused with 403 `token is for another org`, which names the token's org, whether or not the org holds groups.
 
 | Field            | In the answer                                                                                                               |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------- |

@@ -1,0 +1,145 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/search",
+    "query": {},
+    "body": {
+      "filter": {
+        "property": "object",
+        "value": "page"
+      },
+      "page_size": 100
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [
+        {
+          "object": "page",
+          "id": "a5012dd8-d4e0-5af6-ab7f-2cac51e33a21",
+          "created_time": "2026-03-02T09:00:00.000Z",
+          "last_edited_time": "2026-03-02T09:00:00.000Z",
+          "parent": {
+            "type": "workspace",
+            "workspace": true
+          },
+          "in_trash": false,
+          "properties": {
+            "title": {
+              "id": "title",
+              "type": "title",
+              "title": [
+                {
+                  "type": "text",
+                  "text": {
+                    "content": "Revoked",
+                    "link": null
+                  },
+                  "plain_text": "Revoked",
+                  "href": null
+                }
+              ]
+            }
+          },
+          "url": "https://pages.example.test/a5012dd8-d4e0-5af6-ab7f-2cac51e33a21",
+          "public_url": null
+        },
+        {
+          "object": "page",
+          "id": "71cfe98c-7e3f-50fe-9850-478d06547ad5",
+          "created_time": "2026-03-02T09:00:00.000Z",
+          "last_edited_time": "2026-03-02T09:00:00.000Z",
+          "parent": {
+            "type": "workspace",
+            "workspace": true
+          },
+          "in_trash": false,
+          "properties": {
+            "title": {
+              "id": "title",
+              "type": "title",
+              "title": [
+                {
+                  "type": "text",
+                  "text": {
+                    "content": "A Only",
+                    "link": null
+                  },
+                  "plain_text": "A Only",
+                  "href": null
+                }
+              ]
+            }
+          },
+          "url": "https://pages.example.test/71cfe98c-7e3f-50fe-9850-478d06547ad5",
+          "public_url": null
+        },
+        {
+          "object": "page",
+          "id": "a8267622-4d09-5cbf-acf3-89ef2fe37142",
+          "created_time": "2026-03-02T09:00:00.000Z",
+          "last_edited_time": "2026-03-02T09:00:00.000Z",
+          "parent": {
+            "type": "workspace",
+            "workspace": true
+          },
+          "in_trash": false,
+          "properties": {
+            "title": {
+              "id": "title",
+              "type": "title",
+              "title": [
+                {
+                  "type": "text",
+                  "text": {
+                    "content": "Shared",
+                    "link": null
+                  },
+                  "plain_text": "Shared",
+                  "href": null
+                }
+              ]
+            }
+          },
+          "url": "https://pages.example.test/a8267622-4d09-5cbf-acf3-89ef2fe37142",
+          "public_url": null
+        },
+        {
+          "object": "page",
+          "id": "b3306165-c920-5945-bf25-e6df8b2948aa",
+          "created_time": "2026-03-02T09:00:00.000Z",
+          "last_edited_time": "2026-03-02T09:00:00.000Z",
+          "parent": {
+            "type": "workspace",
+            "workspace": true
+          },
+          "in_trash": false,
+          "properties": {
+            "title": {
+              "id": "title",
+              "type": "title",
+              "title": [
+                {
+                  "type": "text",
+                  "text": {
+                    "content": "Exposed",
+                    "link": null
+                  },
+                  "plain_text": "Exposed",
+                  "href": null
+                }
+              ]
+            }
+          },
+          "url": "https://pages.example.test/b3306165-c920-5945-bf25-e6df8b2948aa",
+          "public_url": null
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "cc42e873-7a7a-5e22-9c58-b9bf5bd758e8"
+    }
+  }
+}

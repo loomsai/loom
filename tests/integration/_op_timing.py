@@ -58,6 +58,7 @@ class Statement:
     kind: str  # system.query_log query_kind: "Select", "Insert", ...
     tables: frozenset[str]  # system.query_log tables, such as "loom.session_briefs"
     query: str
+    duration_ms: int = 0  # system.query_log query_duration_ms
 
 
 def statements_by_call(
@@ -67,16 +68,17 @@ def statements_by_call(
     the tag, so the request id is its second word."""
     ch_client.command("SYSTEM FLUSH LOGS query_log")
     rows = ch_client.query(
-        "SELECT splitByChar(' ', log_comment)[2] AS request_id, query_kind, tables, query"
+        "SELECT splitByChar(' ', log_comment)[2] AS request_id, query_kind, tables, query,"
+        " query_duration_ms"
         " FROM system.query_log"
         " WHERE event_date >= yesterday() AND type = 'QueryFinish'"
         " AND startsWith(log_comment, {prefix:String})",
         parameters={"prefix": f"{op} "},
     ).result_rows
     out: dict[str, list[Statement]] = {rid: [] for rid in request_ids}
-    for rid, kind, tables, query in rows:
+    for rid, kind, tables, query, ms in rows:
         if rid in out:
-            out[rid].append(Statement(kind=kind, tables=frozenset(tables), query=query))
+            out[rid].append(Statement(kind, frozenset(tables), query, int(ms)))
     return out
 
 

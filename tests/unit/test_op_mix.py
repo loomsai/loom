@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from server.insights.app import op_mix
+from server.observability.consumer import INSPECTOR_CONSUMERS
 
 
 def test_every_registered_memory_op_has_a_class() -> None:
@@ -25,6 +26,8 @@ def test_classify_verbs() -> None:
     assert op_mix.classify("memory.set_from_messages") == "create"
     assert op_mix.classify("memory.get") == "read"
     assert op_mix.classify("memory.ask") == "read"
+    assert op_mix.classify("memory.suggestions") == "read"
+    assert op_mix.classify("memory.suggestion_decide") == "annotate"
     assert op_mix.classify("memory.update_by_id") == "update"
     assert op_mix.classify("memory.update") == "update"
     assert op_mix.classify("memory.link") == "annotate"
@@ -137,8 +140,18 @@ async def test_op_mix_query_scopes_org_and_namespace() -> None:
     ch = _FakeCH()
     mix = await op_mix.op_mix(ch, org="o", namespace="n", window_days=3)
     assert mix.counts["create"] == 3 and mix.window_days == 3
-    assert ch.params == {"org": "o", "days": 3, "ns": "n"}
+    assert ch.params == {"org": "o", "days": 3, "ns": "n", "inspectors": list(INSPECTOR_CONSUMERS)}
     assert "namespace = {ns:String}" in ch.sql and "AND success" in ch.sql
     ch2 = _FakeCH()
     await op_mix.op_mix(ch2, org="o", window_days=7)
     assert "ns" not in ch2.params and "namespace =" not in ch2.sql
+
+
+@pytest.mark.asyncio
+async def test_op_mix_leaves_out_the_dashboards_own_calls() -> None:
+    # The dashboard, Ask AI and the command line's inspection commands look at memory on a
+    # person's behalf: their reads are not an agent's use of it (`INSPECTOR_CONSUMERS`).
+    ch = _FakeCH()
+    await op_mix.op_mix(ch, org="o", window_days=7)
+    assert "consumer NOT IN {inspectors:Array(String)}" in ch.sql
+    assert "loom-ui" in ch.params["inspectors"]

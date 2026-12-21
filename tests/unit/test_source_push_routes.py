@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit, urlunsplit
 
@@ -9,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from server.core.errors import register_exception_handler
 from server.knowledge.app import source_push as push
 from server.knowledge.app import source_push_routes as routes
 from server.knowledge.domain.source_push import MAX_BODY_BYTES, DeliveryRefused, PushRegistration
@@ -18,6 +20,7 @@ URL = "/hooks/knowledge/docs/12345678-1234-1234-1234-123456789abc/22345678-1234-
 
 def client() -> TestClient:
     app = FastAPI()
+    register_exception_handler(app)
     routes.attach(app)
     return TestClient(app)
 
@@ -50,6 +53,30 @@ def test_unverifiable_delivery_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
         routes, "receive", AsyncMock(side_effect=DeliveryRefused("unverifiable delivery"))
     )
     assert client().post(URL, content=b"signal").status_code == 403
+
+
+def test_callback_deadline_returns_retryable_overload(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def wait_for_placement(_org: str) -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(routes.tenancy, "is_held", wait_for_placement)
+    monkeypatch.setattr(routes, "CALLBACK_TIMEOUT_S", 0)
+    with client() as callback:
+        response = callback.post(URL, content=b"signal")
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "1"
+    detail = response.json()["detail"]
+    assert detail["code"] == "OVERLOADED"
+    assert detail["retryable"] is True
+
+
+def test_callback_does_not_convert_a_dependency_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        routes.tenancy, "is_held", AsyncMock(side_effect=TimeoutError("dependency"))
+    )
+    with client() as callback, pytest.raises(TimeoutError, match="dependency"):
+        callback.post(URL, content=b"signal")
 
 
 def test_callback_without_namespace_is_not_a_route(monkeypatch: pytest.MonkeyPatch) -> None:

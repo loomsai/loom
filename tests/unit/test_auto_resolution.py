@@ -318,18 +318,25 @@ async def test_newest_wins_records_what_reached_the_table_when_the_write_fails(
     assert [m for ev in emitted for m in _ids(ev)] == recorded
 
 
+def _head(mid: str, status: str = "active") -> SimpleNamespace:
+    """A head as `heads_by_ids` reads it, with the columns a version write reads of it."""
+    return SimpleNamespace(
+        memory_id=mid,
+        memory_type="semantic",
+        status=status,
+        tombstoned_at=None,
+        tags=[],
+        pinned=False,
+        version=0,
+    )
+
+
 async def test_the_real_store_reports_what_its_insert_wrote_before_the_mirror_fails(
     monkeypatch,
 ) -> None:
     from server.memory.store import lifecycle
 
-    rows = {
-        "ok": SimpleNamespace(memory_id="ok", status="active", pinned=False, version=0),
-        "locked": SimpleNamespace(memory_id="locked", status="active", pinned=False, version=0),
-        "retired": SimpleNamespace(
-            memory_id="retired", status="superseded", pinned=False, version=0
-        ),
-    }
+    rows = {"ok": _head("ok"), "locked": _head("locked"), "retired": _head("retired", "superseded")}
     inserted: list = []
 
     async def get_by_id(mid, **kw):
@@ -387,10 +394,7 @@ async def test_a_retirement_a_later_write_overtook_is_not_reported_or_mirrored(m
     # higher version: the head is still active and locked.
     from server.memory.store import lifecycle
 
-    rows = {
-        m: SimpleNamespace(memory_id=m, status="active", pinned=False, version=0)
-        for m in ("won", "lost")
-    }
+    rows = {m: _head(m) for m in ("won", "lost")}
     inserted: list = []
     mirrored: list = []
 
@@ -756,7 +760,12 @@ async def _value_updates(
 
     def links(new_id, new_key, *a, **k):
         i = int(new_id[1:])
-        return [vu.UpdateLink(olds[i], new_id, f"old_{new_key}", new_key, 0.9)]
+        stored = SimpleNamespace(value=older.get(olds[i], {}).get("value", "v"))
+        return [
+            vu.UpdateLink(
+                olds[i], new_id, f"old_{new_key}", new_key, 0.9, store.stored_value_text(stored)
+            )
+        ]
 
     wrote: list[str] = []
 
@@ -895,10 +904,7 @@ async def test_an_unconfirmed_retirement_is_left_for_the_reconcile(monkeypatch) 
     # result counts it; the record marks it, and the reconcile mirrors the head later.
     from server.memory.store import lifecycle
 
-    rows = {
-        m: SimpleNamespace(memory_id=m, status="active", pinned=False, version=0)
-        for m in ("a", "b")
-    }
+    rows = {m: _head(m) for m in ("a", "b")}
     inserted: list = []
     mirrored: list = []
 

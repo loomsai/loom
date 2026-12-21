@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::routes::answered_2xx;
 use crate::{
-    ApiError, CallFailure, CallOptions, CallResult, Client, Error, Integer, KnowledgeIngestInput,
+    CallFailure, CallOptions, CallResult, Client, Error, Integer, KnowledgeIngestInput,
     KnowledgeIngestOptions, KnowledgeIngestOutput, KnowledgeIngestStatusInput,
     KnowledgeIngestStatusOutput, RouteRequest,
 };
@@ -368,25 +369,17 @@ impl Client {
             .into());
         }
         let (org, namespace) = self.file_scope()?;
-        let result = self
-            .request_with_options(
+        let result = answered_2xx(
+            "/v1/knowledge.download",
+            self.request_with_options(
                 RouteRequest::get("/v1/knowledge.download")
                     .query("org", org)
                     .query("namespace", namespace)
                     .query("source_uri", source_uri),
                 options,
             )
-            .await?;
-        if !(200..300).contains(&result.data.status) {
-            return Err(CallFailure {
-                error: Error::Api(Box::new(ApiError::from_response(
-                    result.data.status,
-                    &result.data.headers,
-                    &result.data.bytes,
-                ))),
-                metadata: Some(Box::new(result.metadata)),
-            });
-        }
+            .await?,
+        )?;
         Ok(CallResult {
             data: result.data.bytes,
             metadata: result.metadata,

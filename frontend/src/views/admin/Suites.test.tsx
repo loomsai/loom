@@ -3065,4 +3065,137 @@ describe("Suites", () => {
     await waitFor(() => expect(vi.mocked(dismissDrafts)).toHaveBeenCalledTimes(1));
     expect(scopes(vi.mocked(dismissDrafts).mock.calls)).toEqual(["col-handbook"]);
   });
+
+  // The evidence a case pins: a document at the revision and digest its publish stored.
+  const PIN = {
+    kind: "document_revision" as const,
+    namespace: "",
+    key: "docs/refunds.md",
+    path: "",
+    revision: "4",
+    digest: "c".repeat(64),
+  };
+  const PINNED: SuiteDetail = {
+    ...DETAIL,
+    cases: DETAIL.cases.map((c) => (c.case_id === "refund-window" ? { ...c, pins: [PIN] } : c)),
+    drifted: ["refund-window"],
+  };
+
+  // Fails if a drifted case is not marked or counted, if Pin current evidence is offered
+  // on a case that did not drift, or if the publish it stages sends the stored revision
+  // and digest instead of empty ones.
+  it("marks a drifted case, and Pin current evidence publishes its pins at the current evidence", async () => {
+    vi.mocked(getSuite).mockResolvedValue(PINNED);
+    const user = userEvent.setup();
+    at(`${HOME}?suite=finance`);
+    page();
+    await screen.findByRole("heading", { level: 1, name: "finance" });
+    expect(within(caseRow("refund-window") as HTMLElement).getByText("Drifted")).toBeInTheDocument();
+    expect(within(caseRow("plan-secrets") as HTMLElement).queryByText("Drifted")).toBeNull();
+    expect(screen.getByText("1 drifted")).toBeInTheDocument();
+    await chooseRemove(user, "plan-secrets");
+    await user.click(screen.getByRole("button", { name: "Actions for plan-secrets" }));
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Restore"]);
+    await user.click(screen.getByRole("menuitem", { name: "Restore" }));
+
+    await user.click(screen.getByRole("button", { name: "Actions for refund-window" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Pin current evidence" }));
+    const dialog = await screen.findByRole("dialog", { name: "Publish finance?" });
+    expect(
+      within(within(dialog).getByRole("list", { name: "Evidence re-pinned" })).getByText("refund-window"),
+    ).toBeInTheDocument();
+    expect(await axeViolations(dialog)).toEqual([]);
+    await user.click(within(dialog).getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(vi.mocked(publishSuite)).toHaveBeenCalledTimes(1));
+    const sent = vi.mocked(publishSuite).mock.calls[0][3];
+    expect(sent.cases.find((c) => c.case_id === "refund-window")?.pins).toEqual([{ ...PIN, revision: "", digest: "" }]);
+    // the other cases go back as they were served
+    expect(sent.cases.filter((c) => c.case_id !== "refund-window")).toEqual(
+      DETAIL.cases.filter((c) => c.case_id !== "refund-window"),
+    );
+  });
+
+  // Fails if a re-pin of an item that is gone shows only the server's words, which name
+  // the pin but not what clears the drift, or if the remedy is offered for another refusal.
+  it("a re-pin refused because the pinned item is gone says to remove the case or its pin", async () => {
+    vi.mocked(getSuite).mockResolvedValue(PINNED);
+    const user = userEvent.setup();
+    at(`${HOME}?suite=finance`);
+    page();
+    await screen.findByRole("heading", { level: 1, name: "finance" });
+    vi.mocked(publishSuite).mockRejectedValueOnce(
+      new ApiError({
+        status: 422,
+        code: "VALIDATION_FAILED",
+        message: "case 'refund-window': `pins[0].key` names no document of this namespace",
+        detail: { reason: "pin_not_found", field: "pins[0].key", case_id: "refund-window" },
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Actions for refund-window" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Pin current evidence" }));
+    const dialog = await screen.findByRole("dialog", { name: "Publish finance?" });
+    await user.click(within(dialog).getByRole("button", { name: "Publish" }));
+    const refused = await screen.findByRole("alert");
+    expect(refused).toHaveTextContent(
+      "case 'refund-window': `pins[0].key` names no document of this namespace. A pinned item that is gone cannot be pinned again: remove the case, or remove its pin in the suite file and publish it with `loom suites publish`.",
+    );
+
+    vi.mocked(publishSuite).mockRejectedValueOnce(
+      new ApiError({
+        status: 422,
+        code: "VALIDATION_FAILED",
+        message: "case 'refund-window': `pins[0].revision` '4' is not the current revision '5'",
+        detail: { reason: "pin_not_current", field: "pins[0].revision", case_id: "refund-window" },
+      }),
+    );
+    await publishNow(user, "Publish (1)");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("is not the current revision"));
+    expect(screen.getByRole("alert")).not.toHaveTextContent("cannot be pinned again");
+  });
+
+  // Fails if a published case's dialog hides the evidence it pins, or a case with none
+  // does not say how to pin some.
+  it("the case dialog lists a published case's evidence, and says how to add some", async () => {
+    vi.mocked(getSuite).mockResolvedValue(PINNED);
+    const user = userEvent.setup();
+    at(`${HOME}?suite=finance`);
+    page();
+    await user.click(await screen.findByRole("button", { name: "refund-window" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit case refund-window" });
+    const evidence = within(dialog).getByRole("list", { name: "Evidence" });
+    expect(evidence).toHaveTextContent("Document");
+    expect(evidence).toHaveTextContent("docs/refunds.md");
+    expect(evidence).toHaveTextContent("4 cccccccccccc");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "plan-secrets" }));
+    const plain = await screen.findByRole("dialog", { name: "Edit case plan-secrets" });
+    expect(
+      within(plain).getByText(/^No evidence pinned\. Add `pins` to this case in the suite file/),
+    ).toHaveTextContent(
+      /^No evidence pinned\. Add `pins` to this case in the suite file and publish it with `loom suites publish`; see Regression suites, What a suite holds/,
+    );
+    expect(within(plain).getByRole("link", { name: /Regression suites, What a suite holds/ })).toHaveAttribute(
+      "href",
+      expect.stringMatching(/\/features\/regression-suites#what-a-suite-holds$/),
+    );
+    expect(await axeViolations(plain)).toEqual([]);
+  });
+
+  // Fails if a past revision does not mark a drifted case, or offers to pin it.
+  it("a past revision marks a drifted case and offers no action", async () => {
+    vi.mocked(getSuiteAt).mockResolvedValue({
+      ...PAST,
+      cases: PAST.cases.map((c) => (c.case_id === "refund-window" ? { ...c, pins: [PIN] } : c)),
+      drifted: ["refund-window"],
+    });
+    const user = userEvent.setup();
+    at(past(2));
+    page();
+    expect(await screen.findByText(READ_ONLY)).toBeVisible();
+    expect(within(caseRow("refund-window") as HTMLElement).getByText("Drifted")).toBeInTheDocument();
+    expect(screen.getByText("1 drifted")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Actions for/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "refund-window" }));
+    expect(screen.getByRole("list", { name: "Evidence" })).toHaveTextContent("docs/refunds.md");
+  });
 });

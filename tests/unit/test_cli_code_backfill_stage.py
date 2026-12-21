@@ -3,7 +3,8 @@
 `code.repo.add` sets the stage `queued` and the worker's first-build slices move it. A
 namespace a backfill indexed first has a watermark, so no slice runs and
 `maybe_finish_embedding` ignores `queued`: the backfill writes the stage itself, by the
-rule the slices end on. An entry in any other stage keeps the stage its writer set.
+rule the slices end on. A configured entry in `cloning` has the same history and takes the
+same rule; an entry in any other stage keeps the stage its writer set.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ def test_a_queued_entry_with_vectors_missing_goes_to_embedding(
     assert store.state[STAGE_KEY] == "embedding"
 
 
-@pytest.mark.parametrize("stage", ["cloning", "indexing", "ready", "failed", ""])
+@pytest.mark.parametrize("stage", ["indexing", "ready", "error", "failed", ""])
 def test_an_entry_in_another_stage_is_not_touched(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any, stage: str
 ) -> None:
@@ -55,6 +56,50 @@ def test_an_entry_in_another_stage_is_not_touched(
     _coverage(store, embeddable=10, embedded=10)
     assert _backfill() == 0
     assert store.state.get(STAGE_KEY, "") == stage
+
+
+@pytest.mark.parametrize(("embedded", "stage"), [(10, "ready"), (0, "embedding")])
+def test_a_configured_entry_stuck_in_cloning_moves_on_when_the_backfill_completes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, embedded: int, stage: str
+) -> None:
+    """The first index of a configured entry came from a backfill, so no worker pass
+    clones or builds it, and nothing else moves it out of `cloning`."""
+    store, _plan = _harness(monkeypatch, tmp_path, ["a.py"])
+    store.state[STAGE_KEY] = "cloning"
+    _coverage(store, embeddable=10, embedded=embedded)
+    assert _backfill() == 0
+    assert store.state["git_head"] == "f" * 40
+    assert store.state[STAGE_KEY] == stage
+
+
+@pytest.mark.parametrize(("embedded", "stage"), [(10, "ready"), (0, "embedding")])
+def test_a_backfill_rerun_moves_a_configured_entry_with_a_watermark_out_of_cloning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, embedded: int, stage: str
+) -> None:
+    """An earlier run wrote the watermark and left `cloning`: the rerun settles the stage."""
+    store, _plan = _harness(monkeypatch, tmp_path, ["a.py"])
+    store.state["git_head"] = "e" * 40
+    store.state[STAGE_KEY] = "cloning"
+    _coverage(store, embeddable=10, embedded=embedded)
+    assert _backfill() == 0
+    assert store.state["git_head"] == "f" * 40
+    assert store.state[STAGE_KEY] == stage
+
+
+def test_a_registry_entry_in_cloning_is_left_to_the_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """The worker clones and builds a registry entry's first index, and its `cloning`
+    stage is the clone in progress."""
+    from tests.unit.code_fixtures import repo_config
+
+    store, _plan = _harness(monkeypatch, tmp_path, ["a.py"])
+    registry = repo_config(org="acme", namespace="code-x", git_dir=str(tmp_path), source="registry")
+    monkeypatch.setattr("server.cli.code_backfill._repo_cfg", lambda _a: registry)
+    store.state[STAGE_KEY] = "cloning"
+    _coverage(store, embeddable=10, embedded=10)
+    assert _backfill() == 0
+    assert store.state[STAGE_KEY] == "cloning"
 
 
 @pytest.mark.parametrize(

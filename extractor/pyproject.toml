@@ -8,12 +8,25 @@ authors = [{ name = "ClickHouse, Inc." }]
 urls = { Repository = "https://github.com/ClickHouse/loom" }
 classifiers = ["Private :: Do Not Upload"]
 dependencies = [
-  "cryptography>=50,<51", # pypdf's AES: a PDF encrypted with an owner password alone opens
-  "pyarrow>=26,<27",      # Parquet: a major may change what its decoder accepts, reviewed before a bump
+  "cryptography>=50,<51",            # pypdf's AES: a PDF encrypted with an owner password alone opens
+  "pyarrow>=26,<27",                 # Parquet: a major may change what its decoder accepts, reviewed before a bump
   "pypdf>=6.21,<7",
-  "sqlglot>=30.27,<31",   # imports sqlglot.tokenizer_core, which a major may move
+  "sqlglot>=30.27,<31",              # imports sqlglot.tokenizer_core, which a major may move
   "starlette>=1.7",
+  "tzdata; sys_platform == 'win32'", # Named time zones in Parquet timestamps
   "uvicorn>=0.54",
+]
+
+# The transcriber mode (`LOOM_EXTRACTOR_STT=on`, image target `stt`); the document mode
+# never imports these. The root pyproject's `transcriber` extra holds the same list.
+[project.optional-dependencies]
+stt = [
+  "av>=19.1,<20",          # decoding; the image builds it from source on a decoders-only LGPL FFmpeg
+  "httpx>=0.28,<0.29",     # the openai_compatible backend's one client, in the service process
+  "numpy>=2.5,<3",
+  "onnx-asr>=0.13,<0.14",  # the transducer runtime; its feature extraction is part of what a profile runs
+  "onnxruntime==1.30.0",
+  "sherpa-onnx>=2.0.4,<3", # the offline speaker diarizer
 ]
 
 [project.scripts]
@@ -25,3 +38,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["loom_extractor"]
+
+# The image builds `av` from its source distribution against its own FFmpeg (Dockerfile,
+# stage stt-builder); these hold that build's backend to the versions it was checked with.
+[tool.uv]
+build-constraint-dependencies = ["cython==3.3.2", "setuptools==84.2.1"]

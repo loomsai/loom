@@ -267,8 +267,8 @@ def test_edit_supersedes_in_both_modes(kb: Kb) -> None:
 
 
 def test_hash_reference_is_found_after_rechunk(kb: Kb) -> None:
-    """`loom rechunk` writes each document's stored text again through
-    `knowledge.upsert`: the revision moves and the text does not."""
+    """`loom rechunk --apply` writes a document it cuts again through `knowledge.upsert`
+    with its stored text: the revision moves and the text does not."""
     nonce = _nonce()
     text = _runbook(nonce)
     uri = kb.add(text)

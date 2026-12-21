@@ -2,11 +2,12 @@
 hidden_visible`): the plan over a document's verified spans and its served chunks, and the
 route that re-flags the chunks, stores the choice and audits it.
 
-A defect these fail on: an unknown passage accepted, a reset that forgets which passages
-were reviewed, chunks copied when no flag changes, a chunk the copy does not name served,
-a chunk served while it holds a passage still hidden, an audit row that holds passage
-text or a committed choice left unaudited, or an answer that omits the stored choice (the
-SDKs then read the field as not applied)."""
+A defect these fail on: an unknown passage accepted, a held secret's placeholder shown to
+agents, a reset that forgets which passages were reviewed, chunks copied when no flag
+changes, a chunk the copy does not name served, a chunk served while it holds a passage
+still hidden, an audit row that holds passage text or a committed choice left unaudited,
+or an answer that omits the stored choice (the SDKs then read the field as not
+applied)."""
 
 from __future__ import annotations
 
@@ -122,6 +123,29 @@ def test_an_unknown_passage_is_refused_with_its_index() -> None:
         _plan([A, "f" * 64])
 
     assert refused.value.extra == {"reason": "hidden_passage_unknown", "index": 1}
+
+
+def test_a_held_secrets_placeholder_is_no_passage_a_person_shows() -> None:
+    placeholder = "[secret held: cloud_key 0123abcd]"
+    text = f"{TEXT}\n\n{placeholder}"
+    start = text.index(placeholder)
+    held = hidden_text.HiddenSpan(
+        hidden_text.passage_sha256(placeholder),
+        hidden_text.HELD,
+        "cloud_key",
+        start,
+        start + len(placeholder),
+    )
+    head = _head(content=text, hidden_json=hidden_text.spans_json((*SPANS, held), checked=True))
+    chunks = [*CHUNKS, RevisionChunk(3, hidden_text.HELD, held.passage_sha256, 1, placeholder)]
+
+    with pytest.raises(ValidationError) as refused:
+        _plan([held.passage_sha256], head, chunks)
+    assert refused.value.extra == {"reason": "hidden_passage_unknown", "index": 0}
+    # every passage shown still leaves the placeholder's chunk hidden
+    edit = _plan("all_current", head, chunks)
+    assert held.passage_sha256 not in edit.visible
+    assert edit.flags is not None and edit.flags.hidden[-1] == 1
 
 
 def test_spans_that_do_not_verify_hold_no_passage() -> None:

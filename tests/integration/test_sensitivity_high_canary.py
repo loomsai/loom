@@ -440,6 +440,10 @@ def test_rolling_back_to_a_high_version_leaves_no_live_vector(
             ).result_rows[0][0]
         )
 
+    # Under Postgres the final plain write answers at its commit: wait for ClickHouse to
+    # hold it.
+    written = int(r.json()["version"])
+    _wait(lambda: _version("1 ORDER BY version DESC LIMIT 1") >= written)
     # An instant after the high version's last row and before the final plain write.
     high_at = _version("sensitivity = 'high' ORDER BY version DESC LIMIT 1")
     next_at = _version("version > {h:UInt64} ORDER BY version LIMIT 1", h=high_at)

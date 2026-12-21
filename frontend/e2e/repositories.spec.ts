@@ -10,6 +10,7 @@ import {
   installApi,
   knowledgeSourcesFixture,
   NAMESPACE,
+  sourceRateFixture,
   trackerSourcesFixture,
   TRACKER_PRIVATE_NS,
   TRACKER_PUBLIC_NS,
@@ -306,6 +307,8 @@ test.describe("document sources", () => {
     await expect(sources.getByRole("button")).toHaveText(["design-docs", "Refresh sources"]);
     await expect(sources.getByRole("button", { name: "Add a source" })).toHaveCount(0);
     await expect(sources.getByRole("button", { name: "Actions for design-docs" })).toHaveCount(0);
+    // The upstream budget is a namespace admin's to read: no Rate column for a reader.
+    await expect(sources.getByText("Rate", { exact: true })).toHaveCount(0);
     await page.waitForTimeout(300);
     expect(requested).toEqual(["/v1/knowledge.source.list"]);
     expect(calls.knowledgeSources).toBe(1);
@@ -319,6 +322,23 @@ test.describe("document sources", () => {
       "Document sources are not available on this deployment yet.",
     );
     await expect(page.getByRole("alert")).toHaveCount(0);
+  });
+
+  test("the namespace's admin reads each source's upstream budget in the Rate column", async ({ page }) => {
+    const [running] = knowledgeSourcesFixture();
+    const until = "2026-10-02T00:02:00+00:00";
+    const paused = {
+      ...running,
+      name: "slow-docs",
+      rate: sourceRateFixture({ state: "paused", declared_rps: 0.5, rate_rps: 0.5, paused_until: until }),
+    };
+    await installApi(page, { codeRepos: reposWith("admin"), knowledgeSources: [running, paused] });
+    await page.goto("/repositories");
+    await unfold(card(page), CODE_REPO);
+    const sources = card(page).getByRole("group", { name: "Sources" });
+    await expect(sources.getByText("Rate", { exact: true })).toHaveCount(2);
+    await expect(sources.getByText("3 req/s", { exact: true })).toBeVisible();
+    await expect(sources.getByText(/^Paused until/)).toBeVisible();
   });
 
   test("the namespace's admin gets Add a source, off until a check, and each verb's dialog", async ({ page }) => {

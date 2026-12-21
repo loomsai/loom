@@ -6,16 +6,21 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 import pytest
 
 from server.clients import _vendor, notion
 from server.clients._checked_access import CheckedAccess
+from server.clients.connected_oauth import Kind
 from server.knowledge.app import live_provider_search as live
 from server.knowledge.domain.sources import KnowledgeSource
 from tests.unit.clock_fake import ManualClock
+from tests.unit.connected_account_fake import checked
+
+# Each search runs in the draw scope the live broker opens around its leg.
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 _PAGE = "12345678-1234-1234-1234-123456789abc"
 _DATABASE = "22345678-1234-1234-1234-123456789abc"
@@ -38,16 +43,8 @@ def _source(kind: str, items: list[dict[str, Any]]) -> KnowledgeSource:
     )
 
 
-def _access(kind: Literal["gdrive", "notion", "linear"]) -> CheckedAccess:
-    async def validate() -> None:
-        pass
-
-    return CheckedAccess(
-        "checked-token",
-        kind=kind,
-        deadline=asyncio.get_running_loop().time() + 60,
-        validate=validate,
-    )
+def _access(kind: Kind) -> CheckedAccess:
+    return checked(kind, token="checked-token")
 
 
 async def test_drive_search_quotes_query_and_refuses_a_hit_moved_out_of_its_filter(
@@ -82,18 +79,22 @@ async def test_drive_search_quotes_query_and_refuses_a_hit_moved_out_of_its_filt
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(live, "get_client", lambda: client)
-        hits = await live.search(
+        page = await live.search(
             source, access, "a' or trashed = true", top_k=3, deadline=access.deadline
         )
-        assert hits == [
-            live.LiveProviderHit(
-                "file12345678",
-                "Plan",
-                "https://docs.google.com/document/d/file12345678/edit",
-                "gdrive",
-            )
-        ]
-        assert not await live.revalidate(source, access, hits[0], deadline=access.deadline)
+        # The file outside the folder is not served, and is counted as unplaceable.
+        assert page == live.ProviderPage(
+            [
+                live.LiveProviderHit(
+                    "file12345678",
+                    "Plan",
+                    "https://docs.google.com/document/d/file12345678/edit",
+                    "gdrive",
+                )
+            ],
+            unplaceable=1,
+        )
+        assert not await live.revalidate(source, access, page.hits[0], deadline=access.deadline)
     assert len(calls) == 2
 
 
@@ -148,9 +149,6 @@ async def test_notion_search_filters_native_pages_and_rechecks_database_membersh
     access = _access("notion")
     calls: list[httpx.Request] = []
 
-    async def no_pacing(token: Any) -> None:
-        pass
-
     page = {
         "object": "page",
         "id": _PAGE,
@@ -181,8 +179,10 @@ async def test_notion_search_filters_native_pages_and_rechecks_database_membersh
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(live, "get_client", lambda: client)
-        monkeypatch.setattr(notion, "_pace", no_pacing)
-        hits = await live.search(source, access, "title", top_k=2, deadline=access.deadline)
+        found = await live.search(source, access, "title", top_k=2, deadline=access.deadline)
+        # The second row is in scope, and its unsafe link drops it without a count.
+        assert found.unplaceable == 0
+        hits = found.hits
         assert len(hits) == 1 and hits[0].id == _PAGE and hits[0].title == "Private title"
         assert not await live.revalidate(source, access, hits[0], deadline=access.deadline)
     assert len(calls) == 2

@@ -26,6 +26,7 @@ from server.memory.app.search.evidence_support import _evidence_support_count
 from server.memory.app.search.knobs import _floor_mode, _noise_floor
 from server.memory.app.search.scope import _SearchRun
 from server.memory.domain.graph_quality import entity_spellings
+from server.memory.domain.search_sql import hard_tag_filter
 from server.observability import degradations
 
 if TYPE_CHECKING:
@@ -78,6 +79,20 @@ async def _predicate_verbs(ctx: SearchContext, predicate: str | None) -> list[st
     from server.memory.app.search_llm import expand_verb_synonyms
 
     return await expand_verb_synonyms(predicate, on_llm_call=ctx.search_budget.note_llm_call)
+
+
+def _computes(input: MemorySearchInput) -> bool:
+    """False under `reviewed_only` or a date window: a computed row is no memory row, and
+    one placed in the window would hold a checked row's place until the last guard
+    dropped it."""
+    return not getattr(input, "reviewed_only", False) and not date_window.asked(input)
+
+
+def aggregate_refused(input: MemorySearchInput) -> bool:
+    """True when no derived aggregate may answer the search: where no computed row may
+    (`_computes`), and under a hard tag filter, as the derived records it counts carry
+    no tags."""
+    return not _computes(input) or hard_tag_filter(input) is not None
 
 
 async def _maybe_derived_aggregate(ctx: SearchContext) -> dict[str, Any] | None:
@@ -205,6 +220,7 @@ async def _maybe_temporal_diff(ctx: SearchContext) -> dict[str, Any] | None:
                 observation_date=ctx.obs_date,
                 to_observation=to_observation,
                 run_id=str(getattr(input, "run_id", "") or ""),
+                tag_filter=hard_tag_filter(input),
             )
         except Exception as e:  # noqa: BLE001 — the hits answer without the date difference
             degradations.partial("memory.search", "temporal_diff_dropped", e)
@@ -276,13 +292,14 @@ async def _floor_and_computed_evidence(
     #   1. Deterministic date-difference — correct for date-diff shapes;
     #      suppresses the single-predicate span aggregate when it fires.
     #   2. Derived aggregate (count / sum / single-predicate span).
-    # Under `reviewed_only` or a date window neither runs: a computed row is no memory row,
-    # and one placed in the window would hold a checked row's place until the last guard
-    # dropped it.
-    computes = not getattr(input, "reviewed_only", False) and not date_window.asked(input)
-    temporal_diff = await _maybe_temporal_diff(ctx) if computes else None
+    # Neither runs under `reviewed_only` or a date window (`_computes`). Under a hard tag
+    # filter the date difference reads the rows the filter keeps (`tag_filter`), and the
+    # aggregate does not run (`aggregate_refused`).
+    temporal_diff = await _maybe_temporal_diff(ctx) if _computes(input) else None
     derived_aggregate = (
-        await _maybe_derived_aggregate(ctx) if computes and not temporal_diff else None
+        await _maybe_derived_aggregate(ctx)
+        if not temporal_diff and not aggregate_refused(input)
+        else None
     )
     _clock.mark("computed")
     if temporal_diff and not any(getattr(h, "source", "") == "computed" for h in final_hits):

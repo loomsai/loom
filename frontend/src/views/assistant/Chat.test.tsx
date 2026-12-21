@@ -253,7 +253,12 @@ describe("AssistantChat", () => {
     expect(alert).not.toHaveTextContent(/may have been saved/);
   });
 
-  it("shows an error event after part of the answer, and keeps that part", async () => {
+  // As runtime.error_event sends them: a provider's refusal of the request itself (a 400)
+  // is a configuration's, not retryable; a provider that fails (a 502) is retryable after 5 s.
+  it.each([
+    [400, { category: "configuration", retryable: false }, false],
+    [502, { category: "dependency", retryable: true, retry_after_s: 5 }, true],
+  ])("shows an error event (HTTP %i) after part of the answer, and keeps that part", async (status, cls, retry) => {
     const s = sse();
     answers.push(() => s);
     render(<AssistantChat namespace="team" blocked={null} />);
@@ -261,13 +266,22 @@ describe("AssistantChat", () => {
     await act(async () => {
       s.text("Ada ");
       // The route's one error inside a stream, and nothing after it.
-      s.error({ code: "ASSISTANT_UPSTREAM_FAILED", message: "The native assistant ended the answer with an error" });
+      s.error({
+        code: "ASSISTANT_UPSTREAM_FAILED",
+        message: `the model provider answered HTTP ${status}`,
+        ...cls,
+        status: 503,
+      });
       s.close();
     });
-    // One sentence that says what happened and that the question is kept.
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "The model stopped before the answer finished. Your question is kept.",
+    // What happened, in the server's words, and that the question is kept; no advice to
+    // wait (the alert's Retry offers a retry where one may pass).
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      `The assistant could not finish this answer: the model provider answered HTTP ${status}. Your question is kept.`,
     );
+    expect(alert).not.toHaveTextContent("Try again in");
+    expect(within(alert).queryAllByRole("button", { name: "Retry" })).toHaveLength(retry ? 1 : 0);
     expect(lastAnswer()).toHaveTextContent("Ada");
     // An error inside the stream is the chat's, not the page's: the composer stays.
     expect(screen.getByLabelText("Question")).toBeInTheDocument();

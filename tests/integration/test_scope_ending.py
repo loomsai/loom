@@ -22,7 +22,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.integration._resources import minted_identity, unique_org
+from tests.integration._resources import minted_identity, past_rate_limit, unique_org
 
 AGENT = "claude-code"
 SESSION = ["scope:session"]
@@ -54,10 +54,11 @@ def _run(
     goal: str,
     started: datetime,
     completed: datetime | None,
+    user: str = "-",
 ) -> list[Any]:
     status = "completed" if completed else "active"
     run_id = f"run-{uuid.uuid4().hex[:12]}"
-    return [org, namespace, AGENT, "-", session, run_id, goal, status, started, completed, "{}"]
+    return [org, namespace, AGENT, user, session, run_id, goal, status, started, completed, "{}"]
 
 
 @pytest.fixture
@@ -82,7 +83,7 @@ def _here(me: dict[str, str], **more: Any) -> dict[str, Any]:
 async def _ok(
     client: httpx.AsyncClient, op: str, body: dict[str, Any], **headers: str
 ) -> dict[str, Any]:
-    r = await client.post(f"/v1/{op}", json=body, headers=headers)
+    r = await past_rate_limit(lambda: client.post(f"/v1/{op}", json=body, headers=headers))
     assert r.status_code == 200, (op, r.text[:400])
     return dict(r.json())
 
@@ -188,6 +189,103 @@ async def test_session_rows_end_after_their_lineage_idles(
     assert later["scoped_ended"] == {"count": 0, "keys": []}
     plain = await _ok(client, "context.pack", _here(me, mode="startup"))
     assert plain.get("scoped_ended") is None
+
+
+async def test_a_narrowed_request_reads_a_sessions_end_from_its_own_runs(
+    control_plane_url: str, me: dict[str, str], mint_test_token: Any, ch_client: Any
+) -> None:
+    """Two users keep a session memory under one session id; the first user's run under
+    it closed two days ago and the second's is open. A request narrowed to a user judges
+    the session ended from that user's runs: the first user's memory.search, `loom_search`
+    with `include_scoped`, memory.list and startup context.pack say ended, the second's do
+    not. A request that reads the whole namespace judges the id by every run under it."""
+    shared = f"sess-shared-{uuid.uuid4().hex[:8]}"
+    texts = {
+        "u-first": ("rollout_plan", "Keep the feature flag off while the rollout is checked"),
+        "u-second": ("sandbox_account", "Use the sandbox account for the billing calls"),
+    }
+    now = _now()
+    ch_client.insert(
+        "loom.agent_runs",
+        [
+            _run(
+                me["org"],
+                me["namespace"],
+                shared,
+                goal="check the rollout",
+                started=now - timedelta(days=3),
+                completed=now - timedelta(days=2),
+                user="u-first",
+            ),
+            _run(
+                me["org"],
+                me["namespace"],
+                shared,
+                goal="wire the billing calls",
+                started=now - timedelta(hours=1),
+                completed=None,
+                user="u-second",
+            ),
+        ],
+        column_names=RUN_COLUMNS,
+    )
+
+    def acting(token: str) -> httpx.AsyncClient:
+        headers = {"Authorization": f"Bearer {token}"}
+        return httpx.AsyncClient(base_url=control_plane_url, headers=headers, timeout=60)
+
+    async def reads(
+        c: httpx.AsyncClient, key: str, query: str
+    ) -> tuple[bool, str, list[str], dict[str, Any]]:
+        """Whether the hit `key` ended and its label, the keys listed as ended, and the
+        startup pack's count. `search.query` with `include_scoped` marks and labels the
+        hit as memory.search does."""
+        hit = await _hit(c, me, query, key)
+        found = await _ok(
+            c,
+            "search.query",
+            _here(me, query=query, namespace_scope="this", include_scoped=True),
+            **{"X-Loom-Lineage": "sess-elsewhere"},
+        )
+        (scoped,) = [h for h in found["memory"]["results"] if h["memory_key"] == key]
+        assert (scoped.get("fact_scope_ended", False), scoped["fact_scope_label"]) == (
+            hit.get("fact_scope_ended", False),
+            hit["fact_scope_label"],
+        )
+        listed = await _ok(c, "memory.list", _here(me, agent="*", session_id="*", applies="ended"))
+        since = (now - timedelta(days=7)).isoformat()
+        packed = await _ok(c, "context.pack", _here(me, mode="startup", scoped_ended_since=since))
+        return (
+            hit.get("fact_scope_ended", False),
+            hit["fact_scope_label"],
+            [e["memory_key"] for e in listed["entries"]],
+            packed["scoped_ended"],
+        )
+
+    answers = {}
+    for user, (key, text) in texts.items():
+        pinned = mint_test_token(
+            org=me["org"], namespaces=["*"], subject=me["subject"], read_user_id=user
+        )
+        async with acting(pinned) as c:
+            body = _here(me, memory_key=key, value=text, tags=SESSION, session_id=shared)
+            await _ok(c, "memory.set", body | {"user_id": user})
+            answers[user] = await reads(c, key, text)
+    async with acting(me["token"]) as c:
+        whole = [await reads(c, key, text) for key, text in texts.values()]
+
+    assert answers["u-first"] == (
+        True,
+        "(session ended)",
+        ["rollout_plan"],
+        {"count": 1, "keys": ["rollout_plan"]},
+    )
+    ended, label, listed, counted = answers["u-second"]
+    assert (ended, listed, counted) == (False, [], {"count": 0, "keys": []})
+    assert label.startswith("(applies to: session of ") and "wire the billing calls" in label
+    for ended, label, listed, counted in whole:
+        assert (ended, listed, counted) == (False, [], {"count": 0, "keys": []})
+        assert "wire the billing calls" in label
 
 
 @pytest.fixture

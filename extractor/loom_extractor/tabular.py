@@ -46,10 +46,13 @@ MAX_ROWS = 100_000  # not a setting: the rows a table keeps
 MAX_CELLS = 1_000_000  # not a setting: the non-empty cells a source holds
 MAX_BYTES = 40 * 1024 * 1024  # not a setting: what the tables write, under the 64 MiB answer
 MAX_HELD_BYTES = 256 * 1024 * 1024  # not a setting: the held cells' text, four bytes a character
-# The text the table blocks index, each block charged CHUNK_FLOOR more, so they
-# stay under the server's default chunk cap (docs/architecture/document-extraction.md).
+# The text the table blocks index, each block charged CHUNK_FLOOR more, so tables of
+# words stay under the server's default chunk cap; rows of digits or CJK text hold more
+# tokens per character and can pass it (docs/architecture/document-extraction.md).
 MAX_TEXT_CHARS = 12_000_000  # not a setting: what a source indexes
-CHUNK_FLOOR = 760  # not a setting: at most the server's default chunk stride
+# About the characters a stride of the server's default table window covers in rows of
+# words.
+CHUNK_FLOOR = 760  # not a setting: a stride's characters, as the server windows tables
 # What of a header cell its name is read from: more than a name holds, so text cut
 # off is still seen, and never all of a cell that may hold a megabyte.
 NAME_READ_CHARS = 2 * MAX_COLUMN_CHARS + 1  # not a setting: a bound on hostile input

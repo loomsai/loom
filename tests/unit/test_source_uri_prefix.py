@@ -31,7 +31,7 @@ from server.knowledge.domain.assigned_source import (
     AssignedSourceConfig,
     encode_assigned_source,
 )
-from server.knowledge.domain.sources import KnowledgeSource
+from server.knowledge.domain.sources import NAMESPACE_ACCESS, KnowledgeSource
 from server.knowledge.store.sources import DirectoryRow
 from server.operations.registry import OPERATIONS_BY_NAME
 from tests.unit.principals import acting_as, principal
@@ -53,6 +53,7 @@ def _assigned(name: str = "notes", source_id: str = SOURCE_ID) -> KnowledgeSourc
         source_id=source_id,
         worker_subject="sa:fleet:scout",
         registrant="sa:host-control",
+        access=NAMESPACE_ACCESS,
         config=AssignedSourceConfig(
             version=1,
             reader="pages",

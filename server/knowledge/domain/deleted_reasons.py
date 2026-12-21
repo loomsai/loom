@@ -1,10 +1,10 @@
 """Why a deleted document was deleted, as `knowledge.list deleted_only` names it
 (docs/features/knowledge.md, "Restoring a deleted document"). Pure: no I/O.
 
-Each reason comes from what the page reads: the address's newest delete or move row, the
-active sources and their exclusion lists as they stand, the restorable record of the
-document's id, and the source retirement rows, which name a source and a time but no
-address."""
+Each reason comes from what the page reads: the address's move row, else its newest
+delete row, the active sources and their exclusion lists as they stand, the restorable
+record of the document's id, and the source retirement rows, which name a source and a
+time but no address."""
 
 from __future__ import annotations
 
@@ -20,18 +20,24 @@ DeletedReason = Literal[
     "", "person", "moved", "excluded", "source_retired", "store_retired", "copy_expired"
 ]
 DELETED_REASONS: Final[tuple[DeletedReason, ...]] = get_args(DeletedReason)
-# not a setting: retire_listed writes its audit row right after the page's tombstones
+# not a setting: how far from a tombstone a removal's audit row still counts for it. A
+# delete row counts from this long before the tombstone (`deletions.removal_events`; a move
+# row has its own bounds there); a source retirement row matches a tombstone up to this
+# long after it (`matched_retirement`), as retire_listed writes its row right after the
+# page's tombstones.
 RETIREMENT_MATCH: Final = timedelta(seconds=60)
 # `subject.reason` of a source retirement's knowledge.delete row -> deleted_reason
-# (server/knowledge/store/source_retirements.py REMOVED, EXPIRED, REVOKED;
-# source_worker_turns._REPORTED). `excluded` is not here: only the exclusion list as read
-# now says `excluded`, so a copy let back in since reads by its other facts.
+# (server/knowledge/store/source_retirements.py REMOVED, ACCESS_CHANGED, EXPIRED, REVOKED,
+# REPORTED, KEPT_OUT). `excluded` is not here: only the exclusion list as read now says
+# `excluded`, so a copy let back in since reads by its other facts.
 RETIREMENT_REASONS: Final[MappingProxyType[str, DeletedReason]] = MappingProxyType(
     {
         "removed": "source_retired",
+        "access_changed": "source_retired",
         "expired": "copy_expired",
         "revoked": "copy_expired",
         "reported": "store_retired",
+        "kept_out": "store_retired",
     }
 )
 

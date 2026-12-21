@@ -56,17 +56,20 @@ def qa(monkeypatch):
 
 
 def test_history_items_gain_tracker(qa) -> None:
-    section = asyncio.run(
+    section, tracker = asyncio.run(
         ch.history_for_numbers(_Repo(), "clickhouse", "code-clickhouse", [100, 7])
     )
+    assert tracker == "tracker-clickhouse"  # what judges a model call quoting the records
     items = {it["number"]: it for it in section["items"]}
     assert items[100]["tracker"] == FACT and items[100]["kind"] == "issue"
     assert "qa" not in items[7] and items[7]["kind"] == "unknown"
 
 
 def test_unbound_namespace_adds_nothing(qa) -> None:
-    section = asyncio.run(ch.history_for_numbers(_Repo(), "clickhouse", "code-other", [100]))
-    assert "tracker" not in section["items"][0]
+    section, tracker = asyncio.run(
+        ch.history_for_numbers(_Repo(), "clickhouse", "code-other", [100])
+    )
+    assert "tracker" not in section["items"][0] and tracker == ""
 
 
 def test_code_ask_history_lines_render_the_tracker_line() -> None:

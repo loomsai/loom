@@ -10,8 +10,8 @@ name: lite
 # images; the SBOM is kept) and smoke (a clean binary-only install on each supported
 # platform and Python, started through the SDK, a memory and a document through it)
 # -> publish, in release.yml: it calls this workflow at its tag, `pypi-lite` publishes
-# both wheels of a final once the release is out, and then `pypi` the Python SDK that
-# runs that Lite.
+# both wheels of a final once the release is out. Then `npm-lite` publishes the npx
+# launcher and `pypi` the Python SDK that runs that Lite.
 #
 # The smoke runs the whole server on chDB, so a change anywhere in what the server
 # wheel ships can break it: a pull request that touches Lite's own files runs every
@@ -107,17 +107,17 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -eu
-          all='{"runner":["macos-15","ubuntu-24.04","ubuntu-24.04-arm"],"python":["3.12","3.13"]}'
+          all='{"runner":["macos-15","ubuntu-24.04","ubuntu-24.04-arm","windows-latest"],"python":["3.12","3.13"]}'
           one='{"runner":["ubuntu-24.04"],"python":["3.12"]}'
           matrix=$all
           if [ "$EVENT" = pull_request ]; then
-            lite='^(\.github/workflows/lite\.yml|lite/|hatch_build\.py|pyproject\.toml|uv\.lock|server/cli/lite\.py|server/core/chdb\.py|server/core/paths\.py|extractor/|sdk/python/loom/lite\.py|scripts/gates/lite_)'
+            lite='^(\.github/workflows/lite\.yml|lite/|hatch_build\.py|pyproject\.toml|uv\.lock|server/cli/(lite|lite_service|_lite_windows|_lite_child|serve)\.py|server/core/(chdb|paths|file_lock)\.py|extractor/|sdk/python/loom/lite\.py|scripts/gates/lite_)'
             git diff --name-only "origin/$BASE_REF...HEAD" | grep -Eq "$lite" || matrix=$one
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build the wheels
+    name: Build the wheels and npx launcher
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -132,6 +132,21 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
+      - name: Test and pack the npx launcher
+        working-directory: lite/npm
+        run: |
+          node --test launcher.test.mjs
+          version=$(node -p "require('./package.json').version")
+          npm pack --pack-destination "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          actual=$(npx --yes --offline --package="./clickhouse-loom-lite-$version.tgz" loom-lite --version)
+          test "$actual" = "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lite-npm
+          path: ${{ runner.temp }}/clickhouse-loom-lite-*.tgz
+          if-no-files-found: error
+          retention-days: ${{ inputs.dry_run && 1 || inputs.release && 30 || 7 }}
       - name: Build the dashboard
         run: |
           npm --prefix frontend ci --no-audit --no-fund
@@ -151,20 +166,28 @@ jobs:
           wheel=$(ls dist/clickhouse_loom_server-*.whl)
           names=$(unzip -Z1 "$wheel")
           for need in server/_shipped/schemas/schema.sql server/_shipped/frontend/dist/index.html \
-              server/_shipped/docs/index.md loom_extractor/child.py \
+              server/_shipped/docs/index.md loom_extractor/child.py loom_extractor/windows_job.py \
+              loom_extractor/windows_runtime.py server/cli/_lite_child.py server/cli/_lite_windows.py \
               server/_shipped/bench/fixtures/code_calibration_probes.jsonl \
               server/_shipped/integrations/code-hook/hooks/loom-code-shunt.mjs \
               server/_shipped/integrations/code-hook/code-hook.json; do
             printf '%s\n' "$names" | grep -qx "$need" || { echo "missing $need"; exit 1; }
           done
           migrations=$(printf '%s\n' "$names" | grep -c '^server/_shipped/schemas/migrations/.*\.sql$')
-          [ "$migrations" = "$(ls schemas/migrations/*.sql | wc -l)" ] || { echo "migrations: $migrations"; exit 1; }
+          [ "$migrations" = "$(find schemas/migrations -maxdepth 1 -name '*.sql' -type f | wc -l)" ] || { echo "migrations: $migrations"; exit 1; }
           if printf '%s\n' "$names" | grep -E '__pycache__|\.pyc$|node_modules|/\.env'; then exit 1; fi
       - name: The pinned set the Lite wheel installs
         run: |
           unzip -p dist/clickhouse_loom_lite-*.whl '*/METADATA' \
             | sed -n 's/^Requires-Dist: //p' | grep -v '^clickhouse-loom-server' > dist/lite-requirements.txt
           wc -l dist/lite-requirements.txt
+      # The service test runs with the server's dependencies even before Lite's engine ships.
+      - name: Pin the Windows service install to the lock and the built wheels
+        shell: bash
+        run: |
+          uv export --locked --no-emit-project > dist/windows-service.txt
+          sha256sum dist/clickhouse_loom_{server,lite}-*.whl \
+            | awk '{print $2 " --hash=sha256:" $1}' >> dist/windows-service.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lite-dist
@@ -194,6 +217,7 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+          cache: false
       - name: Write the SBOM
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -201,12 +225,113 @@ jobs:
           scan-ref: scan
           format: cyclonedx
           output: lite-sbom.cdx.json
+          cache: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lite-sbom
           path: lite-sbom.cdx.json
           if-no-files-found: error
           retention-days: 30
+
+  # Exercise the real Startup shortcut and windowless interpreter even before
+  # the engine ships. A bad setting stops the supervisor before it opens chDB.
+  windows-service:
+    name: Windows sign-in and service logs
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lite-dist
+          path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the wheel for this user and read a failed start's log
+        shell: bash
+        run: |
+          python -m pip install --user --require-hashes --only-binary=:all: --no-deps -r dist/windows-service.txt
+          python -c 'from pathlib import Path; data = Path("service data"); data.mkdir(mode=0o700); (data / "loom.env").write_text("LOOM_ADOPTION_TELEMETRY_ENABLED=invalid\n")'
+          lite=$(python -c 'import sysconfig; from pathlib import Path; print((Path(sysconfig.get_path("scripts", scheme="nt_user")) / "clickhouse-loom-lite.exe").as_posix(), end="")')
+          test ! -e "$USERPROFILE/.loom/service/windows.json"
+          trap '"$lite" service uninstall' EXIT
+          if "$lite" service install --path "service data"; then exit 1; fi
+          "$lite" service logs | grep 'valid boolean'
+          # Start the saved shortcut through the shell, independent of install's launch.
+          python - <<'PY'
+          import os
+          import time
+          from pathlib import Path
+          from win32com.shell import shell
+
+          link = Path(shell.SHGetKnownFolderPath(shell.FOLDERID_Startup)) / "ClickHouse Loom Lite.lnk"
+          log = Path("service data/logs/lite.log")
+          log.unlink()
+          os.startfile(link)
+          pid = Path.home() / ".loom/service/supervisor.pid"
+          for _ in range(240):
+              if log.is_file() and not pid.exists():
+                  break
+              time.sleep(0.25)
+          else:
+              raise SystemExit("The Startup shortcut did not complete the failed start")
+          PY
+          "$lite" service logs | grep 'valid boolean'
+          "$lite" service stop
+          rm "service data/logs/lite.log"
+          python -E -P -m server.cli._lite_windows
+          test ! -e "service data/logs/lite.log"
+          "$lite" service uninstall
+          trap - EXIT
+          "$lite" service status | grep 'not installed'
+      - name: Check that a forced stop targets only the original process
+        shell: bash
+        run: |
+          python - <<'PY'
+          import subprocess
+          import sys
+          from server.cli._lite_windows import WindowsService, _terminate_supervisor
+          from server.cli.lite_service import ServiceError, _State
+
+          sleeper = "from server.cli._lite_windows import _created; import time; print(_created(), flush=True); time.sleep(90)"
+          with subprocess.Popen([sys.executable, "-c", sleeper], stdout=subprocess.PIPE, text=True) as child:
+              try:
+                  created = child.stdout.readline().strip()
+                  assert created and child.poll() is None
+                  try:
+                      _terminate_supervisor(_State(True, child.pid, created="stale"))
+                  except ServiceError as exc:
+                      assert "another process" in str(exc)
+                  else:
+                      raise AssertionError("a reused PID was accepted")
+                  assert child.poll() is None
+                  # The server drains after the supervisor closes its end of the pipe.
+                  drain = """
+          import sys, time
+          from server.cli._lite_windows import WindowsService
+          from server.cli.lite import _lock
+          fd = _lock(WindowsService().path.parent, "server.lock")
+          assert fd is not None
+          print('ready', flush=True)
+          sys.stdin.read()
+          time.sleep(0.5)
+          """
+                  with subprocess.Popen([sys.executable, "-c", drain], stdin=child.stdout,
+                                        stdout=subprocess.PIPE, text=True) as server:
+                      try:
+                          assert server.stdout.readline().strip() == "ready"
+                          _terminate_supervisor(_State(True, child.pid, created=created))
+                          WindowsService()._wait_for_server()
+                          assert server.wait(timeout=5) == 0
+                      finally:
+                          if server.poll() is None:
+                              server.kill()
+                  assert child.wait(timeout=5) == 1
+              finally:
+                  if child.poll() is None:
+                      child.kill()
+          PY
 
   smoke:
     name: Install and run (${{ matrix.runner }}, Python ${{ matrix.python }})
@@ -219,6 +344,9 @@ jobs:
       matrix: ${{ fromJSON(needs.engine.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -231,6 +359,30 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.python == '3.13'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.python == '3.13'
+        with:
+          name: lite-npm
+          path: ${{ runner.temp }}/npm-lite
+      - name: Run the packed npx launcher against the built wheels
+        if: matrix.python == '3.13'
+        working-directory: ${{ runner.temp }}/npm-lite
+        env:
+          UV_FIND_LINKS: ${{ github.workspace }}/dist
+        run: |
+          set -- ./clickhouse-loom-lite-*.tgz
+          npx --yes --offline --package="$1" loom-lite service install --help
+          # Keep uv's receipt but lose the command. A retry must repair the link.
+          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ARCH" = X64 ]; then
+            version=${1#./clickhouse-loom-lite-}
+            mv "$HOME/.loom/runtimes/linux-x64/${version%.tgz}/bin/clickhouse-loom-lite" ./saved-link
+            npx --yes --offline --package="$1" loom-lite --help
+          fi
       # Wheels only, as a user's pipx or uvx install would take them: a package
       # that needs a compiler on a platform fails here.
       - name: Install clickhouse-loom-lite into a clean environment
@@ -238,17 +390,55 @@ jobs:
           PYTHON: ${{ matrix.python }}
         run: |
           uv venv "$RUNNER_TEMP/lite" --python "$PYTHON"
-          uv pip install --python "$RUNNER_TEMP/lite/bin/python" --only-binary :all: \
+          bin="$RUNNER_TEMP/lite/bin"
+          interpreter="$bin/python"
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin="$RUNNER_TEMP/lite/Scripts"
+            interpreter="$bin/python.exe"
+          fi
+          uv pip install --python "$interpreter" --only-binary :all: \
             --find-links dist clickhouse-loom-lite
-          echo "$RUNNER_TEMP/lite/bin" >> "$GITHUB_PATH"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Manage the Windows login service through the wheel and npx
+        if: runner.os == 'Windows'
+        working-directory: ${{ runner.temp }}
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: |
+          lite_service() {
+            if [ "$PYTHON" = 3.13 ]; then
+              npx --yes --offline --package="$package" loom-lite service "$@"
+            else
+              clickhouse-loom-lite service "$@"
+            fi
+          }
+          set -- ./npm-lite/clickhouse-loom-lite-*.tgz
+          package=$1
+          test ! -e "$USERPROFILE/.loom/service/windows.json"
+          "$RUNNER_TEMP/lite/Scripts/python.exe" -c 'from pathlib import Path; data = Path("service data"); data.mkdir(mode=0o700); (data / "loom.env").write_text("LOOM_LLM_PROVIDER=fake\nLOOM_ADOPTION_TELEMETRY_ENABLED=false\n")'
+          trap 'lite_service uninstall' EXIT
+          lite_service install --path "service data" --port 7779
+          lite_service status | grep 'Running: True'
+          lite_service logs
+          lite_service restart
+          lite_service stop
+          lite_service status | grep 'Running: False'
+          lite_service start
+          lite_service uninstall
+          trap - EXIT
+          test -f "service data/loom.key"
+          lite_service status | grep 'not installed'
       - name: Start it through the SDK, write, search, ingest, stop
+        # The supervisor runs python -m server.cli. From the checkout that would
+        # load the source package and look for a dashboard outside the wheel.
+        working-directory: ${{ runner.temp }}
         env:
           PYTHON: ${{ matrix.python }}
           LOOM_ADOPTION_TELEMETRY_ENABLED: "false"
           LOOM_LLM_PROVIDER: fake
         run: |
-          uv run --no-project --python "$PYTHON" --with ./sdk/python \
-            python scripts/gates/lite_smoke.py "$RUNNER_TEMP/lite-data"
+          uv run --no-project --python "$PYTHON" --with "$GITHUB_WORKSPACE/sdk/python" \
+            python -X utf8 "$GITHUB_WORKSPACE/scripts/gates/lite_smoke.py" "$RUNNER_TEMP/lite-data"
       - name: Loom Lite's log
         if: ${{ failure() }}
         run: tail -n 200 "$RUNNER_TEMP/lite-data/lite.log" "$RUNNER_TEMP/lite-data/extractor.log" || true

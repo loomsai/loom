@@ -6,15 +6,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import dataclasses
 import io
 import json
 import shlex
+import time
 from typing import Any
 
 import httpx
 import pytest
-from loom import Agent, cli, cli_output, ops
+from loom import Agent, cli, cli_memory, cli_output, credentials, ops
 from loom._address import SERVER_PLACEHOLDER
 from loom.cli_fields import ANY_OP_KEYS, FieldError, FieldForm, build_body, forms, with_flags
 from loom.errors import AuthInsufficient
@@ -107,6 +109,262 @@ def test_an_op_is_posted_with_the_identity_filled_in(wire, capsys) -> None:
     assert (method, path) == ("POST", "/v1/grants.approve")
     assert body["org"] == "acme" and body["namespace"] == "support" and body["subject"] == "bob"
     assert json.loads(capsys.readouterr().out) == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    ("verb", "fields"),
+    [
+        ("set", ["memory_key=k", "value=v"]),
+        ("get", ["memory_key=k"]),
+        ("search", ["query=deploy window"]),
+    ],
+)
+def test_loom_memory_get_set_and_search_are_loom_call(wire, capsys, verb, fields) -> None:
+    """Fails when `loom memory get|set|search` is refused as an invalid choice, or sends,
+    prints or takes options other than `loom call memory.<verb>` does."""
+    options = ["--org", "acme", "--namespace", "team"]
+    assert cli.main(["memory", verb, *fields, *options]) == 0
+    called = capsys.readouterr()
+    assert cli.main(["call", f"memory.{verb}", *fields, *options]) == 0
+    assert capsys.readouterr() == called
+    assert wire.seen[0] == wire.seen[1] and wire.seen[0][1] == f"/v1/memory.{verb}"
+    assert wire.seen[0][2]["namespace"] == "team"
+
+
+@pytest.mark.parametrize(
+    ("words", "fields"),
+    [
+        (
+            ["set", "deploy/runbook", "Fridays after 16:00"],
+            ["memory_key=deploy/runbook", "value=Fridays after 16:00"],
+        ),
+        (["set", "deploy/runbook", "value=@-"], ["memory_key=deploy/runbook", "value=@-"]),
+        (["get", "deploy/runbook"], ["memory_key=deploy/runbook"]),
+        (["search", "deploy window", "top_k:=5"], ["query=deploy window", "top_k:=5"]),
+        (["search", "query=deploy window"], ["query=deploy window"]),
+    ],
+)
+def test_loom_memory_takes_the_key_or_the_query_as_its_first_word(
+    words: list[str], fields: list[str]
+) -> None:
+    """Fails when `loom memory get <key>`, `search <query>` or `set <key> <value>` is
+    refused for a word with no `=`, or a `name=value` field is read as the key."""
+    assert cli_memory.as_call(["memory", *words]) == ["call", f"memory.{words[0]}", *fields]
+
+
+def test_a_refused_loom_memory_call_names_the_command_typed(wire, capsys) -> None:
+    """Fails when a refusal of `loom memory set` is printed under `loom call`."""
+    wire.status, wire.body = 403, {"detail": {"code": "AUTH_INSUFFICIENT", "message": "no"}}
+    assert cli.main(["memory", "set", "k", "v", "--org", "acme", "--namespace", "team"]) == 1
+    assert capsys.readouterr().err.startswith("loom memory set: ")
+
+
+def _signed_in(monkeypatch: pytest.MonkeyPatch, **claims: Any) -> None:
+    """LOOM_API_KEY holds an unsigned token with `claims`: the CLI reads them unverified."""
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    monkeypatch.setenv("LOOM_API_KEY", f"e30.{payload}.sig")
+
+
+DEFAULT_ROUTE = "/v1/me/default-namespace"
+SET = ["call", "memory.set", "memory_key=pref/editor", "value=vim"]
+
+
+def test_a_call_that_names_no_namespace_takes_the_one_the_server_names(
+    wire, capsys, monkeypatch
+) -> None:
+    """Fails when a `*` token's call names the namespace `*` (or the token's first claim)
+    instead of asking the server where such a call lands, as MCP fills it in, or when the
+    command does not say on standard error which namespace it wrote."""
+    _signed_in(monkeypatch, sub="ada@example.test", org="agt", namespaces=["*"], roles=["admin"])
+    wire.queue = [(200, {"org": "agt", "namespace": "personal-ada", "readable": []})]
+    assert cli.main(SET) == 0
+    (asked, sent) = wire.seen
+    assert asked == ("GET", DEFAULT_ROUTE, None)
+    assert sent[1] == "/v1/memory.set" and sent[2]["namespace"] == "personal-ada"
+    assert capsys.readouterr().err == (
+        "loom call: namespace personal-ada, this token's default (--namespace names another)\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (
+            (200, {"org": "agt", "namespace": "", "readable": ["agt-team", "agt-o11y"]}),
+            "this token has no default namespace (it reads agt-team, agt-o11y)",
+        ),
+        ((200, {"org": "agt", "namespace": "", "readable": []}), "reads none in agt"),
+        # A server older than the route.
+        ((404, {"detail": "Not Found"}), "this server does not say where a call"),
+        # A token the route does not serve, such as an end user's.
+        (
+            (403, {"detail": {"code": "AUTH_INSUFFICIENT", "message": "end-user token"}}),
+            "this token may not ask the server for its default namespace",
+        ),
+    ],
+)
+def test_with_no_default_the_call_names_no_namespace_and_says_to_pass_one(
+    wire, capsys, monkeypatch, answer: tuple[int, Any], said: str
+) -> None:
+    _signed_in(monkeypatch, sub="ada@example.test", org="agt", namespaces=["*"], roles=["admin"])
+    wire.queue = [answer]
+    cli.main(SET)
+    assert "namespace" not in wire.seen[1][2]
+    err = capsys.readouterr().err
+    assert said in err and err.endswith("; pass --namespace\n")
+
+
+def test_a_call_in_another_org_or_that_names_its_namespace_gets_no_default(
+    wire, capsys, monkeypatch
+) -> None:
+    """Fails when a call in an org other than the token's takes the token's default, or
+    when a call that names its namespace, or an op that takes none, asks for one."""
+    _signed_in(monkeypatch, sub="ada@example.test", org="agt", namespaces=["*"], roles=["admin"])
+    wire.queue = [(200, {"org": "agt", "namespace": "personal-ada", "readable": []})]
+    cli.main([*SET, "--org", "oth"])
+    assert "namespace" not in wire.seen[1][2]
+    assert "default namespace is in org agt, not oth" in capsys.readouterr().err
+    wire.seen.clear()
+    cli.main([*SET, "namespace=team"])
+    cli.main([*SET, "--namespace", "team"])
+    cli.main(["call", "namespace.list_mine"])
+    assert [path for _, path, _ in wire.seen] == ["/v1/memory.set"] * 2 + [
+        "/v1/namespace.list_mine"
+    ]
+    assert [body.get("namespace") for _, _, body in wire.seen] == ["team", "team", None]
+    assert capsys.readouterr().err == ""
+
+
+def test_a_code_or_tracker_call_gets_no_default_namespace(wire, capsys, monkeypatch) -> None:
+    """Fails when `loom call` fills a code or tracker op's namespace with the token's
+    default memory namespace, which MCP never does: a code op's comes from the code plane
+    and a tracker op names its tracker index."""
+    _signed_in(monkeypatch, sub="ada@example.test", org="acme", namespaces=["code-acme", "team"])
+    cli.main(["call", "code.search", "query=x"])
+    cli.main(["call", "tracker.flaky"])
+    assert [path for _, path, _ in wire.seen] == ["/v1/code.search", "/v1/tracker.flaky"]
+    assert [body.get("namespace") for _, _, body in wire.seen] == [None, None]
+    assert capsys.readouterr().err == ""
+
+
+def test_the_cli_defaults_the_namespace_of_the_ops_mcp_fills() -> None:
+    """Fails when `loom call` fills the namespace of an op MCP leaves to the caller (a
+    tracker op, `arg_check.asks_namespace`, or a code op) or leaves one MCP fills."""
+    import typing
+
+    from server.transport.arg_check import asks_namespace
+
+    for op, spec in ops.OPS.items():
+        takes = "namespace" in typing.get_type_hints(getattr(ops, spec.input))
+        mcp_fills = takes and not (asks_namespace(op) or op.startswith("code."))
+        assert cli._takes_default_namespace(op) == mcp_fills, op
+
+
+@pytest.mark.parametrize("org", ["*", None], ids=["star-org", "no-org"])
+def test_a_star_or_org_less_token_acts_in_the_org_the_server_answers(
+    wire, capsys, monkeypatch, org: str | None
+) -> None:
+    """Fails when a token of every org, or of none, refuses the default the server names
+    because it is in the server's org and not in `*` or the CLI's `dev`."""
+    claims: dict[str, Any] = {"sub": "ada@example.test", "namespaces": ["*"], "roles": ["writer"]}
+    _signed_in(monkeypatch, **claims, **({"org": org} if org else {}))
+    wire.queue = [(200, {"org": "signups", "namespace": "personal-ada", "readable": []})]
+    assert cli.main(SET) == 0
+    sent = wire.seen[1][2]
+    assert (sent["org"], sent["namespace"]) == ("signups", "personal-ada")
+    assert capsys.readouterr().err == (
+        "loom call: org signups, this token's; namespace personal-ada, this token's default "
+        "(--namespace names another)\n"
+    )
+
+
+_SIGNUPS = (200, {"org": "signups", "namespace": "personal-ada", "readable": []})
+
+
+@pytest.mark.parametrize(
+    ("argv", "cmd"),
+    [
+        ([*SET, "--namespace", "b"], "loom call"),
+        (["call", "namespace.list_mine"], "loom call"),
+        (["proposals", "show", "ref-1", "--namespace", "b"], "loom proposals show"),
+        (["namespace", "list"], "loom namespace list"),
+    ],
+    ids=["named-namespace", "no-namespace-op", "proposals-show", "namespace-list"],
+)
+def test_a_star_token_acts_in_the_servers_org_whatever_namespace_the_run_names(
+    wire, capsys, monkeypatch, argv: list[str], cmd: str
+) -> None:
+    """Fails when a `*` token's run that names its namespace, or runs an op that takes no
+    default, sends org `*` where a run that defaults its namespace acts in the org the
+    server answers: `loom worklist` reads org signups and prints `loom proposals show
+    REF --namespace b`, which then read org `*` and missed the rows."""
+    _signed_in(monkeypatch, sub="ada@example.test", org="*", namespaces=["*"], roles=["admin"])
+    wire.queue = [_SIGNUPS]
+    cli.main(argv)
+    assert wire.seen[0] == ("GET", DEFAULT_ROUTE, None)
+    assert [body["org"] for _, _, body in wire.seen[1:]] == ["signups"] * (len(wire.seen) - 1)
+    assert len(wire.seen) > 1
+    err = capsys.readouterr().err
+    assert err.startswith(f"{cmd}: org signups, this token's (--org names another)\n")
+
+
+@pytest.mark.parametrize("org", ["*", None], ids=["star-org", "no-org"])
+def test_a_star_tokens_code_call_names_no_org_and_the_server_takes_its_code_org(
+    wire, capsys, monkeypatch, org: str | None
+) -> None:
+    """Fails when a `*` or org-less token's code call is sent in org `*` (which reads
+    nothing and exits 0), in `dev`, or in the org the default route answers: a code op
+    acts in the code plane's org, which the server takes when the call names none, as
+    over MCP and in `loom repo-group`. `loom pointers` does the same. A tracker op acts
+    in the org the default route answers, as other ops do."""
+    claims: dict[str, Any] = {"sub": "ada@example.test", "namespaces": ["*"], "roles": ["admin"]}
+    _signed_in(monkeypatch, **claims, **({"org": org} if org else {}))
+    monkeypatch.setattr("sys.stdin", io.StringIO("where is the retry loop in the uploader?"))
+    cli.main(["call", "code.search", "query=x"])
+    cli.main(["pointers", "--namespace", "code-x"])
+    assert [(path, body["org"]) for _, path, body in wire.seen] == [
+        ("/v1/code.search", ""),
+        ("/v1/code.search", ""),
+    ]
+    assert capsys.readouterr().err == ""
+    for op, fields in (
+        ("tracker.flaky", ["namespace=t", "test_name=x"]),
+        ("tracker.source.list", []),
+    ):
+        wire.seen.clear()
+        wire.queue = [_SIGNUPS]
+        cli.main(["call", op, *fields])
+        assert [path for _, path, _ in wire.seen] == [DEFAULT_ROUTE, f"/v1/{op}"]
+        assert wire.seen[1][2]["org"] == "signups"
+
+
+def test_a_code_call_with_no_token_is_sent_in_dev(wire, capsys, monkeypatch) -> None:
+    """Fails when a code call, `loom pointers` or a tracker op names no org when run with
+    no token: a single-user server that sets no LOOM_CODE_ORG refuses a code call ("no
+    code org given"), where the stock single-user org `dev` is read."""
+    monkeypatch.setattr("sys.stdin", io.StringIO("where is the retry loop in the uploader?"))
+    cli.main(["call", "code.search", "query=x"])
+    cli.main(["call", "tracker.flaky", "namespace=t", "test_name=x"])
+    cli.main(["pointers", "--namespace", "code-x"])
+    assert [(path, body["org"]) for _, path, body in wire.seen] == [
+        ("/v1/code.search", "dev"),
+        ("/v1/tracker.flaky", "dev"),
+        ("/v1/code.search", "dev"),
+    ]
+
+
+def test_a_run_that_names_its_org_asks_no_org_of_the_server(wire, capsys, monkeypatch) -> None:
+    """Fails when a `--data` body's `org` counts for less than `--org`: the run names its
+    org, so a `*` token's call keeps it and the token's default, in another org, is not
+    taken."""
+    _signed_in(monkeypatch, sub="ada@example.test", org="*", namespaces=["*"], roles=["admin"])
+    wire.queue = [_SIGNUPS]
+    cli.main([*SET, "--data", '{"org": "oth"}'])
+    assert wire.seen[1][2]["org"] == "oth" and "namespace" not in wire.seen[1][2]
+    assert "default namespace is in org signups, not oth" in capsys.readouterr().err
+    wire.seen.clear()
+    cli.main([*SET, "--org", "oth", "--namespace", "b"])
+    assert [(path, body["org"]) for _, path, body in wire.seen] == [("/v1/memory.set", "oth")]
 
 
 def test_run_id_labels_an_op_call_with_the_header_and_changes_no_body_field(wire, capsys) -> None:
@@ -692,6 +950,24 @@ def test_an_unknown_field_is_refused_with_the_nearest_name_and_the_ways_out(wire
     err = _refused(wire, capsys, "memory.search", "query=a", "zzzzzz=5")
     assert "memory.search has no field 'zzzzzz'. " in err and "did you mean" not in err
     assert "--data" in err and "loom call /v1/memory.search" in err
+    # A field named without its prefix: the one field whose name holds the word.
+    err = _refused(wire, capsys, "memory.set", "key=k", "value=v")
+    assert "memory.set has no field 'key'; did you mean 'memory_key'?" in err
+    # The refusal is one line: no usage of every command above it.
+    assert err.count("\n") == 1 and "usage:" not in err
+
+
+def test_a_misspelled_operation_names_the_nearest_one(wire, capsys) -> None:
+    """Fails when a misspelled op is answered with its route, which serves nothing, in
+    place of the op it meant, or when a name close to no op loses the route."""
+    assert cli.main(["call", "memory.serch", "query=x"]) == 2
+    assert capsys.readouterr().err == (
+        "loom call: unknown operation 'memory.serch'; did you mean 'memory.search'? "
+        "`loom call --list` lists the server's operations\n"
+    )
+    assert cli.main(["call", "memory.nosuch"]) == 2
+    assert "`loom call /v1/memory.nosuch`" in capsys.readouterr().err
+    assert wire.seen == []
 
 
 def test_the_route_an_unknown_field_names_carries_the_server_options(wire, capsys) -> None:
@@ -743,7 +1019,16 @@ def test_forms_names_each_field_with_how_to_write_it() -> None:
     assert search["alpha"] == FieldForm("alpha", "float", False, "float", False, ())
     assert search["explain"] == FieldForm("explain", "bool", False, "bool", False, ())
     assert search["tags"] == FieldForm("tags", "text", True, "list[str]", False, ())
-    kinds = ("semantic", "procedural", "preference", "reflection", "decision")
+    kinds = (
+        "semantic",
+        "procedural",
+        "preference",
+        "reflection",
+        "decision",
+        "requirement",
+        "hypothesis",
+        "experiment",
+    )
     assert search["memory_type"] == FieldForm("memory_type", "text", False, "str", False, kinds)
     assert search["legs"] == FieldForm(
         "legs", "text", True, "list[str]", False, ("memory", "sessions")
@@ -779,8 +1064,9 @@ def test_call_names_the_fields_the_server_did_not_apply_on_stderr(wire, capsys) 
     get = ["call", "knowledge.get", "source_uri=a", "lines.start=1", "lines.end=2"]
     assert cli.main(get) == 1
     refused = capsys.readouterr()
-    assert refused.out == "" and "does not support lines" in refused.err
-    assert "not applied by the server" not in refused.err
+    assert refused.out == "" and refused.err == (
+        "loom call: not applied by this server: lines; try again after the upgrade\n"
+    )
 
 
 def test_notes_lists_ignored_fields_then_degraded_entries() -> None:
@@ -1143,7 +1429,7 @@ def test_op_help_falls_back_to_the_installed_table(
     printed = capsys.readouterr()
     assert len(wire.seen) == len(answers) and "PARTIAL" not in printed.out
     lines = printed.out.splitlines()
-    assert lines[:3] == ["memory.set", "POST /v1/memory.set (role writer, idempotent)", ""]
+    assert lines[:3] == ["memory.set", "POST /v1/memory.set (role writer, idempotent, stable)", ""]
     fields = {line.split()[0]: line for line in lines[3:]}
     assert list(fields) == list(ops.MemorySetBody.__annotations__)
     assert "required" in fields["memory_key"].split() and "required" in fields["value"].split()
@@ -1167,13 +1453,15 @@ def test_op_help_names_role_and_audit_and_escapes_a_refusals_text(
     assert cli.main(["call", "grants.approve", "--help"]) == 0
     printed = capsys.readouterr()
     assert printed.out.splitlines()[1] == (
-        "POST /v1/grants.approve (role admin, idempotent, audited)"
+        "POST /v1/grants.approve (role admin, idempotent, audited, experimental)"
     )
     assert printed.err == _unread("grants.approve", "[AUTH_INSUFFICIENT] no \\x1b[31mred")
     monkeypatch.setattr(ops, "FreeKeysBody", dict[str, int], raising=False)
     spec = dataclasses.replace(ops.OPS["memory.get"], name="free.keys", body="FreeKeysBody")
     monkeypatch.setitem(ops.OPS, "free.keys", spec)
-    assert cli._offline_help("free.keys") == "free.keys\nPOST /v1/free.keys (role viewer, read)"
+    assert cli._offline_help("free.keys") == (
+        "free.keys\nPOST /v1/free.keys (role viewer, read, stable)"
+    )
 
 
 def test_op_help_for_a_name_no_table_knows(wire, capsys) -> None:
@@ -1446,6 +1734,33 @@ def test_login_words_name_the_server_of_the_profiles_session(tmp_path, monkeypat
     assert words(profile="work", org="acme") == ["--server", staging, "--profile", "work"]
 
 
+def test_a_printed_login_names_the_server_the_config_file_gave(tmp_path, monkeypatch) -> None:
+    """Fails when a run that called the config file's `url`, for want of `LOOM_BASE_URL`
+    and a stored session, is told to run a `loom login` that signs in at localhost, whose
+    session then outranks that url; or when the url outranks a session, `LOOM_BASE_URL`,
+    or `--server`, or is printed for a run given `--profile`, which reads no config file."""
+    team = "https://team.loom.example"
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"url": f"{team}/", "token": "expired"}))
+    monkeypatch.setattr("loom.credentials.CONFIG_FILE", config)
+
+    with credentials.command_order():
+        assert credentials.call_server() == team
+    assert cli_output.login_words(_run()) == ["--server", team]
+    assert cli_output.sign_in(_run()) == f"run `loom login --server {team}`"
+    assert cli_output.login_words(_run(profile="new")) == ["--profile", "new"]
+    assert cli_output.login_words(_run(server="https://l.example")) == [
+        "--server",
+        "https://l.example",
+    ]
+    monkeypatch.setenv("LOOM_BASE_URL", "https://other.loom.example")
+    assert cli_output.login_words(_run()) == []
+    monkeypatch.delenv("LOOM_BASE_URL")
+    session = {"server": "https://first.loom.example", "access_token": "t"}
+    (tmp_path / "credentials").write_text(json.dumps({"profiles": {"default": session}}))
+    assert cli_output.login_words(_run()) == ["--server", "https://first.loom.example"]
+
+
 # Addresses that hold an `@` the URL parser does not read as the end of a
 # `user:password@`: the printer shows none of them.
 _AT_LEFT = (
@@ -1547,8 +1862,51 @@ def test_the_placeholder_address_sends_no_request(wire, capsys, monkeypatch) -> 
     assert "this is the installed SDK's table" in capsys.readouterr().err
     for more in ([], ["--profile", "work"]):
         assert cli.main(["login", *given, *more]) == 1
-        out, err = capsys.readouterr()
-        assert out == "" and err.startswith("loom login: cannot reach <server-url>: ")
+        assert capsys.readouterr() == (
+            "",
+            "loom login: server must be an http(s) URL with a host\n",
+        )
+    assert wire.seen == []
+
+
+def test_an_address_with_a_credential_sends_no_request(wire, capsys, monkeypatch) -> None:
+    """Fails when `loom call`, given a server address that holds a `user:password@`, sends
+    a request, or ends other than with exit code 1 and the client's refusal."""
+
+    def no_network(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a request was sent")
+
+    monkeypatch.setattr("socket.getaddrinfo", no_network)
+    monkeypatch.setattr("socket.socket.connect", no_network)
+    given = ["--server", "https://ci:made-up@loom.example"]
+    refusal = "loom call: Transport: base_url must be an http(s) URL without user:password@\n"
+    assert cli.main(["call", "memory.search", "query=x", *given]) == 1
+    assert capsys.readouterr() == ("", refusal)
+    assert wire.seen == []
+
+
+def test_an_address_with_a_credential_and_a_profile_sends_no_request(
+    wire, capsys, monkeypatch, tmp_path
+) -> None:
+    """Fails when `loom call`, given `--profile` and a `--server` that holds a
+    `user:password@`, sends its request to the server the profile signed in to, or ends
+    other than with exit code 1 and the client's refusal of the address it was given."""
+
+    def no_network(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a request was sent")
+
+    monkeypatch.setattr("socket.getaddrinfo", no_network)
+    monkeypatch.setattr("socket.socket.connect", no_network)
+    login = {
+        "server": "https://loom.example",
+        "access_token": "made-up-token-0001",
+        "expires_at": int(time.time()) + 3600,
+    }
+    (tmp_path / "credentials").write_text(json.dumps({"profiles": {"work": login}}))
+    given = ["--server", "https://ci:made-up@loom.example", "--profile", "work"]
+    refusal = "loom call: Transport: base_url must be an http(s) URL without user:password@\n"
+    assert cli.main(["call", "memory.search", "query=x", "--org", "acme", *given]) == 1
+    assert capsys.readouterr() == ("", refusal)
     assert wire.seen == []
 
 

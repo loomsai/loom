@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -98,3 +99,49 @@ async def test_get_cross_namespace_isolation(control_plane_url: str) -> None:
         assert await a.knowledge.get(src) is None
         await a.knowledge.add(content="B", source_uri=src, title="B")
         assert (await a.knowledge.get(src))["title"] == "B"
+
+
+@pytest.mark.asyncio
+async def test_get_chars_serves_exactly_that_span(control_plane_url: str) -> None:
+    """`chars` answers those characters of the stored text and says where they lie in
+    it, how long it is and that the read is partial. Fails when the span is shifted or
+    the evidence names another one."""
+    from loom import Agent
+
+    ns = f"kg-chars-{uuid.uuid4().hex[:6]}"
+    src = f"doc://chars-{uuid.uuid4().hex[:6]}"
+    text = "".join(f"Gate {n} opens at {n} o'clock.\n" for n in range(1, 40))
+    async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
+        await a.knowledge.add(content=text, source_uri=src, title="gates")
+        stored = (await a.knowledge.get(src))["content"]
+        part = await a.knowledge.get(src, chars=(100, 200))
+    assert part is not None and part["content"] == stored[100:200]
+    assert (part["range"]["char_start"], part["range"]["char_end"]) == (100, 200)
+    assert (part["body_total"], part["complete"], part["evidence"]) == (
+        len(stored),
+        False,
+        "partial",
+    )
+    assert part["namespace"] == ns
+
+
+@pytest.mark.asyncio
+async def test_get_pages_past_reply_chars_join_to_the_document(control_plane_url: str) -> None:
+    """With `reply_chars` at a third of the document, the read comes in pages, each
+    within the budget, whose `cut.next` reads on; joined they are the stored text byte
+    for byte, and only the last page says the read is complete."""
+    from loom import Agent
+
+    ns = f"kg-pages-{uuid.uuid4().hex[:6]}"
+    src = f"doc://pages-{uuid.uuid4().hex[:6]}"
+    text = "".join(f"Rota {n}: the north gate shift {n} starts at dawn.\n" for n in range(1, 600))
+    async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
+        await a.knowledge.add(content=text, source_uri=src, title="rota")
+        stored = (await a.knowledge.get(src))["content"]
+        budget = len(stored) // 3
+        pages = [p async for p in a.knowledge.get_pages(src, reply_chars=budget)]
+    assert len(pages) > 3
+    assert "".join(p["content"] for p in pages) == stored
+    assert [p["complete"] for p in pages] == [False] * (len(pages) - 1) + [True]
+    assert all(len(json.dumps(p)) <= budget for p in pages)
+    assert all(p["cut"]["next"]["arguments"]["reply_chars"] == budget for p in pages[:-1])

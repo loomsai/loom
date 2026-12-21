@@ -28,19 +28,24 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections.abc import Set
+import textwrap
+from collections.abc import Mapping, Set
+from types import MappingProxyType
 from typing import Any
 
+from server.core.invisible_chars import json_literal
+from server.core.listed_names import (
+    bounded_json_string_size,
+    names_fit,
+    quoted_name,
+    quoted_names,
+    shown_name,
+)
+from server.live.api.models_sources import APPROVE_COMMAND, APPROVE_PLACE
 from server.observability import invocation
 from server.operations.base import Operation
 from server.operations.registry import ALL_OPERATIONS, OPERATIONS_BY_NAME, retains_no_payload
 from server.operations.toolsets import hidden_from_mcp, resolve_toolset
-from server.transport.arg_check import (
-    bounded_json_string_size,
-    names_fit,
-    quoted_name,
-    shown_name,
-)
 from server.transport.mcp_config import _TRANSPORT_ERROR_ID, _ok
 from server.transport.mcp_ledger import emit_token_refusal
 
@@ -64,12 +69,23 @@ def _stray(args: dict[str, Any], reads: frozenset[str]) -> list[str]:
 
 
 def _purpose(op: Any) -> str:
+    """The catalog's line for an op: the first sentence of its MCP description, which is
+    written for an agent, else of its input model's docstring, else of its handler's."""
     from server.transport.mcp_descriptions import TOOL_DESCRIPTIONS
 
-    text = str(TOOL_DESCRIPTIONS.get(op.name) or op.input_model.__doc__ or "").strip()
-    text = re.sub(r"^(WHAT:|\*\*[^*]+\*\*\s*[—-]?)\s*", "", text)
-    first = re.split(r"(?<=[.!?])\s|\n", text, maxsplit=1)[0]
-    return first[:140]
+    text = TOOL_DESCRIPTIONS.get(op.name, "")
+    if not text:
+        for doc in (op.input_model.__doc__, op.handler.__doc__):
+            if doc and doc.strip():
+                # A docstring's line breaks wrap its first paragraph, where a description's
+                # end a section: the paragraph is read as one line.
+                text = " ".join(re.split(r"\n\s*\n", doc.strip())[0].split())
+                break
+    text = re.sub(r"^(WHAT:|\*\*[^*]+\*\*\s*[—-]?)\s*", "", text.strip())
+    # A sentence ends at . ! or ? and a space, never after "e.g." or "i.e.".
+    first = re.split(r"(?<![eE]\.g\.)(?<![iI]\.e\.)(?<=[.!?])\s|\n", text, maxsplit=1)[0]
+    # A sentence past 140 characters ends at its last whole word that fits, marked cut.
+    return textwrap.shorten(first, 140, placeholder="…", break_on_hyphens=False)
 
 
 def _required(op: Any) -> list[str]:
@@ -129,9 +145,18 @@ def callable_on_listing(op: Operation, listed: Set[str], *, writes: bool) -> boo
     return op.mcp_tool_name in listed or (LOOM_OP_TOOL_NAME in listed and _routed(op, writes))
 
 
+# A tool's former name → the op that now serves it under another. A call to the former
+# name runs as the op's tool, and no listing names it, so a client listed by a replica
+# that still lists the old name keeps working while both builds serve (rule 457 of
+# docs/architecture/rolling-upgrades.md). The release after the rename removes it.
+RENAMED_TOOLS: Mapping[str, str] = MappingProxyType({"loom_knowledge_get": "knowledge.get"})
+
 # Tool name → op: how a `tools/call` resolves its op, and how prose naming a
-# tool is read back to its op.
-TOOLS_BY_NAME: dict[str, Operation] = {op.mcp_tool_name: op for op in ALL_OPERATIONS}
+# tool is read back to its op. A former name resolves too; listings read the registry.
+TOOLS_BY_NAME: dict[str, Operation] = {
+    **{old: OPERATIONS_BY_NAME[op] for old, op in RENAMED_TOOLS.items()},
+    **{op.mcp_tool_name: op for op in ALL_OPERATIONS},
+}
 # A dotted op name as prose spells it (`memory.set`, `knowledge.source.add`).
 OP_MENTION = r"[a-z_]+(?:\.[a-z_]+){1,2}"
 # What may follow a name before its marker: a closing backtick, a possessive.
@@ -277,6 +302,57 @@ def catalog(
 
 
 _NO_WORKAROUND = "Don't look for another route, token or credential to do it yourself"
+# How every refusal built below ends.
+_TELL_THE_USER = f"Tell the user. {_NO_WORKAROUND}"
+
+# The opening of the refusal of an op whose input can carry an upstream credential: no
+# route takes a secret from a chat. Each op's row goes on with where the user sets it.
+_CREDENTIAL_INPUT = (
+    "this operation takes a credential (a password, token or secret), and a credential "
+    "never passes through a chat"
+)
+# The openings of the refusals of an admin's or operator's read and of a person's decision.
+OPERATOR_READ = "an admin or operator reads this outside the chat"
+PERSON_DECISION = "only a person decides this, outside the chat"
+
+
+def _credential_instead(where: str) -> str:
+    """The refusal of a credential op: the shared opening, then who sets it and where."""
+    return f"{_CREDENTIAL_INPUT}; {where}. {_TELL_THE_USER}"
+
+
+def _names_no_op(command: str) -> str:
+    """`command` unchanged. A hidden op's refusal sends the user to a page or a command a
+    person runs, never to an op or a tool, which a read-only connection may not reach: a
+    command naming one raises ValueError when the module loads."""
+    named = [
+        m.group(1)
+        for m in _NAMED_OP.finditer(command)
+        if m.group(1) in OPERATIONS_BY_NAME or m.group(1) in TOOLS_BY_NAME
+    ]
+    if named:
+        raise ValueError(f"a refusal's command names {named}: name the command a person runs")
+    return command
+
+
+def person_decision(place: str, command: str = "") -> str:
+    """The refusal of an op only a person decides: the dashboard place, then the command,
+    its dedicated one or "the CLI's `loom call` with this operation". No command for an op
+    only a page in the person's browser finishes."""
+    if not command:
+        return f"{PERSON_DECISION}: {place}. {_TELL_THE_USER}"
+    return f"{PERSON_DECISION}: {place}, or {_names_no_op(command)}. {_TELL_THE_USER}"
+
+
+def operator_read(place: str, command: str) -> str:
+    """The refusal of an admin's or operator's read, in the same form."""
+    return f"{OPERATOR_READ}, {place}, or {_names_no_op(command)}. {_TELL_THE_USER}"
+
+
+# One text for the three tracker ops: the Trackers list takes the credential.
+_TRACKER_CREDENTIAL = _credential_instead(
+    "the user enters it under Trackers on the dashboard's Repositories page"
+)
 
 # What an agent does instead of an op hidden from MCP. A model that reaches
 # for one ("write two facts in one call", a locked key) would otherwise read
@@ -288,7 +364,7 @@ _COPY_RULE_PERSON = (
 )
 # It names no reading op: a read-only connection routes no admin op, so none would reach.
 _LEGAL_HOLD_PERSON = (
-    "only a namespace admin changes or releases a legal hold, on the Legal holds page or "
+    "only a namespace admin changes or releases a legal hold, on the Holds and erasures page or "
     "with loom holds: tell the user"
 )
 # One text for both group edits: a maintainer makes them outside the chat.
@@ -309,8 +385,8 @@ _INSTEAD: dict[str, str] = {
         "locked. Don't look for another route, token or credential to unlock it yourself"
     ),
     "knowledge.draft_decide": (
-        "this needs the user: a person publishes or rejects document drafts in the "
-        f"Library. {_NO_WORKAROUND}"
+        "this needs the user: a person publishes or rejects document drafts on the "
+        f"Documents page. {_NO_WORKAROUND}"
     ),
     "memory.copy_rule.set": _COPY_RULE_PERSON,
     "memory.copy_rule.delete": _COPY_RULE_PERSON,
@@ -325,8 +401,91 @@ _INSTEAD: dict[str, str] = {
     ),
     "knowledge.source.set_retention": (
         "only a namespace admin changes a source's retention, with `loom sources retention` "
-        "(the SDK CLI), and cancels a pending deletion there or in the dashboard's Library → "
-        "Sources: tell the user, and read the retention with knowledge.source.inspect"
+        "(the SDK CLI), and cancels a pending deletion there or under Sources on the "
+        "dashboard's Documents page: tell the user, and read the retention with "
+        "knowledge.source.inspect"
+    ),
+    "knowledge.source.set_rules": person_decision(
+        "in the dashboard, a document's Exclude from its source… → Delete for good now on the "
+        "Documents page, or a source's Privacy and retention… → Exclusion rules",
+        "`loom sources rules add --name <source> --document <address> --reason privacy "
+        "--dry-run`, then the same command with `--confirm <source> --preview-sha256 <hash>` "
+        "(the SDK CLI)",
+    ),
+    "knowledge.source.held": person_decision(
+        "on the dashboard's Document sources page, where a source's Held link lists each "
+        "held value masked",
+        "`loom sources held` with the source's namespace and name (the SDK CLI)",
+    ),
+    "knowledge.source.import_archive": person_decision(
+        "over HTTP or an SDK, where a namespace admin previews a chat source's archive "
+        "import or cancels one",
+        "the CLI's `loom call` with this operation",
+    ),
+    # The proof is the person's sign-in with the alias, from a form their browser posts.
+    "person.alias_confirm": person_decision(
+        "the person presses Confirm under Your email aliases in the dashboard's Settings → "
+        "Connected accounts, then signs in with the alias"
+    ),
+    "cost.summary": operator_read(
+        "on the dashboard's Usage page", "the CLI's `loom call` with this operation"
+    ),
+    "knowledge.source.list_org": operator_read(
+        "on the dashboard's Health → Sources page", "the CLI's `loom call` with this operation"
+    ),
+    "erasure.suppressions_remove": (
+        "a namespace admin removes a words-kept-out entry on the Erasures tab of Holds and "
+        "erasures, under Words kept out after erasures, or with `loom erasure suppressions "
+        "remove`: tell the user"
+    ),
+    # Where the user sets each credential: no row names an op an agent could try instead.
+    "knowledge.source.add": _credential_instead(
+        "the user adds the source with Add a source under Sources on the dashboard's "
+        "Documents page, or with `loom knowledge source add --credential-file`, which reads "
+        "the credential from a file or standard input"
+    ),
+    "knowledge.source.rotate": _credential_instead(
+        "the user replaces it with Rotate credential on the source's row under Sources on "
+        "the dashboard's Documents page, or with `loom knowledge source rotate "
+        "--credential-file`"
+    ),
+    "knowledge.source.push_confirm": _credential_instead(
+        "the user confirms the setup in the source's Push notifications under Sources on the "
+        "dashboard's Documents page, or with `loom knowledge source push confirm`, which "
+        "reads a signing secret from --signing-secret-file"
+    ),
+    "knowledge.query_history.add": _credential_instead(
+        "the user connects the source under Query history on the dashboard's Documents "
+        "page, or with `loom knowledge query-history add`, which reads the password from "
+        "standard input or from the variable --password-env names"
+    ),
+    # `loom call --data -` reads the body, credential included, from standard input, so
+    # the credential is never an argument.
+    "live.source.add": _credential_instead(
+        "a namespace admin registers the source through the API, an SDK or the CLI's "
+        "`loom call` with this operation and `--data -`, which reads the body from standard "
+        "input"
+    ),
+    "live.source.rotate": _credential_instead(
+        "a namespace admin replaces it through the API, an SDK or the CLI's `loom call` "
+        "with this operation and `--data -`, which reads the body from standard input"
+    ),
+    "live.source.remove": person_decision(
+        "over HTTP or an SDK, where a namespace admin removes a live source and its stored "
+        "credential",
+        "the CLI's `loom call` with this operation",
+    ),
+    "live.source.approve": person_decision(APPROVE_PLACE, APPROVE_COMMAND),
+    "tracker.source.add": _TRACKER_CREDENTIAL,
+    "tracker.source.inspect": _TRACKER_CREDENTIAL,
+    "tracker.source.rotate": _TRACKER_CREDENTIAL,
+    "tracker.source.set_audience": person_decision(
+        "the dashboard's Trackers list on the Repositories page (Edit audience)",
+        "the CLI's `loom call` with this operation",
+    ),
+    # The dashboard sets no sign-in connection.
+    "org.sso.set": _credential_instead(
+        "an org admin sets the org's sign-in secret through the API or an SDK"
     ),
     "memory.search": "call loom_search (memory, profile, knowledge and conversations in one call)",
     "memory.recall": "call conversation.search with phrase or thread_id, or loom_search",
@@ -359,6 +518,10 @@ _INSTEAD: dict[str, str] = {
     "code.coverage.unwatch": "a bot's watch on its own inbox; nothing to call",
     "code.scip_ingest": "a CI job uploads the SCIP index; nothing to call",
     "code.scip_status": "a CI job uploads the SCIP index and polls its batch; nothing to call",
+    "code.paths_ingest": "an indexer instance ships the index; nothing to call",
+    "code.paths_status": (
+        "an indexer instance ships the index and polls its batch; nothing to call"
+    ),
     "code.repo_group.set": _REPO_GROUP_EDIT,
     "code.repo_group.delete": _REPO_GROUP_EDIT,
     # The answers an agent is graded against stay out of its context.
@@ -395,12 +558,70 @@ _READ_ONLY_CONNECTION = (
 )
 
 
+_ATTRIBUTION_OPT_OUT = (
+    "A namespace or collection admin changes the attribution opt-out list, previewed and "
+    "confirmed, with the SDK CLI: `loom namespace set <ns> --org <org> "
+    "attribution_opt_out_add:='[\"Name <email>\"]'` prints how many stored meeting maps the "
+    "change rewrites and the command that confirms it with its preview_sha256; for a "
+    "collection, `loom call collection.settings_set org=<org> namespace=<collection> "
+    "attribution_opt_out_add:='[\"Name <email>\"]' dry_run:=true`, then the same call with "
+    "`preview_sha256=<hash>` in place of `dry_run:=true`. Tell the user which people to add "
+    f"or remove. {_NO_WORKAROUND}"
+)
+_SECRET_POLICY = (
+    "A namespace admin sets a source's secret policy and allow patterns, in the dashboard "
+    "(Documents → the source → Privacy and retention…) or with `loom call "
+    "knowledge.source.update org=<org> namespace=<ns> name=<source> secret_policy=hold` "
+    f"(the SDK CLI). Tell the user which policy or patterns to set. {_NO_WORKAROUND}"
+)
 # What to do instead of giving a field only a person may give (`Operation.person_fields`).
 _PERSON_FIELD_INSTEAD = {
+    "secret_policy": _SECRET_POLICY,
+    "secret_allow_patterns": _SECRET_POLICY,
+    "attribution_opt_out_add": _ATTRIBUTION_OPT_OUT,
+    "attribution_opt_out_remove": _ATTRIBUTION_OPT_OUT,
+    "confirm_channels": (
+        "A person confirms a channel's notice: in the dashboard (Document sources → the "
+        "source → Channels waiting for their notice) or with `loom knowledge source update "
+        "--namespace <ns> --name <source> --confirm-channel <id>`, which prints the notice to "
+        f"post and the command that confirms it, pinned to that notice. {_NO_WORKAROUND}"
+    ),
     "members_notified": (
-        "A person confirms that channel members were told, in the dashboard or with "
-        "`loom knowledge source add --members-notified`. Show the person the notice from a "
-        f"dry run (members_notified false) and ask them. {_NO_WORKAROUND}"
+        "A person confirms that channel members were told, in the dashboard or by running "
+        "`loom knowledge source update --namespace <ns> --name <source>` with the change's "
+        "flags and `--members-notified`. Show the person the notice the same "
+        f"call answers without members_notified and ask them. {_NO_WORKAROUND}"
+    ),
+    "audience_attested": (
+        "A person states that a namespace's readers are its private channels' intended "
+        "audience, in the dashboard (Add a source, Private channels) or with `loom knowledge "
+        "source add --namespace <ns> --name <source> --private-channels namespace "
+        f"--audience-attested`. {_NO_WORKAROUND}"
+    ),
+    "classification": (
+        "A person restricts a namespace over HTTP, with `loom namespace set <namespace> "
+        f"classification=restricted --apply`. {_NO_WORKAROUND}"
+    ),
+    "optout_reaction": (
+        "A person sets the opt-out reaction, in the dashboard (Privacy and retention… → "
+        "Exclusion rules) or with `loom sources optout-reaction --reaction` (the "
+        f"clickhouse-loom CLI, signed in with `loom login`). {_NO_WORKAROUND}"
+    ),
+    "mode": (
+        "A person removes a document for good, which cannot be restored: in the dashboard, "
+        "the document's Exclude from its source… → Delete for good now on the Documents "
+        "page, or with `loom sources rules add --name <source> --document <address> --reason "
+        "privacy --dry-run`, then the same command with `--confirm <source> --preview-sha256 "
+        "<hash>` (the SDK CLI). The same call without mode is served: it excludes the "
+        f"document restorably. {_NO_WORKAROUND}"
+    ),
+    "delete_documents": (
+        "A person removes a source's documents for good, which cannot be restored: in the "
+        "dashboard, the source's Retire under Sources on the Documents page with \"Remove "
+        'its documents for good", or with `loom knowledge source remove --namespace <ns> '
+        "--name <source> --confirm <source> --delete-documents --reason privacy` (the server "
+        "CLI). The same call without delete_documents is served: it retires the source and "
+        f"keeps a namespace source's documents. {_NO_WORKAROUND}"
     ),
 }
 
@@ -441,12 +662,15 @@ def hidden_refusal(
 
 
 def _envelope_refusal(keys: list[str], reads: str, hint: str) -> dict[str, Any]:
-    """The refusal of a `loom_op` call carrying `keys` beside the ones it `reads`. The keys
-    are named only when they can be listed (`names_fit`)."""
+    """The refusal of a `loom_op` call carrying `keys` beside the ones it `reads`. Its text
+    lists the keys together or names none (`quoted_names`), and `ignored_args` holds them
+    as sent when they can be listed (`names_fit`)."""
     body: dict[str, Any] = {"code": "UNKNOWN_ARGUMENT", "hint": hint}
     if names_fit(keys):
-        named = ", ".join(repr(k) for k in keys)
-        return {"error": f"{reads}, not {named}; nothing ran", **body, "ignored_args": keys}
+        body["ignored_args"] = keys
+    named = quoted_names(keys)
+    if named is not None:
+        return {"error": f"{reads}, not {named}; nothing ran", **body}
     return {
         "error": f"{reads}; a key beside them is too large or invalid to name; nothing ran",
         **body,
@@ -454,8 +678,6 @@ def _envelope_refusal(keys: list[str], reads: str, hint: str) -> dict[str, Any]:
 
 
 def _result(req_id: Any, body: dict[str, Any], *, error: bool = False) -> dict[str, Any]:
-    import json
-
     from server.core.errors import classified
 
     # The text block is the body as JSON, so it carries the error's class too.
@@ -464,7 +686,7 @@ def _result(req_id: Any, body: dict[str, Any], *, error: bool = False) -> dict[s
     return _ok(
         req_id,
         {
-            "content": [{"type": "text", "text": json.dumps(body, default=str)}],
+            "content": [{"type": "text", "text": json_literal(body, default=str)}],
             "isError": error,
             "structuredContent": body,
         },
@@ -548,6 +770,16 @@ def op_of(req: Any) -> tuple[Operation | None, Any]:
     return TOOLS_BY_NAME.get(str(name or "")), args
 
 
+def envelope_of(req: Any) -> Any:
+    """The arguments of a `loom_op` call itself, which hold the op's own (`op_of`): on an
+    assistant connection `route` leaves the call as it is, and the screen reads their
+    `org` and `namespace`. None for any other call."""
+    params = req.get("params") if isinstance(req, dict) else None
+    if isinstance(params, dict) and params.get("name") == LOOM_OP_TOOL_NAME:
+        return params.get("arguments")
+    return None
+
+
 def route(
     req: Any, *, toolset: str | None, auth: Any, schema_profile: str | None = None
 ) -> tuple[Any, dict[str, Any] | None]:
@@ -622,6 +854,10 @@ def route(
         emit_token_refusal(op.name, auth, error_code=code)
         # The op's arguments ride the refusal, so the retry needs no help call.
         row = {k: v for k, v in _row(op).items() if k != "purpose"}
-        return req, _result(req.get("id"), {**body, **row}, error=True)
+        body = {**body, **row}
+        if op.error_detail is not None:
+            # The op's own fields, as on its other refusals, before the text is rendered.
+            body = op.error_detail(body, 0)
+        return req, _result(req.get("id"), body, error=True)
     rewritten = {**req, "params": {**params, "name": op.mcp_tool_name, "arguments": dict(raw)}}
     return rewritten, None

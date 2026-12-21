@@ -24,7 +24,7 @@ A run row lives in `loom.agent_runs`. Most of what `run.get` shows is derived at
 | `memories_used`                    | stored            | `run.complete`: the agent's own statement of what it relied on                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `used_versions`                    | stored            | `run.complete`: the version the client named beside each key of `memories_used`, as decimal text; empty when it named none                                                                                                                                                                                                                                                                                                                                                   |
 | `grade`, `grade_source`, …         | stored            | `run.grade`, after the run closed                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `memories_written`                 | derived           | rows in `loom.memory` carrying the run's `run_id`                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `memories_written`                 | derived           | rows in `loom.memory` carrying the run's `run_id`, read live by `run.get`; a `run.list` row holds the keys the run's close counted, none while the run is active                                                                                                                                                                                                                                                                                                             |
 | `recalled`, `recalled_keys`        | derived           | the search trace log under the `run_id`, unioned with `run.complete(recalled_keys)`                                                                                                                                                                                                                                                                                                                                                                                          |
 | `observations`                     | derived           | episodic rows from `observe.record` tagged with the `run_id`                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `turns`, `cost_usd`                | derived           | the session's turns in `loom.agent_turn_usage` made while the run was open (written by the Claude Code plugin, or by an agent with `cost.record_turns`)                                                                                                                                                                                                                                                                                                                      |
@@ -64,8 +64,10 @@ does not prove that the server wrote it: a build that does not reserve the key s
 client's value there ([the receipt row](../architecture/read-receipts.md#the-receipt-row)).
 The server also writes `role` (from `run.begin`), `recalled_keys` (from `run.complete`),
 `retain` (on every close: the mode that close applied, which
-[rows written later take](#what-happens-to-the-rows-a-run-wrote))
-and `closed_by` (on a close the server makes itself; every close drops the stored one),
+[rows written later take](#what-happens-to-the-rows-a-run-wrote)),
+`closed_by` (on a close the server makes itself; every close drops the stored one,
+and one a client sends is dropped) and `closes` (on a close after the client's own: how
+many times the client has closed the run; one a client sends is dropped),
 and on a session's own run `implicit`, `transport` and `subject`, so a client's value
 under one of those names can be replaced.
 
@@ -213,15 +215,15 @@ A run begun with `run.begin` has one live-state row in `loom.run_state`. `run.be
 stores where the run works, `run.progress` reports what it does, and `run.get` answers
 both under `state`, with the state computed from them ([states](#states)):
 
-| Field                               | Set by                                              | Holds                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ----------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `repo`                              | `run.begin`, `run.progress`, while the run has none | the repository: `host/owner/name`, a remote URL, `repo:<id>`, the 10-hex id, `owner/name` or a code namespace. Loom stores the 10-hex id a remote names, in the code index or not, and `owner/name`, which `state` answers as `repo`                                                                                                                                                                         |
-| `branch`, `head_sha`, `base_commit` | `run.begin`, `run.progress`                         | the branch, the commit the checkout is at and the commit the work started from (hex)                                                                                                                                                                                                                                                                                                                         |
-| `task_id`                           | `run.begin`, `run.progress`                         | the task the run works on: a Loom task id or the team's own                                                                                                                                                                                                                                                                                                                                                  |
-| `presence`                          | `run.begin`                                         | `on` or `off`, the run's choice of whether people outside its namespace may see that it runs: the stored choice when a begin sends none, and `off` when no begin of the run sent one or the run's metadata says `off_record`. The Python SDK sends `on` unless told otherwise. `on` shows the run's presence, never its goal or replies, to its repository's maintainers ([who sees a run](#who-sees-a-run)) |
-| `turn_open`                         | `run.progress`                                      | `true` between a person's prompt and the agent's reply, `false` after it; null for a client that cannot tell when a turn ends                                                                                                                                                                                                                                                                                |
-| `waiting`                           | `run.progress`                                      | a prompt waiting on the person: `permission` or `asked_in_session`                                                                                                                                                                                                                                                                                                                                           |
-| `doing`, `last_action`              | `run.progress`                                      | what the run is doing now, one sentence, and its last action in a few words                                                                                                                                                                                                                                                                                                                                  |
+| Field                               | Set by                                              | Holds                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `repo`                              | `run.begin`, `run.progress`, while the run has none | the repository: `host/owner/name`, a remote URL ([read without its user info](code-index/repositories.md#how-loom-reads-a-repository-reference)), `repo:<id>`, the 10-hex id, `owner/name` or a code namespace. Loom stores the 10-hex id a remote names, in the code index or not, and `owner/name`, which `state` answers as `repo` unless it holds an `@`, a `?` or a `#`, written or percent-encoded, or a `\` |
+| `branch`, `head_sha`, `base_commit` | `run.begin`, `run.progress`                         | the branch, the commit the checkout is at and the commit the work started from (hex)                                                                                                                                                                                                                                                                                                                               |
+| `task_id`                           | `run.begin`, `run.progress`                         | the task the run works on: a Loom task id or the team's own                                                                                                                                                                                                                                                                                                                                                        |
+| `presence`                          | `run.begin`                                         | `on` or `off`, the run's choice of whether people outside its namespace may see that it runs: the stored choice when a begin sends none, and `off` when no begin of the run sent one or the run's metadata says `off_record`. The Python SDK sends `on` unless told otherwise. `on` shows the run's presence, never its goal or replies, to its repository's maintainers ([who sees a run](#who-sees-a-run))       |
+| `turn_open`                         | `run.progress`                                      | `true` between a person's prompt and the agent's reply, `false` after it; null for a client that cannot tell when a turn ends                                                                                                                                                                                                                                                                                      |
+| `waiting`                           | `run.progress`                                      | a prompt waiting on the person: `permission` or `asked_in_session`                                                                                                                                                                                                                                                                                                                                                 |
+| `doing`, `last_action`              | `run.progress`                                      | what the run is doing now, one sentence, and its last action in a few words                                                                                                                                                                                                                                                                                                                                        |
 
 `state` also carries `client` (the begin's `environment`, else its `consumer`), `actor`
 (the principal of its first `run.begin`), when each wait started, when the run first
@@ -250,8 +252,14 @@ caller's own: its principal is one of the caller's spellings.
   and the repository's `owner/name` are cleaned the same way and never emptied.
 - **Repository.** An `owner/name` or a code namespace gets the repository's id, and an
   id gets the code index's `owner/name`, only when the caller may read the repository:
-  any other reference is stored as it reads, as one the code index does not hold. Once
-  the run has a repository id, a later `run.begin` or `run.progress` keeps it.
+  any other reference is stored as it reads, as one the code index does not hold. A
+  reference with no repository identity (a path on the machine, or an `@`, a `?` or a
+  `#`, written or percent-encoded, or a `\` in a part of its reduction) gives the run no
+  id and no name of its own: the run
+  is filed under the
+  repository the code index holds for the caller under its `owner/name`, else under none
+  ([how Loom reads a repository reference](code-index/repositories.md#how-loom-reads-a-repository-reference)).
+  Once the run has a repository id, a later `run.begin` or `run.progress` keeps it.
 - **Retries and closes.** A `run.begin` sent again keeps what the run reported (its turn,
   wait, `doing` and when it first reported) and opens a closed run again. One from a
   writer other than the run's person opens it again and changes none of its live state,
@@ -469,16 +477,16 @@ names, each with its [state](#states) and its [checks](#checks). It reads the
 live-state rows, the run rows and the check summaries, never the request ledger, so an
 orchestrator or a board can poll it. Every filter it is sent keeps the runs that match:
 
-| Field                   | Keeps                                                                                                                                                                                                                                                                                                   |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `namespaces`            | the runs of up to 20 more namespaces. One the caller cannot read is left out and missing from `namespaces_read`, never refused                                                                                                                                                                          |
-| `repos`                 | the runs in up to 10 repositories, each any reference `run.begin` takes. A reference that names no repository id (an `owner/name` or code namespace the code index does not hold for you) matches no run. Also lists the presence of other namespaces' runs in them ([who sees a run](#who-sees-a-run)) |
-| `states`                | the runs in these states                                                                                                                                                                                                                                                                                |
-| `mine`                  | the caller's own runs: those whose `actor` is one of the caller's spellings. A call without a token has none                                                                                                                                                                                            |
-| `actors`                | the runs of up to 20 principals, compared in any case                                                                                                                                                                                                                                                   |
-| `clients`               | the runs of up to 10 clients (`claude-code`, `codex`, `sdk-python`, ...)                                                                                                                                                                                                                                |
-| `task_id`               | the runs working on this task                                                                                                                                                                                                                                                                           |
-| `closed_within_seconds` | also the runs closed in that many seconds (0, the default, lists none). Above 86,400 it needs `task_id` or `pr_number`, up to 30 days; without one it answers 422                                                                                                                                       |
+| Field                   | Keeps                                                                                                                                                                                                                                                                                                                                                                      |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `namespaces`            | the runs of up to 20 more namespaces. One the caller cannot read is left out and missing from `namespaces_read`, never refused                                                                                                                                                                                                                                             |
+| `repos`                 | the runs in up to 10 repositories, each any reference `run.begin` takes, read the same way. A reference that names no repository id (an `owner/name`, a code namespace or a reference with no repository identity that the code index does not hold for you) matches no run. Also lists the presence of other namespaces' runs in them ([who sees a run](#who-sees-a-run)) |
+| `states`                | the runs in these states                                                                                                                                                                                                                                                                                                                                                   |
+| `mine`                  | the caller's own runs: those whose `actor` is one of the caller's spellings. A call without a token has none                                                                                                                                                                                                                                                               |
+| `actors`                | the runs of up to 20 principals, compared in any case                                                                                                                                                                                                                                                                                                                      |
+| `clients`               | the runs of up to 10 clients (`claude-code`, `codex`, `sdk-python`, ...)                                                                                                                                                                                                                                                                                                   |
+| `task_id`               | the runs working on this task                                                                                                                                                                                                                                                                                                                                              |
+| `closed_within_seconds` | also the runs closed in that many seconds (0, the default, lists none). Above 86,400 it needs `task_id` or `pr_number`, up to 30 days; without one it answers 422                                                                                                                                                                                                          |
 
 `stuck_idle_seconds` (60 to 86,400) replaces `LOOM_RUN_STUCK_IDLE_SECONDS` for the
 call, and `limit` (1 to 500, 100 by default) caps the runs listed. Two switches add to
@@ -569,8 +577,9 @@ cx-99887766  ~/wt/api-2  Working: last activity just now                    code
 - **Others' runs.** `--all` lists them too, each with its person. A run of a namespace you
   do not read whose presence you see ([who sees a run](#who-sees-a-run)) reads "Details
   hidden" in place of its worktree.
-- **Filters.** `--state waiting|stuck|working|unknown|closed` keeps the runs in a state
-  and repeats; `closed` lists the runs closed in the last hour. `--repo` keeps one
+- **Filters.** `--state waiting|stuck|working|unknown|closed|ended` keeps the runs in a
+  state and repeats; `closed` lists the runs closed in the last hour, and `ended` those of
+  them that completed. `--repo` keeps one
   repository's runs, and `--namespace`, which repeats, names the namespaces to read; one
   you cannot read is left out and named on standard error.
 - **Watch.** `--watch` lists again every 10 seconds, or every `--interval` seconds (5 to
@@ -682,7 +691,9 @@ names an agent, a served item or a request opens it.
 
 - **Groups.** Your runs come first, under one heading a repository. Other people's runs
   in each repository sit in a closed "Other people" group, open when you have no active
-  run. The runs closed in the last hour are in a closed "Completed" group.
+  run. The runs closed in the last hour, completed, failed or cancelled, sit in a closed
+  "Closed" group, where a completed run's state reads "Ended": a client closes a run as
+  completed whether or not its task succeeded.
 - **A row** shows the run's state, the working directory on your runs or the person on
   others', and the goal, which opens the run's detail over the board. Under it: what the
   run is doing, its client, branch, namespace (when the board reads more than one),
@@ -918,9 +929,10 @@ Your own runs carry `visible_to` in `run.active` and `run.get`: `you`, the reade
 the namespace (`namespace_readers`), and, while the run shows its presence, the scope is
 not `off` and the namespace is not restricted, the repository's maintainers
 (`repo_maintainers`) or every reader of its code index (`repo_readers`). The repository
-is named as the run reported it, by its id when the run gave no name, whether or not you
-read its code index. A repository the code index does not hold has no such audience, so
-for its runs `visible_to` names more people than see them, never fewer.
+is named by the run's stored name, or by its id when the run has none or the name holds
+an `@`, a `?` or a `#`, written or percent-encoded, or a `\`, whether or not you read its code index. A repository the code index does not
+hold has no such audience, so for its runs `visible_to` names more people than see them,
+never fewer.
 
 A run shows nothing outside its namespace when its person begins it with
 `presence: off` (`presence="off"` in the Python SDK) or off the record, which forces
@@ -994,7 +1006,8 @@ row a commit under the run's identity, and `run.get` answers them under `code`:
   `skipped`, as `commits: run has no repository` and
   `pr_number: run has no repository`. The links take the repository of the run's live
   state, else the `repo` sent in the same call, even when the call may not set the live
-  state.
+  state. A `repo` with no repository identity that the code index does not hold for the
+  caller names none.
 - **Once a sha.** A sha the run reported before is not stored again, and
   `commits_recorded` counts the new ones. A later `pr_number` still links it, when the
   commit was made before that pull request merged.
@@ -1217,8 +1230,8 @@ is written.
   names no live memory the caller may read, or that repeats an earlier key, and each
   leaves with its version. The run row stores no versions, or one for each key it keeps
   (`used_versions` on `run.get` and `run.list`, decimal text, `"0"` for a key with
-  none). A `run.complete` sent again replaces keys and versions together, and a
-  `run.begin` sent again clears both.
+  none). A `run.complete` after the client's own keeps the stored keys and versions and
+  appends those it adds, and a `run.begin` sent again clears both.
 - **What `run.reliance` answers.** Each item a report names carries
   `reported_version`: the version the report named, as decimal text, empty when it
   named none. The item reads `reported_and_served` only when the run's receipts hold
@@ -1292,12 +1305,14 @@ for item in answer["items"]:
 ```
 
 The dashboard's "What this run read" names the namespaces the signed-in person can read,
-at most 100 with the person's own first, and never a repository or a tracker. It shows a
+at most 100 with the person's own first, and never a repository or a tracker. Above the
+list it counts the items the run was served (`returned`, `reported` and `reported_and_served`) and
+those its agent reported relying on, "at least" the first on a cut list. It shows a
 Namespace column when an item was read outside the run's namespace, and says under the
 list which namespaces were read and how many were not. After a refusal it offers the
 run's namespace alone. A memory's key opens the memory in the namespace that holds it; a
-document's opens it in the Library only when the page's namespace holds it, since the
-Library reads that namespace.
+document's opens it on the Documents page only when the Runs page's namespace holds it,
+since the Documents page reads that namespace.
 
 Each memory and document row with a revision listed offers **Report a problem…**, which
 files a [problem report](knowledge.md#knowledge-reports) about the item in the namespace
@@ -1389,8 +1404,16 @@ answers without the session's reads while a rolling upgrade lasts
 
 ### What is not listed
 
-- **A read that wrote no receipt**: a request that runs a mirror leg and the other cases
-  of [what gets none](../architecture/read-receipts.md#what-gets-none).
+- **A read that wrote no receipt**: the cases of
+  [what gets none](../architecture/read-receipts.md#what-gets-none).
+- **A read that recalled no item.** The list holds the memory rows, documents and skills
+  an answer carried, and kept catch-up positions. The entries of a list read
+  (`memory.list`, `knowledge.list`), a source's copy and a live source's operations and
+  hits leave receipts of their own kinds, which it does not read.
+- **A private answer**: a request that runs a mirror leg, an answer made under private
+  work and one that carries an item under a reserved name write their receipts to
+  `loom.read_receipts_private`, which the list does not read
+  ([the private store](../architecture/read-receipts.md#the-private-store)).
 - **An item of a namespace the call did not name.** A receipt is filed under the
   namespace that holds the item, and the call reads the run's namespace and the ones it
   names. A report keeps only keys of the run's namespace.
@@ -1413,8 +1436,8 @@ answers without the session's reads while a rolling upgrade lasts
   its run over HTTP, so the run's row names no session's run, and the run lists the
   items of the context packs the hooks requested under its id. The reads the agent makes
   over MCP are filed under the session's run, a second row of the Runs list, which the
-  list shows with "Show runs with no memory activity" while that run saved and reported
-  nothing. A run the agent opens itself with `run.begin` over MCP lists them
+  list shows while that run is open, and after its close with "Show runs with no memory
+  activity" when it saved and reported nothing. A run the agent opens itself with `run.begin` over MCP lists them
   ([a run opened in an MCP session](#a-run-opened-in-an-mcp-session)).
 
 ### What it was served, as it was then
@@ -1520,7 +1543,7 @@ In the dashboard, **Runs that read this** in a memory's More menu opens the Runs
 `/runs?namespace=<namespace>&served_key=<memory_key>`. The page then lists the runs that
 were served the memory, shows runs with no memory activity too, and names the key in a
 chip that removes the filter. **Runs that were served this**, under a document's preview
-in the Library and on a skill's **Fetches** tab, opens the page the same way, with
+on the Documents page and on a skill's **Fetches** tab, opens the page the same way, with
 `served_kind=document` or `served_kind=skill` beside the key.
 
 ## What an item's revisions were served to
@@ -1566,8 +1589,9 @@ The input:
 | `limit`          | The revisions listed, 1 to 50, 10 by default.                                                                                                                                                          |
 | `run_namespaces` | Other namespaces whose run rows are read, at most 100 (`@me` is the end user's personal collection). Each needs the viewer role, else the call is refused with 403. Empty: the item's namespace alone. |
 
-`since` must be before `until` and before now, and the window spans at most 190 days,
-as long as a receipt is kept; a call outside either rule is refused with 422. The
+`since` must be before `until` and before now, and the window spans at most
+`retention_read_receipts_days` (190 by default), as long as a receipt is kept; a call
+outside either rule is refused with 422. The
 answer's `since` and `until` are the window that was read.
 
 A revision is one content: versions that hold the same content are one revision, by the
@@ -1892,7 +1916,10 @@ any other caller.
 To any other caller, for a document or a skill, and on an answer that is not found,
 `suites` is null, `suites_note` is empty and no sentence mentions suites: the answer
 does not say whether a result set exists. The counts are all the comparison shows;
-`knowledge.suites.results` names the cases.
+`knowledge.suites.results` names the cases. They are the newest set's outcomes as
+recorded: a case whose [pinned evidence](regression-suites.md#evidence-pins) drifted
+is counted there, where `knowledge.suites.results` leaves it out and counts it in
+`drifted`.
 
 ## What each client records
 
@@ -2116,6 +2143,35 @@ of the reviewed content. See [writing memory](memory/writing.md).
 
 `run.list(grade="ungraded")` lists the runs that hold no grade, the open ones included.
 
+## One close a run
+
+The first close a run's client sends says how the run ended. A `run.complete` sent after
+it keeps that close's status and `confidence`, labels no session, and credits a memory
+only when the run's `memories_used` does not hold it yet, as used, with no outcome. It
+ends the run at its own time (`completed_at`, `duration_ms` and the live state's close),
+so `run.get`'s turns and cost cover the session it closes. It adds the rest: those
+memories to `memories_used` (500 at most a run), its checks, commits, metadata, recalled
+keys, summary and, when it sends one, its `final_response`; its reflection replaces the
+run's, tagged with the status the run keeps. Its `retain` applies when it names a mode
+other than the one the run's last close applied; with none, that mode stands and is not
+applied again. The answer carries `already_closed: true` with the first close's status,
+and the run's `metadata.closes` counts the client's closes, so its replay says "Closed 2
+times" beside the status and, over the final response, that it is the newest of those
+closes' responses while the status is the first close's.
+So a coding plugin's session-end close, which comes after the agent's own `run.complete`,
+records the session's response, checks and off-the-record mark without judging the run
+again, and a close sent twice credits nothing the second time.
+
+A run the server closed, which `metadata.closed_by` names (the
+[idle sweep](#a-run-its-client-never-completes), an [MCP session's](#mcp-sessions) end
+or idle close), judged nothing, so its client's close replaces it and says how the run
+ended. Two closes that both read the run active both apply as the first, and each credits
+what it reports. For two client closes, or a client's close and its MCP session's, the row
+that lands last keeps its status, `confidence` and `memories_used`: a row's version is
+the time it lands. The idle sweep's close takes the version of the row it read plus 1 s,
+below that of any client close since, so a client's close racing it stands whichever row
+lands last.
+
 ## A run its client never completes
 
 A run opened with `run.begin` is closed by its client's `run.complete`. A client that
@@ -2140,12 +2196,13 @@ worker closes such a run once no request has named it for
   The dashboard shows the run as "Idle-closed". The close also closes the run's
   [live state](#live-state).
 - **A later `run.complete` replaces it.** The client's own close, sent after the sweep's,
-  stands as on any closed run: its status, outcome and `retain` apply, and `closed_by`
-  goes. A `run.complete` or `run.begin` that lands while the sweep is closing the run
-  wins too: the sweep's row is written one second of the nanosecond clock above the row
-  it read, which nothing wrote within the idle window, so it stays below any write made
-  since at the clock's version. A session brief's summary fill writes one version above
-  the row it read, so the sweep's close stands over every fill made since its read.
+  says how the run ended: its status, outcome and `retain` apply, and `closed_by` goes, so
+  a close after that one keeps its status and credit ([one close a run](#one-close-a-run)).
+  A `run.complete` or `run.begin` that lands while the sweep is closing the run wins too:
+  the sweep's row is written one second of the nanosecond clock above the row it read,
+  which nothing wrote within the idle window, so it stays below any write made since at
+  the clock's version. A session brief's summary fill writes one version above the row
+  it read, so the sweep's close stands over every fill made since its read.
 - **After the close.** `run.grade` lands on the run. A request that names the run again
   does not re-open it; a `run.begin` sent again with its id does.
 
@@ -2181,7 +2238,7 @@ MCP in a plugin session carries the plugin's run. Recorded in the session's name
 it is listed by the run's `run.get` and by the views of the runs linked to the pull
 request that run opens. Recorded in another namespace, such as a team decision in the
 repository's trunk code namespace, it carries the run too, but those views read the
-run's own namespace. A positive check is kept for 60 seconds per MCP session and token,
+run's own namespace. A positive check is kept for 60 seconds for the caller's MCP session,
 so a decision recorded in that window can carry a run that closed in it. A connection
 without the header, such as the Codex plugin's, names its run with `run_id`; over HTTP a
 `decision.record` carries only the `run_id` it names.
@@ -2232,10 +2289,13 @@ its outcome is `none` and its memories are kept whatever the server's default
 retain mode, so two closes racing for it (the sweep on two hosts, a `DELETE`)
 at worst write the same completion twice.
 
-How the run spans web processes. Its id is a hash of the caller's org, the
-token's subject and the `Mcp-Session-Id`, so every process of the server names
-the same run for the session and no other token can name it by sending the same
-session id. A process registers the run on the session's first admitted
+How the run spans web processes. Its id is a hash of the org the caller acts in, the
+token's subject, the end user the token is pinned to (`read_user_id`, when it has one)
+and the `Mcp-Session-Id`, so every process of the server names
+the same run for the session, and a token of another subject, one pinned to another end
+user, or one that acts in another org, names another run by sending the same session id.
+A run of a pinned token is filed under its pinned user. A process registers
+the run on the session's first admitted
 run-scoped call and writes the begin row in the background (an awaited insert
 would hold that call for seconds on ClickHouse Cloud); a call the gates refuse
 writes no run row. Two processes that both find no row each write a first begin,
@@ -2286,7 +2346,7 @@ over a namespace, so the ledger shows when the curator looked and how the pass e
 | `agent`, `user_id`, `session_id`    | `loom-curator`, `-`, `-`: the row is the worker's, filed under no user and no session.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `environment`, `goal`               | `worker`, `Curator pass (scheduled)`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `status`                            | `active` while the pass runs, then `completed` or `failed`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `memories_used`, `memories_written` | Empty. `run.list(memory_activity="with")` therefore leaves a pass out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `memories_used`, `memories_written` | Empty. `run.list(memory_activity="with")` therefore leaves a finished pass out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `metadata`                          | `mode`, `outcome`, `counts` and `unavailable` by section, `duration_ms`, and `findings_stored`: whether the pass stored the namespace's [finding counts](../architecture/curator.md#the-finding-counts), none of which the row holds. It holds no key, value or question. A pass in `assist` mode adds how its model calls ended, the model's [opinions](../architecture/curator.md#the-pass-row) and the proposals it has no opinion on: proposal ids and codes, no value. It also adds `questions`: a count for each code of [the question walk](../architecture/curator.md#the-question-walk), and each question's code under a keyed hash of its gap's id, never the question. |
 
 `agent` is a label any caller's `run.begin` can carry. A row is a pass when its
@@ -2294,8 +2354,8 @@ over a namespace, so the ledger shows when the curator looked and how the pass e
 
 In the dashboard, `/runs?namespace=<namespace>&agent=loom-curator` lists a namespace's
 passes: the Runs page starts its agent filter from `agent`, and then shows runs with no
-memory activity as well, since a pass has none. The page's default list hides such runs,
-so it leaves passes out. A pass is drawn with its run id where another run with no memory
+memory activity as well, since a pass has none. The page's default list hides such runs
+once they close, so it leaves finished passes out. A pass is drawn with its run id where another run with no memory
 activity says so, and its replay has no note about memory activity and no grade.
 
 The worker also writes one row for each
@@ -2322,16 +2382,21 @@ removes `run` and `run_namespace`, and neither adds a history entry. A reload re
 run, and so does Back from a document, the recall history or a session's code lookups
 opened from it. Switching namespace removes `run` and `run_namespace`.
 
-The replay shows what `run.get` answers of the run, under the run's id:
+The replay shows what `run.get` answers of the run, under the run's id. Its head, for
+every run but an `mcp-`, `cur-` or `curq-` one, which have no [live state](#live-state),
+shows the run's [state](#states) in words while it is open, with the time the state names
+("Waiting on you: question, asked 12m ago"), then whose run it is, its client and its
+branch. A run with no live-state row, which expires 30 days after the run's last report,
+takes its state and client from its run row and names nobody. A run waiting on a question
+you can read has **Answer in Tasks** beside its state, which opens the oldest such
+question. A run whose live state `run.get` could not read says "Couldn't read this run's
+live state." in its place.
 
-- **The head**, for every run but an `mcp-`, `cur-` or `curq-` one, which have no [live
-  state](#live-state): its [state](#states) in words, with the time the state names
-  ("Waiting on you: question, asked 12m ago"), whose run it is, its client and its branch.
-  A run with no live-state row, which expires 30 days after the run's last report, takes
-  its state and client from its run row and names nobody. A run waiting on a question you
-  can read has **Answer in Tasks** beside its state, which opens the oldest such question.
-  A run whose live state `run.get` could not read says "Couldn't read this run's live
-  state." in its place.
+Under the head come the run's status, as History draws it, for a closed run and for one
+with no live state to say it, and its story: the user request, the expected outcome, the
+final response, **Did it hold up?** with its grade, the memories it relied on and wrote,
+and **Observations and cost**. What it did on the way follows:
+
 - **Summary**: what it did and the items it dropped. The Claude Code and Codex plugins
   fill it from the session's briefs ([a summary from a session
   brief](#change-summary-and-requirements)), so with none their active run reads "Written
@@ -2354,8 +2419,14 @@ The replay shows what `run.get` answers of the run, under the run's id:
   namespace. A question settled by a precedent links the precedent's decision when you
   read its namespace. A run waiting on questions all asked into inboxes you do not read
   says "It waits on a question in an inbox you do not read."
+- **What this run read** ([what a run read](#what-a-run-read)), which counts the items the run
+  was served and those its agent reported relying on, then **Recall history**: the keys
+  the searches in the recall history returned under the run and those its close listed as
+  recalled, a record apart from the reads, and the link to the run's recall history.
 
-A section shows only when `run.get` answers its field, so against a server without it
+Checks, commits and PRs, intents, decisions and questions with nothing in them are not
+drawn as sections: one line under the rest names each ("No checks reported · No commits
+linked yet"). A section shows only when `run.get` answers its field, so against a server without it
 the replay shows the run as before rather than an empty section. A section whose part
 `run.get` could not read, which it answers empty and names in `degraded`
 (`run_get: checks_failed`), says so ("Couldn't read this run's checks, or which
@@ -2365,10 +2436,23 @@ A run that names its session has **Code lookups in this session** beside its ses
 which opens [the session's timeline](code-index/agent-use.md#a-sessions-timeline) on the
 Repositories page from the run's start.
 
-An address that names an agent opens the page on that agent's runs, with the runs that
-have no memory activity shown. The page does not write its agent filter to the address:
-picking an agent, **Every agent** and **Clear filters** remove `agent`, and so does
-switching namespace.
+History's **Status** column says how each run ended. A run its client closed as
+completed reads **Ended**, since a client closes a run so whether or not its task
+succeeded (a coding plugin closes every session's run with outcome `none`); a `pass` grade
+draws it as a green **Completed**. A close Loom made reads **Idle-closed** when no request
+named the run for the idle window or its MCP session went idle, and **Session ended**
+when its MCP session ended (`metadata.closed_by`). The **Grade** column shows **Pass**,
+**Fail** or **Ungraded**, and the grade filter (on a phone, in the View menu) lists the
+ungraded, graded, passed or failed runs (`run.list(grade=...)`). The **Relied on** and
+**Wrote** columns of an active run read "—": `run.list` holds what a run relied on and
+wrote once its close names and counts them, and the run's replay reads its writes live. A
+session heading's sums count its closed runs only.
+
+An address that names an agent opens the page on that agent's runs, with the runs that have
+no memory activity shown. Picking a status shows them as well, a failed or cancelled run
+included, and **Clear filters** shows every run. The page does not write its agent filter to
+the address: picking an agent, **Every agent** and **Clear filters** remove `agent`, and so
+does switching namespace.
 
 The page reads the run with `run.get` under the reader's own token, whether or not the
 list shows it. A run id the namespace holds no run for and a run the reader may not read
@@ -2528,10 +2612,10 @@ One row an action, one column a surface. A cell that names no way to take the ac
 | `run.begin`                                                            | writer | Open a run: `goal` (required), `user_request`, `expected_outcome`, `run_id` (empty or `-`: minted), `session_id`, `role`, `model`, `metadata`, `requirements`, and its [live state](#live-state)'s `repo`, `branch`, `head_sha`, `base_commit`, `task_id` and `presence`. Re-sending the same `run_id` replaces the row and keeps its `metadata.session_run`, or names the calling MCP session's run when sent from another; a supplied id [the server reserves](#ids-the-server-reserves) gets an id of its own. |
 | [`run.progress`](../reference/operations/run.md#runprogress)           | writer | Report a run's [live state](#live-state): `doing`, `turn_open`, `waiting`, `signal_seq`, `last_action`, `repo`, `branch`, `head_sha`, `base_commit`, `task_id`; its [checks](#checks), `checks`; and its [commits and pull request](#commits-and-pull-requests), `commits` and `pr_number`. Omitted fields keep. Experimental.                                                                                                                                                                                    |
 | [`run.intent`](../reference/operations/run.md#runintent)               | writer | Record what a run is changing (`paths`, `symbols`, `diff`, `source`, `summary`) and answer the other active runs on the same code ([intents and overlaps](#intents-and-overlaps)). Experimental.                                                                                                                                                                                                                                                                                                                  |
-| `run.complete`                                                         | writer | Close it once: `status`, `memories_used`, `used_versions`, `memories_delivered`, `recalled_keys`, `outcome`, `reflection`, `retain`, `summary`, `checks`, `commits`, `pr_number`. Not idempotent: completing twice appends usage events twice.                                                                                                                                                                                                                                                                    |
+| `run.complete`                                                         | writer | Close it: `status`, `memories_used`, `used_versions`, `memories_delivered`, `recalled_keys`, `outcome`, `reflection`, `retain`, `summary`, `checks`, `commits`, `pr_number`. A close after the client's own keeps its status and credit, adds the rest and answers `already_closed` ([one close a run](#one-close-a-run)).                                                                                                                                                                                        |
 | `run.get`                                                              | viewer | One run with its live derivations, its summary, its requirements with their coverage, its `checks` and `check_runs`, its `code` (commits and pull requests), the decisions recorded under it, its live `state`, whether it is the caller's `own`, its `intents` and whether they expired (`intents_expired`), the `questions` it asked, and on the caller's own run `visible_to` and `cwd`.                                                                                                                       |
 | [`run.active`](../reference/operations/run.md#runactive)               | viewer | The runs of the namespace and of the `namespaces` named, each with its state, reason, checks and open questions, the caller's own first, filtered by `repos`, `states`, `mine`, `actors`, `clients` and `task_id`, with the presence of other namespaces' runs in `repos` and, with `my_repos`, the caller's repositories, and with `with_intents` each run's intents ([active runs](#active-runs)). Experimental.                                                                                                |
-| `run.list`                                                             | viewer | One page of runs, filtered by `agent`, `session_id`, `status`, `grade`, `q` and `memory_activity` (`with` keeps runs that relied on or wrote a memory or went off the record, `without` the others; filters apply before `limit`).                                                                                                                                                                                                                                                                                |
+| `run.list`                                                             | viewer | One page of runs, filtered by `agent`, `session_id`, `status`, `grade`, `q` and `memory_activity` (`with` keeps active runs, whose lists their close writes, and runs that relied on or wrote a memory or went off the record, `without` the others; filters apply before `limit`).                                                                                                                                                                                                                               |
 | [`run.reliance`](../reference/operations/run.md#runreliance)           | viewer | What a run was served, at which revisions, and what its client reported relying on, with one state per item, in the run's namespace and in the `namespaces` the call names ([what a run read](#what-a-run-read)).                                                                                                                                                                                                                                                                                                 |
 | [`run.revision_runs`](../reference/operations/run.md#runrevision_runs) | viewer | The revisions of one item that were served in a window, with the reads, MCP sessions and readers of each and the runs that read it, by grade and by reliance ([what an item's revisions were served to](#what-an-items-revisions-were-served-to)). Experimental.                                                                                                                                                                                                                                                  |
 | `run.compare_revisions`                                                | viewer | Two revisions of one item compared by the runs each was served: the runs by grade, the pass share with its 95% Wilson interval, the durations and the values of the run rows ([comparing two revisions](#comparing-two-revisions)). Experimental.                                                                                                                                                                                                                                                                 |
@@ -2574,7 +2658,7 @@ async with Agent(org="acme", namespace="support", agent="triage-bot") as agent:
         run.final_response = answer["answer"]
 
     replay = await agent.run.get(run.run_id)
-    print(replay["run"]["status"], replay["memories_written"], replay["recalled"])
+    print(replay["run"]["status"], replay["run"]["memories_written"], replay["recalled"])
 
     # Later, once the customer confirmed the answer was right:
     await agent.run.grade("pass", run_id=run.run_id, source="support-lead")
@@ -2646,8 +2730,10 @@ See [configuration: dedup and expiry](../reference/configuration.md#dedup-and-ex
   repository a pass, recorded in the last 30 days.
 - A key in `memories_used` that does not resolve to a live row earns nothing;
   `used_applied` in the response counts the ones that did.
-- `run.complete` is not idempotent. A retried completion double-counts usage events;
-  complete once. `run.retract_credit` cancels all of the run's credit, not only the copy.
+- A `run.complete` retried after the first one landed credits nothing it reported
+  ([one close a run](#one-close-a-run)). Only two closes that both read the run active
+  each credit what they report. `run.retract_credit` cancels all of the run's credit,
+  not only the copy.
 - The SDK's `run.scope` writes the ledger best-effort: a failed `run.complete` never
   masks the block's own exception, so a run whose completion failed stays `active`
   until [the server closes it](#a-run-its-client-never-completes).
@@ -2664,12 +2750,13 @@ See [configuration: dedup and expiry](../reference/configuration.md#dedup-and-ex
   them answers `match: "none"`.
 - `run.list` with `served_key` reads the newest 1,000 runs that were served the item,
   those served in the same second in the order of their ids.
-- `run.revision_runs` lists at most 50 revisions a call, reads a window of at most 190
-  days (30 by default), and reads at most 512 served pairs of version and content of
-  the item, the newest first. It takes at most 100 names in `run_namespaces` and lists
-  at most 50 runs a revision. Its read of the run rows grows with the run rows of the
-  namespaces read; past the ceiling of a caller-shaped read it is refused with 422 and
-  asks for fewer run namespaces or a shorter window.
+- `run.revision_runs` lists at most 50 revisions a call, reads a window of 30 days by
+  default and at most `retention_read_receipts_days`, and reads at most 512 served
+  pairs of version and content of the item, the newest first. It takes at most 100
+  names in `run_namespaces` and lists at most 50 runs a revision. Its read of the run
+  rows grows with the run rows of the namespaces read; past the ceiling of a
+  caller-shaped read it is refused with 422 and asks for fewer run namespaces or a
+  shorter window.
 - `run.compare_revisions` compares two revisions a call, over the same window, pairs and
   `run_namespaces` bounds. A task set takes at most 20 values of at most 256 characters
   for each field, and a side lists at most ten values of each.

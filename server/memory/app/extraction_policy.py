@@ -32,8 +32,10 @@ from server.core.errors import (
     IdentityIncompleteError,
     ValidationError,
 )
+from server.core.listed_names import quoted_name
 from server.core.polled_copy import PolledCopy
 from server.identity.app.org_admin import caller, one_org
+from server.identity.app.policy_gate import gate_row
 from server.identity.app.restricted_access import note_restricted_access
 from server.llm import customer
 from server.memory.api.models_extraction_policy import (
@@ -206,7 +208,7 @@ async def _check_namespace_cap(org: str, namespace: str) -> None:
         count = await repo.namespace_count(org)
     if count >= cap:
         raise ValidationError(
-            f"org {org!r} already has {count} namespace extraction policies, the most "
+            f"org {quoted_name(org)} already has {count} namespace extraction policies, the most "
             f"LOOM_EXTRACTION_POLICY_MAX_NAMESPACES allows ({cap}); "
             "extraction_policy.get with scope 'org' lists them; clear one, or set "
             "the rule in the org's policy"
@@ -233,21 +235,32 @@ async def handle_extraction_policy_get(input: ExtractionPolicyGetInput) -> Extra
     `org` also lists every namespace that holds a policy of its own; scope
     `namespace` answers the org's rules in `org_policy`, what was added for the
     namespace in `policy` and both in `effective`. Any other caller is refused,
-    the same way whatever namespace is named."""
+    the same way whatever namespace is named.
+
+    An admin of the namespace is admitted on that namespace: its history rules judge
+    the read before the rules are read (`policy_gate.gate_row`), and the call's ledger
+    row is filed there. The org's admin is admitted on the org and on no namespace, so
+    no namespace's rules judge that read."""
     org, namespace = _scope(input)
     # Cleared first, so a refusal is the server's only for a read these checks needed.
     fail_closed.reset()
-    admitted = await reads_rules(org, namespace) if namespace else await _org_admin(org)
-    if not admitted:
+    by_org = await _org_admin(org)
+    # The check that admits an admin of the namespace notes it as the namespace of the
+    # call's row. `reads_rules` notes none: the reports of other ops read through it.
+    if not by_org and not (
+        namespace and await row_in_scope(org, namespace, Role.ADMIN, files_row=True)
+    ):
         fail_closed.refused_unverified()
         raise AuthInsufficientError(_REFUSED)
-    if namespace:
+    await gate_row("extraction_policy.get")
+    if namespace and by_org:
+        # For a namespace a check noted, the transport writes this row (`gates.handled`).
         await _note_read(org, namespace)
     return await _output(org, namespace)
 
 
 async def _note_read(org: str, namespace: str) -> None:
-    """The audit row an admitted read of a restricted namespace's rules leaves. The note
+    """The audit row the org admin's read of a restricted namespace's rules leaves. The note
     reads the org's classification snapshot, which the org-level check never fills, so
     the classification is read here first: the row never depends on what an earlier
     request left in this process. A classification that cannot be read refuses, as the

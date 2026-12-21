@@ -162,7 +162,9 @@ def _start_refusal(e: BaseException, path: Path) -> ChdbUnavailable | None:
         return ChdbUnavailable(
             f"another process has {path} open: Loom Lite is already running there"
         )
-    if "embedded_keeper" in text or "Unknown option" in text:
+    # The driver includes the connection string, with embedded_keeper=1, in every
+    # open failure. Only an unrecognized option points to an older engine.
+    if "Unknown option" in text:
         return ChdbUnavailable(
             f"the installed chDB has no embedded Keeper: pip install 'chdb-core>={MIN_CHDB_CORE}'"
         )
@@ -397,26 +399,34 @@ class AsyncChdbClient:
 
         return await self._run(call, statement=statement)
 
-    async def query(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._call("query", *args, **kwargs)
+    async def query(self, *args: Any, external_data: Any = None, **kwargs: Any) -> Any:
+        return await self._call_reading("query", external_data, args, kwargs)
 
     async def command(self, *args: Any, external_data: Any = None, **kwargs: Any) -> Any:
+        return await self._call_reading("command", external_data, args, kwargs)
+
+    async def _call_reading(
+        self, name: str, external_data: Any, args: Any, kwargs: dict[str, Any]
+    ) -> Any:
         if external_data is None:
-            return await self._call("command", *args, **kwargs)
+            return await self._call(name, *args, **kwargs)
         _as_its_one_user(kwargs)
         kwargs["settings"], query_id = _with_query_id(kwargs.get("settings"))
         return await self._run(
-            functools.partial(self._command_with, external_data, args, kwargs),
+            functools.partial(self._with_tables, name, external_data, args, kwargs),
             statement=_Statement(query_id),
         )
 
-    def _command_with(self, external_data: Any, args: Any, kwargs: dict[str, Any]) -> Any:
-        """`command` reading `external_data`, which chDB does not take: each file is a
-        temporary table of its name in this connection's session while the statement runs."""
+    def _with_tables(self, name: str, external_data: Any, args: Any, kwargs: dict[str, Any]) -> Any:
+        """`query` or `command` reading `external_data`, which chDB does not take: each
+        file is a temporary table of its name in this connection's session while the
+        statement runs. They are made under the statement's settings without `readonly`:
+        chDB sets a command's settings on the session, and a session made read-only cannot
+        be set back."""
         from clickhouse_connect.driver.binding import quote_identifier
 
         client = self._client()
-        settings = kwargs.get("settings")
+        settings = {k: v for k, v in kwargs["settings"].items() if k != "readonly"}
         made: list[str] = []
         try:
             for file in external_data.files:
@@ -429,7 +439,7 @@ class AsyncChdbClient:
                 made.append(table)
                 insert = f"INSERT INTO {table} FORMAT {file.fmt or 'TabSeparated'}"
                 client.command(insert, data=file.data, settings=settings)
-            return client.command(*args, **kwargs)
+            return getattr(client, name)(*args, **kwargs)
         finally:
             self._release(client, made)
 

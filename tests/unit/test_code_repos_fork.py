@@ -237,6 +237,7 @@ async def test_a_candidate_not_named_on_github_is_asked_of_no_outside_service(
         "ssh://git@ssh.github.com:443/someone/ClickHouse.git",
         "github.com/someone/ClickHouse",
         "https://www.GitHub.com/someone/ClickHouse/",
+        "https://github.com/someone/ClickHouse.GIT",
     ],
 )
 @pytest.mark.asyncio
@@ -246,6 +247,27 @@ async def test_every_spelling_of_a_github_remote_is_asked(plane, github, candida
     rows = await _repos(repos=[candidate])
     assert [r.namespace for r in rows] == ["code-clickhouse"]
     assert rows[0].matched_via == "fork_of" and calls == ["someone/clickhouse"]
+
+
+def test_the_candidates_named_on_the_public_host_are_keyed_as_every_candidate_is() -> None:
+    """Fails when a URL on the public host whose `.git` is spelled in another letter
+    case is not a candidate the fork lookup is asked about, under the owner/name every
+    spelling of it is keyed by, or when a `user@host:path` remote on that host whose
+    first path part is digits is not one: in that form the digits are the owner, never
+    a port, so the remote names an owner/name on the host."""
+    from server.code.api.models_repos import CodeReposInput
+
+    def asked(*repos: str) -> list[str]:
+        return repos_mod._public_host_slugs(CodeReposInput(org=ORG, repos=list(repos)))
+
+    assert asked(_GH + "acme/api.GIT") == ["acme/api"]
+    assert asked(_GH + "acme/api.GIT", _GH + "acme/api.git", "git@github.com:acme/api") == [
+        "acme/api"
+    ]
+    assert asked("git@github.com:1234/api.git", "git@github.com:5678/api") == [
+        "1234/api",
+        "5678/api",
+    ]
 
 
 @pytest.mark.asyncio

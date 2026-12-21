@@ -1,7 +1,5 @@
-import type { MyNamespaceEntry, WhoAmI } from "../api";
-import { isServiceSubject } from "./grantSubject";
+import type { MyNamespaceEntry } from "../api";
 import { parseChTime } from "./chTime";
-import { hasPlatformAdminClaim } from "./role";
 import type { View } from "./state";
 
 /**
@@ -52,34 +50,6 @@ export const repoRoleWord = (role: string) => (role === "viewer" ? "reader" : ro
 /** A role as a namespace of `kind` names it, as the server's `role_word` does. */
 export const roleWord = (kind: string | undefined, role: string) => (kind === "code" ? repoRoleWord(role) : role);
 
-/** How the caller's token stands to a grant row on `ns` (`authz.claim_cap`). `claimed`: the
- *  token names `ns`, and a row there caps all it reaches. `uncapped`: it may reach what no row
- *  of its own caps, which the dashboard cannot see: platform authority (a platform admin reads
- *  a restricted repository), a `*` claim that does not name `ns` (none reads a restricted
- *  namespace), or a service account's (an `sa:` subject), which reads through its creator's
- *  live grant: a delegated token always (`authz._check_delegated`; every one a client holds
- *  has such a subject), and an account that inherits its creator's grants wherever its own
- *  row grants nothing live (`authz._grant_role`), which no token shows. The server reads a
- *  creator for no other subject, so a person's token is capped whatever its `sa` claim says
- *  (`loom mint-token` sets it unless told otherwise). */
-export function claimStanding(whoami: WhoAmI | null, ns: string): { claimed: boolean; uncapped: boolean } {
-  const unseen = hasPlatformAdminClaim(whoami) || isServiceSubject(whoami?.subject);
-  const named = whoami?.namespaces ?? [];
-  const names = named.includes(ns);
-  return { claimed: !unseen && names, uncapped: unseen || (!names && named.includes(WILDCARD_NAMESPACE)) };
-}
-
-/** What withdrawing a request leaves: a member keeps the role they hold, and anyone else had
- *  only the request. A token that names the namespace stays capped by the withdrawn row, which
- *  goes unsaid on a repository: one readable by its org admits the token before any row caps
- *  it. A repository's admins are its maintainers. */
-export const withdrawWords = ({ held, claimed = false, kind }: { held: boolean; claimed?: boolean; kind?: string }) => {
-  const admin = roleWord(kind, "admin");
-  return held
-    ? `Keeps your current access; the request just leaves the ${admin} queue.`
-    : `The ${admin}s stop seeing it.${claimed && kind !== "code" ? " Your token's access here does not come back: the withdrawn request still caps it." : ""} You can ask again any time.`;
-};
-
 /** A collection's name starts with this (server/core/principals.py COLLECTION_PREFIX). */
 export const COLLECTION_PREFIX = "col-";
 
@@ -108,7 +78,7 @@ export function isSelectableNamespace(m: Pick<MyNamespaceEntry, "namespace" | "k
 }
 
 /** The server's `kind` for `namespace`, from the membership rows the app holds (list_mine's,
- *  plus the rows platform reach added); undefined when the rows do not name it (or were
+ *  plus the rows reach added: `reachedNamespaces`); undefined when the rows do not name it (or were
  *  never loaded). */
 export function kindOf(
   namespace: string,
@@ -156,7 +126,6 @@ const PICKED_NAMESPACE_VIEWS: ReadonlySet<View> = new Set<View>([
   "graph",
   "admin:review_queue",
   "admin:policies",
-  "admin:legal_holds",
   "admin:suites",
 ]);
 
@@ -187,10 +156,11 @@ export function withReached(rows: MyNamespaceEntry[], reached: readonly MyNamesp
 }
 
 /** Whether a link may open `namespace`, from what the picker lists: a claim names it, or an
- *  active row of `mine` does: a grant, a live claim's token row, or a row platform reach
- *  added (`reachedNamespaces` in the store). A pending request reads nothing, and without
- *  rows (list_mine failed) only the claims count. A token whose claim is `*` reads more than
- *  it lists; like the picker, a link to a namespace it does not list finds no access. */
+ *  active row of `mine` does: a grant, a live claim's token row, or a row reach added
+ *  (`reachedNamespaces` in the store). A pending request reads nothing, and without
+ *  rows (list_mine failed) only the claims count. A token the server admits past its claim
+ *  and grants (`readsOrg`: an org or platform admin, a `*` claim) reads more than it lists:
+ *  boot asks namespace.get for its link (`reachAtBoot`), which adds the row. */
 export function canReadNamespace(
   namespace: string,
   claims: readonly string[],

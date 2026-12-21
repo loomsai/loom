@@ -1,8 +1,8 @@
 """The mark notes of a document drafted from code, in process against ClickHouse: while
 its live text is the drafted text, a code mark's note names the command that drafts it
 again, in the trunk or with `--namespace` outside it; once a person edits the text, the
-note names knowledge.upsert. The decision mark's half is written after a named skip,
-which goes once decision marks are opened. Skips without LOOM_CH_HOST (house rule)."""
+note names knowledge.upsert; a decision mark's note names the redraft and asks for a
+confirm after publishing. Skips without LOOM_CH_HOST (house rule)."""
 
 from __future__ import annotations
 
@@ -101,7 +101,6 @@ async def test_outside_the_trunk_names_the_namespace(space: _Space) -> None:
 
 
 async def test_decision_mark_names_the_redraft(space: _Space) -> None:
-    pytest.skip("decision marks are not opened yet")
     from server.knowledge.app import decision_link_pass
     from tests.integration.test_code_draft_doc import _record
 

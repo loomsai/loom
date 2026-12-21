@@ -2,7 +2,7 @@
 
 Verifies:
   - user_id erasure deletes memory + memory_embeddings, leaving no tombstone; scrubs
-    agent_events
+    agent_events, the rows whose audience names the user included
   - user_id erasure deletes the exposure rows of the user's reads
   - other users' data is untouched
   - audit_log gets erasure.started + erasure.completed rows with chain
@@ -26,6 +26,8 @@ import uuid
 from pathlib import Path
 
 import pytest
+
+from server.erasure.app import saga_steps
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
@@ -175,6 +177,45 @@ async def test_user_id_erasure_scrubs_agent_events(admin_agent, ch_client) -> No
         parameters={"u": target},
     ).result_rows
     assert int(rows[0][0]) == 0, "user_id should have been scrubbed from agent_events"
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_user_id_erasure_scrubs_the_audience_that_names_the_user(
+    admin_agent, ch_client
+) -> None:
+    """A ledger row whose answer reached the user (`audience = user:<id>`) reads
+    `<erased>` there after the user's erasure and keeps its caller's user_id; a row
+    answered to another user keeps its audience."""
+    ns = admin_agent.namespace
+    caller = f"cal-{uuid.uuid4().hex[:6]}"
+    target, other = f"dana-{uuid.uuid4().hex[:6]}", f"eli-{uuid.uuid4().hex[:6]}"
+    requests = {who: uuid.uuid4().hex for who in (target, other)}
+    for who, request_id in requests.items():
+        ch_client.command(
+            "INSERT INTO loom.agent_events (ts, org, namespace, agent, user_id, session_id, "
+            "operation, request_id, latency_ms, success, kind, audience) VALUES "
+            "(now64(3), 'erasure-test-org', {ns:String}, 'bot', {caller:String}, '-', "
+            "'memory.ask', {request:String}, 10, true, 'request', {audience:String})",
+            parameters={
+                "ns": ns,
+                "caller": caller,
+                "request": request_id,
+                "audience": f"user:{who}",
+            },
+        )
+
+    await admin_agent.erasure.request_user_id(target, requester="ops@x.com")
+
+    rows = dict(
+        ch_client.query(
+            "SELECT request_id, (user_id, audience) FROM loom.agent_events "
+            "WHERE org = 'erasure-test-org' AND request_id IN {ids:Array(String)}",
+            parameters={"ids": list(requests.values())},
+        ).result_rows
+    )
+    assert rows[requests[target]] == (caller, "<erased>")
+    assert rows[requests[other]] == (caller, f"user:{other}")
 
 
 @pytest.mark.slow
@@ -629,6 +670,7 @@ async def test_a_reporter_s_erasure_removes_the_draft_of_their_report(
     from server.memory.domain.definitions import CURATOR_DRAFT_KIND
     from server.memory.workers import curator as worker
     from server.tasks.domain.session_runs import PASS_AGENT
+    from tests.integration import _knowledge_reports
     from tests.integration._curator import _Org
     from tests.integration.test_curator_pass import (
         CASES,
@@ -661,13 +703,8 @@ async def test_a_reporter_s_erasure_removes_the_draft_of_their_report(
             waiting, rejected, accepted = [
                 await _report(org, team, case["problem"], rita) for case in cases
             ]
-            scope = {"org": org.org, "ns": team}
-            filed_by = ch_client.query(
-                "SELECT DISTINCT reporter FROM loom.knowledge_reports FINAL"
-                " WHERE org = {org:String} AND namespace = {ns:String}",
-                parameters=scope,
-            ).result_rows
-            assert [r[0] for r in filed_by] == [reporter]
+            filed_by = await _knowledge_reports.held(ch_client, org.org, "reporter", team)
+            assert filed_by == [(reporter,)] * len(cases)
 
             assert (await worker.run_pass())["failed"] == 0
             drafts = {row[3]: row for row in await _held_drafts(ch_client, org, team)}
@@ -722,12 +759,7 @@ async def test_a_reporter_s_erasure_removes_the_draft_of_their_report(
             assert result["census"]["loom.learnings_queue"] == 0
             assert result["census"]["loom.knowledge_reports"] == 0
 
-            reports = ch_client.query(
-                "SELECT count() FROM loom.knowledge_reports"
-                " WHERE org = {org:String} AND namespace = {ns:String}",
-                parameters=scope,
-            ).result_rows
-            assert reports[0][0] == 0
+            assert await _knowledge_reports.held(ch_client, org.org, "report_id", team) == []
             # The waiting draft left with its report; a decided one keeps its decision
             # and holds no text.
             left = {
@@ -815,13 +847,18 @@ async def test_a_session_erasure_removes_one_session_and_keeps_its_facts(
     )
     assert out["status"] == "completed", out
     assert out["residue_count"] == 0 and out["verified_at"]
-    assert [s["step"] for s in out["steps"]] == [
+    # The Postgres authority's own steps run under that authority only.
+    named = (
+        "pg_cell_jobs.delete",
+        "pg_threads.delete",
+        "pg_conversation_states.delete",
         "conversations.tombstone",
         "raw_evidence.delete",
         "link_suggestions.delete",
         "run_ledger.delete",
         "instance_transfers.drop",
-        "verify.residue",
-    ]
+    )
+    ran = [name for name, _ in saga_steps.authority_steps(tuple((n, None) for n in named))]
+    assert [s["step"] for s in out["steps"]] == [*ran, "verify.residue"]
     assert _session_rows(ch_client, ns) == {"conversations:s2": 1, "memory_evidence:s2": 1}
     assert (await admin_agent.memory.get("fact"))["value"] == {"likes": "tea"}

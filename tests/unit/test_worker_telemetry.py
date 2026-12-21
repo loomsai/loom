@@ -217,31 +217,44 @@ async def test_supervisor_publishes_consecutive_failures() -> None:
     genai.set_identity()
 
 
+class _Gauge:
+    def __init__(self) -> None:
+        self.values: list[int] = []
+
+    def set(self, value: int) -> None:
+        self.values.append(value)
+
+
 @pytest.mark.asyncio
 async def test_a_stopped_supervisor_exports_a_zero_streak_and_no_tier_sweep(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A process that lost the lease runs no more passes: its streak would stay at 3
-    while the new holder passes, and its last tier sweeps would stay what they were."""
+    while the new holder passes, its last tier sweeps would stay what they were, and its
+    count of unsafe live sources would keep the alert firing."""
     from server.workers import supervisor as sv
     from server.workers.registry import WorkerSpec
 
     async def _never() -> None:
         await asyncio.Event().wait()
 
+    unsafe = _Gauge()
     monkeypatch.setattr(metrics_gauges, "_worker_failure_streaks", {})
     monkeypatch.setattr(metrics_gauges, "_code_tier_sweeps", {})
+    monkeypatch.setattr(metrics, "_live_registrations_unsafe", unsafe)
     spec = WorkerSpec("flaky", 60, _never)
     monkeypatch.setattr(sv, "enabled_workers", lambda: [spec])
     sup = sv.WorkerSupervisor()
     sup.start_all()
     metrics_gauges.set_worker_consecutive_failures("flaky", 3)
     metrics_gauges.set_code_tier_sweep("python", all_s=60.0, active_s=40.0)
+    metrics.set_live_registrations_unsafe(2)
 
     await sup.stop_all(drain_timeout_s=1)
 
     assert metrics_gauges.worker_consecutive_failures() == {"flaky": 0}
     assert metrics_gauges.code_tier_sweeps() == {}
+    assert unsafe.values == [2, 0]
 
 
 def test_consecutive_failures_gauge_reads_the_streaks(monkeypatch: pytest.MonkeyPatch) -> None:

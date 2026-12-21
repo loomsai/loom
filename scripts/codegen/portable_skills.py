@@ -84,6 +84,11 @@ EDITS: dict[str, tuple[Edit, ...]] = {
             "nothing\nto read first; a Loom defect is `improve-loom-for-my-repo`.",
             "nothing\nto read first.",
         ),
+        # `loom_decision_record` is a tool only in the coding listing the plugin selects.
+        Edit(
+            "(`decision.record` is the tool\n`loom_decision_record`)",
+            "(`memory.set` is the tool\n`loom_memory_set`)",
+        ),
         # Without the plugin no session start names the trunk or, under Codex, the run.
         Edit(
             "trunk code namespace (the session\n",
@@ -108,8 +113,8 @@ EDITS: dict[str, tuple[Edit, ...]] = {
             "If the user asks you not to remember something or not to use memory, give\n",
             until="says so.\n\n",
         ),
-        # Capture review holds what the plugin's session capture writes.
-        Edit('- Memories waiting for review (capture review): "Review" in reference.md.\n'),
+        # Capture review and suggestions are reviewed through the plugin's script.
+        Edit('- Memories and suggestions waiting for review: "Review" in reference.md.\n'),
     ),
     "loom-memory/reference.md": (
         Edit(
@@ -117,7 +122,8 @@ EDITS: dict[str, tuple[Edit, ...]] = {
             "run `namespace.audit` and show the owner its\n"
             "findings before any rework: `memory.move` keeps an old key readable\n"
             "through a redirect. When the namespace is being used as an object store,\n"
-            "`context.pack` carries a `namespace_health` block.",
+            "a `context.pack` that reads the whole namespace carries a\n"
+            "`namespace_health` block; one narrowed to one user or session carries none.",
             until="both point at `/loom-optimize`.",
         ),
         Edit(" The plugin's `LOOM_PROJECT_SCOPE=tag` mode relies on this."),

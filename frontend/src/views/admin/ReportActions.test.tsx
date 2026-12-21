@@ -132,6 +132,20 @@ const correction = (over: Partial<CorrectionRow> = {}): CorrectionRow => ({
   updated_at: "2026-11-03T11:00:00Z",
   ...over,
 });
+/** The reads of the report queue: `queue` those of the list behind the dialog, `names` those
+ *  an opened report with related reports makes, of every state, for their names. */
+const reads = () => {
+  const calls = vi.mocked(listReports).mock.calls;
+  return {
+    queue: calls.filter(([, opts]) => opts.states.length > 0).length,
+    names: calls.filter(([, opts]) => opts.states.length === 0).length,
+  };
+};
+/** rep-2 where a link names it: by what it is about. */
+const REP_2 = "Incorrect: refund-window";
+/** rep-0, which the report queue does not list: the head of its id. */
+const REP_0 = "Report rep-0";
+
 /** The status region that says `text`, if one does. */
 const statusLine = (dialog: HTMLElement, text: string) =>
   within(dialog)
@@ -186,13 +200,15 @@ function pendingRead() {
 }
 type PendingRead = ReturnType<typeof pendingRead>;
 const NOT_ALLOWED = () => refused(403, "AUTH_INSUFFICIENT", "knowledge.reports.update needs admin on team");
-/** The Reports tab with rep-1 open from the address, its list and its dialog read. */
+/** The Reports tab with rep-1 open from the address, its list and its dialog read, and the
+ *  names of its related reports when it has some. */
 async function openInTab(): Promise<HTMLElement> {
   window.history.replaceState(null, "", `${TAB}&report=rep-1`);
   render(<ReportsPanel />);
   const dialog = await screen.findByRole("dialog", { name: "Problem report" });
   await within(dialog).findByRole("group", { name: "Report actions" });
-  await waitFor(() => expect(listReports).toHaveBeenCalledTimes(1));
+  const names = (held["rep-1"].related ?? []).length > 0 ? 1 : 0;
+  await waitFor(() => expect(reads()).toEqual({ queue: 1, names }));
   return dialog;
 }
 
@@ -356,8 +372,8 @@ describe("acting on an opened report", () => {
     window.history.replaceState(null, "", `${TAB}&report=rep-1`);
     render(<ReportsPanel />);
     const dialog = await screen.findByRole("dialog", { name: "Problem report" });
-    await within(dialog).findByRole("button", { name: "rep-0" });
-    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(1));
+    await within(dialog).findByRole("button", { name: REP_0 });
+    await waitFor(() => expect(reads()).toEqual({ queue: 1, names: 1 }));
     await userEvent.click(button(dialog, "Link a related report"));
     const field = within(dialog).getByRole("textbox", { name: "Report id" });
     expect(field).toHaveFocus();
@@ -365,18 +381,20 @@ describe("acting on an opened report", () => {
     expect(button(dialog, "Link report")).toBeDisabled();
     await userEvent.type(field, " rep-2 ");
     await userEvent.click(button(dialog, "Link report"));
-    expect(await within(dialog).findByRole("button", { name: "rep-2" })).toBeVisible();
-    expect(button(dialog, "rep-0")).toBeVisible();
+    expect(await within(dialog).findByRole("button", { name: REP_2 })).toBeVisible();
+    expect(button(dialog, REP_0)).toBeVisible();
     expect(vi.mocked(updateReport).mock.calls).toEqual([[SCOPE, "rep-1", { related: ["rep-2"], expected_version: 4 }]]);
     expect(vi.mocked(toast).mock.calls).toEqual([["Linked", "ok"]]);
     expect(within(dialog).queryByRole("textbox", { name: "Report id" })).toBeNull();
-    // The list behind the dialog is read again once.
-    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
+    // The list behind the dialog is read again once; the names read when the report opened
+    // name the report linked since.
+    await waitFor(() => expect(reads()).toEqual({ queue: 2, names: 1 }));
 
-    await userEvent.click(button(dialog, "rep-2"));
+    await userEvent.click(button(dialog, REP_2));
     expect(await screen.findByText("The same, on another page.")).toBeVisible();
     expect(query("report")).toBe("rep-2");
-    expect(listReports).toHaveBeenCalledTimes(2);
+    // rep-2 has no related report: nothing more is read for names.
+    expect(reads()).toEqual({ queue: 2, names: 1 });
   });
 
   // Fails when the form closes or loses its text, the links on screen change, or the refusal
@@ -393,7 +411,7 @@ describe("acting on an opened report", () => {
       expect(alertLine(dialog)).toHaveTextContent("Couldn't link the report: related report 'rep-9' was not found."),
     );
     expect(within(dialog).getByRole("textbox", { name: "Report id" })).toHaveValue("rep-9");
-    expect(button(dialog, "rep-0")).toBeVisible();
+    expect(button(dialog, REP_0)).toBeVisible();
     expect(within(dialog).queryByRole("button", { name: "rep-9" })).toBeNull();
     // The report on screen is the one read before: nothing changed, so nothing is read again.
     expect(getReport).toHaveBeenCalledTimes(1);
@@ -499,7 +517,7 @@ describe("acting on an opened report", () => {
   it("warns in the dismiss form and the resolve dialog while a correction is open", async () => {
     vi.mocked(listCorrections).mockResolvedValue({ items: [correction()] });
     const dialog = await open();
-    await within(dialog).findByRole("link", { name: "Open correction cor-0123456789abcdef0123-01" });
+    await within(dialog).findByRole("link", { name: "Correction · Open" });
     await userEvent.click(button(dialog, "Dismiss"));
     expect(statusLine(dialog, DISMISS_LEAVES_OPEN)).toBeVisible();
     expect(within(dialog).queryByRole("alert")).toBeNull();
@@ -515,7 +533,7 @@ describe("acting on an opened report", () => {
           vi.mocked(listCorrections).mockResolvedValue({
             items: [correction({ state: "closed", result: "awaiting_review", plan_state: "awaiting_review" })],
           }),
-        "Plan ready, Awaiting review",
+        "Correction · Plan ready, Awaiting review",
       ],
       [
         () => vi.mocked(listCorrections).mockRejectedValue(refused(503, "BACKEND_UNAVAILABLE", "the store is down")),
@@ -616,7 +634,7 @@ describe("acting on an opened report", () => {
   it("has no accessibility violation with a form open", async () => {
     vi.mocked(listCorrections).mockResolvedValue({ items: [correction()] });
     const dialog = await open({ state: "needs_evidence", filed_by_me: true, target_readable: false });
-    await within(dialog).findByRole("link", { name: "Open correction cor-0123456789abcdef0123-01" });
+    await within(dialog).findByRole("link", { name: "Correction · Open" });
     await userEvent.click(button(dialog, "Dismiss"));
     // The notice of the open correction stands over the form's field.
     expect(statusLine(dialog, DISMISS_LEAVES_OPEN)).toBeVisible();
@@ -878,7 +896,7 @@ describe("acting on an opened report", () => {
     expect(updateReport).toHaveBeenCalledTimes(1);
     expect(toast).not.toHaveBeenCalled();
     // The list still held the report: it is read again once.
-    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(reads()).toEqual({ queue: 2, names: 0 }));
   });
 
   // Fails when the list behind the dialog keeps what it showed before another person's
@@ -892,7 +910,7 @@ describe("acting on an opened report", () => {
     await userEvent.click(button(dialog, "Take"));
     await waitFor(() => expect(offered(dialog)).toContain("Release"));
     expect(alertLine(dialog)).toHaveTextContent(CHANGED_ELSEWHERE);
-    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(reads()).toEqual({ queue: 2, names: 0 }));
     expect(updateReport).toHaveBeenCalledTimes(1);
   });
 
@@ -955,14 +973,14 @@ describe("acting on an opened report", () => {
     vi.mocked(updateReport).mockImplementationOnce(() => write.promise);
     await userEvent.click(button(dialog, "Take"));
     expect(button(dialog, "Take")).toHaveAttribute("aria-busy", "true");
-    await userEvent.click(button(dialog, "rep-2"));
+    await userEvent.click(button(dialog, REP_2));
     expect(await screen.findByText("The same, on another page.")).toBeVisible();
     const other = screen.getByRole("dialog", { name: "Problem report" });
     expect(button(other, "Take")).not.toHaveAttribute("aria-busy");
 
     held["rep-1"] = { ...held["rep-1"], state: "taken", version: 5 };
     await act(async () => answer(write));
-    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(lists));
+    await waitFor(() => expect(reads()).toEqual({ queue: lists, names: 1 }));
     expect(toast).not.toHaveBeenCalled();
     expect(within(other).queryByRole("alert")).toBeNull();
     expect(within(other).getByText("The same, on another page.")).toBeVisible();
@@ -988,7 +1006,7 @@ describe("acting on an opened report", () => {
 
     held["rep-1"] = { ...held["rep-1"], state: "taken", version: 5 };
     await act(async () => answer(write));
-    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(lists));
+    await waitFor(() => expect(reads()).toEqual({ queue: lists, names: 0 }));
     expect(toast).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
@@ -1051,11 +1069,11 @@ describe("acting on an opened report", () => {
     await userEvent.click(button(dialog, "Take"));
     const next = pendingRead();
     vi.mocked(getReport).mockImplementationOnce(() => next.promise);
-    await userEvent.click(button(dialog, "rep-2"));
+    await userEvent.click(button(dialog, REP_2));
     await waitFor(() => expect(query("report")).toBe("rep-2"));
 
     await act(async () => write.settle({ report_id: "rep-1", state: "taken", version: 5 }));
-    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(reads()).toEqual({ queue: 2, names: 1 }));
     await act(async () => next.settle({ found: true, report: { ...held["rep-2"] } }));
     expect(await screen.findByText("The same, on another page.")).toBeVisible();
   });
@@ -1068,7 +1086,7 @@ describe("acting on an opened report", () => {
     const dialog = await screen.findByRole("dialog", { name: "Problem report" });
     await userEvent.click(await within(dialog).findByRole("button", { name: "Dismiss" }));
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Why is this dismissed?" }), "Not a problem.");
-    await userEvent.click(button(dialog, "rep-2"));
+    await userEvent.click(button(dialog, REP_2));
     expect(await screen.findByText("The same, on another page.")).toBeVisible();
     expect(screen.queryByRole("textbox")).toBeNull();
   });
@@ -1100,7 +1118,7 @@ describe("resolving an opened report", () => {
     ]);
     expect(vi.mocked(toast).mock.calls).toEqual([["Resolved", "ok"]]);
     expect(getReport).toHaveBeenCalledTimes(2);
-    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(reads()).toEqual({ queue: 2, names: 0 }));
     await waitFor(() => expect(within(dialog).getByRole("group", { name: "Report actions" })).toHaveFocus());
   });
 

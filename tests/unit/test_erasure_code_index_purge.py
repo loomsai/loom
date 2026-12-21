@@ -1,7 +1,7 @@
 """A namespace-scope erasure of a code namespace purges the
 repository index. The step reads the code tables from the live schema and
 runs them through the saga's count-then-mutate (DELETE in every mode,
-lightweight on the two content tables, awaited by tag); every table it purges
+lightweight on the three content tables, awaited by tag); every table it purges
 is a census row the step owns, bar the one a refreshable view rebuilds, and the
 static tuple is held to the schema. CH-free."""
 
@@ -108,7 +108,8 @@ def test_a_memory_namespace_pays_one_count_per_table_and_issues_nothing() -> Non
 
 def test_the_step_is_in_the_namespace_saga_and_owns_the_content_tables() -> None:
     names = [name for name, _ in saga_steps._LATE_STEPS_NS]
-    assert names[-1] == "code_index.purge"
+    # the vocabulary refs anchored in the code namespace leave right after its index
+    assert names[-2:] == ["code_index.purge", "ontology_code_refs.purge"]
     assert "code_index.purge" not in {name for name, _ in saga_steps._LATE_STEPS_USER}
     owners = erasure_census.step_owners("namespace")
     assert set(owners["code_index.purge"]) == set(erasure_census.CODE_INDEX_TABLES)
@@ -151,6 +152,7 @@ def test_the_static_table_set_matches_the_schema() -> None:
     assert censused & erasure_mutations.LIGHTWEIGHT_PURGE_TABLES == {
         "loom.code_chunks",
         "loom.code_summaries",
+        "loom.code_paths_parts",
     }
     assert (
         not set(erasure_census.STEP_ONLY_TABLES["code_index.purge"])

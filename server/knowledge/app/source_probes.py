@@ -12,14 +12,17 @@ token's scopes and each channel's state, which it answers rather than raising.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from server.clients import upstream_draw
 from server.clients._checked_access import CheckedAccess, Credential
 from server.knowledge.domain import slack as slack_domain
 from server.knowledge.domain.sources import (
     SAMPLE_ITEMS,
+    channel_items,
     include_in,
     include_mime_types,
     item_ids,
@@ -89,9 +92,9 @@ class CredentialRefused(Exception):
 
 def sample(items: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     """The items a probe checks: all of them, or the SAMPLE_ITEMS added last. Every
-    channel of a slack source (at most 50): whether each may be read at all is the
-    probe's answer."""
-    return items if kind == "slack" else items[-SAMPLE_ITEMS:]
+    channel item of a slack source (at most 50): whether each may be read at all is the
+    probe's answer; its follow item's channels are checked by each sync turn."""
+    return channel_items(items) if kind == "slack" else items[-SAMPLE_ITEMS:]
 
 
 async def _check_gdrive_item(
@@ -354,17 +357,19 @@ def _slack_refusal(e: Exception) -> Exception:
     return e
 
 
-async def _slack_status(token: str, channel: str) -> tuple[str, str]:
+async def _slack_status(token: str, channel: str, *, private: bool) -> tuple[str, str]:
     """One channel's name and status; a channel Slack does not show the app, or shows
-    only as a private one, is a status, never a refusal."""
+    only as a private one, is a status, never a refusal. `private`: the source reads
+    private channels, whose token holds their scopes; Slack answers a private channel the
+    app is not in as one that does not exist, so there that answer asks for the app."""
     from server.clients import slack
 
     try:
-        info = await slack.channel_info(token, channel, paced=False)
+        info = await slack.channel_info(token, channel)
     except slack.ChannelNotFound:
-        return "", "channel_not_found"
+        return "", "not_in_channel" if private else "channel_not_found"
     except slack.MissingScope as e:
-        if not e.needed.startswith("groups:"):
+        if private or not e.needed.startswith("groups:"):
             raise
         return "", "channel_private"
     status = slack_domain.channel_status(
@@ -372,13 +377,21 @@ async def _slack_status(token: str, channel: str) -> tuple[str, str]:
         external=info.is_external,
         archived=info.is_archived,
         member=info.is_member,
+        private_source=private,
+        mpim=info.is_mpim,
     )
     return info.name, status
 
 
 async def _probe_slack(
-    items: list[dict[str, Any]], config: dict[str, Any], credential: Credential
+    items: list[dict[str, Any]],
+    config: dict[str, Any],
+    credential: Credential,
+    *,
+    private: bool = False,
 ) -> Probe:
+    """A slack source's probe; `private`: a source of private channels, whose token's
+    private scopes are checked, and its channels as private ones."""
     from server.clients import slack
 
     if not isinstance(credential, str):
@@ -387,11 +400,11 @@ async def _probe_slack(
 
     async def status_of(channel: str) -> tuple[str, str]:
         async with gate:
-            return await _slack_status(token, channel)
+            return await _slack_status(token, channel, private=private)
 
     try:
         token = slack.parse_credential(credential)
-        auth = await slack.auth_test(token)
+        auth = await slack.auth_test(token, private=private)
         team = str(config.get("team_id") or "")
         if team and team != auth.team_id:
             raise CredentialRefused(
@@ -399,8 +412,12 @@ async def _probe_slack(
                 detail={"reason": "other_workspace"},
             )
         ids = [str(i["id"]) for i in items]
-        async with asyncio.TaskGroup() as group:
-            checks = [group.create_task(status_of(i)) for i in ids]
+        # The channel checks go out together, as one request's, so a check of every
+        # channel answers within the probe's bound; the source's later calls of the
+        # method wait until the rate has paid them back.
+        with upstream_draw.step(batch=len(ids)):
+            async with asyncio.TaskGroup() as group:
+                checks = [group.create_task(status_of(i)) for i in ids]
     except ExceptionGroup as failed:
         raise _slack_refusal(failed.exceptions[0]) from None
     except slack.VendorError as e:
@@ -436,14 +453,21 @@ async def probe(
     credential: Credential,
     *,
     items: list[dict[str, Any]],
+    private: bool = False,
 ) -> Probe:
     """The kind's probe of `items`, with the options `config` holds (`include`, a
     recording's provider and ids), bounded by LOOM_KNOWLEDGE_SOURCE_PROBE_TIMEOUT_S as a
-    whole."""
+    whole, its waits for the upstream budget included. `private`: a slack source of
+    private channels (`_probe_slack`); no other kind takes it."""
+    if private and kind != "slack":
+        raise ValueError(f"a {kind} source has no private channels to probe")
     limit = float(settings.knowledge_source_probe_timeout_s)
     try:
         async with asyncio.timeout(limit):
-            return await PROBES[kind](items, config, credential)
+            with upstream_draw.step(deadline=time.monotonic() + limit):
+                if private:
+                    return await _probe_slack(items, config, credential, private=True)
+                return await PROBES[kind](items, config, credential)
     except TimeoutError:
         raise SourceUnreachable(f"the source did not answer within {limit:g} s") from None
 
@@ -462,7 +486,8 @@ async def resolve(
     limit = float(settings.knowledge_source_probe_timeout_s)
     try:
         async with asyncio.timeout(limit):
-            found = await linear.project_ids(credential, slugs)
+            with upstream_draw.step(deadline=time.monotonic() + limit):
+                found = await linear.project_ids(credential, slugs)
     except TimeoutError:
         raise SourceUnreachable(f"the tracker did not answer within {limit:g} s") from None
     except linear.CredentialRefused:

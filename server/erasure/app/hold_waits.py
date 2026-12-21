@@ -1,8 +1,8 @@
 """The documents an erasure skipped because a legal hold covered them: recorded by the
 saga's `erasure_hold_waits.record` step, shown to the admins of their namespaces on
-`erasure.status` and `erasure.list`, and finished by the release leg once no active hold
-covers them (`run_released`), which runs the erasure's document steps for exactly those
-documents. docs/architecture/legal-holds.md, "Erasures and legal holds".
+`erasure.request`, `erasure.status` and `erasure.list`, and finished by the release leg
+once no active hold covers them (`run_released`), which runs the erasure's document steps
+for exactly those documents. docs/architecture/legal-holds.md, "Erasures and legal holds".
 """
 
 from __future__ import annotations
@@ -25,7 +25,11 @@ from server.core import ch
 from server.core.errors import HoldsUnreadableError, OverloadedError
 from server.core.logging_config import log_value
 from server.erasure.domain.held_scope import ERASABLE_PAGE, FilterOverflow
-from server.erasure.domain.scopes import HOLD_WAITS_MIGRATION, parse_namespace_list
+from server.erasure.domain.scopes import (
+    HOLD_WAITS_MIGRATION,
+    parse_namespace_list,
+    speaker_fence_of,
+)
 from server.erasure.store import census, steps_held
 from server.erasure.store import hold_waits as store
 from server.erasure.store.mutations import (
@@ -89,10 +93,12 @@ async def record_waits(
     turns: Mapping[str, int] | None = None,
     source_names: Mapping[str, str] | None = None,
     reopen_done: bool = False,
+    decision_keys: Mapping[str, Collection[str]] | None = None,
 ) -> int:
     """One `waiting` row per address of `held` (address -> the holds covering it now),
     each version above the stored one. An address whose row of this erasure is `done`
-    stays done unless `reopen_done`. The rows written."""
+    stays done unless `reopen_done`. A row keeps the decision keys it holds, and gains
+    those `decision_keys` gives its address. The rows written."""
     if not held:
         return 0
     stored = await store.stored_rows(org, namespace, erasure_id, sorted(held))
@@ -118,6 +124,9 @@ async def record_waits(
                 "hold_ids": sorted(set(hold_ids)),
                 "turns": int((turns or {}).get(uri, 0)),
                 "suppression_entry": suppression_entry,
+                "decision_keys": sorted(
+                    {*_decision_keys(old), *(decision_keys or {}).get(uri, ())}
+                ),
                 "state": WAITING,
                 "created_at": old["created_at"] if old is not None else now,
                 "finished_at": None,
@@ -126,6 +135,34 @@ async def record_waits(
         )
     await store.write(rows)
     return len(rows)
+
+
+def _decision_keys(row: Mapping[str, Any] | None) -> tuple[str, ...]:
+    return tuple(row.get("decision_keys") or ()) if row is not None else ()
+
+
+async def waiting_decision_keys(
+    org: str, namespace: str, erasure_id: str, uri: str
+) -> tuple[str, ...]:
+    """The decision keys the erasure's waiting row for `uri` names: those a purge for its
+    document may have left unconfirmed; none for a done row, whose release confirmed them."""
+    row = (await store.stored_rows(org, namespace, erasure_id, [uri])).get(uri)
+    return _decision_keys(row) if row is not None and row["state"] == WAITING else ()
+
+
+async def note_decision_keys(row: dict[str, Any], keys: Collection[str]) -> None:
+    """Write a new version of a waiting row that names `keys` too: the decisions a purge
+    for its document must confirm before the row is done. Written before that purge,
+    which deletes their heads first, so no read finds an unconfirmed one again. The row
+    given takes the new keys and version in place, so the `done` version a runner's
+    caller writes from it outranks this one. Nothing is written when the row names every
+    key already."""
+    known = _decision_keys(row)
+    if set(keys) <= set(known):
+        return
+    row["decision_keys"] = sorted({*known, *keys})
+    row["version"] = max(time.time_ns(), int(row["version"]) + 1)
+    await store.write([{**row, "erasure_id": uuid.UUID(str(row["erasure_id"]))}])
 
 
 # ---- The request gate ----
@@ -170,8 +207,9 @@ async def require_holds_rollout(org: str, scope_type: str, scope_value: str) -> 
 async def admin_namespaces(org: str, namespaces: Sequence[str]) -> set[str] | None:
     """Of `namespaces`, those whose legal holds the caller may read: an org-wide admin
     reads the ones its org-wide view admits (not a restricted namespace it holds no grant
-    and claim for, nor a collection it may not read); anyone else the ones it
-    administers. None when an org-wide admin's view cannot be classified."""
+    and claim for, a repository an org admin's reach does not cover, nor a collection it
+    may not read); anyone else the ones it administers. None when an org-wide admin's
+    view cannot be classified."""
     names = sorted(set(namespaces))
     auth = auth_context.current_auth()
     if auth is None:
@@ -200,7 +238,7 @@ async def holds_partial(
     auth = auth_context.current_auth()
     if auth is None:
         return False
-    if scope_type in ("namespace", "namespace_list"):
+    if scope_type in ("namespace", "namespace_list", "speaker"):
         return any(ns not in admitted for ns in _scope_namespaces(scope_type, scope_value))
     if scope_type != "user_id":
         return False
@@ -214,6 +252,11 @@ def _scope_namespaces(scope_type: str, scope_value: str) -> list[str]:
         return [scope_value]
     if scope_type == "namespace_list":
         return parse_namespace_list(scope_value)
+    if scope_type == "speaker":
+        try:  # the stored form, or the fence form a ledger page reads
+            return list(speaker_fence_of(scope_value).namespaces)
+        except ValueError:
+            return []
     return []
 
 
@@ -247,10 +290,12 @@ def _keeper(name: str, stored: Sequence[int], held: HeldSet | None) -> int | Non
 
 def _read_apart(held: HeldSet, names: Collection[str]) -> bool:
     """Whether a waiting document of the namespace may be kept otherwise than through the
-    source it recorded (`names`: the sources its rows recorded): a hold names a document,
-    or names a source while some row recorded one no hold names, whose head may carry
-    the held one too."""
-    return bool(held.docs) or (held.has_sources() and any(n not in held.sources for n in names))
+    source it recorded (`names`: the sources its rows recorded): a hold names a document
+    or a repository, whose document set's rows record no source, or names a source while
+    some row recorded one no hold names, whose head may carry the held one too."""
+    if held.docs or held.repos:
+        return True
+    return held.has_sources() and any(n not in held.sources for n in names)
 
 
 async def _holds_keeping(
@@ -365,6 +410,16 @@ async def waiting_on_holds(
     return list(fields.waiting_on_holds or []) if fields else []
 
 
+async def erasures_waiting(org: str, erasure_ids: Sequence[str]) -> set[str]:
+    """The ids among `erasure_ids` with a document still waiting on a hold, in any
+    namespace and whoever asks: what decides whether an erasure has finished its work.
+    Read with sequential consistency: the decision follows a write of the saga's
+    completed row or of its last waits done, on any replica."""
+    with ch.sequential_reads():
+        rows = await store.hold_counts(org, erasure_ids)
+    return {str(r["erasure_id"]) for r in rows if r["state"] == WAITING}
+
+
 async def held_skipped(org: str, erasure_id: str, scope_type: str, scope_value: str) -> int | None:
     """The erasure's rows, any state, in namespaces whose holds the caller reads."""
     fields = (await hold_fields(org, [(erasure_id, scope_type, scope_value)])).get(erasure_id)
@@ -392,7 +447,8 @@ class ReleaseLeft(Exception):
 class ReleaseRunner:
     # (org, namespace, docs, *, erasure_id, rows) -> None: the scope's remaining steps for
     # exactly `docs`; ReleaseLeft(left) for unfinished ones; any other error leaves every
-    # row of the call waiting.
+    # row of the call waiting. A runner that writes a new version of a row of `rows`
+    # (`note_decision_keys`) updates that row in place.
     run: Callable[..., Awaitable[None]]
     # (org, erasure_ids) after this scope type's rows were marked done; safe to call again.
     finished: Callable[[str, Sequence[str]], Awaitable[None]] | None = None
@@ -406,8 +462,9 @@ async def _run_docs(
     erasure_id: str,
     user_id: str,
 ) -> None:
-    """The erasure's document steps for exactly `docs`, under their include filter, then
-    their residue: ReleaseLeft naming each document a row of is left of."""
+    """The erasure's document steps for exactly `docs`, under their include filter, and the
+    namespace's removal from a pre-copy, then their residue: ReleaseLeft naming each
+    document a row of is left of."""
     from server.erasure.app import saga_steps
 
     keys = await steps_held.release_keys(org, namespace, docs, user_id=user_id)
@@ -421,6 +478,11 @@ async def _run_docs(
             if name in saga_steps.DOCUMENT_STEPS and name != "chunk_vectors.drop":
                 with step_scope(f"{RELEASE_STEP_PREFIX}{name}"):
                     await fn(org, scope)
+        # A `loom authority migrate` pre-copy may have copied the documents while they were
+        # held: their namespace leaves it, to be copied again without them, whatever the
+        # scope.
+        with step_scope(f"{RELEASE_STEP_PREFIX}authority_copy.forget"):
+            await saga_steps.forget_copy_by_ns(org, namespace)
     spellings = await saga_steps.folded_spellings(org, user_id) if user_id else []
     residue = await census.document_residue(
         org,
@@ -468,7 +530,7 @@ RELEASE_RUNNERS: dict[str, ReleaseRunner] = {
     "user_id": ReleaseRunner(run=_run_user_docs),
 }
 # Modules whose import adds a runner of their own scope type to RELEASE_RUNNERS.
-RUNNER_MODULES: tuple[str, ...] = ()
+RUNNER_MODULES: tuple[str, ...] = ("server.erasure.app.speaker_saga",)
 _loaded = False
 
 

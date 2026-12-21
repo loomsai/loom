@@ -12,6 +12,7 @@ import {
   adminSettingSet,
   adminSettingsHistory,
   adminSettingsList,
+  type ClickHouseFloor,
   type SettingChange,
   type SettingChanged,
   type SettingRow,
@@ -82,6 +83,7 @@ export function matching(rows: SettingRow[], query: string, changedOnly: boolean
 export function DeploymentSettings() {
   const whoami = useStore((s) => s.whoami);
   const [rows, setRows] = useState<SettingRow[] | null>(null);
+  const [clickhouse, setClickhouse] = useState<ClickHouseFloor | null | undefined>(undefined);
   const [changes, setChanges] = useState<SettingChange[]>([]);
   const [error, setError] = useState<unknown>(null);
   const [query, setQuery] = useState("");
@@ -109,7 +111,8 @@ export function DeploymentSettings() {
       Promise.all([adminSettingsList({ signal }), adminSettingsHistory("", 20, { signal })])
         .then(([list, history]) => {
           if (!live()) return;
-          setRows(list);
+          setRows(list.settings);
+          setClickhouse(list.clickhouse);
           setChanges(history);
         })
         .catch((e) => {
@@ -162,6 +165,8 @@ export function DeploymentSettings() {
           the settings file and a restart.
         </p>
       </div>
+
+      {clickhouse && <ClickHouseLine clickhouse={clickhouse} />}
 
       <ListToolbar
         label="Filter settings"
@@ -229,6 +234,37 @@ export function DeploymentSettings() {
 
       {rows !== null && <RecentChanges changes={changes} />}
     </PageContainer>
+  );
+}
+
+/** The ClickHouse version this deployment runs against Loom's floor: a badge when the
+ *  floor admits it, an error when it does not, "version unread" when it could not be read. */
+function ClickHouseLine({ clickhouse: { version, floor, admitted } }: { clickhouse: ClickHouseFloor }) {
+  if (version !== null && admitted === false) {
+    return (
+      <div className="mb-4 max-w-2xl">
+        <Alert
+          role="alert"
+          state="danger"
+          text={`ClickHouse ${version} is below Loom's floor ${floor}: upgrade ClickHouse`}
+        />
+      </div>
+    );
+  }
+  return (
+    <div className="mb-4 flex items-center gap-2 text-sm">
+      <span className="font-medium">ClickHouse</span>
+      {version === null ? (
+        <span className="text-text-muted">version unread · floor {floor}</span>
+      ) : (
+        <>
+          <span className="font-mono">
+            {version} · floor {floor}
+          </span>
+          <Badge text="Admitted" state="success" size="sm" />
+        </>
+      )}
+    </div>
   );
 }
 

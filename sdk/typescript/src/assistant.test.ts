@@ -24,6 +24,27 @@ const CITED = [
   },
 ];
 
+/** The display fields of a citation from a server that sends none, as the SDK reads them. */
+const NO_FIELDS = {
+  title: "",
+  link: "",
+  date: "",
+  dateKind: "",
+  modifiedAt: "",
+  createdAt: "",
+  syncedAt: "",
+  status: "",
+  authority: "",
+  complete: false,
+  origin: null,
+  namespace: "",
+  source: "",
+  sourceKind: "",
+  tags: [],
+  snippet: "",
+  sqlDigest: "",
+};
+
 function sse(...events: unknown[]): string {
   return `${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")}data: [DONE]\n\n`;
 }
@@ -97,7 +118,7 @@ describe("loom.assistant.stream", () => {
         text: "Deploys freeze on Fridays.",
         runId: "chatcmpl-1",
         model: "m",
-        citations: CITED,
+        citations: CITED.map((c) => ({ ...c, ...NO_FIELDS })),
         support: "supported",
         promptTokens: 9,
         completionTokens: 4,
@@ -141,6 +162,74 @@ describe("loom.assistant.stream", () => {
     expect(last?.type === "answer" && last.answer.steps).toEqual([step, failed]);
     expect(last?.type === "answer" && last.answer.stepsCut).toBe(true);
     expect(last?.type === "answer" && last.answer.runId).toBe("chatcmpl-1");
+  });
+
+  it("reads every display field of a verified citation", async () => {
+    const shown = {
+      kind: "doc",
+      text: "[doc:handbook/deploys.md § Deploys > Freeze]",
+      verified: true,
+      reason: "",
+      ref: "handbook/deploys.md",
+      anchor: "",
+      title: "Deploy handbook",
+      link: "https://wiki.example.com/handbook/deploys",
+      date: "2026-03-02T09:30:00+00:00",
+      date_kind: "modified",
+      modified_at: "2026-03-02T09:30:00+00:00",
+      created_at: "2025-11-20T14:00:00+00:00",
+      synced_at: "2026-03-04T06:00:00+00:00",
+      status: "current",
+      authority: "authoritative",
+      complete: true,
+      origin: { page: 3 },
+      namespace: "handbook",
+      source: "team-wiki",
+      source_kind: "wiki",
+      tags: ["deploys", "policy"],
+      snippet: "Deploys freeze from Friday noon until Monday morning.",
+      sql_digest: "sha256:5d1c",
+    };
+    const stream = sse(chunk("Seven."), { object: "loom.citations", id: "chatcmpl-1", citations: [shown] });
+    const { loom } = client(() => new Response(body(stream, [])));
+    const last = (await collect(loom)).at(-1);
+    expect(last?.type === "answer" && last.answer.citations).toEqual([
+      {
+        kind: "doc",
+        text: shown.text,
+        verified: true,
+        reason: "",
+        ref: "handbook/deploys.md",
+        anchor: "",
+        title: "Deploy handbook",
+        link: "https://wiki.example.com/handbook/deploys",
+        date: "2026-03-02T09:30:00+00:00",
+        dateKind: "modified",
+        modifiedAt: "2026-03-02T09:30:00+00:00",
+        createdAt: "2025-11-20T14:00:00+00:00",
+        syncedAt: "2026-03-04T06:00:00+00:00",
+        status: "current",
+        authority: "authoritative",
+        complete: true,
+        origin: { page: 3 },
+        namespace: "handbook",
+        source: "team-wiki",
+        sourceKind: "wiki",
+        tags: ["deploys", "policy"],
+        snippet: "Deploys freeze from Friday noon until Monday morning.",
+        sqlDigest: "sha256:5d1c",
+      },
+    ]);
+  });
+
+  it("reads display fields an older server leaves out, or sends in another shape, as empty", async () => {
+    const older = { kind: "doc", text: "[doc:a.md]", verified: true, ref: "a.md" };
+    const odd = { ...older, origin: "page 3", tags: "deploys", date_kind: "event", complete: "yes" };
+    const stream = sse(chunk("Seven."), { object: "loom.citations", id: "chatcmpl-1", citations: [older, odd] });
+    const { loom } = client(() => new Response(body(stream, [])));
+    const last = (await collect(loom)).at(-1);
+    const read = { ...older, reason: "", anchor: "", ...NO_FIELDS };
+    expect(last?.type === "answer" && last.answer.citations).toEqual([read, read]);
   });
 
   it("reads an unknown or missing support, as an older or newer server sends, as unchecked", async () => {

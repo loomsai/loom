@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from server.core.ch import sequential_reads_var
 from server.core.errors import ValidationError
 from server.identity.domain.read_scope import ReadFilters
 from server.memory.api.models_suggestions import MemorySuggestionsInput, MemorySuggestionsOutput
@@ -240,6 +241,27 @@ async def test_changed_end_counts_hidden(world: World) -> None:
     assert (out.suggestions, out.hidden) == ([], 1)
 
 
+async def test_a_decision_retired_behind_its_successor_stays_listed(world: World) -> None:
+    # A `supersedes` accept that failed after the older decision left behind the new one:
+    # the suggestion stays listed, so the same accept can be sent again. Behind any other
+    # decision the older end changed, and the suggestion is hidden.
+    new = head("m-1", "decision:1111111111111111", memory_type="decision")
+    old = head(
+        "m-2",
+        "decision:2222222222222222",
+        memory_type="decision",
+        status="superseded",
+        superseded_by="m-1",
+    )
+    world.add(new, old)
+    world.rows = [stored(new, old, 0, relation="supersedes")]
+    out = await page()
+    assert [(s.relation, s.target_key) for s in out.suggestions] == [("supersedes", old.memory_key)]
+    world.add(old.model_copy(update={"superseded_by": "m-9"}))
+    out = await page()
+    assert (out.suggestions, out.hidden) == ([], 1)
+
+
 async def test_key_filter_on_an_unreadable_key_counts_nothing(world: World) -> None:
     a, b = head("m-1", "auth/login"), head("m-2", "auth/tokens")
     world.add(a, b)
@@ -410,6 +432,17 @@ async def test_needs_kind_names_the_pending_kind_ids(world: World) -> None:
     assert ("kinds", ["bench/run-3", "cache/claim"]) in world.reads
 
 
+async def test_needs_kind_reads_the_to_end_a_link_is_listed_under(world: World) -> None:
+    # A new claim is the row a supports link from a stored run is listed under.
+    claim, run = head("m-1", "cache/claim"), head("m-2", "bench/run-3")
+    world.add(claim, run)
+    supports = stored(claim, run, 0, relation="supports", ends=("bench/run-3", "cache/claim"))
+    as_hypothesis = stored(claim, None, 1, suggested_kind="hypothesis", suggested_status="open")
+    world.rows = [supports, as_hypothesis]
+    s = (await page(limit=1)).suggestions[0]
+    assert (s.direction, s.needs_kind) == ("in", [as_hypothesis["id"]])
+
+
 async def test_needs_kind_survives_many_newer_links_on_the_key(world: World) -> None:
     """A busy hypothesis gathers links faster than its kind suggestion is refreshed; the
     kind read takes kind suggestions alone, so the newer links never push it out."""
@@ -513,12 +546,42 @@ async def test_count_only_excludes_held_for_a_member(
         ANA,
         datetime(2026, 11, 1),
     )
-    assert budget_shape_var.get() == "count_only"
+    # The count is held to the operation's base budget: a shape prices more work, never less.
+    assert budget_shape_var.get() == ""
     # Whoever sees every held row counts the held rows' suggestions too.
     held_seen(monkeypatch, None)
     world.reads.clear()
     await page(count_only=True)
     assert world.reads[0][1]["include_held"] is True
+
+
+@pytest.mark.parametrize("ask", [{}, {"count_only": True}])
+async def test_a_fresh_read_is_sequential(
+    world: World, monkeypatch: pytest.MonkeyPatch, ask: dict[str, Any]
+) -> None:
+    """Fails when `fresh` leaves the page or the count read plain, or a plain call reads
+    sequentially: the dashboard's read after its own decision could come from a replica
+    that has not seen it, and every other read would pay the Keeper round-trip."""
+    seen: list[bool] = []
+
+    def watched(name: str) -> None:
+        read = getattr(store, name)
+
+        async def run(*args: Any, **kw: Any) -> Any:
+            seen.append(sequential_reads_var.get())
+            return await read(*args, **kw)
+
+        monkeypatch.setattr(store, name, run)
+
+    for name in ("pending_page", "pending_count"):
+        watched(name)
+    a, b = head("m-1", "auth/login"), head("m-2", "auth/tokens")
+    world.add(a, b)
+    world.rows = [stored(a, b, 0)]
+    for fresh in (False, True):
+        seen.clear()
+        await page(**ask, fresh=fresh)
+        assert seen and set(seen) == {fresh}
 
 
 async def test_mine_without_sign_in_reads_all(
@@ -545,3 +608,17 @@ async def test_pending_for_keys_drops_what_the_caller_may_not_see(
     narrowed(monkeypatch, "ana")
     shown = await link_suggestions.pending_for_keys(ORG, NS, ["auth/login"])
     assert [s.target_key for s in shown] == ["auth/session"]
+
+
+@pytest.mark.parametrize("ask", [{}, {"count_only": True}, {"memory_keys": ["nowhere"]}])
+async def test_every_answer_says_why_suggestions_are_paused(
+    world: World, monkeypatch: pytest.MonkeyPatch, ask: dict[str, Any]
+) -> None:
+    """Fails when an answer, the count alone or a key nobody reads included, leaves out why
+    the pass makes no suggestions."""
+
+    async def paused(org: str, namespace: str) -> str | None:
+        return "cost_cap"
+
+    monkeypatch.setattr(link_suggestions, "paused_reason", paused)
+    assert (await page(**ask)).paused_reason == "cost_cap"

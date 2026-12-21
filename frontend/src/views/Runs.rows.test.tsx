@@ -15,7 +15,6 @@ const getRun = vi.fn(async () => ({
   run: null,
   recalled: -1,
   recalled_keys: [],
-  memories_written: [],
   over_budget: [],
   unpriced_turns: 0,
   elapsed_seconds: 0,
@@ -202,12 +201,30 @@ describe("Runs rows", () => {
     const wrote = async (goal: string) => {
       const row = (await screen.findByRole("button", { name: goal })).closest("tr") as HTMLElement;
       // The figure, after the column name Click UI's cell also holds for a stacked table.
-      return [...within(row).getAllByRole("cell")[4].querySelectorAll(".tabular-nums")].at(-1);
+      return [...within(row).getAllByRole("cell")[5].querySelectorAll(".tabular-nums")].at(-1);
     };
     expect(await wrote("claude")).toHaveTextContent(/^3 · auto memory 1$/);
     expect(await wrote("codex")).toHaveTextContent(/^3 · Codex memories 1$/);
     expect(await wrote("none")).toHaveTextContent(/^3$/);
     expect(await wrote("unknown")).toHaveTextContent(/^3$/);
+  });
+
+  // Fails when an open run reads as having relied on nothing, or its lists count in its
+  // session's sums: its close names what it relied on and counts what it wrote.
+  it("draws no figure for an open run and leaves it out of its session's sums", async () => {
+    listRunsPage.mockResolvedValue({
+      runs: [
+        run("r-1", "open", "s-1", { status: "active", memories_used: ["x"], memories_written: ["y"] }),
+        run("r-2", "closed", "s-1", { memories_used: ["a", "b"], memories_written: ["w"] }),
+      ],
+      total: 2,
+      paged: true,
+    });
+    render(<Runs />);
+    const row = (await screen.findByRole("button", { name: "open" })).closest("tr") as HTMLElement;
+    expect(within(row).getAllByRole("cell")[4]).toHaveTextContent(/—$/);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Group by session" }));
+    expect(await screen.findByText(/^2 runs · 2 relied on · 1 written/)).toBeInTheDocument();
   });
 
   it("put each session under its own heading when grouped", async () => {

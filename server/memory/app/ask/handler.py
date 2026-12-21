@@ -507,14 +507,17 @@ async def _route_to_synthesize(
             hits,
             max_docs=int(settings.memory_ask_synthesize_route_max_docs),
         )
-        if not docs:
+        # One synthesis reads one namespace: documents spread over the collections inside
+        # a searched collection have no one place to be read in.
+        places = {namespace or input.namespace for namespace, _uri in docs}
+        if len(places) != 1:
             return None
         synth = await handle_knowledge_synthesize(
             KnowledgeSynthesizeInput(
                 org=input.org,
-                namespace=input.namespace,
+                namespace=places.pop(),
                 user_id=input.user_id or "-",
-                source_uris=docs,
+                source_uris=[uri for _namespace, uri in docs],
                 task=input.query,
             )
         )

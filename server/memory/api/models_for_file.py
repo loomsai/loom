@@ -42,7 +42,7 @@ are marked `binding`, to be left in, unless refuted or set aside.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -52,6 +52,7 @@ from pydantic import (
     model_validator,
 )
 
+from server.core.content_tag import CONTENT
 from server.knowledge.api.models_covering import (
     AnchoredMoreOut,
     AnchoredSymbol,
@@ -69,9 +70,10 @@ from server.memory.domain.fact_scope import FactScope, wire_of
 from server.memory.domain.trust import VerificationState
 from server.memory.domain.use_guidance import UseGuidance
 from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 
-class MemoryForFileInput(BaseModel):
+class MemoryForFileInput(ReplyChars):
     org: str
     namespace: str
     # The file's path from the repository's root ("src/Storages/MergeTreeData.cpp"); a
@@ -128,7 +130,7 @@ class _MemoryForFileHit(DecisionTrustOptional, KindStateOptional):
     value: str
     # True when `value` was cut.
     value_truncated: bool = False
-    tags: list[str] = Field(default_factory=list)
+    tags: Annotated[list[str], CONTENT] = Field(default_factory=list)
     confidence: float = 1.0
     pinned: bool = False
     status: str = "active"
@@ -148,7 +150,7 @@ class _MemoryForFileHit(DecisionTrustOptional, KindStateOptional):
     supersedes_key: str = ""
     supersedes: str = ""
     supersedes_kind: Literal["rule", "decision", ""] = ""
-    matched_files: list[str] = Field(default_factory=list)
+    matched_files: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Where the row was cited from (a document section, a file, a URL); '' when unset.
     source_resource_id: str = ""
     # The row's attestation (`memory.verify`), as on memory.get; an attested row whose value
@@ -192,7 +194,7 @@ class _MemoryForFilePrintedRow(BaseModel):
     memory_key: str
     # The row's line in `rendered`, as printed there: the row for this file, with its
     # code state there.
-    line: str
+    line: Annotated[str, CONTENT]
     # True for a team row, a decision or a constraint: it states what holds for the
     # file, so a reader leaves its line in under every file that names it. A refuted or
     # set-aside row states nothing that holds and is never binding.
@@ -214,7 +216,7 @@ class MemoryForFileOutput(BaseModel):
         return data
 
     # The path matched, normalised to repo-relative form.
-    path: str
+    path: Annotated[str, CONTENT]
     # Number of `hits` returned (after the `top_k` cut, with the taken-up rows).
     total: int
     # Matching rows: `constraint`-tagged first, then pinned, then by confidence,
@@ -234,7 +236,7 @@ class MemoryForFileOutput(BaseModel):
     # header says
     # what was compared: no code for an unlinked row, the repository as indexed for the
     # others, never the caller's checkout. Empty when total == 0.
-    rendered: str = ""
+    rendered: Annotated[str, CONTENT] = ""
     # Size of `rendered` at 4 chars per token; 0 when it is empty.
     tokens_estimate: int = 0
     # True when `token_budget` or the decision ceiling left rows out of `rendered`; `hits`
@@ -260,9 +262,9 @@ class MemoryForFileOutput(BaseModel):
     # nearest first. This field and each documents field below are absent when empty.
     documents: list[HookDocumentRow] = Field(default_factory=list)
     # `Docs covering <path> (Loom):` when `documents` is not empty.
-    documents_header: str = ""
+    documents_header: Annotated[str, CONTENT] = ""
     # The documents part as it ends `rendered`, after a blank line.
-    documents_rendered: str = ""
+    documents_rendered: Annotated[str, CONTENT] = ""
     # `N more covering sections: loom_op knowledge.covering {...}`.
     documents_more: str = ""
     # Size of `documents_rendered` at 4 chars per token.
@@ -270,7 +272,7 @@ class MemoryForFileOutput(BaseModel):
     # The open marks of the repository document read, in text order.
     document_marks: list[HookMarkRow] = Field(default_factory=list)
     # `Marked sections in <path> (Loom):` when `document_marks` is not empty.
-    document_marks_header: str = ""
+    document_marks_header: Annotated[str, CONTENT] = ""
     # `N more marked sections: loom_op knowledge.outline {...}`.
     document_marks_more: str = ""
     # The symbols of the file that sections describe, in line order, each with the line

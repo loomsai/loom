@@ -207,7 +207,7 @@ describe("ThreadActions", () => {
   });
 
   it.each([
-    [403, "part of session t1 was written by another writer; an admin of team can delete it"],
+    [403, "part of session 't1' was written by another writer; an admin of 'team' can delete it"],
     [503, "your earlier session deletes have not finished; retry in a minute"],
   ])("says a %i refusal in the server's words", async (status, message) => {
     vi.mocked(api.deleteThread).mockRejectedValueOnce(new ApiError({ status, message }));

@@ -41,11 +41,12 @@ class LegPools:
         the caller's serving rule judges the page first, and `read` then reads the
         rows of the hits it keeps."""
         if len(self.pools) == 1:
-            return next(iter(self.pools.values()))
+            return search.one_leg(*next(iter(self.pools.items())))
         self.rest = search.fuse_rrf(
             self.pools.get("semantic", []),
             self.pools.get("lexical", []),
             keyed=self.pools.get("keys", []),
+            literal=self.pools.get("literal"),
             top_k=sum(map(len, self.pools.values())),
             w_lex=self.lexical_weight,
         )
@@ -150,19 +151,26 @@ async def collect(
     A fused search's lexical leg returns keys and scores, and the rows of the fused
     page are read after fusion (`LegPools.read`). `pooled_rows` reads the row of every
     pooled lexical hit in the leg, for a caller that ranks the pools again by distance
-    (`source_ranking.rank`)."""
+    (`source_ranking.rank`). A fused search with literal terms (`query.literals`) also
+    runs the literal leg, whose pool is there only then, so the passes over mirrored
+    copies run it only then too."""
     top_k = query.top_k
     if query.recent:
         # Ordered by date, not by BM25: the leg reads no corpus statistics.
         page = await search.recent_page(query)
         return LegPools(query, {"recent": page.hits}, top_k, lexical_weight, page.cut_at)
     if mode == "semantic" or not query.tokens:
-        if not query.keys:
+        if not query.keys and not query.literals:
             semantic = await search.hybrid_search(query)
             return LegPools(query, {"semantic": semantic}, top_k, lexical_weight)
         wide = replace(query, top_k=fused_rows(top_k))
-        semantic, keyed = await asyncio.gather(search.hybrid_search(wide), search.keys_search(wide))
-        return LegPools(wide, {"semantic": semantic, "keys": keyed}, top_k, lexical_weight)
+        semantic, keyed, literal = await asyncio.gather(
+            search.hybrid_search(wide), search.keys_search(wide), search.literal_scan(wide)
+        )
+        pools: dict[Leg, list[ChunkHit]] = {"semantic": semantic}
+        if wide.keys:
+            pools["keys"] = keyed
+        return LegPools(wide, _with_literal(wide, pools, literal), top_k, lexical_weight)
     avgdl, idfs = await knowledge_bm25.lexical_stats(
         ch.get_client(),
         org=query.org,
@@ -175,12 +183,18 @@ async def collect(
         lexical = await search.lexical_search(lexical_query)
         return LegPools(lexical_query, {"lexical": lexical}, top_k, lexical_weight)
     wide = replace(lexical_query, top_k=fused_rows(top_k), rows_after_fusion=not pooled_rows)
-    semantic, lexical, keyed = await asyncio.gather(
-        search.hybrid_search(wide), search.lexical_search(wide), search.keys_search(wide)
+    semantic, lexical, keyed, literal = await asyncio.gather(
+        search.hybrid_search(wide),
+        search.lexical_search(wide),
+        search.keys_search(wide),
+        search.literal_scan(wide),
     )
-    return LegPools(
-        wide,
-        {"semantic": semantic, "lexical": lexical, "keys": keyed},
-        top_k,
-        lexical_weight,
-    )
+    pools = {"semantic": semantic, "lexical": lexical, "keys": keyed}
+    return LegPools(wide, _with_literal(wide, pools, literal), top_k, lexical_weight)
+
+
+def _with_literal(
+    query: HybridSearchQuery, pools: dict[Leg, list[ChunkHit]], literal: list[ChunkHit]
+) -> dict[Leg, list[ChunkHit]]:
+    """`pools` with the literal leg's when `query` ran one."""
+    return {**pools, "literal": literal} if query.literals else pools

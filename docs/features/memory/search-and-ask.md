@@ -13,23 +13,24 @@ and conversations in one call. `memory.search` is not an MCP tool of its own. Se
 
 ## The read operations
 
-| Operation                 | Returns                                                                                                                              |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `memory.search`           | Ranked hits with scores, abstain and risk.                                                                                           |
-| `memory.ask`              | A synthesised, cited answer, or an abstain.                                                                                          |
-| `memory.search_trace`     | The vector leg of `memory.search`, with a per-hit scoring breakdown (no fusion, assembly or reranker).                               |
-| `memory.search_trace_log` | Past searches of the namespace: keys and scores returned, abstain, risk, latency.                                                    |
-| `memory.get`              | One row by exact key.                                                                                                                |
-| `memory.bulk_get`         | Up to 1,000 keys in one round trip, each as `memory.get` answers it (without `conflict_verdict` and `code`); `missing` lists misses. |
-| `memory.list`             | Keys and types under the identity, by recency or score; at most 1,000 per call.                                                      |
-| `memory.timeline`         | Rows about an entity, tag set or key prefix, in time order.                                                                          |
-| `memory.related`          | Rows that share entities with a known key, ranked by overlap.                                                                        |
-| `memory.recall`           | The raw conversation turns behind the facts. See [below](#memoryrecall).                                                             |
-| `memory.brief`            | Orientation on a task: an answer, its grounding, unknowns, what to read next.                                                        |
+| Operation                 | Returns                                                                                                                                                               |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `memory.search`           | Ranked hits with scores, abstain and risk.                                                                                                                            |
+| `memory.ask`              | A synthesised, cited answer, or an abstain.                                                                                                                           |
+| `memory.search_trace`     | The vector leg of `memory.search`, with a per-hit scoring breakdown (no fusion, assembly or reranker).                                                                |
+| `memory.search_trace_log` | Past searches of the namespace: keys and scores returned, abstain, risk, latency.                                                                                     |
+| `memory.get`              | One row by exact key: `agent`'s row first, then the user's under any agent, a live row before a retired one. A miss that names no user gets the key's user in `next`. |
+| `memory.bulk_get`         | Up to 1,000 keys in one round trip, each as `memory.get` answers it (without `conflict_verdict` and `code`); `missing` lists misses.                                  |
+| `memory.list`             | Keys and types under the identity, by recency or score; at most 1,000 per call.                                                                                       |
+| `memory.timeline`         | Rows about an entity, tag set or key prefix, in time order.                                                                                                           |
+| `memory.related`          | Rows that share entities with a known key, ranked by overlap.                                                                                                         |
+| `memory.recall`           | The raw conversation turns behind the facts. See [below](#memoryrecall).                                                                                              |
+| `memory.brief`            | Orientation on a task: an answer, its grounding, unknowns, what to read next.                                                                                         |
 
 All are viewer ops. Reads default to `agent="*"` (every author in the namespace):
 membership is the read boundary, and `agent` records authorship. Pass `agent` only to
-narrow to one author.
+narrow to one author. When a `memory.search` narrowed that way abstains, its
+`abstain_reason` names the agent, with or without a time field.
 
 ## `memory.search`
 
@@ -118,27 +119,42 @@ namespace reranker (a reranker is a model call, so only one the request names ru
 
 ### Filters and scope
 
-| Field                                                          | Effect                                                                                                                                            |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `memory_type`                                                  | One type. Unset: every searchable type except `reflection`, which only an explicit filter returns.                                                |
-| `tags` / `tags_soft`                                           | OR filter on tags; with `tags_soft`, a boost (`tag_boost`) instead.                                                                               |
-| `category` / `category_soft`                                   | The same for a registered category.                                                                                                               |
-| `demote_tags`                                                  | Sinks matching rows to the bottom without dropping them.                                                                                          |
-| `entity_filter`                                                | Rows naming these entities.                                                                                                                       |
-| `user_id`, `session_id`, `run_id`                              | Narrow to one end user, session or run; `-` means no filter.                                                                                      |
-| `read_scope`                                                   | `own_user` or `own_session`. A token's `read_scope` claim is a ceiling a request can only narrow.                                                 |
-| `namespace_scope`                                              | `this` (default), `all_mine` (the caller's own namespaces too, up to the fan-out cap; the rest in `namespaces_skipped`) or `taken_up` (below).    |
-| `exclude_keys`                                                 | Up to 200 keys the caller already holds, removed before the window is cut.                                                                        |
-| `kinds_first`                                                  | Up to 16 kinds (a row's `kind:<name>` tag) whose rows are served ahead of the rest on the first page, each group in rank order ([kinds](#kinds)). |
-| `include_duplicates`, `include_superseded`, `include_proposed` | Serve rows the default hides.                                                                                                                     |
-| `reviewed_only`                                                | Only memory rows a person other than their writer attested at their current content ([reviewed rows only](#reviewed-rows-only)).                  |
-| `since`, `until`                                               | Only rows dated inside the window: when what they state happened, else when they were written ([a date window](#a-date-window)).                  |
-| `known_as_of`, `as_of`, `as_of_basis`, `stated_dates_only`     | Search what was recorded at another time, in this namespace alone, with `coverage` ([past-time reads](./past-time-reads.md#search-and-ask)).      |
-| `observation_date`                                             | `YYYY-MM-DD` anchor for relative dates in the query ("last week").                                                                                |
-| `top_k`                                                        | Window size, default 5, at most 500.                                                                                                              |
-| `bodies`, `body_budget_tokens`                                 | How much of each value rides the hit (`full`, `excerpt`, `none`, `unit`, `source`).                                                               |
-| `short_summaries`                                              | A `kind:summary` row is served by its first 200 characters under `full` too ([kinds](#kinds)). Off by default.                                    |
-| `render="reader"`                                              | Also return the hits as `memory.ask` reads them (`reader_block`).                                                                                 |
+| Field                                                          | Effect                                                                                                                                                             |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `memory_type`                                                  | One type. Unset: every searchable type except `reflection`, which only an explicit filter returns.                                                                 |
+| `tags` / `tags_every` / `tags_soft`                            | Rows carrying any one of the tags, or every one with `tags_every`; with `tags_soft`, a boost (`tag_boost`) instead, which `tags_every` cannot take (422).          |
+| `exclude_tags`                                                 | Up to 64 tags: a row carrying any of them is not served, under `tags_soft` too, and the window fills from the other rows. A shared copy carries no tags and stays. |
+| `category` / `category_soft`                                   | The same for a registered category.                                                                                                                                |
+| `demote_tags`                                                  | Sinks matching rows to the bottom without dropping them.                                                                                                           |
+| `entity_filter`                                                | Rows naming these entities.                                                                                                                                        |
+| `user_id`, `session_id`, `run_id`                              | Narrow to one end user, session or run; `-` means no filter.                                                                                                       |
+| `read_scope`                                                   | `own_user` or `own_session`. A token's `read_scope` claim is a ceiling a request can only narrow.                                                                  |
+| `namespace_scope`                                              | `this` (default), `all_mine` (the caller's own namespaces too, up to the fan-out cap; the rest in `namespaces_skipped`) or `taken_up` (below).                     |
+| `exclude_keys`                                                 | Up to 200 keys the caller already holds, removed before the window is cut.                                                                                         |
+| `kinds_first`                                                  | Up to 16 kinds (a row's `kind:<name>` tag) whose rows are served ahead of the rest on the first page, each group in rank order ([kinds](#kinds)).                  |
+| `include_duplicates`, `include_superseded`, `include_proposed` | Serve rows the default hides.                                                                                                                                      |
+| `reviewed_only`                                                | Only memory rows a person other than their writer attested at their current content ([reviewed rows only](#reviewed-rows-only)).                                   |
+| `since`, `until`                                               | Only rows dated inside the window: when what they state happened, else when they were written ([a date window](#a-date-window)).                                   |
+| `known_as_of`, `as_of`, `as_of_basis`, `stated_dates_only`     | Search what was recorded at another time, in this namespace alone, with `coverage` ([past-time reads](./past-time-reads.md#search-and-ask)).                       |
+| `observation_date`                                             | `YYYY-MM-DD` anchor for relative dates in the query ("last week").                                                                                                 |
+| `top_k`                                                        | Window size, default 5, at most 500.                                                                                                                               |
+| `bodies`, `body_budget_tokens`                                 | How much of each value rides the hit (`full`, `excerpt`, `none`, `unit`, `source`).                                                                                |
+| `short_summaries`                                              | A `kind:summary` row is served by its first 200 characters under `full` too ([kinds](#kinds)). Off by default.                                                     |
+| `render="reader"`                                              | Also return the hits as `memory.ask` reads them (`reader_block`).                                                                                                  |
+
+A blank tag in `tags` or `exclude_tags` is dropped where the request is read, so it
+filters nothing and counts as no filter. A hard tag filter (`tags` without `tags_soft`,
+and `exclude_tags` always) holds on every result drawn from memory rows. Facts, the
+current-state observation and a computed date difference come only from the rows it keeps.
+A chunk of a row's value is tested by its key, among the rows the read reaches (its user,
+session and run bounds): it is served when some live row of that key passes the required
+tags and none carries an excluded tag, so another writer's row under the same key decides
+for it too. Records, entity summaries and `derived_aggregate` carry no tags to check, so a
+search with a hard tag filter serves none of them. A session digest is written from a
+session's turns, not from memory rows, and is served as without the filter. A `page` call
+reads the rows the first page's filter kept: one whose hard tag filter (`tags` without
+`tags_soft`, with or without `tags_every`, and `exclude_tags`) keeps other rows than the
+first page's answers 422, and one that sends none reads the page as parked.
 
 `entity_filter` accepts at most 64 names before deduplication. In each namespace searched,
 a name expands to its cluster in that namespace's identity ([a name's cluster](../entity-graph.md#a-names-cluster))
@@ -346,7 +362,12 @@ search could not read the writer). An undecided memory's line names both,
 
 A session memory ends once its session lineage has had no run open for
 `LOOM_MEMORY_SESSION_SCOPE_IDLE_SECONDS` (a day by default); a run opened again in the
-lineage reopens it. A branch memory ends when a pull request from its branch merges at or
+lineage reopens it. For a request narrowed to one user or session the runs that count are
+the ones inside its
+[read scope](../../concepts/identities-and-namespaces.md#read-scope-inside-a-namespace):
+that user's runs in the lineage, and under `own_session` that user's runs in that
+session; a session memory whose lineage has no run inside the scope has not ended. A
+branch memory ends when a pull request from its branch merges at or
 after it was written, as the code namespace's pull request history records it; a pull
 request from a fork ends nothing. An ended memory
 keeps its content and history. The automatic surfaces stop serving a branch memory on
@@ -355,7 +376,7 @@ with `include_scoped` mark it with `fact_scope_ended`, and a search hit, in `rea
 too, reads `(session ended)` or `(branch feat/x merged)`; another session's memory that
 has not ended reads
 `(applies to: session of 12 Dec, "fix flaky test")`, with the goal of that session's
-newest run when the run is on the record and the caller may read that user's rows.
+newest run inside the request's read scope when the run is on the record.
 `memory.list` takes `applies: "ended"` to list the ended ones, and the coding plugins
 say once a week at session start how many of your session and branch notes ended. A
 branch whose repository you cannot read reads as never merged.
@@ -427,22 +448,22 @@ from the tags the search legs already read with each hit:
   a key with it ends with
   `(disputed: the definitions of this name may not all be shown in full)`
   ([reading the memory section](../unified-search.md#reading-the-memory-section)).
-- A shared row's copy is in `loom.shared`. `memory.get` does not read the copy: it reads
-  `loom.memory`, where the key names other rows. `unit` reads the copy itself, and a
-  governed definition carries its whole value already. Over the budget, a shared row's
-  `next` is the same `memory.search` with a larger `body_budget_tokens`, when the same
-  search at the largest budget, 32,000 tokens, serves it whole; under `search.query`,
-  which takes no `body_budget_tokens`, `next` is empty. `memory.ask` returns its
-  search's hits in `results` with that `next`; there the call to repeat is the ask, with
-  a larger `body_budget_tokens`. A shared row whose copy no read returned, such as one
-  demoted since, whose copy reads as high (a credential, card number, SSN or stated
-  PIN), or that the same search at the largest budget does not serve whole, keeps its
-  clip and has an empty `next`. A copy is judged by its own row, not by its source row.
-  It stays promoted until an admin demotes it or an erasure of its source's user or
-  namespace tombstones it, and `loom.shared` holds no sensitivity label: a label the
-  source row is given later does not reach the copy, and a copy whose source row is
-  deleted with `memory.delete` after the promotion is still served. A copy that reads as
-  high still takes its room in the budget.
+- A shared row's copy is in `loom.shared`, and under the Postgres authority in its shared
+  head. `memory.get` does not read the copy: it reads `loom.memory`, where the key names
+  other rows. `unit` reads the copy itself, and a governed definition carries its whole
+  value already. Over the budget, a shared row's `next` is the same `memory.search` with a
+  larger `body_budget_tokens`, when the same search at the largest budget, 32,000 tokens,
+  serves it whole; under `search.query`, which takes no `body_budget_tokens`, `next` is
+  empty. `memory.ask` returns its search's hits in `results` with that `next`; there the
+  call to repeat is the ask, with a larger `body_budget_tokens`. A shared row whose copy no
+  read returned, such as one demoted since, whose copy reads as high (a credential, card
+  number, SSN or stated PIN), or that the same search at the largest budget does not serve
+  whole, keeps its clip and has an empty `next`. A copy is judged by its own row, not by its
+  source row. It stays promoted until an admin demotes it or an erasure of its source's user
+  or namespace tombstones it, and `loom.shared` holds no sensitivity label: a label the
+  source row is given later does not reach the copy, and a copy whose source row is deleted
+  with `memory.delete` after the promotion is still served. A copy that reads as high still
+  takes its room in the budget.
 - A record (`source: "record"`, a row of `loom.memory_records`, which `memory.get` does not
   read) is keyed by its parent fact or `record:<schema>:<id>`; a read of the parent's key in
   `loom.memory` returns the fact, not the record. Under `unit` a record keeps the text the
@@ -460,15 +481,15 @@ from the tags the search legs already read with each hit:
 Each has a request field and a deployment default. `personalization="none"` turns every
 user-derived term off for one request.
 
-| Term          | Control                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Reinforcement | Use lifts a row, decaying with a half-life (`LOOM_MEMORY_SEARCH_REINFORCEMENT_WEIGHT` 0.15, `…_HALF_LIFE_DAYS` 90). Use comes from `run.complete(memories_used=…)`, `memory.outcome_run`, `memory.outcome` and the keys `memory.ask` cites; the `usage_fold` worker folds it. A `harm` event takes back earned boost but never ranks a row below its relevance.                                                                                                                                                                                                                                                                            |
-| Confidence    | `confidence_weight` (default 0.1) × the row's `confidence`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| Metadata      | Soft tags and categories, `demote_tags`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Key match     | Rows whose key covers the question's content words, as a tie-break (`LOOM_MEMORY_SEARCH_KEY_MATCH_MODE`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Provenance    | `LOOM_MEMORY_SEARCH_TRUST_WEIGHT` (default 0, off): a bounded term for source class and attestation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| Recency       | `recency_pool_weight` re-ranks a "latest" / "most recent" query by date.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Reranker      | `rerank`, or the namespace's `rerank_endpoint`: `builtin:cohere[:model]`, `builtin:openai[:model]` or the name of an endpoint in `LOOM_RERANK_ENDPOINTS_JSON` (a URL is a 422). It orders the fact pool the results are cut from (the abstain and confidence gates still read the fused order, and the similarity floor still puts rows under it last or drops them); an endpoint names rows by key, so the rows of a key it names twice keep their fused order. Past `LOOM_MEMORY_SEARCH_RERANK_TIMEOUT_S` (8 s) for the provider call, connect included, it keeps the input order and says so in `degraded`; it never drops a candidate. |
+| Term          | Control                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reinforcement | Use lifts a row, decaying with a half-life (`LOOM_MEMORY_SEARCH_REINFORCEMENT_WEIGHT` 0.15, `…_HALF_LIFE_DAYS` 90). Use comes from `run.complete(memories_used=…)`, `memory.outcome_run`, `memory.outcome` and the keys `memory.ask` cites; the `usage_fold` worker folds it. A `harm` event takes back earned boost but never ranks a row below its relevance.                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Confidence    | `confidence_weight` (default 0.1) × the row's `confidence`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Metadata      | Soft tags and categories, `demote_tags`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Key match     | Rows whose key covers the question's content words, as a tie-break (`LOOM_MEMORY_SEARCH_KEY_MATCH_MODE`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Provenance    | `LOOM_MEMORY_SEARCH_TRUST_WEIGHT` (default 0, off): a bounded term for source class and attestation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Recency       | `recency_pool_weight` re-ranks a "latest" / "most recent" query by date.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Reranker      | `rerank`, or the namespace's `rerank_endpoint`: `builtin:cohere[:model]`, `builtin:openai[:model]`, `builtin:local[:alias]` (a cross-encoder on the server's CPU, no key) or the name of an endpoint in `LOOM_RERANK_ENDPOINTS_JSON` (a URL is a 422). It orders the fact pool the results are cut from, `builtin:local` only its first 30 with the rest after them in fused order (the abstain and confidence gates still read the fused order, and the similarity floor still puts rows under it last or drops them); an endpoint names rows by key, so the rows of a key it names twice keep their fused order. Past `LOOM_MEMORY_SEARCH_RERANK_TIMEOUT_S` (8 s) for the provider call, connect included, it keeps the input order and says so in `degraded`; it never drops a candidate. |
 
 ### Query spelling
 
@@ -556,9 +577,10 @@ ranked list: when `top_k` ends before it, the first page serves the key's better
 rows and the newest is on a later page. Only rows in the search's pool are dated, so a
 newer row that no leg retrieved takes no place, and a row the entity and date anchor
 pool added carries no `created_at`: without the other two dates it counts as undated.
-The key's other rows are on later pages. With `paging=true` (the
-`loom_search` tool always asks), a larger pool is parked and `next_page` returns a
-handle to pass as `page=`. A page serves its rows in their parked rank order and applies
+The key's other rows are on later pages. With `paging=true`, a larger pool is parked and
+`next_page` returns a handle to pass as `page=`. The `loom_search` tool always asks, and
+names the memory leg's next page in `memory.cut.next`, the call to send as it is. A page
+serves its rows in their parked rank order and applies
 the `full`, `excerpt` or `none` bodies and the `short_summaries` of the call that reads
 it; under `unit` and `source` it expands only governed definitions. Every page of a
 search made with `reviewed_only` checks its rows again, whether or not the page call
@@ -764,14 +786,21 @@ Per namespace, `namespace.register` sets `retrieval_defaults` (`search_mode`, `t
 - **Degraded providers are reported** in `degraded` (a reranker timeout, a skipped HyDE
   call).
 - **Off-model vectors are invisible** until `loom reembed` runs.
-- **A parked write is not searched.** Under the Postgres memory authority, a write
-  ClickHouse kept refusing waits, parked, until an operator retries it, or one a restore
-  reconcile holds until it releases it ([Postgres
-  operations](../../operations/postgres.md#what-the-boot-checks)). A search of its namespace
-  reads without it and names `memory.search: writes_parked` in `degraded`: with no time
-  field while the write is its key's current version, with one until ClickHouse holds it.
-  The note is the namespace's, so a search narrowed to one user or agent names another's
-  parked write too.
+- **A write ClickHouse does not hold yet is searched from Postgres.** Under the Postgres
+  memory authority a search scores the writes the publication lanes have not sent, parked
+  ones included, beside what ClickHouse holds, so it waits for none while its namespace has
+  at most `LOOM_PG_SEARCH_OVERLAY_ROWS` of them; past that it waits for the publication of
+  those not parked. On self-managed replicas a sent write that no confirm has yet seen on
+  every replica is scored from Postgres too, and counts toward that cap; the search waits
+  for its confirm only when it cannot score it
+  ([confirmed publication](../../architecture/storage-authority.md#confirmed-publication)).
+  A write ClickHouse kept refusing waits, parked, until an operator retries it ([Postgres
+  operations](../../operations/postgres.md#what-the-boot-checks)). A search reads without a
+  parked write when it has a time field, when its namespace is past that cap, or when the
+  write left no vectors to score, and names `memory.search: writes_parked` in `degraded`:
+  with no time field while the write is its key's current version, with one until ClickHouse
+  holds it. The note is the namespace's, so a search narrowed to one user or agent names
+  another's parked write too.
 - **A `reviewed_only` page can be short.** The pool is widened by a fixed multiplier and
   no further, so where rows a service account attested fill it, the page holds fewer
   than `top_k` rows.

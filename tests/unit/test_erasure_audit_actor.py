@@ -111,6 +111,8 @@ def _resume_args(stored: str) -> dict[str, Any]:
             actor=row["actor"],
             requested_at=row["requested_at"],
             attempts=2,
+            reference="",
+            detail="",
         ),
         "erasure_id": "e1",
         "requested_at": row["requested_at"],
@@ -141,7 +143,7 @@ async def test_a_tokenless_resume_of_a_user_saga_names_the_ledgers_actor(
 
     _, audits, _ = recorded
 
-    async def _revoke(org: str, principal: str, *, actor: str) -> int:
+    async def _revoke(org: str, principal: str, *, actor: str, erasure: bool = False) -> int:
         return 0
 
     async def _none(*a: Any, **kw: Any) -> None:

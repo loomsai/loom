@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 
 from pydantic import BaseModel, Field
+
+from server.core.content_tag import CONTENT
 
 
 class KnowledgeGapsListInput(BaseModel):
@@ -24,9 +27,9 @@ class _KnowledgeGap(BaseModel):
     # Stable id of the gap: the same question in the same namespace keeps it.
     gap_id: str
     # The most asked form of the question, normalised (folded, punctuation made spaces).
-    head: str
+    head: Annotated[str, CONTENT]
     # Up to five other normalised queries merged into this gap.
-    samples: list[str] = Field(default_factory=list)
+    samples: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Distinct askers: the people the tokens stand for.
     askers: int
     # Times it was asked in the window.

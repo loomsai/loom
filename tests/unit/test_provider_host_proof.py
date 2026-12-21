@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 from unittest.mock import AsyncMock
@@ -166,9 +167,10 @@ async def test_this_host_retires_its_dead_participants_once_their_queries_ended(
     me, dead, busy, paused, remote = (uuid4() for _ in range(5))
     monkeypatch.setattr(barrier, "process_identity", lambda: me)
     gone = _with(pid=_dead_pid())
+    last_beat = datetime(2026, 1, 1, tzinfo=UTC)
     rows = [
         _row(me, pp.host_proof()),
-        _row(dead, gone),
+        _row(dead, gone, heartbeat_at=last_beat),
         _row(busy, gone),
         _row(paused, _with(pid=str(os.getppid()), start=pp._start_ticks(os.getppid()))),
         _row(remote, _with(host="elsewhere", boot="another-boot", pid=_dead_pid())),
@@ -184,7 +186,8 @@ async def test_this_host_retires_its_dead_participants_once_their_queries_ended(
     monkeypatch.setattr(barrier, "_last_here", -float("inf"))
     assert await barrier.retire_dead_here(end=monotonic() + 1, now=100.0) == 1
     record.assert_awaited_once()
-    assert record.await_args.kwargs == {"ch": client}
+    # The retired row keeps the dead participant's last beat, not the time of its retirement.
+    assert record.await_args.kwargs == {"ch": client, "last_beat": last_beat}
     proof = record.await_args.args[0]
     assert proof.participant == dead and proof.after == 5
     assert proof.host_proof == pp.certified(gone)

@@ -21,6 +21,7 @@ from server.memory.app.search import (
 )
 from server.memory.app.served_reads import records_served, search_keys
 from server.operations.base import Operation, Role
+from server.operations.reply_shape import ReplyShape
 
 # ============================================================
 # Operation declarations
@@ -35,6 +36,13 @@ memory_search = Operation(
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
+    reply_shape=ReplyShape(
+        kind="items",
+        paths=("results",),
+        narrow=("top_k", "bodies"),
+        # `render: "reader"`'s block repeats the hits' excerpts.
+        derived=(("results", ("reader_block", "reader_instructions")),),
+    ),
 )
 
 memory_search_trace = Operation(

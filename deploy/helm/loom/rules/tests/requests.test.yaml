@@ -296,3 +296,63 @@ tests:
       - eval_time: 30m
         alertname: LoomSliRollupMissedRows
         exp_alerts: []
+  - name: a process drops private receipt rows
+    interval: 1m
+    input_series:
+      - series: loom_read_batch_dropped_rows_total{job="loom/loom.loom",instance="loom-web-1:12",table="loom.read_receipts_private"}
+        values: 0x10 0 40 40x20
+      - series: loom_read_batch_dropped_rows_total{job="loom/loom.loom",instance="loom-web-1:12",table="loom.memory_exposures"}
+        values: 0x10 0 40 40x20
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomReadAuditBehind
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: LoomReadAuditBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              table: loom.read_receipts_private
+            exp_annotations:
+              summary: Read receipts of loom.read_receipts_private are lost or late
+              description: "The read batch dropped receipt rows in the last 10 minutes, or one has waited over a minute: reads were answered and some are not on the record."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomreadauditbehind
+      - eval_time: 28m
+        alertname: LoomReadAuditBehind
+        exp_alerts: []
+  - name: a receipt row waits over a minute
+    interval: 1m
+    input_series:
+      - series: loom_read_batch_queue_age_s_seconds{job="loom/loom.loom",instance="loom-web-1:12",table="loom.read_receipts"}
+        values: 0.4x10 75x5
+      - series: loom_read_batch_dropped_rows_total{job="loom/loom.loom",instance="loom-web-1:12",table="loom.read_receipts"}
+        values: 0x15
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: LoomReadAuditBehind
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: LoomReadAuditBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              table: loom.read_receipts
+            exp_annotations:
+              summary: Read receipts of loom.read_receipts are lost or late
+              description: "The read batch dropped receipt rows in the last 10 minutes, or one has waited over a minute: reads were answered and some are not on the record."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomreadauditbehind
+  - name: receipts sent on time and none lost
+    interval: 1m
+    input_series:
+      - series: loom_read_batch_queue_age_s_seconds{job="loom/loom.loom",instance="loom-web-1:12",table="loom.read_receipts"}
+        values: 0.5x30
+      - series: loom_read_batch_dropped_rows_total{job="loom/loom.loom",instance="loom-web-1:12",table="loom.read_receipts"}
+        values: 0x30
+      - series: loom_read_batch_dropped_rows_total{job="loom/loom.loom",instance="loom-web-1:12",table="loom.read_receipts_private"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LoomReadAuditBehind
+        exp_alerts: []

@@ -1,5 +1,6 @@
 """A repository's PR decision switches as stored (`server.code.domain.pr_decisions`): the
-row's value and detail, the switches after a call, and the offers sentence per forge."""
+row's value and detail, the switches after a call, the offers sentence per forge, and the
+read-back sentence with the reasons read-back cannot take effect."""
 
 from __future__ import annotations
 
@@ -7,8 +8,11 @@ import dataclasses
 import json
 from datetime import datetime
 
+import pytest
+
 from server.code.domain import pr_decisions as pd
 from server.code.domain.index.repos import RepoConfig
+from server.settings import settings
 
 T0 = datetime(2026, 3, 1, 12, 0, 0)
 T1 = datetime(2026, 3, 2, 12, 0, 0)
@@ -101,3 +105,75 @@ def test_repo_name_drops_a_forgejo_host() -> None:
 
     assert pd.repo_name(cfg("acme/shop")) == "acme/shop"
     assert pd.repo_name(cfg("git.example.com/acme/shop")) == "acme/shop"
+
+
+def _entry(remote: str, *, source: str = "", forge: str = "") -> RepoConfig:
+    return RepoConfig(
+        org="acme",
+        namespace="code-shop",
+        repo="acme/shop",
+        git_dir="/tmp/x",
+        git_remote=remote,
+        git_branch="main",
+        path_prefixes=("",),
+        github_token="",
+        source=source,
+        forge=forge,
+    )
+
+
+def test_read_back_sentence_cap_wordings() -> None:
+    """Fails when the read-back sentence differs from the product's wording for a trunk
+    with a cost cap, with none, or whose cap could not be read."""
+    head = "Reads the description of each PR merged from now on with the namespace's model ("
+    tail = (
+        ") and writes the decisions it finds as undecided decisions on acme/shop, citing the "
+        "PR; coding agents are shown them before editing the PR's files, labelled undecided "
+        "until a maintainer decides them; deleting one stops it; nothing is written to the forge."
+    )
+    for capped, limits in (
+        (True, "at most 200 PRs a day, within acme/shop's daily cost cap"),
+        (False, "at most 200 PRs a day; acme/shop has no daily cost cap"),
+        (None, "at most 200 PRs a day"),
+    ):
+        got = pd.read_back_sentence("acme/shop", per_day=200, capped=capped)
+        assert got == head + limits + tail, capped
+
+
+def test_read_back_causes_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when a cause that holds is hidden behind an earlier one, the order changes, or
+    a self-service entry is said to wait for its first index."""
+    monkeypatch.setattr(settings, "code_pr_history_enabled", False)
+    gitlab = _entry("https://gitlab.com/acme/shop.git", source="registry")
+    assert pd.read_back_causes(gitlab, has_head=False, model_ok=False) == [
+        "forge_unsupported",
+        "pr_history_off",
+        "no_model",
+    ]
+    configured = _entry("https://github.com/acme/shop.git")
+    assert pd.read_back_causes(configured, has_head=False, model_ok=False) == [
+        "pr_history_off",
+        "awaiting_first_index",
+        "no_model",
+    ]
+    monkeypatch.setattr(settings, "code_pr_history_enabled", True)
+    assert pd.read_back_causes(configured, has_head=True, model_ok=True) == []
+    forgejo = _entry("https://git.example.com/acme/shop.git", forge="forgejo")
+    assert pd.read_back_causes(forgejo, has_head=True, model_ok=True) == []
+
+
+def test_cause_lines_word_for_word() -> None:
+    """Fails when a line the card shows differs from the product's wording."""
+    assert pd.cause_line("forge_unsupported", "git.example.com") == (
+        "Not reading: Loom reads no pull requests from git.example.com."
+    )
+    assert pd.cause_line("pr_history_off", "github.com") == (
+        "Not reading: PR history is off on this server; an operator turns it on "
+        "(LOOM_CODE_PR_HISTORY_ENABLED)."
+    )
+    assert pd.cause_line("no_model", "github.com") == (
+        "Not reading: no model is configured; an operator configures one."
+    )
+    assert pd.cause_line("awaiting_first_index", "github.com") == (
+        "Not reading: its first index has not finished."
+    )

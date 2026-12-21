@@ -346,15 +346,15 @@ Under the Postgres authority a cell's web pods and their Postgres connections co
 deployment](clickhouse-cloud.md#a-multi-org-deployment)). A ClickHouse-only deployment keeps
 the chart's.
 
-| Value                                                                        | Cell value        | Why                                                                                                                                                      |
-| ---------------------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `webWorkers`                                                                 | `2`               | Two processes a pod, at the chart's 1-CPU request and 2-CPU limit.                                                                                       |
-| `autoscaling.targetCPUUtilizationPercentage`                                 | `30`              | 30% of the pod's request over its 2 processes keeps each main thread at most 15% busy, so a get waits little behind another call's work.                 |
-| `autoscaling.maxReplicas`                                                    | `211`             | The processes the cell's peak needs at that share, two to a pod.                                                                                         |
-| `strategy.rollingUpdate.maxSurge`                                            | `12%`             | A rollout holds 1.25 times the pods: the surge beside them, and as many old ones still exiting.                                                          |
-| `postgres.poolMaxSize`, `postgres.dedicatedMax`, `postgres.dedicatedLongMax` | `2, 1, 1`         | 9 connections a web process, with the tenant reserve's 2, the latch proof connection, the retirement proof and the listen session.                       |
-| `postgres.connectionBudget`                                                  | `4798`            | 1.25 × 422 processes × 9 + 50 for the workers pods, a hook Job, the workers election's session and operator commands, under a `max_connections` of 5000. |
-| `cache.volume`, `cache.sizeLimit`                                            | `emptyDir`, `2Gi` | A web pod clones no git mirror in a cell, so its cache needs no volume of its own.                                                                       |
+| Value                                                                        | Cell value        | Why                                                                                                                                                                                        |
+| ---------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `webWorkers`                                                                 | `2`               | Two processes a pod, at the chart's 1-CPU request and 2-CPU limit.                                                                                                                         |
+| `autoscaling.targetCPUUtilizationPercentage`                                 | `30`              | 30% of the pod's request over its 2 processes keeps each main thread at most 15% busy, so a get waits little behind another call's work.                                                   |
+| `autoscaling.maxReplicas`                                                    | `211`             | The processes the cell's peak needs at that share, two to a pod.                                                                                                                           |
+| `strategy.rollingUpdate.maxSurge`                                            | `12%`             | A rollout holds 1.25 times the pods: the surge beside them, and as many old ones still exiting.                                                                                            |
+| `postgres.poolMaxSize`, `postgres.dedicatedMax`, `postgres.dedicatedLongMax` | `2, 1, 1`         | 10 connections a web process, with the tenant reserve's 2, the latch proof and heartbeat connections, the retirement proof and the listen session.                                         |
+| `postgres.connectionBudget`                                                  | `5357`            | 1.25 × 422 processes × 10 + 50 for the workers pods, a hook Job, the workers election's session and operator commands, + 32 for the SQL surface's role, under a `max_connections` of 5600. |
+| `cache.volume`, `cache.sizeLimit`                                            | `emptyDir`, `2Gi` | A web pod clones no git mirror in a cell, so its cache needs no volume of its own.                                                                                                         |
 
 One web Deployment serves every op and `/mcp`. An MCP tool call reaches the server as one
 `POST /mcp`, so a get sent through MCP runs on the same processes as a search, and the busy
@@ -398,6 +398,7 @@ calls still running at three quarters of it. It writes what its calls found by t
 stub's vectors, or the stub's own error, which spends one of its five embedding attempts.
 It leaves the other stubs, their attempts unspent, to the next pass, and counts them in its
 `deferred` outcome (`workers.status`). Size the provider key's rate limit for four calls at
-once: past it, a request refused with 429 is retried `LOOM_EMBEDDING_RETRY_ATTEMPTS` times,
-and a call that still fails is split down to its stubs, each failed stub spending one of
-its five embedding attempts.
+once: past it, a request refused with 429 is retried within `LOOM_EMBEDDING_RETRY_TOTAL_S`
+and the provider's retry share (`LOOM_UPSTREAM_RETRY_BUDGET_RATIO`), and a call that still
+fails is split down to its stubs, each failed stub spending one of its five embedding
+attempts.

@@ -24,8 +24,9 @@ if TYPE_CHECKING:
 
 CHECKOUT_MARKER = "loom-tier-checkout"  # in <checkout>/.git/
 
-# git clean's line for a path it could not remove, relative to the checkout
-_FAILED_TO_REMOVE = re.compile(r"failed to remove (.+?): ")
+# git clean's line for a path it could not remove, relative to the checkout. The path
+# never runs over the next "failed to remove ", so each search is linear in the text.
+_FAILED_TO_REMOVE = re.compile(r"failed to remove ((?:(?!failed to remove ).)+?): ")
 
 
 def checkout_tier(checkout: Path) -> str | None:
@@ -76,15 +77,17 @@ def fresh_checkout(checkout: Path) -> bool:
 def derived_checkout(cfg: RepoConfig, checkout: Path, tier: str) -> bool:
     """Whether `checkout` equals, compared resolved, one of the exact paths Loom derives
     for this entry's checkouts: code_scip_checkout_dir; <its directory>/checkout-<ns>
-    (an operator entry's default, default_checkout_dir); <code_repos_root>/checkout-<ns>
-    (repo_registry.checkout_dir_for); sibling_checkout(<the entry's base checkout>,
-    `tier`), the base being cfg.scip_checkout_dir or code_scip_checkout_dir. A directory
-    that only sits beside them is not derived."""
+    (an operator entry's default, default_checkout_dir); the registry checkout of its
+    org and namespace under code_repos_root (repo_registry.checkout_dir_for);
+    sibling_checkout(<the entry's base checkout>, `tier`), the base being
+    cfg.scip_checkout_dir or code_scip_checkout_dir. A directory that only sits beside
+    them, the registry checkout of the same namespace in another org included, is not
+    derived."""
     scalar = settings.code_scip_checkout_dir
     derived = (
         scalar,
         default_checkout_dir(scalar, cfg.namespace),
-        checkout_dir_for(cfg.namespace),
+        checkout_dir_for(cfg.org, cfg.namespace),
         sibling_checkout(cfg.scip_checkout_dir or scalar, tier),
     )
     # realpath makes each absolute against the working directory, as checkout_for's

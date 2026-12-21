@@ -18,7 +18,7 @@ from __future__ import annotations
 import dataclasses
 
 from server.auth.jwt import AuthInfo, AuthorizationClaims
-from server.core.principals import USER, is_reserved_subject, personal_name, principal_id
+from server.core.principals import USER, personal_name, principal_id, subject_refusal
 
 __all__ = ["effective_auth", "is_end_user", "personal_namespace"]
 
@@ -31,15 +31,18 @@ def is_end_user(auth: AuthorizationClaims | None) -> bool:
 def effective_auth(auth: AuthInfo, on_behalf_of: str) -> AuthInfo:
     """The identity an HTTP request runs as: the Loom subject a trusted caller
     names in `X-Loom-On-Behalf-Of`, else the bearer's own. PermissionError for
-    a header the bearer may not send: a trusted caller acts for a Loom
-    subject, never a grant principal (only an end-user issuer signs those)."""
+    a header the bearer may not send: a trusted caller acts for a subject a
+    Loom token may carry (`subject_refusal`), so never for a grant principal
+    (only an end-user issuer signs those) and never for `-`, which stands for
+    no caller: read as no header, the call would run with the bearer's own reach."""
     from server.settings import settings
 
     on_behalf_of = on_behalf_of.strip()
     if not on_behalf_of or auth.subject not in settings.trusted_callers_set:
         return auth
-    if is_reserved_subject(on_behalf_of):
-        raise PermissionError("a trusted caller acts for a Loom subject, not a grant principal")
+    refused = subject_refusal(on_behalf_of)
+    if refused:
+        raise PermissionError(f"a trusted caller acts for a Loom subject: {refused}")
     return dataclasses.replace(auth, subject=on_behalf_of, impersonated_by=auth.subject)
 
 

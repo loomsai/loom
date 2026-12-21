@@ -31,6 +31,8 @@ import {
   kindLabel,
   noItemWords,
   OPEN_STATES,
+  reportItem,
+  requesterOutcome,
   STATE_LABEL,
   stateLabel,
   stateTone,
@@ -129,7 +131,12 @@ export function ReportsPanel() {
   const [states, setStates] = useState<ReportState[]>(STARTING_STATES);
   const [kinds, setKinds] = useState<ReportKind[]>([]);
   const [mine, setMine] = useState(false);
-  const [filed, setFiled] = useState(false);
+  // `filed=me` in the address turns Filed by me on as the panel opens, read once: a sent
+  // removal request's toast links here so.
+  const [filed, setFiled] = useState(() => urlParam("filed") === "me");
+  useEffect(() => {
+    if (urlParam("filed") !== null) setViewParam("filed", null);
+  }, []);
   const [view, setView] = useState<View>("list");
   // Counts each press of "By revision": a press reads the fold again.
   const [folds, setFolds] = useState(0);
@@ -445,19 +452,25 @@ export function ReportsPanel() {
                     { label: <Badge text={stateLabel(r.state)} state={stateTone(r.state)} size="sm" /> },
                     {
                       label: (
-                        <Link
-                          component="button"
-                          type="button"
-                          data-row-open=""
-                          data-key={r.report_id}
-                          data-focus-key={`report:${r.report_id}`}
-                          size="sm"
-                          weight={noItemWords(r) === null ? "mono" : undefined}
-                          className="min-w-0 max-w-full break-all text-left"
-                          onClick={() => openReport(r.report_id)}
-                        >
-                          {noItemWords(r) ?? r.target_key}
-                        </Link>
+                        <span className="flex min-w-0 flex-col items-start gap-1">
+                          <Link
+                            component="button"
+                            type="button"
+                            data-row-open=""
+                            data-key={r.report_id}
+                            data-focus-key={`report:${r.report_id}`}
+                            size="sm"
+                            weight={noItemWords(r) === null ? "mono" : undefined}
+                            className="min-w-0 max-w-full break-all text-left"
+                            onClick={() => openReport(r.report_id)}
+                          >
+                            {reportItem(r)}
+                          </Link>
+                          {/* What was done about the caller's own removal request. */}
+                          {(reporterOnly || filedMine) && requesterOutcome(r) && (
+                            <span className="text-xs text-text-muted">{requesterOutcome(r)}</span>
+                          )}
+                        </span>
                       ),
                       overflowMode: "wrap",
                     },

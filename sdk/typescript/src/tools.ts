@@ -1,6 +1,6 @@
 /**
  * Loom as the model's tools. Five verbs an LLM can call —
- * remember, recall, ask, offload, fetch — plus a note into working memory,
+ * remember, recall, ask, offload, read parked — plus a note into working memory,
  * as tool definitions in the shape each provider expects and one
  * `execute()` that runs them against an `Agent` under a scope and returns
  * the string the model reads.
@@ -192,7 +192,7 @@ const SPECS = [
     },
   },
   {
-    name: "loom_fetch",
+    name: "loom_read_parked",
     description:
       "Read a parked text back: the lines matching a regex, or a character range. Page with offset until next_offset is -1.",
     parameters: {
@@ -449,7 +449,7 @@ export class AgentTools {
         );
         return r.pointer;
       }
-      case "loom_fetch": {
+      case "loom_read_parked": {
         const [pattern, offset, limit] = [optText(a, "pattern"), optInt(a, "offset"), optInt(a, "limit")];
         const r = await this.agent.call(
           "context.fetch",

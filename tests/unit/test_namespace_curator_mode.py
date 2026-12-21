@@ -81,8 +81,8 @@ async def _served(monkeypatch: pytest.MonkeyPatch, row: dict[str, Any]) -> tuple
     async def _no_guide(org: str, namespaces: list[str]) -> dict[str, Any]:
         return {}
 
-    async def _every_collection(org: str) -> tuple[str, dict[str, Any]]:
-        return "", {}
+    async def _every_collection(org: str) -> None:
+        return None
 
     async def _no_rules(org: str, namespace: str) -> DocumentRulesOut:
         return DocumentRulesOut(namespace=namespace)
@@ -90,7 +90,7 @@ async def _served(monkeypatch: pytest.MonkeyPatch, row: dict[str, Any]) -> tuple
     monkeypatch.setattr("server.memory.app.namespace_types.list_type_configs", _no_types)
     monkeypatch.setattr(h.document_rules, "served_of", _no_rules)
     monkeypatch.setattr(h.namespace_guides, "summaries", _no_guide)
-    monkeypatch.setattr("server.auth.context.collection_clause", _every_collection)
+    monkeypatch.setattr("server.auth.context.readable_collections", _every_collection)
     got = await h.handle_namespace_get(NamespaceGetInput(org="o", namespace="n"))
     listed = await h.handle_namespace_list(NamespaceListInput(org="o"))
     assert all("curator_mode" in sql for sql in reads.statements), reads.statements

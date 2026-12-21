@@ -37,7 +37,7 @@ def test_breaker_opens_after_threshold_and_half_opens_after_cooldown(monkeypatch
 
 @pytest.mark.asyncio
 async def test_query_rows_records_outcome_and_raises_when_open(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json())
+    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json(org="acme"))
 
     class _Res:
         column_names = ["n"]
@@ -83,7 +83,7 @@ async def test_unconfigured_raises_unavailable(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_client_is_read_only_and_bounded(monkeypatch) -> None:
-    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json())
+    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json(org="acme"))
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_timeout_s", 1.5)
     captured = {}
@@ -111,7 +111,7 @@ async def test_client_is_read_only_and_bounded(monkeypatch) -> None:
 async def test_one_credential_serves_every_namespace(monkeypatch) -> None:
     """There is no private credential; an unset user makes the
     plane unconfigured, and the one breaker is the plane's breaker."""
-    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json())
+    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json(org="acme"))
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     assert sources.credential_configured(qi.CREDENTIAL) and qi.CREDENTIALS == (qi.CREDENTIAL,)
     monkeypatch.setattr(settings, "tracker_credentials_json", "")
@@ -145,7 +145,7 @@ async def test_an_upstream_quota_refusal_is_unavailable_but_leaves_the_breaker_c
 ) -> None:
     """The build-history views proxy a playground whose quota
     rations queries per statement shape; a refusal is not an outage."""
-    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json())
+    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json(org="acme"))
     monkeypatch.setattr(settings, "tracker_circuit_failure_threshold", 1)
     qi.reset_for_tests()
 
@@ -192,7 +192,7 @@ def test_socket_timeout_outlives_every_read_budget(monkeypatch) -> None:
 async def test_server_side_budget_timeout_does_not_count_on_the_breaker(monkeypatch) -> None:
     """A statement the upstream ended at the `max_execution_time`
     we sent (code 159) is our budget; a transport or upstream error is theirs."""
-    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json())
+    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json(org="acme"))
 
     class _Client:
         error: Exception | None = None
@@ -231,7 +231,7 @@ async def test_a_missing_table_does_not_open_the_shared_breaker(monkeypatch) -> 
     a row would open the breaker every tracker read shares and code.backport_gap
     would answer tracker_unavailable for every caller. A statement-shape error is
     raised to its caller and never counted; a real outage still opens it."""
-    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json())
+    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json(org="acme"))
 
     class _Client:
         error: Exception | None = None
@@ -301,7 +301,7 @@ async def test_half_open_fan_out_sends_one_read_upstream(monkeypatch) -> None:
     ends it — an uncounted error, a cancellation, or its recorded outcome."""
     import asyncio
 
-    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json())
+    monkeypatch.setattr(settings, "tracker_sources_json", tracker_sources_json(org="acme"))
 
     class _Res:
         column_names = ["n"]

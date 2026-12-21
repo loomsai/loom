@@ -1,0 +1,214 @@
+{
+  "arm_tags": {},
+  "arms": [
+    "a0",
+    "a5",
+    "b",
+    "aa",
+    "b_snippet",
+    "b_fanout"
+  ],
+  "bench": "read_surface",
+  "cohorts": {
+    "cohort-a": {
+      "a5": {
+        "instruction": {
+          "chars": 34,
+          "sha256": "db3d9b743278c4931d9c7c0eed201e2d20a8bc1aad679b40816bc7d0a0f263d7"
+        },
+        "reduce": {
+          "tool_type": "code_execution_20260101"
+        },
+        "tool_search": {
+          "deferred": [
+            "wiki_search",
+            "metrics_query"
+          ],
+          "main_tools": [
+            "tickets_search"
+          ]
+        }
+      },
+      "arm_system_sha256": {
+        "a0": "f23e17b834f139be888565fa5d7285168d15cfc2599572f32fa334f8b2b965dc",
+        "a5": "9e2ea92f8ae0058fd063a49a3992a68975c1dc663ba9b6c235e259cc7fd1025b",
+        "b": "d93078c0670df172b3928afc26527ab89c8ba80e4eb9e5d299af560302da97e9"
+      },
+      "b_offered": [
+        "mcp__loom__search",
+        "mcp__loom__fetch",
+        "tickets_comment"
+      ],
+      "b_tools": [
+        "mcp__loom__search",
+        "mcp__loom__fetch",
+        "tickets_comment"
+      ],
+      "b_tools_sha256": "605ba0608481100ca286acfb70d24c0d6f7c58fcdb859a209dbc0b41927a80e7",
+      "can_split_traffic": true,
+      "client": {
+        "endpoint_query": "toolset=context",
+        "headers": {},
+        "tool_prefix": "mcp__loom__"
+      },
+      "corpus_namespace": "bench-read-surface",
+      "cutover_listing_sha256": "01ab5caf8f4361e081f99374cfbc8859104411b080984f40f43263267ccac201",
+      "guarded": true,
+      "listing": "context",
+      "per_system_tools": {
+        "metrics_query": {
+          "kind": "read",
+          "system": "metrics"
+        },
+        "tickets_search": {
+          "kind": "read",
+          "system": "tickets"
+        },
+        "wiki_search": {
+          "kind": "read",
+          "system": "wiki"
+        }
+      },
+      "unit": "turn",
+      "units": 30
+    },
+    "cohort-b": {
+      "a5": {
+        "instruction": {
+          "chars": 34,
+          "sha256": "db3d9b743278c4931d9c7c0eed201e2d20a8bc1aad679b40816bc7d0a0f263d7"
+        },
+        "reduce": {
+          "tool_type": "code_execution_20260101"
+        },
+        "tool_search": {
+          "deferred": [
+            "wiki_search",
+            "metrics_query"
+          ],
+          "main_tools": [
+            "tickets_search"
+          ]
+        }
+      },
+      "arm_system_sha256": {
+        "a0": "f23e17b834f139be888565fa5d7285168d15cfc2599572f32fa334f8b2b965dc",
+        "a5": "9e2ea92f8ae0058fd063a49a3992a68975c1dc663ba9b6c235e259cc7fd1025b",
+        "b": "d93078c0670df172b3928afc26527ab89c8ba80e4eb9e5d299af560302da97e9"
+      },
+      "b_offered": [
+        "mcp__loom__search",
+        "mcp__loom__fetch",
+        "tickets_comment"
+      ],
+      "b_tools": [
+        "mcp__loom__search",
+        "mcp__loom__fetch",
+        "tickets_comment"
+      ],
+      "b_tools_sha256": "605ba0608481100ca286acfb70d24c0d6f7c58fcdb859a209dbc0b41927a80e7",
+      "can_split_traffic": false,
+      "client": {
+        "endpoint_query": "toolset=context",
+        "headers": {},
+        "tool_prefix": "mcp__loom__"
+      },
+      "corpus_namespace": "bench-read-surface",
+      "cutover_listing_sha256": "01ab5caf8f4361e081f99374cfbc8859104411b080984f40f43263267ccac201",
+      "guarded": true,
+      "listing": "context",
+      "per_system_tools": {
+        "metrics_query": {
+          "kind": "read",
+          "system": "metrics"
+        },
+        "tickets_search": {
+          "kind": "read",
+          "system": "tickets"
+        },
+        "wiki_search": {
+          "kind": "read",
+          "system": "wiki"
+        }
+      },
+      "unit": "turn",
+      "units": 6
+    },
+    "cohort-c": {
+      "a5": {
+        "instruction": {
+          "chars": 34,
+          "sha256": "db3d9b743278c4931d9c7c0eed201e2d20a8bc1aad679b40816bc7d0a0f263d7"
+        },
+        "reduce": {
+          "tool_type": "code_execution_20260101"
+        },
+        "tool_search": {
+          "deferred": [
+            "wiki_search",
+            "metrics_query"
+          ],
+          "main_tools": [
+            "tickets_search"
+          ]
+        }
+      },
+      "arm_system_sha256": {
+        "a0": "f23e17b834f139be888565fa5d7285168d15cfc2599572f32fa334f8b2b965dc",
+        "a5": "9e2ea92f8ae0058fd063a49a3992a68975c1dc663ba9b6c235e259cc7fd1025b",
+        "b": "d93078c0670df172b3928afc26527ab89c8ba80e4eb9e5d299af560302da97e9"
+      },
+      "b_offered": [
+        "mcp__loom__search",
+        "mcp__loom__fetch",
+        "tickets_comment"
+      ],
+      "b_tools": [
+        "mcp__loom__search",
+        "mcp__loom__fetch",
+        "tickets_comment"
+      ],
+      "b_tools_sha256": "605ba0608481100ca286acfb70d24c0d6f7c58fcdb859a209dbc0b41927a80e7",
+      "can_split_traffic": false,
+      "client": {
+        "endpoint_query": "toolset=context",
+        "headers": {},
+        "tool_prefix": "mcp__loom__"
+      },
+      "corpus_namespace": "bench-read-surface",
+      "cutover_listing_sha256": "01ab5caf8f4361e081f99374cfbc8859104411b080984f40f43263267ccac201",
+      "guarded": false,
+      "listing": "context",
+      "per_system_tools": {
+        "metrics_query": {
+          "kind": "read",
+          "system": "metrics"
+        },
+        "tickets_search": {
+          "kind": "read",
+          "system": "tickets"
+        },
+        "wiki_search": {
+          "kind": "read",
+          "system": "wiki"
+        }
+      },
+      "unit": "turn",
+      "units": 6
+    }
+  },
+  "gate": {
+    "judge_j": 0.9,
+    "margin_pp": 7.0,
+    "repeats": 3,
+    "time_sd_log_ratio": 0.1
+  },
+  "hold_out_share": 0.2,
+  "judge": {
+    "harness": "longmemeval",
+    "model": "judge-model"
+  },
+  "model": "model-a",
+  "system_prompt_sha256": "bbc5e661e106c6dcd8dc6dd186454c2fcba3c710fb4d8e71a60c93eaf077f073",
+  "trials": 3
+}

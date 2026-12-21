@@ -14,10 +14,13 @@ it can fetch what this one parked (a working-memory block can name the key).
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_common import _Identity
+from server.operations.reply_shape import ReplyChars
 
 MAX_CONTENT_CHARS = 8_000_000
 MAX_FETCH_CHARS = 64_000
@@ -55,10 +58,10 @@ class ContextOffloadOutput(BaseModel):
     # When the blob stops being fetchable.
     expires_at: datetime
     # Ready to stand in for the content in the transcript.
-    pointer: str
+    pointer: Annotated[str, CONTENT]
 
 
-class ContextFetchInput(_Identity):
+class ContextFetchInput(_Identity, ReplyChars):
     # The key `context.offload` returned.
     blob_key: str = Field(min_length=1, max_length=200)
     # Character offset to start the slice at; with `pattern`, how many matches to skip.

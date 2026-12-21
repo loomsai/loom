@@ -100,7 +100,7 @@ describe("Audit rows", () => {
   it("builds a plain label from the type, with the group's dashboard name", () => {
     expect(eventLabel("memory.restore")).toBe("Memory restore");
     expect(eventLabel("grants.revoke")).toBe("Access revoke");
-    expect(eventLabel("knowledge.source_add")).toBe("Library source add");
+    expect(eventLabel("knowledge.source_add")).toBe("Document source add");
     expect(eventLabel("code.repo.add")).toBe("Repository add");
     expect(summarize("blacklist.add", {})).toBe("Added a guardrail pattern");
     // A speaker preview's subject holds counts and hashes; the line names neither.
@@ -108,6 +108,23 @@ describe("Audit rows", () => {
       "Speaker erasure previewed (3 documents)",
     );
     expect(summarize("erasure.speaker_preview", {})).toBe("Speaker erasure previewed");
+    // A speaker erasure's subject holds the person's hashes; the line names none.
+    expect(summarize("erasure.request", { scope_type: "speaker", person_sha256: ["f".repeat(64)] })).toBe(
+      "Speaker erasure",
+    );
+    expect(summarize("speaker.suppressed", { entry_id: "sx_1", turns: 3 })).toBe(
+      "Kept 3 turns of an erased person out of a document",
+    );
+    expect(summarize("knowledge.document.rewritten", {})).toBe("Document rewritten by a speaker erasure");
+    expect(summarize("knowledge.document.rewritten", { cause: "retention" })).toBe(
+      "Older messages removed from a thread for retention",
+    );
+    expect(summarize("erasure.suppressions_remove", { entry_id: "sx_41a2c9e0b7d1", removed: true })).toBe(
+      "Words-kept-out entry removed",
+    );
+    expect(summarize("erasure.suppressions_remove", { entry_id: "sx_41a2c9e0b7d1", removed: false })).toBe(
+      "Words-kept-out entry already removed",
+    );
     expect(summarize("code.scip_ingest", { namespace: "code-acme", seq: 0, total_parts: 3 })).toBe(
       "Received part 1 of 3 of exact cross-file calls for code-acme",
     );
@@ -375,14 +392,14 @@ describe("Audit failure", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText(/Created namespace team/)).toBeInTheDocument();
   });
+});
 
-  it("says a failed erasures read failed, with Retry", async () => {
-    vi.mocked(api.listErasures).mockRejectedValueOnce(new ApiError({ status: 500, message: "boom" }));
+// Fails if erasures are back on the Audit log: they sit with the legal holds they wait on.
+describe("Audit tabs", () => {
+  it("are Events and Exposure", () => {
     render(<Audit />);
-    fireEvent.mouseDown(screen.getByRole("tab", { name: /Erasures/ }));
-    expect(await screen.findByText("Couldn't load erasures")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("No erasures yet")).toBeInTheDocument();
+    const tabs = screen.getByRole("tablist", { name: "Audit log" });
+    expect([...tabs.querySelectorAll('[role="tab"]')].map((t) => t.textContent)).toEqual(["Events", "Exposure"]);
   });
 });
 
@@ -423,15 +440,6 @@ describe("Audit table", () => {
     // (ui/LoadingSkeleton), under the header row already in place.
     expect(within(table).queryByText("Loading data")).toBeNull();
     expect(within(table).getByRole("status", { name: "Loading audit events" })).toBeInTheDocument();
-  });
-
-  it("draws the erasures' first read as the table's header over a skeleton", async () => {
-    vi.mocked(api.listErasures).mockReturnValueOnce(new Promise(() => {}));
-    render(<Audit />);
-    fireEvent.mouseDown(screen.getByRole("tab", { name: /Erasures/ }));
-    const table = await screen.findByRole("table", { name: "Erasures" });
-    expect(within(table).queryByText("Loading data")).toBeNull();
-    expect(within(table).getByRole("status", { name: "Loading erasures" })).toBeInTheDocument();
   });
 
   it("puts each event in a row under Event, By and When headers", async () => {
@@ -1135,6 +1143,9 @@ describe("Audit: the incomplete-log notice", () => {
       <Audit />
     </>
   );
+  // The banner lists the deployment's problems to whoever applies their fixes: here the one
+  // user of a server with auth off.
+  beforeEach(() => useStore.setState({ whoami: { authenticated: false } }));
 
   // Fails when the notice repeats the server's count, which names no tenant: the page
   // cannot know that this list is the one missing a row.
@@ -1205,8 +1216,8 @@ describe("Audit: the incomplete-log notice", () => {
     health.read.mockResolvedValue({ status: "ok", problems: [DROPPED] });
     render(<Audit />);
     await notice();
-    fireEvent.mouseDown(screen.getByRole("tab", { name: /Erasures/ }));
-    await screen.findByText("No erasures yet");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Exposure/ }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Exposure/ })).toHaveAttribute("aria-selected", "true"));
     expect(screen.queryByText(FIRST)).toBeNull();
   });
 });
@@ -1224,6 +1235,22 @@ describe("Slack rows", () => {
     );
     // The check that wrote nothing carries no statement and has no Slack row.
     expect(slackAudit("knowledge.source.update", { ...subject, members_notified: false }, "ada")).toBeNull();
+  });
+
+  it("words an opt-out reaction set and cleared", () => {
+    const set = { name: "eng-slack", optout_reaction: "no_entry_sign" };
+    expect(slackAudit("knowledge.source.update", set, "ada")).toEqual({
+      label: "Opt-out reaction set",
+      summary: "Set the opt-out reaction of eng-slack to :no_entry_sign:",
+    });
+    expect(summarize("knowledge.source.update", { ...set, optout_reaction: "" }, "ada")).toBe(
+      "Cleared the opt-out reaction of eng-slack",
+    );
+    expect(slackAudit("knowledge.source.update", { ...set, optout_reaction: "" }, "ada")?.label).toBe(
+      "Opt-out reaction cleared",
+    );
+    // An update that named no reaction has no such row.
+    expect(slackAudit("knowledge.source.update", { name: "eng-slack" }, "ada")).toBeNull();
   });
 });
 
@@ -1243,6 +1270,13 @@ describe("Audit previews and passes", () => {
     expect(await screen.findAllByText("Retention previewed for board-calls")).toHaveLength(3);
     expect(screen.queryByText("3 previews hidden")).toBeNull();
     expect(api.listAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  it("names a started store check, which changes no retention", async () => {
+    vi.mocked(api.listAuditLog).mockResolvedValueOnce({ rows: [retention("store_check")] });
+    render(<Audit />);
+    expect(await screen.findByText("Store check started for board-calls")).toBeTruthy();
+    expect(screen.queryByText("Retention changed for board-calls")).toBeNull();
   });
 
   it("draws an automatic pass's rows as one line", async () => {
@@ -1329,6 +1363,25 @@ describe("Audit previews and passes", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Check a document" }));
     expect(await screen.findByRole("dialog", { name: "Check a document" })).toBeTruthy();
     expect(screen.getByLabelText("Address or link")).toBeTruthy();
+  });
+
+  // Fails when the header names the selected namespace over the org's events, or the org
+  // over the namespace's exposure; or when Check a document sits in the filters'
+  // sideways-scrolling box, which cut it off at a desktop width.
+  it("names what each tab lists, and offers Check a document in the header", async () => {
+    useStore.setState({
+      whoami: { authenticated: true, subject: "ana@acme.com", org: "dev", roles: ["ORG_ADMIN"], namespaces: ["ns1"] },
+    });
+    const { container } = render(<Audit />);
+    await screen.findByText(/Memory deletes, promotions/);
+    const header = container.querySelector("[data-page-header]") as HTMLElement;
+    expect(within(header).getByText(/organization/)).toHaveTextContent("organization dev");
+    expect(within(header).queryByText(/^namespace/)).toBeNull();
+    expect(within(header).getByRole("button", { name: "Check a document" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("tab", { name: /Exposure/ }));
+    expect(within(header).getByText(/^namespace/)).toHaveTextContent("namespace ns1");
+    expect(within(header).queryByText(/organization/)).toBeNull();
+    expect(within(header).queryByRole("button", { name: "Check a document" })).toBeNull();
   });
 
   it("starts Check a document afresh in another namespace", async () => {

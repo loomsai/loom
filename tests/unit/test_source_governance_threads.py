@@ -1,0 +1,709 @@
+"""Chat retention over in-memory stores (`tests/unit/source_governance_fake.py`): a thread
+whose last message is within retention is rewritten without its messages past it, and
+every earlier version, chunk and vector below the new revision is purged in the same
+pass. A starter with no message left takes `source_author` and its `author:` tag with
+them. A thread the rewrite would leave empty is removed whole, a held one is left as it
+is with no deferral, a head that moved waits for the next sweep, and a purge owed from
+before its write until it ran waits in the governance row's `purge_owed` for a later pass
+when a visit ends first. A visit purges its rewrites at once, a call of at most
+`document_purge.MAX_ADDRESSES` each, and rewrites nothing new while too many are owed."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from typing import Any
+
+import pytest
+
+from server.core.pg_lease import PublicationPending
+from server.knowledge.api.models_knowledge import KnowledgeUpsertOutput
+from server.knowledge.app import document_state, speaker_documents
+from server.knowledge.app import source_governance as gov
+from server.knowledge.app.document_state import HeadFacts
+from server.knowledge.app.speaker_documents import LoadedDoc
+from server.knowledge.domain import kinds, slack
+from server.knowledge.domain.discussion import ItemMeta
+from server.knowledge.domain.legal_holds import HeldSet
+from server.knowledge.domain.removals import Decided
+from server.knowledge.domain.slack import Person
+from server.knowledge.domain.source_controls import Thread
+from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource, source_tag
+from server.knowledge.store import document_purge
+from server.knowledge.store import documents as documents_store
+from server.knowledge.store import source_governance as gov_store
+from server.knowledge.store.document_purge import PurgeResult
+from server.knowledge.store.documents import DocumentRow
+from server.knowledge.store.pg_documents import HeadMoved
+from server.workers import pass_context
+from tests.unit.source_governance_fake import ORG, GovWorld
+
+NS = "legal"
+CID = "C0123ABCD"
+URL = "https://acme.slack.com/"
+ANA, BEN = "U0123ABCD", "U0123ABCE"
+PEOPLE = {ANA: Person(ANA, "Ana Lima", "ana@example.com"), BEN: Person(BEN, "Ben Ode")}
+RETENTION = Decided("retention")  # the governance sources here pin no reader profile
+
+
+def _message(at: datetime, text: str, user: str, thread_ts: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "ts": slack.ts_of(at),
+        "user": user,
+        "text": text,
+        "thread_ts": thread_ts,
+    }
+
+
+def _rendered(messages: Sequence[dict[str, Any]], thread_ts: str) -> slack.Rendered:
+    out = slack.render(
+        messages,
+        item_type="slack_thread",
+        channel_id=CID,
+        channel_name="design",
+        team_url=URL,
+        thread_ts=thread_ts,
+        people=PEOPLE,
+    )
+    assert out is not None
+    return out
+
+
+@dataclass
+class Chat:
+    """The chat threads' heads with their maps, the funnel's writes, the audit rows and
+    the purges a pass asks for."""
+
+    w: GovWorld
+    heads: dict[str, LoadedDoc] = field(default_factory=dict)
+    messages: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    writes: list[dict[str, Any]] = field(default_factory=list)
+    audited: list[dict[str, Any]] = field(default_factory=list)
+    purges: list[dict[str, Any]] = field(default_factory=list)
+    # The heads whose delivery to ClickHouse is owed: committed, not published yet.
+    unpublished: set[str] = field(default_factory=set)
+    purge_fails: BaseException | None = None
+    purge_fails_after: int = 0  # the calls that answer before `purge_fails` does
+    write_raises: Exception | None = None  # before anything is committed
+    write_raises_after: int = 0  # the writes that answer before `write_raises` does
+    pending: bool = False  # committed, not published: PublicationPending
+
+    def thread(
+        self, src: KnowledgeSource, n: int, days_old: Sequence[float], author: str = ""
+    ) -> str:
+        """A thread whose messages are `days_old` days old, oldest first, written as the
+        sync writes it, with `author` stamped and tagged."""
+        at = [self.w.now - timedelta(days=d, minutes=n) for d in days_old]  # n: its own address
+        ts = slack.ts_of(at[0])
+        messages = [
+            _message(t, f"message {n}.{i} on the export plan", (ANA, BEN)[i % 2], ts)
+            for i, t in enumerate(at)
+        ]
+        uri = slack.thread_address("T0123ABCD", CID, ts)
+        r = _rendered(messages, ts)
+        title = slack.thread_title("design", at[0])
+        metadata = {
+            "source_item_type": "slack_thread",
+            "source_modified_at": r.last_at.isoformat(),
+            "source_first_message_at": r.first_at.isoformat(),
+            "source_message_count": r.message_count,
+            "text_sha256": slack.text_sha256(title, r.text),
+            "ingested_format": "slack",
+            **({"source_author": author} if author else {}),
+        }
+        tags = (source_tag(src.name), *kinds.author_tags(author, on=True))
+        row = DocumentRow(
+            org=ORG,
+            namespace=src.namespace,
+            source_uri=uri,
+            doc_id=f"d-1-{uri}",
+            title=title,
+            description="Slack thread in #design",
+            content=r.text,
+            tags=list(tags),
+            metadata=json.dumps(metadata),
+            version=10,
+            ingested_at=self.w.now,
+            actor=SYNC_WORKER_ACTOR,
+            revision=1,
+        )
+        self.heads[uri] = LoadedDoc(
+            source_uri=uri,
+            row=row,
+            text=r.text,
+            turn_map=r.turn_map,
+            tags=tags,
+            source_names=frozenset({src.name}),
+            source_name=src.name,
+            item_type="slack_thread",
+            item_time=r.last_at,
+        )
+        self.messages[uri] = messages
+        self.w.doc(src, uri, min(days_old), item_type="slack_thread", metadata=metadata)
+        return uri
+
+    def first_at(self, uri: str) -> datetime:
+        meta = json.loads(self.heads[uri].row.metadata)
+        return datetime.fromisoformat(meta["source_first_message_at"])
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> Chat:
+        c, w = self, self.w
+
+        async def thread_page(org: str, ns: str, tag: str, **kw: Any) -> list[Thread]:
+            w._log("thread page", tag)
+            held, held_tags = set(kw.get("held") or ()), set(kw.get("held_tags") or ())
+            found = []
+            for uri, d in c.heads.items():
+                doc = w.docs[uri]
+                if doc.deleted or doc.namespace != ns or tag not in d.tags:
+                    continue
+                if uri in held or held_tags & set(d.tags):
+                    continue
+                first, last = c.first_at(uri), doc.item_time
+                assert last is not None
+                if first < kw["cutoff"] <= last and (first, uri) > kw["after"]:
+                    found.append(Thread(uri, first, last))
+            return sorted(found, key=lambda t: (t.first_at, t.uri))[: kw["limit"]]
+
+        async def load_current(org: str, ns: str, uris: Sequence[str]) -> dict[str, LoadedDoc]:
+            w._log("load current", ns)
+            return {u: c.heads[u] for u in uris if u in c.heads and not w.docs[u].deleted}
+
+        async def upsert(body: Any, **kw: Any) -> KnowledgeUpsertOutput:
+            w._log("upsert", body.source_uri)
+            c.writes.append({"body": body, **kw})
+            if c.write_raises is not None and len(c.writes) > c.write_raises_after:
+                raise c.write_raises
+            d = c.heads[body.source_uri]
+            revision = d.row.revision + 1
+            row = d.row.model_copy(
+                update={
+                    "content": body.content,
+                    "title": body.title,
+                    "description": body.description,
+                    "metadata": json.dumps(body.metadata),
+                    "revision": revision,
+                    "version": d.row.version + 10,
+                    "doc_id": f"d-{revision}-{body.source_uri}",
+                }
+            )
+            c.heads[body.source_uri] = replace(
+                d, row=row, text=body.content, turn_map=kw["turn_map"]
+            )
+            if c.pending:
+                c.unpublished.add(body.source_uri)
+                raise PublicationPending()
+            return KnowledgeUpsertOutput(
+                doc_id=row.doc_id,
+                chunks_created=1,
+                chunks_superseded=1,
+                embedding_model="m",
+                embedding_dim=4,
+                outcome="published",
+                revision=revision,
+                written=True,
+            )
+
+        async def emit_many(event: str, **kw: Any) -> None:
+            c.audited.extend({"event": event, "actor": kw["actor"], **s} for s in kw["subjects"])
+
+        async def purge_documents(org: str, ns: str, uris: Sequence[str], **kw: Any) -> PurgeResult:
+            w._log("purge", ns)
+            if len(uris) > document_purge.MAX_ADDRESSES:  # as the real one refuses them
+                raise ValueError("a purge takes at most MAX_ADDRESSES addresses a call")
+            c.purges.append({"uris": list(uris), **kw})
+            if c.purge_fails is not None and len(c.purges) > c.purge_fails_after:
+                raise c.purge_fails
+            return PurgeResult(done=list(uris), left=[], statements=1)
+
+        others = document_state.head_facts  # the world's, for every other document
+
+        async def head_facts(org: str, ns: str, keys: Any) -> dict[str, HeadFacts]:
+            # The committed head, as the Postgres authority answers it before delivery.
+            out = await others(org, ns, [k for k in keys if k not in c.heads])
+            for k in keys:
+                if k in c.heads:
+                    row = c.heads[k].row
+                    meta, tags = json.loads(row.metadata), c.heads[k].tags
+                    out[k] = HeadFacts(
+                        1, w.docs[k].deleted, None, "-", "d", row.revision, meta, tags
+                    )
+            return out
+
+        async def copies_owed_at(org: str, ns: str, uris: list[str], actor: str) -> list[str]:
+            assert actor == SYNC_WORKER_ACTOR
+            return sorted(u for u in uris if u in c.unpublished)
+
+        monkeypatch.setattr(gov_store, "thread_page", thread_page)
+        monkeypatch.setattr(speaker_documents, "load_current", load_current)
+        monkeypatch.setattr(speaker_documents.writes, "handle_knowledge_upsert", upsert)
+        monkeypatch.setattr(speaker_documents.audit, "emit_many", emit_many)
+        monkeypatch.setattr(document_purge, "purge_documents", purge_documents)
+        monkeypatch.setattr(document_state, "head_facts", head_facts)
+        monkeypatch.setattr(documents_store, "copies_owed_at", copies_owed_at)
+        return c
+
+
+@pytest.fixture
+def w(monkeypatch: pytest.MonkeyPatch) -> GovWorld:
+    return GovWorld().install(monkeypatch)
+
+
+@pytest.fixture
+def chat(w: GovWorld, monkeypatch: pytest.MonkeyPatch) -> Chat:
+    return Chat(w).install(monkeypatch)
+
+
+def _pass() -> tuple[gov.Tally, pass_context.PassContext]:
+    ctx = pass_context.begin(gov.WORKER)
+    try:
+        tally = asyncio.run(gov.run_once(stop_at=time.monotonic() + 300, reads=gov.PassReads()))
+    finally:
+        pass_context.clear()
+    return tally, ctx
+
+
+def _source(w: GovWorld, days: int = 30) -> KnowledgeSource:
+    src = w.source("design-chat", kind="slack")
+    w.retention(src, days)
+    return src
+
+
+def test_a_long_lived_thread_loses_its_messages_past_retention_and_every_earlier_version(
+    w: GovWorld, chat: Chat
+) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 35, 2])
+    tally, _ = _pass()
+    assert tally.shortened == 1
+    head = chat.heads[uri]
+    kept = _rendered(chat.messages[uri][2:], chat.messages[uri][0]["ts"])
+    assert head.text == kept.text  # what a write of the kept message stores
+    assert "message 1.0" not in head.text and "message 1.1" not in head.text
+    newest = slack.parse_ts(chat.messages[uri][2]["ts"])
+    assert [t.said_at for t in head.turn_map.turns] == [newest]
+    assert chat.first_at(uri) == newest
+    meta = json.loads(head.row.metadata)
+    assert meta["source_message_count"] == 1
+    assert meta["text_sha256"] == slack.text_sha256(head.row.title, head.text)
+    assert head.row.description == "Slack thread in #design"
+    (write,) = chat.writes
+    assert write["read_version"] == 10 and write["review_route"] == "internal:retention"
+    # Every version below the new head, its chunks and vectors, now.
+    assert chat.purges == [{"uris": [uri], "below_revision": {uri: 2}, "vectors": "now"}]
+    (row,) = chat.audited
+    assert row["event"] == "knowledge.document.rewritten"
+    # Ben's one message was past retention: he leaves the participant list.
+    assert (row["cause"], row["turns"], row["participants"], row["retitled"]) == (
+        "retention",
+        2,
+        1,
+        False,
+    )
+    assert row["actor"] == SYNC_WORKER_ACTOR and row["pass_id"]
+    assert "erasure_id" not in row
+    assert not any("message" in str(v) for v in row.values())  # never a word of the text
+    assert w.removals == [] and w.live(src) == [uri]
+    assert {"kind": "slack", "cause": "retention_shortened", "removed": 1, "deferred": 0} in (
+        w.recorded
+    )
+    assert "purge_owed" not in w.detail(src)
+    # The next pass finds nothing to rewrite.
+    _pass()
+    assert len(chat.writes) == 1 and len(chat.purges) == 1
+
+
+def test_a_participant_with_no_message_left_leaves_the_map(w: GovWorld, chat: Chat) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 3, 1])  # Ana, Ben, Ana: Ben stays
+    chat.thread(src, 2, [40, 2])  # Ana, Ben: Ana goes
+    _pass()
+    assert [p.store_id for p in chat.heads[uri].turn_map.participants] == [ANA, BEN]
+    (other,) = [u for u in chat.heads if u != uri]
+    assert [p.store_id for p in chat.heads[other].turn_map.participants] == [BEN]
+    assert sorted(r["participants"] for r in chat.audited) == [0, 1]
+
+
+def test_a_starter_with_no_message_left_takes_the_author_and_its_tag(
+    w: GovWorld, chat: Chat
+) -> None:
+    """Fails when a rewrite keeps naming a thread's starter, in `source_author` or an
+    `author:` tag, once retention cut every message of theirs, or drops one still there."""
+    src = _source(w)
+    gone = chat.thread(src, 1, [40, 2], author="Ana Lima")  # Ana, Ben: Ana goes
+    stays = chat.thread(src, 2, [40, 3, 1], author="Ana Lima")  # Ana, Ben, Ana: Ana stays
+    _pass()
+    bodies = {c["body"].source_uri: c["body"] for c in chat.writes}
+    assert "source_author" not in bodies[gone].metadata
+    assert bodies[gone].tags == [source_tag(src.name)]
+    assert bodies[stays].metadata["source_author"] == "Ana Lima"
+    assert bodies[stays].tags == [source_tag(src.name), "author:Ana Lima"]
+
+
+def test_a_thread_within_retention_and_a_whole_old_one_are_not_rewritten(
+    w: GovWorld, chat: Chat
+) -> None:
+    src = _source(w)
+    young = chat.thread(src, 1, [20, 2])
+    old = chat.thread(src, 2, [50, 40])
+    _pass()
+    assert chat.writes == [] and chat.purges == []
+    assert w.removed() == [old]  # the retention leg removes it whole
+    assert w.live(src) == [young]
+
+
+def test_a_cut_shorter_than_a_swept_length_rule_is_removed_under_the_rule(
+    w: GovWorld, chat: Chat
+) -> None:
+    """Fails when a thread retention's cut leaves shorter than a length rule stays served:
+    the rule's sweep passed it while it was long and never judges it again, so the cut
+    notes it in `rule_stale` and the same pass's rule leg removes it. A cut that stays
+    long enough is kept."""
+    src = _source(w)
+    short = chat.thread(src, 1, [40, 35, 2])  # keeps one message
+    kept = chat.thread(src, 2, [40, 3, 2, 1])  # keeps three
+    one = _rendered(chat.messages[short][2:], chat.messages[short][0]["ts"]).text
+    rule_id = w.rule(src, "min_length", {"chars": str(len(one) + 1)})
+    w.row(src, swept_rules=[rule_id])
+    tally, _ = _pass()
+    assert tally.shortened == 2 and w.live(src) == [kept]
+    (call,) = w.removals
+    assert (call["removed"], call["cause"], call["rule_id"]) == ([short], "rule", rule_id)
+    assert w.sync[(src.org, src.namespace, src.name)]["rule_stale"] == {}
+
+
+def test_a_cut_noted_on_one_page_stays_noted_when_a_later_page_fails(
+    w: GovWorld, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a later page's failure drops the note of a cut an earlier page stored
+    shorter than a swept length rule: the cut thread has nothing past retention left, so
+    no later visit notes it again, and it would stay served."""
+    monkeypatch.setattr(gov, "REWRITE_BATCH", 1)
+    src = _source(w)
+    short = chat.thread(src, 2, [40, 35, 2])  # rewritten first: its first message is older
+    chat.thread(src, 1, [40, 3, 2, 1])
+    one = _rendered(chat.messages[short][2:], chat.messages[short][0]["ts"]).text
+    rule_id = w.rule(src, "min_length", {"chars": str(len(one) + 1)})
+    w.row(src, swept_rules=[rule_id])
+    chat.write_raises, chat.write_raises_after = RuntimeError("the write did not answer"), 1
+    _, ctx = _pass()
+    assert ctx.failures and len(chat.writes) == 2 and w.removals == []
+    assert w.sync[(src.org, src.namespace, src.name)]["rule_stale"] == {short: rule_id}
+    chat.write_raises = None
+    w.now += gov.RECHECK_AFTER
+    _pass()
+    assert short not in w.live(src)
+    assert [(c["removed"], c["cause"]) for c in w.removals] == [([short], "rule")]
+
+
+def test_only_a_rule_whose_sweep_passed_a_thread_judges_its_cut(w: GovWorld) -> None:
+    """Fails when a cut is noted for a rule whose sweep is still to reach it, which judges
+    the stored cut itself, or missed for one whose sweep went past it."""
+    src = _source(w)
+    unswept, swept, sweeping = (w.rule(src, "min_length", {"chars": "100"}) for _ in range(3))
+    detail = {"swept_rules": [swept], "sweep_cursor": {sweeping: "slack://b"}}
+    passed = gov._Passed.of(src, w.rules, detail)
+    assert unswept not in {r.rule_id for r in passed.rules.rules}
+    cut = ItemMeta(item_id="t", address="", item_type="slack_thread", item_time=None, title="")
+    short = replace(cut, chars=5, fetched=True)
+    assert passed.matching("slack://a", short) == swept
+    assert passed.matching("slack://a", replace(short, chars=500)) == ""
+    sweeping_only = replace(passed, swept=frozenset())
+    assert sweeping_only.matching("slack://b", short) == sweeping
+    assert sweeping_only.matching("slack://c", short) == ""
+
+
+def test_a_head_that_keeps_no_message_is_removed_whole(w: GovWorld, chat: Chat) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 2])
+    # The head's map says every message is past retention (its newest was deleted at
+    # the store since the page was read): nothing is left to write.
+    d = chat.heads[uri]
+    chat.heads[uri] = replace(d, turn_map=replace(d.turn_map, turns=d.turn_map.turns[:1]))
+    _pass()
+    assert chat.writes == []
+    (call,) = w.removals
+    assert (call["uris"], call["cause"], call["decided"]) == ([uri], "retention", RETENTION)
+    assert w.live(src) == []
+
+
+def test_a_held_thread_is_left_as_it_is_with_no_deferral(w: GovWorld, chat: Chat) -> None:
+    src = _source(w)
+    held = chat.thread(src, 1, [40, 2])
+    free = chat.thread(src, 2, [40, 2])
+    w.held[NS] = HeldSet({}, {held: (7,)})
+    _pass()
+    assert [write["body"].source_uri for write in chat.writes] == [free]
+    assert "message 1.0" in chat.heads[held].text
+    assert w.removals == [] and w.deferred == set()
+    # The whole source held: no thread is read.
+    w.held[NS] = HeldSet({src.name: (8,)}, {})
+    chat.writes.clear()
+    third = chat.thread(src, 3, [40, 2])
+    _pass()
+    assert chat.writes == [] and "message 3.0" in chat.heads[third].text
+
+
+def test_a_head_that_moved_waits_for_the_next_sweep(w: GovWorld, chat: Chat) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 2])
+    chat.write_raises = HeadMoved(uri)
+    _pass()
+    assert chat.purges == [] and chat.audited == []
+    assert "purge_owed" not in w.detail(src)
+    # The next visit of a source with retention reads it again.
+    chat.write_raises = None
+    w.now += gov.RECHECK_AFTER
+    _pass()
+    assert "message 1.0" not in chat.heads[uri].text
+    assert chat.purges[-1]["below_revision"] == {uri: 2}
+
+
+def test_a_failed_purge_waits_in_the_row_and_the_next_pass_runs_it_first(
+    w: GovWorld, chat: Chat
+) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 2])
+    chat.purge_fails = RuntimeError("the purge did not answer")
+    _, ctx = _pass()
+    assert "message 1.0" not in chat.heads[uri].text  # the rewrite stays
+    assert w.detail(src)["purge_owed"] == {uri: 2}
+    assert ctx.failures
+    chat.purge_fails = None
+    w.now += gov.RECHECK_AFTER
+    _pass()
+    assert chat.purges[-1] == {"uris": [uri], "below_revision": {uri: 2}, "vectors": "now"}
+    assert "purge_owed" not in w.detail(src)
+    assert len(chat.writes) == 1
+
+
+def test_a_rewrite_not_in_clickhouse_yet_is_purged_once_its_delivery_lands(
+    w: GovWorld, chat: Chat
+) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 2])
+    chat.pending = True
+    _pass()
+    assert chat.purges == [] and len(chat.audited) == 1
+    assert w.detail(src)["purge_owed"] == {uri: 2}
+    # Committed, so the head answers revision 2, but its delivery is still owed: a purge
+    # now would leave ClickHouse no live row of the thread. Nothing is written again.
+    chat.pending = False
+    w.now += gov.RECHECK_AFTER
+    _pass()
+    assert chat.purges == [] and len(chat.writes) == 1
+    assert w.detail(src)["purge_owed"] == {uri: 2}
+    chat.unpublished.clear()  # the delivery landed
+    w.now += gov.RECHECK_AFTER
+    _pass()
+    assert chat.purges == [{"uris": [uri], "below_revision": {uri: 2}, "vectors": "now"}]
+    assert "purge_owed" not in w.detail(src)
+
+
+def test_a_purge_owed_from_before_the_write_survives_a_visit_that_fails_after_it(
+    w: GovWorld, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 2])
+    seen: list[dict[str, int]] = []
+    counts = gov.source_controls.recount
+
+    async def recount(*args: Any, **kw: Any) -> dict[str, int]:
+        if chat.purge_fails is None:
+            return await counts(*args, **kw)
+        seen.append(dict(w.detail(src).get("purge_owed") or {}))
+        raise RuntimeError("the counts' read did not answer")
+
+    # ClickHouse is down: the purge fails, then the counts' read, so the visit ends before
+    # it writes its governance row.
+    monkeypatch.setattr(gov.source_controls, "recount", recount)
+    chat.purge_fails = RuntimeError("the purge did not answer")
+    _, ctx = _pass()
+    assert seen == [{uri: 2}] and len(ctx.failures) == 2
+    assert w.detail(src)["purge_owed"] == {uri: 2}
+    chat.purge_fails = None
+    _pass()
+    assert chat.purges[-1] == {"uris": [uri], "below_revision": {uri: 2}, "vectors": "now"}
+    assert "purge_owed" not in w.detail(src) and len(chat.writes) == 1
+
+
+def test_a_purge_owed_from_before_the_write_survives_a_stopped_worker(
+    w: GovWorld, chat: Chat
+) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 2])
+    chat.purge_fails = asyncio.CancelledError()  # stopped between the write and its purge
+    with pytest.raises(asyncio.CancelledError):
+        _pass()
+    assert "message 1.0" not in chat.heads[uri].text
+    assert w.detail(src)["purge_owed"] == {uri: 2}
+    chat.purge_fails = None
+    _pass()
+    assert chat.purges[-1] == {"uris": [uri], "below_revision": {uri: 2}, "vectors": "now"}
+    assert "purge_owed" not in w.detail(src) and len(chat.writes) == 1
+
+
+def test_a_purge_owed_for_a_write_that_never_committed_is_settled_and_written_again(
+    w: GovWorld, chat: Chat
+) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 2])
+    chat.write_raises = RuntimeError("the write did not answer")
+    _, ctx = _pass()
+    assert ctx.failures and chat.purges == []
+    assert w.detail(src)["purge_owed"] == {uri: 2}  # the head is at revision 1
+    chat.write_raises = None
+    w.now += gov.RECHECK_AFTER
+    _pass()
+    assert "message 1.0" not in chat.heads[uri].text
+    assert chat.purges == [{"uris": [uri], "below_revision": {uri: 2}, "vectors": "now"}]
+    assert "purge_owed" not in w.detail(src)
+
+
+def test_threads_the_leg_cannot_rewrite_hold_no_place_ahead_of_the_rest(
+    w: GovWorld, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _source(w)
+    # Two heads whose map has no time to cut by (their metadata says otherwise): the leg
+    # reads them and leaves them, ahead of a thread it can cut.
+    stuck = [chat.thread(src, n, [50, 2]) for n in (1, 2)]
+    for uri in stuck:
+        d = chat.heads[uri]
+        turns = [replace(t, said_at=None) for t in d.turn_map.turns]
+        chat.heads[uri] = replace(d, turn_map=replace(d.turn_map, turns=turns))
+    cut = chat.thread(src, 3, [40, 2])
+    monkeypatch.setattr(gov, "REMOVALS_PER_SOURCE", 2)
+    _pass()
+    assert chat.writes == [] and w.detail(src)["more"] is True
+    assert w.detail(src)["thread_after"]["uri"] == stuck[0]  # the later first message
+    _pass()  # goes on past them
+    assert [write["body"].source_uri for write in chat.writes] == [cut]
+    assert "thread_after" not in w.detail(src)
+
+
+def test_an_owed_purge_waits_while_a_hold_covers_the_thread(w: GovWorld, chat: Chat) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [20, 2])
+    w.row(src, purge_owed={uri: 1, "slack://T1/C1/9.0": "x"})
+    w.held[NS] = HeldSet({}, {uri: (7,)})
+    _pass()
+    assert chat.purges == []
+    assert w.detail(src)["purge_owed"] == {uri: 1}  # the unreadable one dropped
+    # A purge a hold keeps makes the source no busier: it is rechecked, not visited at
+    # every pass.
+    heads = w.count("head facts")
+    _pass()
+    assert w.count("head facts") == heads
+    w.held[NS] = HeldSet({}, {})
+    w.now += gov.RECHECK_AFTER
+    _pass()
+    assert chat.purges == [{"uris": [uri], "below_revision": {uri: 1}, "vectors": "now"}]
+    assert "purge_owed" not in w.detail(src)
+
+
+def test_a_visit_purges_its_rewrites_at_once_whatever_its_pages(
+    w: GovWorld, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _source(w)
+    uris = sorted(chat.thread(src, n, [40, 2]) for n in range(5))
+    monkeypatch.setattr(gov, "REMOVAL_BATCH", 4)
+    monkeypatch.setattr(gov, "REWRITE_BATCH", 2)
+    _pass()
+    # Pages of REMOVAL_BATCH threads, each rewritten REWRITE_BATCH at a time.
+    assert w.count("thread page") == 2 and w.count("load current") == 3
+    assert len(chat.writes) == 5
+    assert chat.purges == [
+        {"uris": uris, "below_revision": dict.fromkeys(uris, 2), "vectors": "now"}
+    ]
+    assert "purge_owed" not in w.detail(src)
+
+
+def test_owed_purges_past_one_call_drain_a_call_at_a_time_each_settled_alone(
+    w: GovWorld, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _source(w)
+    # Within retention: only the purges owed from earlier visits are left to run.
+    uris = sorted(chat.thread(src, n, [20, 2]) for n in range(5))
+    w.row(src, purge_owed=dict.fromkeys(uris, 1))
+    monkeypatch.setattr(document_purge, "MAX_ADDRESSES", 2)
+    chat.purge_fails, chat.purge_fails_after = RuntimeError("the purge did not answer"), 1
+    _, ctx = _pass()
+    # The first call settles its two; the second fails, and the last waits for a visit.
+    assert [p["uris"] for p in chat.purges] == [uris[:2], uris[2:4]]
+    assert w.detail(src)["purge_owed"] == dict.fromkeys(uris[2:], 1)
+    assert len(ctx.failures) == 1
+    chat.purge_fails = None
+    w.now += gov.RECHECK_AFTER
+    _pass()  # owed purges alone make the source due again
+    assert [p["uris"] for p in chat.purges[2:]] == [uris[2:4], uris[4:]]
+    assert "purge_owed" not in w.detail(src) and chat.writes == []
+
+
+def test_no_thread_is_rewritten_while_more_purges_are_owed_than_the_bound(
+    w: GovWorld, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _source(w)
+    stale = [chat.thread(src, n, [20, 2]) for n in range(3)]
+    w.row(src, purge_owed=dict.fromkeys(stale, 1))
+    cut = chat.thread(src, 9, [40, 2])
+    monkeypatch.setattr(gov, "OWED_MAX", 2)
+    chat.purge_fails = RuntimeError("the purge did not answer")
+    _pass()
+    assert chat.writes == [] and w.count("thread page") == 0
+    assert len(w.detail(src)["purge_owed"]) == 3
+    chat.purge_fails = None
+    w.now += gov.RECHECK_AFTER
+    _pass()  # the owed purges drain first, then the leg runs
+    assert [write["body"].source_uri for write in chat.writes] == [cut]
+    assert "purge_owed" not in w.detail(src)
+
+
+def test_a_thread_whose_earlier_purge_is_still_owed_waits_for_it(w: GovWorld, chat: Chat) -> None:
+    src = _source(w)
+    uri = chat.thread(src, 1, [40, 2])
+    w.row(src, purge_owed={uri: 1})
+    chat.unpublished.add(uri)  # its last write's delivery is owed: no purge, no new cut
+    _pass()
+    assert chat.writes == [] and chat.purges == []
+    assert w.detail(src)["purge_owed"] == {uri: 1}
+    chat.unpublished.clear()
+    w.now += gov.RECHECK_AFTER
+    _pass()
+    assert [p["below_revision"] for p in chat.purges] == [{uri: 1}, {uri: 2}]
+    assert [write["body"].source_uri for write in chat.writes] == [uri]
+    assert "purge_owed" not in w.detail(src)
+
+
+def test_a_held_thread_with_messages_past_retention_counts_as_pending_and_held(
+    w: GovWorld, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _source(w)
+    seen: list[dict[str, Any]] = []
+    counts = gov_store.counts
+
+    async def spy(org: str, ns: str, tag: str, **kw: Any) -> gov_store.Counts:
+        seen.append(kw)
+        found = await counts(org, ns, tag, **kw)
+        return found._replace(straddling_held=1)
+
+    monkeypatch.setattr(gov_store, "counts", spy)
+    held = chat.thread(src, 1, [40, 2])
+    w.held[NS] = HeldSet({}, {held: (7,)})
+    _pass()
+    assert seen and all(kw["threads"] is True for kw in seen)
+    row = w.detail(src)
+    assert row["counts"]["retention_pending"] == 1
+    assert row["counts"]["retention_pending_held"] == 1
+
+
+def test_a_recording_source_reads_no_thread(w: GovWorld, chat: Chat) -> None:
+    src = w.source("board-calls")
+    w.retention(src, 30)
+    w.docs_of(src, 2, days_old=40)
+    _pass()
+    assert w.count("thread page") == 0 and chat.writes == []

@@ -10,6 +10,8 @@ from pydantic import (
     Field,
 )
 
+from server.operations.reply_shape import ReplyChars
+
 # ============================================================
 # memory.exposure_summary — who saw how much of this namespace
 # ============================================================
@@ -47,7 +49,7 @@ class ExposureSummaryOutput(BaseModel):
     rows: list[_ExposureSummaryRow]
 
 
-class MemoryOwnerReportInput(BaseModel):
+class MemoryOwnerReportInput(ReplyChars):
     """The owner's view of their memory: what they own, who
     read it, how it was used. `user_id` is bound the way `read_scope=own_user`
     binds a search: a token pinned with `read_user_id` supplies it and refuses

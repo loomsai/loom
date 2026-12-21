@@ -30,7 +30,7 @@ import httpx
 import pytest
 
 from server.cli import _client
-from tests.unit.cli_notes import DEGRADED_NOTE, IGNORED_NOTE, NOTED, NOTES, in_calls
+from tests.unit.cli_notes import DEGRADED_NOTE, IGNORED_NOTE, NOTED, NOTES, UNAPPLIED, in_calls
 from tests.unit.login_session import (
     TOKEN_SOURCES,
     bearer_server,
@@ -84,9 +84,45 @@ def test_token_file_and_config_file_overrides(tmp_path: Path) -> None:
     assert _client.resolve_token(None, home, env) == ("alt", str(tmp_path / "alt.tok"))
     env["LOOM_CONFIG_FILE"] = str(tmp_path / "alt.json")
     assert _client.resolve_token(None, home, env) == ("alt", str(tmp_path / "alt.tok"))
-    assert _client.resolve_server_url(None, home, env) == ("https://alt", _client.CONFIG_SOURCE)
+    assert _client.resolve_server_url(None, home, env) == (
+        "https://alt",
+        str(tmp_path / "alt.json"),
+    )
     (tmp_path / "alt.tok").write_text("\n")
-    assert _client.resolve_token(None, home, env) == ("alt-cfg", _client.CONFIG_SOURCE)
+    assert _client.resolve_token(None, home, env) == ("alt-cfg", str(tmp_path / "alt.json"))
+
+
+def test_a_value_read_from_the_file_loom_config_file_names_is_said_to_come_from_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when a line names `~/.loom/config.json` as the source of a token or an
+    address read from the file `LOOM_CONFIG_FILE` names: the person is sent to a file
+    the run did not read."""
+    from server.cli import workers_cmd
+
+    home = empty_home(monkeypatch, tmp_path)
+    work = tmp_path / "work.json"
+    work.write_text(json.dumps({"token": "sk-made\tup-key", "url": "https://alt.example/"}))
+    env = {"LOOM_CONFIG_FILE": str(work)}
+    assert _client.resolve_server_url(None, home, env) == ("https://alt.example", str(work))
+    assert _client.found_token(None, home, env) == ("sk-made\tup-key", str(work))
+    monkeypatch.setenv("LOOM_CONFIG_FILE", str(work))
+    args = argparse.Namespace(server_url=None, token=None, profile=None, worker=None)
+    with pytest.raises(SystemExit) as refused:
+        workers_cmd._cmd_status(args)
+    assert refused.value.code == 1
+    err = capsys.readouterr().err
+    assert err.startswith(f"the token from {work} must be printable ASCII")
+    assert _client.CONFIG_SOURCE not in err
+
+
+def test_a_value_read_from_the_home_config_file_keeps_its_label(tmp_path: Path) -> None:
+    """Fails when the config file of the home is named by anything but `CONFIG_SOURCE`
+    while `LOOM_CONFIG_FILE` is unset or empty."""
+    home = _home(tmp_path, config={"token": "cfg", "url": "https://cfg/"})
+    for env in ({}, {"LOOM_CONFIG_FILE": ""}):
+        assert _client.resolve_server_url(None, home, env)[1] == _client.CONFIG_SOURCE
+        assert _client.found_token(None, home, env) == ("cfg", _client.CONFIG_SOURCE)
 
 
 def test_server_url_order(tmp_path: Path) -> None:
@@ -392,6 +428,29 @@ def test_a_server_that_cannot_be_parsed_matches_no_session(home: Path) -> None:
     assert refused.value.code == 2
 
 
+@pytest.mark.parametrize("raised", [httpx.InvalidURL, ValueError])
+def test_a_server_the_sdk_raises_for_matches_no_session(
+    home: Path, monkeypatch: pytest.MonkeyPatch, raised: type[Exception]
+) -> None:
+    """Fails when an installed SDK whose `same_server` raises for a server address ends
+    the command with that error: such a server is no session's, so the saved token is
+    taken, and `--profile` beside it is refused with exit 2."""
+    from loom import credentials
+
+    def same_server(a: str, b: str) -> bool:
+        raise raised("not an address")
+
+    # `stored_login` reads the same name, so both guards of the client module are met.
+    monkeypatch.setattr(credentials, "same_server", same_server)
+    sign_in(home, default=(SESSION, "T1"), staging=(SESSION, "S1"))
+    _saved(home, token="file.tok")
+    args = _ns(server_url="http://[::1")
+    assert _client.connect(args)[0] == "file.tok" and _client._session is None
+    with pytest.raises(SystemExit) as refused:
+        _client.connect(_ns(server_url="http://[::1", profile="staging"))
+    assert refused.value.code == 2
+
+
 def test_an_agent_takes_no_session(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sign_in(home, default=(SESSION, "T1"))
     _saved(home, config={"url": "https://cfg.example", "token": "cfg.tok"})
@@ -569,6 +628,25 @@ def test_a_session_that_cannot_give_a_token_exits_one_and_takes_no_other_token(
         _client.connect(_ns())
     assert ended.value.code == 1
     assert capsys.readouterr().err == why + "\n"
+    assert _client._session is None
+
+
+@pytest.mark.parametrize("flags", [{}, {"profile": "default"}], ids=["no flag", "--profile"])
+def test_a_session_stored_under_an_address_no_request_goes_to_ends_the_command(
+    home: Path, capsys: pytest.CaptureFixture[str], flags: dict[str, str]
+) -> None:
+    """Fails when a command whose session is stored under an address that holds a
+    `user:password@` goes on with that session's token or with a saved one, or ends
+    other than with exit 1 and the line that names the sign-in to run."""
+    sign_in(home, default=("https://ci:made-up@session.example", "T1"))
+    _saved(home, config={"token": "cfg.tok"}, token="file.tok")
+    with pytest.raises(SystemExit) as ended:
+        _client.connect(_ns(**flags))
+    assert ended.value.code == 1
+    assert capsys.readouterr().err == (
+        "the session for profile 'default' is stored under an address the client does not "
+        f"send to; run `loom login --server {SESSION} --profile default`\n"
+    )
     assert _client._session is None
 
 
@@ -1338,6 +1416,41 @@ def test_notes_are_the_sdk_packages_lines() -> None:
         "degraded: line\\u2028break",
     ]
     assert _client.notes(NOTED) == NOTES.splitlines()
+
+
+def test_the_not_applied_line_is_the_sdk_packages(capsys: pytest.CaptureFixture[str]) -> None:
+    """Fails when the server package words a field it sent and the server did not apply
+    otherwise than the SDK's commands do, reports a field it did not send, exits other than
+    1, or tells the person to resend a write the server stored."""
+    from loom import cli_output
+
+    assert _client.NOT_APPLIED_LINE == cli_output.NOT_APPLIED_LINE
+    assert _client.THEN_RETRY == cli_output.THEN_RETRY
+    for fields in ([], ["retention"], ["retention", "recording_links"]):
+        assert _client.not_applied_line(fields) == cli_output.not_applied_line(fields)
+        assert _client.stored_without(fields) == cli_output.stored_without(fields)
+        assert _client.stored_without(fields, "the source") == cli_output.stored_without(
+            fields, "the source"
+        )
+    for answer in [*_NOTED_ANSWERS, UNAPPLIED]:
+        sent = ["retention", "zz_field", "nam", "seven"]
+        assert _client.unapplied(answer, sent) == cli_output.unapplied(answer, sent), answer
+    assert _client.unapplied({"ignored_args": ["b", "a"]}, ["a", "b", "c"]) == ["a", "b"]
+
+    stored = _client.stored_without(["retention"], "the source")
+    for refuse in (_client.refuse_unapplied, cli_output.refuse_unapplied):
+        assert refuse(UNAPPLIED, ["retention"]) == 1
+        assert capsys.readouterr() == (
+            "",
+            "not applied by this server: retention; try again after the upgrade\n",
+        )
+        assert refuse(UNAPPLIED, ["retention"], then=stored) == 1
+        assert capsys.readouterr().err == (
+            "not applied by this server: retention; the server stored the source without it\n"
+        )
+        assert refuse(UNAPPLIED, ["members_notified"]) is None
+        assert refuse(None, ["retention"]) is None
+        assert capsys.readouterr() == ("", "")
 
 
 # ---- a refusal's line -------------------------------------------------------------------

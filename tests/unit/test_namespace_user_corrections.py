@@ -153,8 +153,8 @@ async def test_get_and_list_return_column(monkeypatch: pytest.MonkeyPatch) -> No
     async def _no_guide(org: str, namespaces: list[str]) -> dict[str, Any]:
         return {}
 
-    async def _every_collection(org: str) -> tuple[str, dict[str, Any]]:
-        return "", {}
+    async def _every_collection(org: str) -> None:
+        return None
 
     async def _no_rules(org: str, namespace: str) -> DocumentRulesOut:
         return DocumentRulesOut(namespace=namespace)
@@ -162,7 +162,7 @@ async def test_get_and_list_return_column(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr("server.memory.app.namespace_types.list_type_configs", _no_types)
     monkeypatch.setattr(h.document_rules, "served_of", _no_rules)
     monkeypatch.setattr(h.namespace_guides, "summaries", _no_guide)
-    monkeypatch.setattr("server.auth.context.collection_clause", _every_collection)
+    monkeypatch.setattr("server.auth.context.readable_collections", _every_collection)
     for stored, served in ((None, None), (0, False), (1, True)):
         reads = _Reads(_stored(user_corrections=stored))
         monkeypatch.setattr(h, "get_client", lambda reads=reads: reads)

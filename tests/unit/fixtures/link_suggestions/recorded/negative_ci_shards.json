@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "bbf88882c7619411ac3d17bc03413a3b65c7e10c59694a15e886fb548d278cb4",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "ci_shards",
+      "value": "Split the CI test suite into four parallel shards to cut the run to about four minutes.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:ci-runner",
+      "value": "Run CI on the self-hosted runners.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

@@ -38,6 +38,7 @@ def test_every_mark_read_is_a_key_prefix_read() -> None:
     texts = {
         "view": _code(_MIGRATION.read_text()),
         "spend": budget.spend_sql(with_users=True),
+        "spend under Postgres": budget._SPEND_SQL,
         "probe": otel_probes._SPEND_MISSED_SQL,
     }
     for name, sql in texts.items():
@@ -46,19 +47,20 @@ def test_every_mark_read_is_a_key_prefix_read() -> None:
         assert flat.count("scope = 'w'") == flat.count(
             "WHERE org = '' AND namespace = '' AND scope = 'w'"
         ), name
-    spend = _flat(budget.spend_sql(with_users=True))
-    assert (
-        "FROM loom.agent_spend_hourly WHERE (org, namespace) IN "
-        "{pairs:Array(Tuple(String, String))}" in spend
-    )
+    for spend in (_flat(budget.spend_sql(with_users=True)), _flat(budget._SPEND_SQL)):
+        assert (
+            "FROM loom.agent_spend_hourly WHERE (org, namespace) IN "
+            "{pairs:Array(Tuple(String, String))}" in spend
+        )
 
 
 def test_both_sides_of_the_spend_read_start_at_the_hour_a_day_ago() -> None:
     """The rollup keeps two days of hours, so its side and the ledger's tail are each
-    bounded to the day's window, from the start of the hour a day ago."""
-    spend = _flat(budget.spend_sql(with_users=True))
-    assert "toStartOfHour(now() - INTERVAL 1 DAY) AS since" in spend
-    assert "AND hour >= since" in spend and "AND ts >= since" in spend
+    bounded to the day's window, from the start of the hour a day ago, in both modes'
+    statements."""
+    for spend in (_flat(budget.spend_sql(with_users=True)), _flat(budget._SPEND_SQL)):
+        assert "toStartOfHour(now() - INTERVAL 1 DAY) AS since" in spend
+        assert "AND hour >= since" in spend and "AND ts >= since" in spend
 
 
 def test_a_user_is_held_to_their_cap_across_operations() -> None:

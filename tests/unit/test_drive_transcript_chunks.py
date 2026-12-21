@@ -2,6 +2,7 @@
 
 from server.knowledge.domain import convert
 from server.knowledge.domain.chunking import chunk_context, chunk_document
+from tests.unit.embedder_tokens import window_spec
 
 
 def test_drive_transcript_headings_keep_ancestry_order_and_footer_without_turn_times() -> None:
@@ -36,7 +37,9 @@ Speaker A: The next paragraph stays here.
     )
     markdown = convert.exported_markdown(document)
     assert markdown == document
-    chunks = chunk_document(markdown, size=1500, stride=1200)
+    chunks = chunk_document(
+        markdown, spec=window_spec(400, 0.82, "transcript", title="Example meeting transcript")
+    )
     assert [chunk.section_path for chunk in chunks] == [
         ("Attendees",),
         ("Transcript", "00:05:00"),
@@ -61,6 +64,5 @@ Speaker A: The next paragraph stays here.
     for chunk, stamp in zip(chunks[1:3], ("00:05:00", "01:00:00"), strict=True):
         assert chunk.meta["section_path"] == ["Transcript", stamp]
         assert chunk.meta["section_depth"] == 3
-        assert chunk_context("Example meeting transcript", "", chunk.breadcrumb) == (
-            f"Example meeting transcript\nTranscript > {stamp}"
-        )
+        assert chunk.context == chunk_context("Example meeting transcript", "", chunk.breadcrumb)
+        assert chunk.context == f"Example meeting transcript\nTranscript > {stamp}"

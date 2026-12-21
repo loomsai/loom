@@ -86,6 +86,7 @@ function Outcome({ act, children }: { act: Shown; children: ReactNode }) {
  * shows nothing. `repo` is any of the repository's code namespaces.
  */
 export function DraftFromCode({ org, repo, path }: { org: string; repo: string; path: string }) {
+  const whoami = useStore((s) => s.whoami);
   const [targets, setTargets] = useState<Targets>({ status: "loading" });
   const [retry, setRetry] = useState(0);
   const [acts, setActs] = useState<Record<string, Act>>({});
@@ -179,7 +180,7 @@ export function DraftFromCode({ org, repo, path }: { org: string; repo: string; 
     );
   const { answer } = targets;
   if (!answer.targets.length) return null;
-  const needs = answer.may_draft ? null : needsMaintainer(answer.repo);
+  const needs = answer.may_draft ? null : needsMaintainer(answer.repo, whoami);
   const anyBusy = Object.values(acts).some((a) => a.status === "busy");
   const draftsLink = (
     <Link href={navigationHref("admin:review_queue", { tab: "document_drafts" }, answer.namespace)} size="sm">

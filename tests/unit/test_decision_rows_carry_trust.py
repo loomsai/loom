@@ -35,6 +35,9 @@ DECISION_ROW_MODELS: dict[str, str] = {
 
 # The models that serve memory rows and no decision's trust fields, each with why.
 NOT_DECISION_ROWS: dict[str, str] = {
+    "server.erasure.api.models_speaker.SpeakerQuotingDecision": (
+        "a decision quoting the person in an admin's speaker erasure preview, a write op's plan"
+    ),
     "server.identity.api.models._SnapshotMemoryRow": (
         "stored columns exported for namespace.restore; trust fields are computed at read "
         "and are never stored or restored"
@@ -52,8 +55,17 @@ NOT_DECISION_ROWS: dict[str, str] = {
     "server.memory.api.models_admin.MemoryHealthTopRow": (
         "a health statistic of an admin report: counts and keys"
     ),
+    # `serves_rows` misses it (its key is its node's), so its reason is listed by hand.
+    "server.memory.api.models_chain.ChainRow": (
+        "a row of a chain node: its kind, status, label and a short excerpt; a decision seed's "
+        "trust fields come in seed_decision, and a node is read in full by its key"
+    ),
     "server.memory.api.models_conflicts._ConflictCandidateMemory": (
         "a write op's echo of the rows it proposes to revise"
+    ),
+    "server.memory.api.models_kinds.KindAssessment": (
+        "one assessment of a hypothesis row: the experiment's key and its outcome, whose row "
+        "is served as a node of the chain"
     ),
     "server.memory.api.models_learnings._LearningEntry": (
         "a learning candidate not yet written as an active row: it has no edge and no review record"

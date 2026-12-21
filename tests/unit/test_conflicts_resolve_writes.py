@@ -157,9 +157,9 @@ def store(monkeypatch: pytest.MonkeyPatch) -> _Store:
     async def mirror(built: list[dict[str, Any]], **_: Any) -> int:
         return len(built)
 
-    async def count(*_: Any, **__: Any) -> tuple[int, int]:
+    async def count(*_: Any, **__: Any) -> tuple[int, int, int]:
         s.count_reads += 1
-        return 0, 0
+        return 0, 0, 0
 
     async def allowlist(pairs: list[dict[str, Any]], **_: Any) -> None:
         if s.allowlist_fails:

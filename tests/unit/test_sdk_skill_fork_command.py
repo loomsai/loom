@@ -277,10 +277,11 @@ def test_the_fork_command_holds_no_credential_of_the_server_address(
     server: _Server, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Fails when `command` of the `--json` plan, or anything else the plan prints,
-    holds the `user:password@` of the `--server` the plan was read with."""
+    holds the fragment of the `--server` the plan was read with, where a credential can
+    ride."""
     server.store.original(folder())
     for flags in (["--json"], []):
-        assert _fork("--server", "https://ci:s3cret@loom.example", *flags) == 0
+        assert _fork("--server", "https://loom.example#s3cret", *flags) == 0
         printed = capsys.readouterr()
         assert "s3cret" not in printed.out + printed.err
         if flags:
@@ -291,7 +292,7 @@ def test_the_fork_command_holds_no_credential_of_the_server_address(
             f"loom skill fork {SKILL} --namespace {NAMESPACE} --apply "
             f"--org {ORG} --server https://loom.example"
         )
-        assert "ci:" not in command and "@" not in command
+        assert "#" not in command
     # An address the printer cannot show: the field holds the placeholder as one word.
     original = {"namespace": ORIGINAL, "name": NAME, "revision": 1, "content_sha256": "a" * 64}
     hidden = argparse.Namespace(server="https://ci:8443/s3cret@loom.example")
@@ -480,7 +481,9 @@ def test_fork_apply_prints_the_original_and_the_findings(
     lines = capsys.readouterr().out.splitlines()
     assert lines[:3] == [
         f"saved {FORK} revision 1 as a draft (content_sha256 {sha})",
-        "Waits for an administrator other than its author, signed in as a person.",
+        "The draft is not served until it is published. second-admin@example.com can "
+        "publish it from the dashboard, the CLI or an SDK; an agent's tool connection does "
+        "not publish.",
         f"Forked from {SKILL}, revision 1.",
     ]
     assert [line.split()[:2] for line in lines[3:]] == [["finding", "original_namespace"]]

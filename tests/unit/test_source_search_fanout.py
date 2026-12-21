@@ -6,13 +6,13 @@ import asyncio
 from types import SimpleNamespace
 
 from server.core.diagnostics import codes_only
-from server.knowledge.api.models_conversations import ConversationSearchOutput
 from server.knowledge.api.models_knowledge import KnowledgeSearchOutput, _SearchHit
 from server.knowledge.app import knowledge_search, repo_docs, source_access
 from server.knowledge.app.source_corpus import LostCorpus
 from server.memory.api.models_search import MemorySearchOutput
 from server.memory.app.loom_search import fanout
 from server.memory.app.loom_search.answer_first import Lead
+from tests.unit._search_plan import NO_DEADLINE, knowledge_plan, search_plan, turns_found
 
 
 def hit(uri, score):
@@ -37,9 +37,9 @@ def install(monkeypatch, *, ordinary_needs_widen=False, fail_ordinary_wider=Fals
     async def resolve(inp):
         return knowledge_search.SearchRequest(inp.model_copy(deep=True), (inp.namespace,), ())
 
-    async def prepare(org, namespaces):
+    async def prepare(org, namespaces, *, keeps_stale=False):
         events.append("prepare")
-        return source_access.ReadPlan(org, marked=True)
+        return source_access.ReadPlan(org, marked=True, keeps_stale=keeps_stale)
 
     async def leaf(request, plan):
         events.append(("knowledge", codes_only()))
@@ -99,7 +99,7 @@ def install(monkeypatch, *, ordinary_needs_widen=False, fail_ordinary_wider=Fals
         return []
 
     async def conversations(*_args, **_kwargs):
-        return ConversationSearchOutput(hits=[])
+        return turns_found()
 
     async def tracker(*_args, **_kwargs):
         return {}
@@ -107,7 +107,7 @@ def install(monkeypatch, *, ordinary_needs_widen=False, fail_ordinary_wider=Fals
     monkeypatch.setattr(knowledge_search, "resolve_search", resolve)
     monkeypatch.setattr(knowledge_search, "run_checked_search", leaf)
     monkeypatch.setattr(source_access, "prepare", prepare)
-    monkeypatch.setattr(fanout, "prepare", prepare)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.prepare", prepare)
     monkeypatch.setattr(repo_docs, "run_repo_search", repository)
     monkeypatch.setattr("server.auth.fanout.namespaces_to_search", namespaces)
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory)
@@ -120,22 +120,26 @@ def install(monkeypatch, *, ordinary_needs_widen=False, fail_ordinary_wider=Fals
 
 
 async def run():
-    return await fanout.search_sections(
-        org="acme",
-        namespace="home",
-        agent="reader",
-        query="cache",
-        top_k=2,
-        tags=[],
-        kinds_first=[],
-        namespace_scope="this",
-        recipe="",
-        bodies="excerpt",
-        page="",
-        explain=False,
-        repo_namespace="",
-        tracker_plan=None,
+    payload, _ = await fanout.search_sections(
+        await search_plan(
+            org="acme",
+            namespace="home",
+            agent="reader",
+            query="cache",
+            top_k=2,
+            tags=[],
+            kinds_first=[],
+            namespace_scope="this",
+            recipe="",
+            bodies="excerpt",
+            page="",
+            explain=False,
+            repo_namespace="",
+            tracker_plan=None,
+        ),
+        NO_DEADLINE,
     )
+    return payload
 
 
 async def test_sibling_revocation_restores_rows_and_metadata_before_final_assembly(monkeypatch):
@@ -198,3 +202,26 @@ async def test_base_scope_failure_leaves_other_search_sections_available(monkeyp
     assert payload["profile"]["results"] == [
         {"key": "ordinary-profile", "content": "still available"}
     ]
+
+
+async def test_a_wider_ranking_over_a_sample_leaves_the_section_incomplete():
+    """Fails when the section served from a wider search drops how that search's
+    ranking over a sample scored."""
+    other_rule = hit("other-agent-rule", 0.8)
+    other_rule.tags = ["source-kind:assistant_turn", "agent:another-bot"]
+    first = KnowledgeSearchOutput(results=[other_rule, hit("a", 0.6)], embedding_model="m")
+    wider = KnowledgeSearchOutput(
+        results=[other_rule, hit("a", 0.6), hit("b", 0.5)], embedding_model="m"
+    )
+    wider._lexical = "capped"
+    asked = []
+
+    async def widen(k):
+        asked.append(k)
+        return wider
+
+    section, lexical, *_ = await fanout._filtered_knowledge(
+        first, widen, knowledge_plan("support-bot"), 2
+    )
+    assert asked and [h["source_uri"] for h in section["results"]] == ["a", "b"]
+    assert lexical == "capped" and "_lexical" not in section

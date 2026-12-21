@@ -37,25 +37,28 @@ def _dated(not_expired: str) -> str:
           ){not_expired}"""
 
 
-# The links between memories an agent or a person asserted, out of and into the seeds.
+# The links between memories an agent or a person asserted, out of and into the seeds,
+# each once with its heaviest author row's weight.
 _ASSERTED_LINKS = """
         SELECT to_key AS neighbor,
-               toUInt32(greatest(weight, 1.0)) AS w,
+               max(toUInt32(greatest(weight, 1.0))) AS w,
                from_key AS seed
         FROM loom.operator_edges FINAL
         WHERE org = {org:String}
           AND namespace IN {ns_scope:Array(String)}
           AND from_key IN {seeds:Array(String)}
           AND tombstoned_at IS NULL
+        GROUP BY namespace, from_key, to_key, relation
         UNION ALL
         SELECT from_key AS neighbor,
-               toUInt32(greatest(weight, 1.0)) AS w,
+               max(toUInt32(greatest(weight, 1.0))) AS w,
                to_key AS seed
         FROM loom.operator_edges FINAL
         WHERE org = {org:String}
           AND namespace IN {ns_scope:Array(String)}
           AND to_key IN {seeds:Array(String)}
-          AND tombstoned_at IS NULL"""
+          AND tombstoned_at IS NULL
+        GROUP BY namespace, from_key, to_key, relation"""
 
 
 def expansion_hop_sql(not_expired: str, *, supported: bool = False, past: bool = False) -> str:

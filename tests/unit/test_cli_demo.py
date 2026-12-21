@@ -17,6 +17,7 @@ import pytest
 
 import server.cli as cli
 import server.cli.demo as demo
+from server.cli import _client
 
 HITS = [
     {
@@ -55,8 +56,11 @@ class FakeServer:
         synth: dict[str, Any] | None = None,
         fail: dict[str, tuple[int, dict[str, Any]]] | None = None,
         job: dict[str, Any] | None = None,
+        default: tuple[int, dict[str, Any]] | None = None,
     ):
         self.fake_llm = fake_llm
+        # What `GET /v1/me/default-namespace` answers a token.
+        self.default = default or (200, {"org": "acme", "namespace": "team", "readable": []})
         self.synth = synth or {}
         self.fail = fail or {}
         # How the ingest job ends, after one poll that sees it running.
@@ -68,6 +72,8 @@ class FakeServer:
 
     def get(self, url: str, token: str, timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
         self.gets.append((url, token))
+        if url.endswith("/v1/me/default-namespace"):
+            return self.default
         if "health" in self.fail:
             return self.fail["health"]
         return 200, {"status": "ok", "fake_llm": self.fake_llm, "llm_model": "gpt-4o-mini"}
@@ -355,15 +361,95 @@ def test_token_resolution_order(repo: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert demo.resolve_token("FLAG.TOK") == ("FLAG.TOK", "--token")
 
 
-def test_identity_from_token_claims_then_defaults(repo: Path, serve) -> None:
-    tok = _jwt({"org": "acme", "namespaces": ["team", "other"]})
-    fake = serve(fake_llm=True)
+def test_identity_is_the_tokens_org_and_the_default_the_server_names(repo: Path, serve) -> None:
+    """Fails when the demo takes the token's first claim, which a `loom token create`
+    token holds as `*`, instead of the default namespace the server names for it."""
+    tok = _jwt({"org": "acme", "namespaces": ["*"]})
+    fake = serve(fake_llm=True, default=(200, {"org": "acme", "namespace": "personal-ada"}))
     assert demo._cmd_demo(_args(token=tok)) == 0
     body = fake.posts[0][1]
-    assert (body["org"], body["namespace"]) == ("acme", "team")
+    assert (body["org"], body["namespace"]) == ("acme", "personal-ada")
     assert fake.posts[0][2] == tok and fake.uploads[0][2] == tok
-    assert demo.resolve_identity(argparse.Namespace(org=None, namespace="x"), "") == ("dev", "x")
+    assert ("http://localhost:7777/v1/me/default-namespace", tok) in fake.gets
+    no_token = argparse.Namespace(org=None, namespace="x")
+    assert demo.resolve_identity(no_token, "", "http://x") == ("dev", "x", "")
     assert demo.jwt_claims("not-a-jwt") == {}
+
+
+@pytest.mark.parametrize("namespace", [None, "b"], ids=["defaulted", "named"])
+def test_a_star_org_token_takes_the_org_the_server_answers(
+    repo: Path, serve, namespace: str | None
+) -> None:
+    """Fails when a `*` token's demo acts in org `*` where its namespace is named and in
+    the server's org where it is defaulted."""
+    tok = _jwt({"org": "*", "namespaces": ["*"]})
+    fake = serve(fake_llm=True, default=(200, {"org": "signups", "namespace": "personal-ada"}))
+    assert demo._cmd_demo(_args(token=tok, **({"namespace": namespace} if namespace else {}))) == 0
+    body = fake.posts[0][1]
+    assert (body["org"], body["namespace"]) == ("signups", namespace or "personal-ada")
+
+
+def test_a_star_tokens_named_namespace_still_fails_on_a_refused_route(
+    repo: Path, serve, capsys
+) -> None:
+    """Fails when a `*` token's demo with --namespace goes on in some org after the route
+    that names its org failed: only a 403 or 404 means no answer."""
+    tok = _jwt({"org": "*", "namespaces": ["*"]})
+    fake = serve(fake_llm=True, default=(503, {"detail": "busy"}))
+    assert demo._cmd_demo(_args(token=tok, namespace="b")) == 2
+    assert "HTTP 503" in capsys.readouterr().err
+    assert not fake.uploads and not fake.posts
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "hint"),
+    [
+        (0, {"detail": "request text"}, "--base-url"),
+        (401, {"detail": {"message": "request text"}}, "LOOM_API_KEY"),
+        (422, {"detail": {"input": "request text"}}, "HTTP 422"),
+        (502, {"error": "request text"}, "HTTP 502"),
+        (503, {"message": "request text"}, "HTTP 503"),
+    ],
+)
+def test_demo_namespace_lookup_keeps_request_text_out_of_errors(
+    repo: Path, serve, capsys, status: int, body: dict[str, Any], hint: str
+) -> None:
+    fake = serve(fake_llm=True, default=(status, body))
+    assert demo._cmd_demo(_args(token=_jwt({"org": "acme"}))) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "GET /v1/me/default-namespace" in captured.err and hint in captured.err
+    assert "request text" not in captured.err
+    assert not fake.uploads and not fake.posts
+
+
+@pytest.mark.parametrize(
+    ("default", "said"),
+    [
+        ((200, {"org": "acme", "namespace": "", "readable": ["a", "b"]}), "no default namespace"),
+        ((200, {"org": "other", "namespace": "team"}), "no default namespace"),
+        ((404, {}), "does not answer it"),
+        ((403, {"detail": {"code": "AUTH_INSUFFICIENT"}}), "this token may not ask it"),
+    ],
+    ids=["no-default", "different-org", "older-server", "end-user-token"],
+)
+def test_a_token_with_no_default_is_told_to_pass_a_namespace(
+    repo: Path,
+    serve,
+    capsys,
+    monkeypatch: pytest.MonkeyPatch,
+    default: tuple[int, dict[str, Any]],
+    said: str,
+) -> None:
+    fake = serve(fake_llm=True, default=default)
+    token = _jwt({"org": "acme", "namespaces": ["*"]})
+    monkeypatch.setenv("LOOM_API_KEY", token)
+    assert demo._cmd_demo(_args()) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "acme" not in captured.err and token not in captured.err
+    assert said in captured.err and captured.err.rstrip().endswith("pass --namespace.")
+    assert not fake.uploads and not fake.posts
 
 
 # ---- wiring + the HTTP seams -------------------------------------------------------------------
@@ -413,14 +499,12 @@ class _CutResp(_Resp):
 def test_the_http_seams_turn_every_answer_into_status_and_object(
     monkeypatch: pytest.MonkeyPatch, answer: Any, want: tuple[int, Any]
 ) -> None:
-    import urllib.request
-
     def _urlopen(req: Any, timeout: float = 0) -> _Resp:
         if isinstance(answer, BaseException):
             raise answer
         return answer
 
-    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(_client, "open_request", _urlopen)
     for status, body in (
         demo._get_json("http://x/v1/health", ""),
         demo._post_json("http://x", "knowledge.search", {}, "t"),

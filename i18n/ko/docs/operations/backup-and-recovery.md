@@ -191,7 +191,7 @@ Helm 차트([Kubernetes](https://github.com/ClickHouse/loom/blob/main/docs/opera
 
 ## Postgres 저널과 ClickHouse 복원
 
-권위 있는 메모리 상태를 Postgres가 소유하는 구성(Postgres authority)에서는 `loom.memory_revisions`가 모든 리비전을 보관합니다. ClickHouse를 복원하면 백업 이후에 커밋된 버전은 저널에는 있지만 복원된 `memory_versions`에는 없습니다. 이 버전들의 내용은 페이로드(`row`)가 저널에 남아 있는 동안에만 보존됩니다. `LOOM_PG_PAYLOAD_CLEAR_ENABLED`를 켜면 `pg_payload_clear` 워커가 사용 가능한 모든 백업에 들어 있는 버전의 페이로드를 비웁니다([페이로드 비우기](https://github.com/ClickHouse/loom/blob/main/docs/architecture/storage-authority.md#payload-clearing)). ClickHouse를 백업하지 않는 경우에는 이 설정을 꺼 두십시오. 그러면 저널이 모든 페이로드를 유지합니다.
+권위 있는 메모리 상태를 Postgres가 소유하는 구성(Postgres authority)에서는 `loom.memory_revisions`가 모든 리비전을 보관합니다. ClickHouse를 복원하면 백업 이후에 커밋된 버전은 저널에는 있지만 복원된 `memory_versions`에는 없습니다. 이 버전들의 내용은 페이로드(`row`)가 저널에 남아 있는 동안에만 보존됩니다. `LOOM_PG_PAYLOAD_CLEAR_ENABLED`를 켜면 `pg_payload_clear` 워커가 사용 가능한 모든 백업에 들어 있는 버전의 페이로드를 비웁니다([페이로드 비우기](https://github.com/ClickHouse/loom/blob/main/docs/architecture/storage-authority.md)). ClickHouse를 백업하지 않는 경우에는 이 설정을 꺼 두십시오. 그러면 저널이 모든 페이로드를 유지합니다.
 
 **기준 시간(horizon).** `LOOM_CH_BACKUP_INTERVAL_MINUTES`를 ClickHouse 백업이 시작되는 주기로 설정합니다. 패스는 버전이 ClickHouse에 전달된 지 기준 시간보다 오래된 경우에만 해당 버전을 비웁니다. 기준 시간은 `LOOM_PG_PAYLOAD_RESTORE_HORIZON_MINUTES`입니다.
 

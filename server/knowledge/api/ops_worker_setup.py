@@ -82,7 +82,8 @@ knowledge_source_worker_accounts = Operation(
 
 # A viewer, as for the live read the linked account serves: the link writes only the
 # caller's own account row. Not idempotent: a retry while the first call still runs
-# answers `overloaded`, since that call's challenge is live.
+# answers `overloaded`, since that call's challenge is live. `replays=False`: its
+# `overloaded` and `timeout` answers ask for a retry, which a stored answer would refuse.
 knowledge_source_worker_enroll = Operation(
     name="knowledge.source.worker_enroll",
     input_model=WorkerEnrollInput,
@@ -92,10 +93,13 @@ knowledge_source_worker_enroll = Operation(
     required_role=Role.VIEWER,
     audit=True,
     maturity="experimental",
+    replays=False,
 )
 
 # A viewer, as for the live read the link serves: it writes only the caller's own link
 # row. Not idempotent: a link written again over an unlink moves its generation.
+# `replays=False`: its `overloaded` answer asks for a retry, which a stored answer would
+# refuse.
 knowledge_source_worker_link = Operation(
     name="knowledge.source.worker_link",
     input_model=WorkerLinkInput,
@@ -105,6 +109,7 @@ knowledge_source_worker_link = Operation(
     required_role=Role.VIEWER,
     audit=True,
     maturity="experimental",
+    replays=False,
 )
 
 # A viewer for their own link, an administrator for another reader's: the handler checks
@@ -168,11 +173,11 @@ knowledge_source_worker_resources = Operation(
 
 # A writer, as `knowledge.source.add` needs for a source on the caller's own account:
 # the preview is the registration's first half and spends the worker's checks, so the
-# caller who cannot register gets nothing from it. Not idempotent, so no answer is
+# caller who cannot register gets nothing from it. `replays=False`, so no answer is
 # cached: every call runs the proof again, and its evidence is only what it returns. A
-# second proof on the same worker in this process answers `overloaded`. The flag also
-# makes its 5xx answers `retryable: false` and stops SDKs retrying it on their own,
-# though it writes nothing: a caller previews again when it chooses.
+# second proof on the same worker in this process answers `overloaded`. Not idempotent:
+# its 5xx answers are `retryable: false` and SDKs do not retry it on their own, though it
+# writes nothing: a caller previews again when it chooses.
 knowledge_source_worker_preview = Operation(
     name="knowledge.source.worker_preview",
     input_model=WorkerPreviewInput,
@@ -183,10 +188,13 @@ knowledge_source_worker_preview = Operation(
     audit=False,
     maturity="experimental",
     client_timeout_s=PUBLISHER_WAIT_TIMEOUT_S,  # the proof runs inline, up to proof_seconds
+    replays=False,
 )
 
 # Not idempotent: a retry after a lost answer reads `name_taken`, since the first call
 # registered the name. A replacement's retry is answered as its first call.
+# `replays=False`: its `overloaded` answer asks for a retry, which a stored answer would
+# refuse.
 knowledge_source_worker_register = Operation(
     name="knowledge.source.worker_register",
     input_model=WorkerRegisterInput,
@@ -196,6 +204,7 @@ knowledge_source_worker_register = Operation(
     required_role=Role.WRITER,
     audit=True,
     maturity="experimental",
+    replays=False,
 )
 
 OPERATIONS = [

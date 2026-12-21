@@ -29,6 +29,7 @@ def live_chunk_sql(
     namespace_set: str = "",
     model: str = "",
     alias: str = "",
+    addresses: str = "",
 ) -> str:
     """The predicate a reader of loom.chunks in one scope uses for "not superseded".
 
@@ -49,7 +50,11 @@ def live_chunk_sql(
     The statement reads chunks under the same terms: `org = {org:String}`, with
     `namespace` the one namespace, and with `model` the one model. The tuple compares
     the columns those terms leave free: the address and the version, the namespace of
-    a statement that reads several, and the model of one that reads several."""
+    a statement that reads several, and the model of one that reads several.
+
+    `addresses` is a fixed condition on `source_uri` (never a caller's value) that every
+    chunk the statement reads meets: the subquery then reads those addresses' retired
+    ingestions, a range of the side table's key, not the whole scope's."""
     if sum(map(bool, (namespace, namespaces, namespace_set))) != 1:
         raise ValueError("live_chunk_sql takes one of namespace, namespaces and namespace_set")
     fixed = ["org"]
@@ -64,6 +69,8 @@ def live_chunk_sql(
     if model:
         scope += f" AND embedding_model = {{{model}:String}}"
         fixed.append("embedding_model")
+    if addresses:
+        scope += f" AND {addresses}"
     return _live_chunk_sql(scope, alias, tuple(fixed))
 
 
@@ -115,6 +122,18 @@ def live_chunk_at_sql(
 LIVE_CHUNK_SQL_ALL = _live_chunk_sql("")
 
 
+def live_chunk_keys_sql(chunks_where: str, live: str) -> str:
+    """The keys of the live chunks `chunks_where` selects, one row per `source_uri` and
+    `key`: each chunk's `('version', doc_version)`, and `('revision', n)` when the chunk
+    recorded its document revision. `live` is the liveness predicate of that scope
+    (`live_chunk_sql`)."""
+    return (
+        "SELECT source_uri, arrayJoin(if(JSONHas(chunk_metadata, 'revision'), "
+        "[('version', doc_version), ('revision', JSONExtractUInt(chunk_metadata, 'revision'))], "
+        f"[('version', doc_version)])) AS key FROM loom.chunks WHERE {chunks_where} AND {live}"
+    )
+
+
 def has_live_chunks_sql(chunks_where: str, live: str) -> str:
     """Whether a `loom.documents` row has live chunks of its version or of its revision,
     so a row-only rewrite (a new list, a metadata edit) keeps its chunks. `chunks_where`
@@ -123,20 +142,22 @@ def has_live_chunks_sql(chunks_where: str, live: str) -> str:
     their revision counts for its version alone: a copy the sync cannot tie to its
     revision is fetched again. One set of (address, kind, value) serves both tests, so
     ClickHouse reads the chunks once."""
-    live_chunks = (
-        "SELECT source_uri, arrayJoin(if(JSONHas(chunk_metadata, 'revision'), "
-        "[('version', doc_version), ('revision', JSONExtractUInt(chunk_metadata, 'revision'))], "
-        f"[('version', doc_version)])) FROM loom.chunks WHERE {chunks_where} AND {live}"
-    )
+    live_chunks = live_chunk_keys_sql(chunks_where, live)
     return (
         f"((source_uri, ('version', version)) IN ({live_chunks}) "
         f"OR (source_uri, ('revision', revision)) IN ({live_chunks}))"
     )
 
 
-# A chunk of the document revision `{rev:UInt64}`, or one written before chunks recorded
-# their revision (`has_live_chunks_sql` counts those differently, and says why).
-OF_REVISION_SQL = (
-    "(JSONExtractUInt(chunk_metadata, 'revision') = {rev:UInt64}"
-    " OR NOT JSONHas(chunk_metadata, 'revision'))"
-)
+def of_revision_sql(revision: str) -> str:
+    """A chunk of the document revision `revision` (an SQL expression), or one written
+    before chunks recorded their revision (`has_live_chunks_sql` counts those
+    differently, and says why)."""
+    return (
+        f"(JSONExtractUInt(chunk_metadata, 'revision') = {revision}"
+        " OR NOT JSONHas(chunk_metadata, 'revision'))"
+    )
+
+
+# A chunk of the document revision `{rev:UInt64}` (`of_revision_sql`).
+OF_REVISION_SQL = of_revision_sql("{rev:UInt64}")

@@ -196,8 +196,8 @@ async def call(
     who: customer.Customer,
     *,
     request_timeout_s: float,
-    attempts: int,
-    max_wait_s: float = 10.0,
+    total_s: float,
+    upstream: str,
     on_attempt: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if settings.gateway_required():
@@ -210,7 +210,7 @@ async def call(
     if not math.isfinite(request_timeout_s) or request_timeout_s <= 0:
         raise ValueError("Native Bedrock requests require a positive finite timeout")
     async with asyncio.timeout(request_timeout_s):
-        async for attempt in _retry.retrying(attempts=attempts, max_wait_s=max_wait_s):
+        async for attempt in _retry.retrying(total_s=total_s, upstream=upstream):
             with attempt:
                 url, body, headers = await asyncio.to_thread(
                     _signed,

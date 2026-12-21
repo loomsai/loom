@@ -140,7 +140,13 @@ async def test_team_rows_come_first_in_the_fan_outs_order_and_built_ins_last(
         ("alpha", "b"),
         *[("", name) for name in BUILTINS],
     ]
-    assert everything["namespaces_skipped"] == ["cut-by-the-cap"]
+    [leg] = everything["coverage"]["legs"]
+    assert (leg["leg"], leg["state"], leg["reason"], leg["namespaces"]) == (
+        "skills",
+        "partial",
+        "fanout_limit",
+        ["cut-by-the-cap"],
+    )
     # Pages follow the same order and neither lose nor repeat a row.
     seen: list[tuple[str, str]] = []
     cursor = ""
@@ -153,7 +159,10 @@ async def test_team_rows_come_first_in_the_fan_outs_order_and_built_ins_last(
             break
     assert seen == [(s["namespace"], s["name"]) for s in everything["skills"]]
     this = await listing(namespace_scope="this", kind="team")
-    assert _names(this) == ["a", "z"] and this["namespaces_skipped"] == []
+    assert _names(this) == ["a", "z"]
+    assert [(leg["leg"], leg["state"]) for leg in this["coverage"]["legs"]] == [
+        ("skills", "searched")
+    ]
 
 
 async def test_a_fan_out_namespace_the_caller_only_reads_lists_no_row(store: Skills) -> None:

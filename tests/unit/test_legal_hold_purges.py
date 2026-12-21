@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from server.knowledge.app import legal_holds
-from server.knowledge.domain.legal_holds import HoldsUnreadable
+from server.knowledge.domain.legal_holds import HoldsUnreadable, held_params
 from server.knowledge.store import document_purge as purge_store
 from server.knowledge.store import retired_purge as store
 from server.knowledge.workers import blob_gc
@@ -67,7 +67,7 @@ def _purgeable(held: bool) -> tuple[str, dict[str, Any]]:
             ["u1"],
             deleted_before=NOW,
             written_before=1,
-            held=held,
+            holds=held_params("o", ["n"], owners={}) if held else None,
         )
     )
     ((sql, params),) = client.calls
@@ -187,7 +187,8 @@ def test_purge_page_names_held_documents_only_with_held_namespaces() -> None:
 
     async def go() -> None:
         await purge_store.purge_page("o", table, None, ch=client)  # type: ignore[arg-type]
-        await purge_store.purge_page("o", table, None, held_ns=["n"], ch=client)  # type: ignore[arg-type]
+        holds = held_params("o", ["n"], owners={})
+        await purge_store.purge_page("o", table, None, holds=holds, ch=client)  # type: ignore[arg-type]
 
     asyncio.run(go())
     (plain, _), (held, params) = client.calls
@@ -196,16 +197,21 @@ def test_purge_page_names_held_documents_only_with_held_namespaces() -> None:
 
 
 def test_unread_holds_skip_the_orgs_tombstones(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when an org whose holds cannot be read loses a tombstone, or when the hold
+    parameters are read again for each page rather than once for the org's walk."""
     reads = _held_reads(monkeypatch, {"a": None, "b": {"n"}})
-    pages: list[tuple[str, str, list[str]]] = []
+    pages: list[tuple[str, str, Any]] = []
+    bound: list[tuple[str, list[str]]] = []
 
     async def orgs(*, ch: Any = None) -> list[str]:
         return ["a", "b"]
 
-    async def page(
-        org: str, table: str, after: Any, *, held_ns: Sequence[str] = (), ch: Any = None
-    ):
-        pages.append((org, table, list(held_ns)))
+    async def params(org: str, namespaces: Sequence[str]) -> dict[str, Any]:
+        bound.append((org, list(namespaces)))
+        return held_params(org, namespaces, owners={})
+
+    async def page(org: str, table: str, after: Any, *, holds: Any = None, ch: Any = None):
+        pages.append((org, table, holds))
         return None, 0
 
     class _Cursor:
@@ -216,6 +222,7 @@ def test_unread_holds_skip_the_orgs_tombstones(monkeypatch: pytest.MonkeyPatch) 
             return {}
 
     monkeypatch.setattr(worker.documents, "document_orgs", orgs)
+    monkeypatch.setattr(legal_holds, "held_params_of", params)
     monkeypatch.setattr(worker.document_purge, "purge_page", page)
     monkeypatch.setattr(worker, "Cursor", _Cursor)
     monkeypatch.setattr(worker, "_tombstone_turns", iter([0]))
@@ -225,8 +232,8 @@ def test_unread_holds_skip_the_orgs_tombstones(monkeypatch: pytest.MonkeyPatch) 
     finally:
         pass_context.clear()
     assert reads == [("a", None), ("b", None)] and ctx.count == 1
-    assert {p[0] for p in pages} == {"b"} and all(p[2] == ["n"] for p in pages)
-    assert len(pages) == len(purge_store.DOCUMENT_KEYS)
+    assert {p[0] for p in pages} == {"b"} and all(p[2]["held_ns"] == ["n"] for p in pages)
+    assert len(pages) == len(purge_store.DOCUMENT_KEYS) and bound == [("b", ["n"])]
 
 
 # ---- the original-blob sweep ----
@@ -239,7 +246,7 @@ def test_the_sweep_skips_a_held_namespace(monkeypatch: pytest.MonkeyPatch) -> No
     async def namespaces(after: Any, limit: int) -> list[tuple[str, str]]:
         return [("a", "held"), ("a", "open"), ("b", "x")] if after == ("", "") else []
 
-    async def sweep(org: str, ns: str, min_age: int) -> int:
+    async def sweep(org: str, ns: str, min_age: int, *, after: str) -> int:
         swept.append((org, ns))
         return 0
 

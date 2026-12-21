@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from server.assistant.api.models import AssistantCitation
-from server.assistant.app import agent, citations, evidence, service
+from server.assistant.app import agent, citation_rows, citations, evidence, outcomes, service
 from server.assistant.domain.limits import MAX_HISTORY, MAX_MESSAGE_CHARS
 from server.assistant.domain.steps import steps_of
 from server.assistant.domain.support import UNCHECKED
@@ -49,13 +49,16 @@ from server.core.errors import (
     RateLimitedError,
     ValidationError,
     classified,
+    unverified_class,
 )
+from server.core.listed_names import quoted_name
 from server.identity.domain.read_scope import request_read_narrowed
 from server.knowledge.app import source_access
 from server.llm.customer import ModelCallsDisabled, switched_off
 from server.observability.budget import operation_over_share
 from server.observability.consumer import ASSISTANT_CONSUMER
 from server.observability.run_context import set_ledger_run
+from server.observability.traffic_class import current_traffic_class
 from server.operations.base import Role
 from server.settings import settings
 
@@ -87,6 +90,9 @@ class Ticket:
     # before the supplied history.
     asker: str
     mirrored: bool = False
+    # Whether its token reads the namespace's mirrors: a `mirrored` answer under the
+    # caller's session protection (`answer_token`).
+    reads_mirrors: bool = False
 
     def release(self) -> None:
         """Give the answer's slot back; a second call does nothing."""
@@ -130,11 +136,16 @@ def admitted_messages(messages: Any) -> list[dict[str, str]]:
                 if isinstance(p, dict) and p.get("type") == "text"
             )
         if isinstance(content, str) and content.strip():
-            if len(content) > MAX_MESSAGE_CHARS:
-                raise ValidationError(f"a message is at most {MAX_MESSAGE_CHARS} characters")
             kept.append({"role": str(m["role"]), "content": content})
+    over = [i for i, m in enumerate(kept) if len(m["content"]) > MAX_MESSAGE_CHARS]
+    if over and over[-1] == len(kept) - 1 and kept[-1]["role"] == "user":
+        raise ValidationError(
+            f"the question is at most {MAX_MESSAGE_CHARS} characters", reason="question_too_long"
+        )
+    if over:
+        raise ValidationError(f"a message is at most {MAX_MESSAGE_CHARS} characters")
     if not kept or kept[-1]["role"] != "user":
-        raise ValidationError("the last message must be the caller's question")
+        raise ValidationError("send the question as the last message, with role user and some text")
     return kept
 
 
@@ -145,7 +156,9 @@ def caller(auth: AuthInfo | None, org: str = "") -> AuthInfo:
     if auth is not None:
         return auth
     if settings.auth_actually_required():
-        raise AuthInsufficientError("the assistant answers as its caller: present a token")
+        raise AuthInsufficientError(
+            "the assistant answers as its caller: present a token", reason="no_read"
+        )
     return AuthInfo(
         subject=auth_off_subject(),
         org=org or settings.self_signup_org,
@@ -220,7 +233,14 @@ async def authorize(auth: AuthInfo, org: str, namespace: str) -> None:
         if isinstance(e, LoomServerError):
             raise
         log.debug("assistant refused: %s", e)
-        raise AuthInsufficientError(f"the caller cannot read {namespace!r} in {org!r}") from e
+        message = f"the caller cannot read {quoted_name(namespace)} in {quoted_name(org)}"
+        if getattr(e, "unverified", False):
+            # A grant could not be read (`marks_unverified`): the caller may hold the read,
+            # so the refusal is the server's and worth asking again, never a missing grant.
+            raise AuthInsufficientError(
+                message, **unverified_class("AUTH_INSUFFICIENT", True)
+            ) from e
+        raise AuthInsufficientError(message, reason="no_read") from e
 
 
 async def asker_line(auth: AuthInfo, org: str, namespace: str) -> str:
@@ -303,20 +323,24 @@ async def _afford(org: str, namespace: str) -> None:
     if reason:
         raise AssistantUnavailableError("the native assistant cannot answer", reason=reason)
     if await switched_off(org):
-        raise ModelCallsDisabled(f"model calls are switched off for org {org!r}")
+        raise ModelCallsDisabled(f"model calls are switched off for org {quoted_name(org)}")
     share = float(settings.assistant_budget_share)
     try:
         over = await operation_over_share(org, namespace, operation=ASSISTANT_OP, share=share)
     except Exception as e:  # any failed read refuses: an unreadable spend is never under the cap
         log.warning("reading the assistant's spend in %s/%s failed: %s", org, namespace, e)
+        # Refused before anything is spent: asking again may succeed, on the op as well.
         raise BackendUnavailableError(
             f"the assistant's spend in {namespace!r} could not be read: ask again shortly",
             operation=ASSISTANT_OP,
+            reason="spend_unread",
+            retryable=True,
         ) from e
     if over:
         raise RateLimitedError(
             f"the assistant's share of {namespace!r}'s daily model cost cap is spent",
             retry_after_s=_CAP_RETRY_S,
+            reason="daily_cap",
         )
 
 
@@ -325,8 +349,10 @@ async def answer_token(auth: AuthInfo, org: str, namespace: str, *, mirrored: bo
     `viewer` on the namespace alone, no longer-lived than an answer may run, and ended
     with the caller's token, subject or sign-in session. The auth-off single user has no
     token to delegate from: its answer's token is minted with the same role, namespace
-    and lifetime (`_answer_claims`)."""
+    and lifetime (`_answer_claims`). Either token carries the answer's traffic class, so
+    its tool calls run in the class the answer was classed in."""
     jti = f"{ANSWER_JTI_PREFIX}{new_jti()}"
+    claimed = current_traffic_class() or None
     if single_user(auth):
         claims = _answer_claims(auth, org, namespace)
         return mint_token(
@@ -340,6 +366,7 @@ async def answer_token(auth: AuthInfo, org: str, namespace: str, *, mirrored: bo
             consumer=ASSISTANT_CONSUMER,
             jti=jti,
             session_protection=protected_for(auth),
+            traffic_class=claimed,
         )
     delegated = await delegate(
         auth,
@@ -360,6 +387,7 @@ async def answer_token(auth: AuthInfo, org: str, namespace: str, *, mirrored: bo
         reads_as_creator=bool(reader and reader == delegated.creator),
         session_protection=protected_for(auth),
         answer_mirrors=mirrored and protected_for(auth),
+        traffic_class=claimed,
     )
 
 
@@ -370,6 +398,7 @@ def _take_slot(org: str, namespace: str) -> int:
         raise OverloadedError(
             f"the assistant is already answering {len(held)} questions in {namespace!r}",
             retry_after_s=5,
+            reason="answer_slots",
         )
     slot = next(_slot_ids)
     held.add(slot)
@@ -385,16 +414,19 @@ async def open_answer(auth: AuthInfo, org: str, namespace: str) -> Ticket:
     # before any spend, never partway through the answer.
     tenant_slots.admit_vector_scans(org)
     mirrored = await _mirror_admission(org, namespace)
+    # Whether the answer's token reads the mirrors: minted from this, the token never
+    # reads more than the ticket says.
+    reads_mirrors = mirrored and protected_for(auth)
     with private_work() if mirrored else contextlib.nullcontext():
         await _afford(org, namespace)
         slot = _take_slot(org, namespace)
         try:
-            token = await answer_token(auth, org, namespace, mirrored=mirrored)
+            token = await answer_token(auth, org, namespace, mirrored=reads_mirrors)
             asker = await asker_line(auth, org, namespace)
         except BaseException:
             _give_back(org, namespace, slot)
             raise
-    return Ticket(org, namespace, token, slot, asker, mirrored)
+    return Ticket(org, namespace, token, slot, asker, mirrored, reads_mirrors)
 
 
 async def _mirror_admission(org: str, namespace: str) -> bool:
@@ -485,7 +517,15 @@ async def _stream(
     state = agent.State()
     answer.state, answer.run_id = state, state.run_id
     set_ledger_run(state.run_id)
-    source = agent.run(ticket.org, ticket.namespace, ticket.token, ticket.asker, messages, state)
+    source = agent.run(
+        ticket.org,
+        ticket.namespace,
+        ticket.token,
+        ticket.asker,
+        messages,
+        state,
+        reads_mirrors=ticket.reads_mirrors,
+    )
     try:
         async with asyncio.timeout(float(settings.assistant_answer_ttl_s)):
             async with contextlib.aclosing(source):
@@ -497,7 +537,9 @@ async def _stream(
                         if isinstance(text, str):
                             answer.text.append(text)
                     if sum(map(len, answer.text)) > settings.assistant_max_output_chars:
-                        raise AssistantUpstreamError("the answer exceeded its output bound")
+                        raise AssistantUpstreamError(
+                            "the answer exceeded its output bound", reason="output_bound"
+                        )
                     answer.prompt_tokens, answer.completion_tokens = (
                         state.input_tokens,
                         state.output_tokens,
@@ -508,10 +550,27 @@ async def _stream(
                 async for chunk in ended:
                     yield chunk
     except TimeoutError as e:
-        raise AssistantUpstreamError("the answer exceeded its total deadline") from e
+        raise AssistantUpstreamError(
+            "the answer exceeded its total deadline", reason="deadline"
+        ) from e
+    except httpx.HTTPStatusError as e:
+        # The provider refused or failed the request: its status is what an operator acts on
+        # (the HTTP route logs the field refused, `agent_http._log_refusal`). A 4xx but a
+        # timeout or a rate limit refuses the request itself (a parameter, a key, a model),
+        # which the same request meets again until the configuration changes.
+        status = e.response.status_code
+        refused = status < 500 and status not in (408, 429)
+        raise AssistantUpstreamError(
+            f"the model provider answered HTTP {status}",
+            reason="provider_refused" if refused else "model_failed",
+        ) from e
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        raise AssistantUpstreamError(
+            "the model provider could not be reached", reason="model_failed"
+        ) from e
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
         raise AssistantUpstreamError(
-            "the native assistant received an invalid provider response"
+            "the native assistant received an invalid provider response", reason="model_failed"
         ) from e
     finally:
         ticket.release()
@@ -533,17 +592,24 @@ async def _ended(ticket: Ticket, answer: Answer, *, live: bool) -> AsyncGenerato
 
 async def _checked(ticket: Ticket, answer: Answer) -> bytes:
     """Verify request-owned receipts inside the answer's slot, then emit citations,
-    support and accumulated tool steps. Release the slot after these checks."""
+    support and accumulated tool steps. Release the slot after these checks. A verified
+    citation carries the display fields of the item it matched, completed from its
+    document's live row (`citation_rows.fill`). A citation whose source this answer did
+    not read, or whose provider span quotes text its result does not hold, is marked with
+    the reason, and leaves the answer unsupported unless another citation verified; a name
+    the build neither serves nor documents is listed and makes it unsupported. Neither
+    withholds its text."""
     try:
         text = "".join(answer.text)
         receipts = answer.state.receipts if answer.state else []
-        answer.citations = evidence.verify(text, receipts)
+        spans = answer.state.spans if answer.state else []
+        answer.citations = evidence.verify(text, receipts, spans, run_id=answer.run_id)
+        await citation_rows.fill(ticket.org, ticket.namespace, answer.citations)
         answer.unknown_names = await citations.unknown_names(text)
-        if any(not c.verified for c in answer.citations) or answer.unknown_names:
-            raise AssistantUpstreamError("the answer contains an unverified citation or name")
-        answer.support = evidence.support(text, receipts, answer.citations)
+        answer.support = evidence.support(
+            text, receipts, answer.citations, unknown_names=answer.unknown_names
+        )
         steps = {"steps": _steps(answer)}
-
     finally:
         ticket.release()
     return _event(
@@ -558,9 +624,11 @@ async def _checked(ticket: Ticket, answer: Answer) -> bytes:
 
 def error_event(e: LoomServerError) -> bytes:
     """the native runtime's failure once the stream has begun, as the error event OpenAI's streams
-    send, with the `category` and `retryable` every coded error body carries and the HTTP
-    status it would have had, so a client maps it as it maps that response."""
-    detail = {**classified(e.to_detail(), e.status_code), "status": e.status_code}
+    send, with its reason, outcome and next step (`outcomes.with_outcome`), the `category`
+    and `retryable` every coded error body carries and the HTTP status it would have had,
+    so a client maps it as it maps that response."""
+    status = e.status_code
+    detail = {**classified(outcomes.with_outcome(e.to_detail(), status), status), "status": status}
     return f"data: {json.dumps({'error': detail})}\n\n".encode()
 
 

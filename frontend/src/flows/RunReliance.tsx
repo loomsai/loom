@@ -76,6 +76,20 @@ interface Listing {
   request: boolean;
 }
 
+// The states of an item the run was served, and of one its agent reported relying on. A
+// `reported` item was served too: its report names no version, or another one.
+const SERVED = new Set(["returned", "reported", "reported_and_served"]);
+const REPORTED = new Set(["reported", "reported_and_served", "not_recorded"]);
+
+/** The list's counts: how many items it holds that the run was served, and how many the
+ *  agent reported relying on. A cut list keeps every reported item and the newest reads, so
+ *  its served count is a floor. */
+export function relianceCounts(items: readonly RunRelianceItem[], cut: boolean): string {
+  const served = items.filter((item) => SERVED.has(item.state)).length;
+  const reported = items.filter((item) => REPORTED.has(item.state)).length;
+  return `${cut ? "At least " : ""}${fmtInt(served)} served to this run · ${fmtInt(reported)} reported as relied on`;
+}
+
 const others = (n: number) =>
   `${fmtInt(n)} other namespace${n === 1 ? "" : "s"} you can read ${n === 1 ? "was" : "were"}`;
 
@@ -326,6 +340,7 @@ function Answer({
   }
   return (
     <div className="space-y-2">
+      {!listing.request && <p className="m-0 text-sm">{relianceCounts(answer.items, answer.truncated)}</p>}
       <Items
         items={answer.items}
         cut={answer.truncated}
@@ -545,7 +560,12 @@ function ItemChip({ item, back }: { item: Placed; back: string }) {
       ) : item.kind === "document" && item.namespace !== pageNamespace ? (
         <Chip label={item.key} mono />
       ) : item.kind === "document" ? (
-        <Chip label={item.key} mono tip="Open this document in the Library" onClick={() => openDocument(item.key)} />
+        <Chip
+          label={item.key}
+          mono
+          tip="Open this document on the Documents page"
+          onClick={() => openDocument(item.key)}
+        />
       ) : (
         <>
           {item.kind === "skill" ? (

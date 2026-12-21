@@ -16,7 +16,7 @@ from server.auth.jwt import AuthInfo
 from server.core import ch as ch_module
 from server.core.ch import CHClient
 from server.core.ch_writes import async_insert_settings
-from server.insights.api.models_cost import CostSummaryInput
+from server.insights.api.models_cost import BudgetStatusInput, CostSummaryInput
 from server.insights.app import cost as handlers
 from server.insights.store import cost
 from server.observability.budget import budget_snapshot
@@ -43,8 +43,10 @@ class CostWorld:
             "loom.agent_cost_rollup_daily", f"{self.database}.agent_cost_rollup_daily"
         ).replace("loom.agent_events", f"{self.database}.agent_events")
 
-    async def query_all(self, sql: str, params: Any = None) -> Any:
-        return await self.client.query_all(self.sql(sql), params=params)
+    async def query_all(self, sql: str, params: Any = None, *, external_data: Any = None) -> Any:
+        return await self.client.query_all(
+            self.sql(sql), params=params, external_data=external_data
+        )
 
     async def query_one(self, sql: str, params: Any = None) -> Any:
         return await self.client.query_one(self.sql(sql), params=params)
@@ -78,6 +80,7 @@ class CostWorld:
             "upstream_cost_usd": 2,
             "latency_ms": 999999,
             "model": "private",
+            "unpriced_calls": 1,
             "args": {"out_llm_cache_hits": "99", "out_llm_cache_saved_usd": "77"},
         }
         only_marked = {
@@ -289,3 +292,73 @@ async def test_marked_only_totals_have_no_latency_or_cache_samples(
     snapshot = await budget_snapshot(world.org, "notes", for_status=True)
     assert snapshot.spent == 5.25
     assert await cost.org_spend_24h(world.org, "", {}, ch=world.reader) == (10.25, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operator", [False, True])
+async def test_a_marked_requests_unpriced_count_goes_to_a_platform_admin_alone(
+    world: CostWorld, monkeypatch: pytest.MonkeyPatch, operator: bool
+) -> None:
+    """A namespace-day total and the budget fold a marked request's ops and spend in for
+    every reader, but its unpriced count derives from its model, which goes to a platform
+    admin alone."""
+    await world.insert()
+    await world.fold()
+    if operator:
+        auth = AuthInfo(
+            subject="operator",
+            org=world.org,
+            namespaces=("notes",),
+            roles=(Role.PLATFORM_ADMIN,),
+            is_service_account=False,
+        )
+        monkeypatch.setattr(context, "current_auth", lambda: auth)
+    out = await world.summary(monkeypatch, group_by=["namespace", "day"])
+    assert out.total_ops == 4 and out.total_unpriced_ops == (2 if operator else 0)
+    monkeypatch.setattr(ch_module, "get_client", lambda: world.reader)
+    status = await handlers.handle_budget_status(
+        BudgetStatusInput(org=world.org, namespace="notes")
+    )
+    assert status.spent_24h_usd == 5.25
+    assert (status.partial, status.unpriced_ops) == ((True, 2) if operator else (False, 0))
+    # An operator's scope of the org: all of it.
+    org_wide = await cost.org_unpriced_ops_24h(
+        world.org, "", {}, include_marked=operator, ch=world.reader
+    )
+    assert org_wide == (3 if operator else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("folded", [False, True])
+async def test_each_rollup_row_carries_its_unpriced_count_under_the_limit(
+    world: CostWorld, monkeypatch: pytest.MonkeyPatch, folded: bool
+) -> None:
+    """The roll-up keeps no unpriced count: the summary's statement counts it from the
+    events by the roll-up's grain, folded or not, so each row it keeps carries its own
+    and its LIMIT bounds the counts with the rows."""
+    await world.insert()
+    if folded:
+        await world.fold()
+    auth = AuthInfo(
+        subject="operator",
+        org=world.org,
+        namespaces=("notes",),
+        roles=(Role.PLATFORM_ADMIN,),
+        is_service_account=False,
+    )
+    monkeypatch.setattr(context, "current_auth", lambda: auth)
+    out = await world.summary(monkeypatch, group_by=["agent"])
+    assert {r.agent: (r.ops, r.unpriced_ops) for r in out.rows} == {
+        "shared": (2, 1),
+        "marked-only": (1, 1),
+        "zero": (1, 0),
+    }
+    # A filter on a key the caller does not group by still filters the count.
+    out = await world.summary(monkeypatch, group_by=["day"])
+    assert out.total_unpriced_ops == 2
+    out = await world.summary(monkeypatch, group_by=["day"], agent="marked-only")
+    assert (out.total_ops, out.total_unpriced_ops) == (1, 1)
+    monkeypatch.setattr(cost, "SUMMARY_LIMIT", 1)
+    out = await world.summary(monkeypatch, group_by=["agent"])
+    assert [(r.agent, r.ops, r.unpriced_ops) for r in out.rows] == [("shared", 2, 1)]
+    assert out.total_unpriced_ops == 1

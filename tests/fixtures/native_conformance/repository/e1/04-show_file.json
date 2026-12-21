@@ -1,0 +1,16 @@
+{
+  "name": "show_file",
+  "arguments": {
+    "commit": "7a5b3a54fa4cc16d08eda9ec1a47bc0bed2c955d",
+    "path": "README.md"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "# Acme handbook\n\nWhere the team writes down how it works.\n"
+      }
+    ],
+    "isError": false
+  }
+}

@@ -6,10 +6,13 @@ where one needs a domain's answer it declares a seam and this module hands
 the answer in: the namespace directory the auth gate and the ledger read,
 the domain facts the state gauges read, the observer the ClickHouse client
 calls after each insert (the memory plane's recent writes and the entity
-graph's write marks), the retention stamps it puts on each row of a table under
-namespace retention, the writer a Postgres commit's audit row names and a namespace's
-review rule judges, and the reader of the required regression suites a memory commit
-asks.
+graph's write marks), the observer the outbound host check calls for each call to
+an unlisted host (a metric, a log line and a ledger row), the guard it runs before
+each statement in Postgres mode (the security mirrors' barrier and write guard), the
+retention stamps it puts on each row of a table under namespace retention, the writer
+a Postgres commit's audit row names and a namespace's review rule judges, the
+reader of the required regression suites a memory commit asks, and the content tables and
+writer the governance journal's guard and governed writes read.
 Every process entry point calls `wire()` once before it serves: server/main.py
 at import, the worker and the CLI before they run, the test suites from their
 conftest.
@@ -23,9 +26,11 @@ def wire() -> None:
     from server.code.app.index import tier_health
     from server.code.app.index import tier_lags as tier_lag_rows
     from server.code.domain.index import repos, tier_lags
-    from server.core.ch import add_insert_observer
+    from server.core import governance_journal, hosts, pg, pg_code_repos, pg_mirrors, pg_registry
+    from server.core.ch import add_insert_observer, add_statement_guard
     from server.core.datetimes import utc_now
     from server.core.retention_stamps import set_row_stamper
+    from server.erasure.store import census
     from server.erasure.store.consent import ConsentPolicy, use_policy
     from server.identity.app import retention_stamp
     from server.identity.app.directory import IdentityDirectory
@@ -48,6 +53,7 @@ def wire() -> None:
         review_gate,
         suite_gate,
     )
+    from server.observability import egress
     from server.observability.budget_notifications import use_observer
     from server.observability.state_inputs import StateInputs, use_state_inputs
     from server.settings import settings
@@ -55,10 +61,18 @@ def wire() -> None:
 
     add_insert_observer(graph_write_marks.observe_insert)
     add_insert_observer(graph_settle.observe_insert)
+    hosts.add_refusal_observer(egress.observe)
+    if pg.enabled():
+        add_statement_guard(pg_mirrors.guard)
+        pg_registry.register_mirror()
+        pg_code_repos.register_mirror()
     set_row_stamper(retention_stamp.stamp_rows)
     use_directory(IdentityDirectory())
     use_observer(schedule)
     pg_publish.use_writer(provenance.writer_actor)
+    governance_journal.install(
+        content_tables=census.content_tables(), actor=provenance.writer_actor
+    )
     refusals.use_writer(provenance.writer_actor)
     review_gate.use_writer(provenance.writer_actor)
     suite_gate.use_reader(

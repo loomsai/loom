@@ -4,14 +4,14 @@ import { useId, useRef, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import { documentsIgnored, publishSuite, type SuiteCase } from "../../api/suites";
-import { Alert, fieldError } from "../../components/ui";
+import { Alert, described, fieldError } from "../../components/ui";
 import { Modal, ModalFooter } from "../../components/ui/Modal";
 import { errorLine } from "../../lib/errorWords";
 import { isOpAbsent } from "../../lib/opAbsent";
 import { caseErrors, documentProblem, sameCase, sameOrigin, SUITE_NAME } from "../../lib/suiteChanges";
 import { useSuitesScope } from "../../lib/suitesPlace";
 import { useLeaveGuard } from "../../lib/useLeaveGuard";
-import { CaseFields, described, discardTyped, finished, NEW_CASE } from "./SuiteCaseForm";
+import { CaseFields, discardTyped, finished, NEW_CASE } from "./SuiteCaseForm";
 import { SELECTION, SelectionField } from "./SuiteSelection";
 
 /** What the page, and this dialog, say on a server that does not serve suites (a replica

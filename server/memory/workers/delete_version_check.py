@@ -1,7 +1,10 @@
 """Finish the checks memory.delete_version owes after its tombstone.
 
-Runs the checks a memory.delete_version 503 left owed, under the key lock, as the delete
-would have (`handlers.rerun_delete_check`). Running a check twice is harmless. Under
+Runs the checks a memory.delete_version 503 left owed, and any whose finished run was not
+marked done, under the key lock, as the delete would have (`handlers.rerun_delete_check`).
+The bound of the token that deleted is not kept, so a check run here puts back only the
+chunks a row of the user the delete named still serves (`_named_user`): a passage the
+request put back for another user's row before its mark was lost is retired again. Under
 Postgres the checks of one pass share one wait for ClickHouse (LOOM_PG_PROJECTION_WAIT_MS):
 while it lags, a check that finds its key unpublished fails at once instead of holding its
 key's lock for a wait of its own.
@@ -27,6 +30,7 @@ from typing import Any
 
 from server.core import jobs, pg, pg_lease
 from server.core.error_summary import error_summary
+from server.identity.domain.read_scope import ReadFilters, read_filters_bound
 from server.settings import settings
 from server.workers import pass_context
 from server.workers.status import record_pass
@@ -63,7 +67,8 @@ async def run_pass() -> int:
                     check["session_id"],
                     check["memory_key"],
                 ):
-                    await rerun_delete_check(check, deadline=deadline)
+                    with read_filters_bound(None, _named_user(check)):
+                        await rerun_delete_check(check, deadline=deadline)
                 finished += 1
             except Exception as e:  # noqa: BLE001 — one key's check must not stop the others
                 pass_context.note_failure(e, "delete_version_check")
@@ -120,7 +125,7 @@ async def _run_job(job: jobs.Job, wait_until: float) -> int:
             check["session_id"],
             check["memory_key"],
         ):
-            with pg_lease.leased(job.deadline):
+            with pg_lease.leased(job.deadline), read_filters_bound(None, _named_user(check)):
                 await rerun_delete_check(check, deadline=min(wait_until, job.deadline))
     except Exception as e:  # noqa: BLE001 — one key's check must not stop the others
         pass_context.note_failure(e, "delete_version_check")
@@ -131,6 +136,14 @@ async def _run_job(job: jobs.Job, wait_until: float) -> int:
         await _end(jobs.fail(job, "the run outlasted its lease", retry_after_s=retry_s))
         return 0
     return int(await _end(jobs.complete(job)))
+
+
+def _named_user(check: dict[str, Any]) -> ReadFilters:
+    """The read scope a check runs under here, which bounds the rows it counts when it puts
+    chunks back: the user the delete named, whose rows every token that could have deleted
+    the row may read, as a request names the session it reads. Another user's row keeps no
+    passage live, as after `memory.delete`."""
+    return ReadFilters(scope="own_user", user_id=check["user_id"], session_id=None)
 
 
 async def _end(ending: Awaitable[Any]) -> bool:

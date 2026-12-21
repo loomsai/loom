@@ -27,6 +27,10 @@ SUPERSEDED_STATUS = "superseded"
 # A human administrator accepts it on the graded outcomes of such runs; an
 # owner-set `auto` policy rejects it at `reject_after_fails` failed ones.
 PROPOSED_STATUS = "proposed"
+# A row stored as the duplicate of another live row, which it names: what
+# `memory.dedup_list` lists for an admin to settle and the worklist's `duplicate` kind
+# counts.
+DUPLICATE_SQL = "status = 'duplicate' AND duplicate_of != ''"
 
 
 def served_statuses(

@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from server.core import pg
+from server.core import governance_journal, pg
 from server.core.datetimes import naive_utc_now
 from server.core.errors import (
     BackendUnavailableError,
@@ -48,6 +48,7 @@ from server.knowledge.api.models_knowledge import (
 )
 from server.knowledge.app import copy_freshness, document_rules, source_claims
 from server.knowledge.domain import datasets as ds
+from server.knowledge.domain import hidden_text
 from server.knowledge.domain.extract.artifact import Artifact, Table
 from server.knowledge.store import datasets as datasets_repo
 from server.knowledge.store import pg_datasets
@@ -302,8 +303,11 @@ async def _table(row: dict[str, Any], fmt: str) -> Table:
     data = await blobs.read(org, ns, sha, stored=stored) if stored is not None else None
     if data is None:
         raise NotFoundError("the dataset's stored extraction is gone; ingest the file again")
-    # The server wrote it (ingest_run._parse) after checking it under the bound.
-    artifact = await asyncio.to_thread(parse_artifact, data, fmt=fmt, max_bytes=len(data))
+    # The server wrote it (ingest_run._parse) after checking it under the bound, with the
+    # screen's marks beside the extractor's.
+    artifact = await asyncio.to_thread(
+        parse_artifact, data, fmt=fmt, max_bytes=len(data), reasons=hidden_text.DETECTED
+    )
     table = next((t for t in artifact.tables if t.id == row["table_id"]), None)
     if table is None:
         raise NotFoundError("the dataset's table is not in its stored extraction")
@@ -385,7 +389,10 @@ def _no_longer_served(snapshot_id: str) -> PreconditionFailedError:
 
 async def _forget_quietly(catalog: dict[str, Any]) -> None:
     try:
-        await datasets_repo.forget_snapshot(catalog)
+        # A replace (knowledge.reingest): the approved snapshot serves in the replaced one's
+        # place, or the approval takes back rows it wrote and never switched to.
+        with governance_journal.not_journalled("knowledge.reingest"):
+            await datasets_repo.forget_snapshot(catalog)
     except Exception as e:  # noqa: BLE001 — the approval's own outcome must reach the caller
         log.warning(
             "knowledge.dataset_approve: snapshot %s left unserved (an erasure deletes it): %s",

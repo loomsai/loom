@@ -182,18 +182,6 @@ def set_peers(conflict_result: Any) -> list[Any]:
     return out
 
 
-def set_next(
-    verdict: str,
-    peers: list[Any],
-    *,
-    repeated_merge: bool = False,
-    relations_unlinked: bool = False,
-) -> str:
-    return set_next_hint(
-        verdict, peers, repeated_merge=repeated_merge, relations_unlinked=relations_unlinked
-    )
-
-
 async def _project_set_entities_fail_open(
     input: MemorySetInput,
     *,
@@ -286,6 +274,9 @@ class _SetWrite:
     retired_embedding: list[float] = field(default_factory=list)
     # The (loser, winner) pairs this write retired, followed once its relations are in.
     follows: list[Follow] = field(default_factory=list)
+    # The ids its follow-ups flagged `conflicted`: its own when a conflict mark, a refused
+    # substitution or a refused same-key retirement landed on it.
+    flagged: set[str] = field(default_factory=set)
     # Under the Postgres authority: the scope generations the verdict was reached at,
     # the peer rows it was reached against (None: fetch them) and how far they reach.
     generations: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -728,8 +719,8 @@ async def _set_plain_insert(w: _SetWrite, ch: Any) -> MemorySetOutput:
         namespace=input.namespace,
         memory_key=input.memory_key,
         degraded=_degradations.current(),
-        # No verdict to report; a proposal's writer still reads that its row waits for review.
-        status="proposed" if memory_row.get("status") == "proposed" else "",
+        # No verdict to report; the row's status still says it is stored, or waits for review.
+        status=str(memory_row.get("status") or "active"),
     )
 
 
@@ -871,7 +862,7 @@ async def _set_conflict_verdict(
                 degraded=_degradations.current(),
                 conflict_verdict="rejected",
                 peers=peers_out,
-                next=set_next("rejected", peers_out),
+                next=set_next_hint("rejected", peers_out),
                 noop=True,
                 dry_run=True,
             ),
@@ -1012,11 +1003,14 @@ async def _set_merge(
     # The facts named are the merged row's only when it is the writer's own: another's
     # row would hold them open for as long as it lives.
     own_row = existing if existing is not None and _writers_own(existing, input) else None
-    hint = set_next(
+    merged_into_key = _merged_into_key(existing, input)
+    hint = set_next_hint(
         "merge",
         merge_peers,
         repeated_merge=repeated_merge,
         relations_unlinked=bool(input.relations) and own_row is None,
+        merged_into_key=merged_into_key,
+        merged_into_user=_merged_into_user(existing, input) if merged_into_key else "",
     )
     if input.dry_run:
         # The verdict without the side effects: no evidence event, no
@@ -1029,7 +1023,7 @@ async def _set_merge(
             content_sha256=existing_sha,
             namespace=input.namespace,
             memory_key=input.memory_key,
-            merged_into_key=_merged_into_key(existing, input),
+            merged_into_key=merged_into_key,
             degraded=_degradations.current(),
             conflict_verdict="merge",
             peers=merge_peers,
@@ -1063,7 +1057,7 @@ async def _set_merge(
         content_sha256=existing_sha,
         namespace=input.namespace,
         memory_key=input.memory_key,
-        merged_into_key=_merged_into_key(existing, input),
+        merged_into_key=merged_into_key,
         degraded=_degradations.current(),
         conflict_verdict="merge",
         peers=merge_peers,
@@ -1094,7 +1088,7 @@ def _set_dry_run_answer(
         degraded=_degradations.current(),
         conflict_verdict=conflict_result.verdict,
         peers=peers_out,
-        next=set_next(conflict_result.verdict, peers_out),
+        next=set_next_hint(conflict_result.verdict, peers_out),
         noop=True,
         dry_run=True,
     )
@@ -1116,6 +1110,7 @@ async def _insert_row_and_vector(w: _SetWrite, ch: Any, embedding_row: dict[str,
                 semantic=True,
                 documents=[embedding_row],
             )
+        w.inserted = True
         pg_admission.remember(identity_key(memory_row), int(memory_row["version"]), w.embedding)
         try:
             wait = not _answers_at_commit(w)
@@ -1201,7 +1196,8 @@ async def _set_dual_write(w: _SetWrite, ch: Any, _cfg: Any, conflict_result: Any
         # afterwards (`settled`).
         w.pending = e
     except BaseException:  # acknowledged rows still owe their receipt when publication is cancelled
-        if w.inserted:
+        # Under Postgres the commit holds the receipt.
+        if w.inserted and not pg.enabled():
             verdict = "duplicate" if w.memory_row.get("duplicate_of") else conflict_result.verdict
             await finish_followups(_receipt_for_set(w, ch, verdict), name="memory.set.receipt")
         raise
@@ -1220,7 +1216,9 @@ async def _set_dual_write(w: _SetWrite, ch: Any, _cfg: Any, conflict_result: Any
                 peer_ids=[p.memory_id for p in conflict_result.peers],
                 namespace=input.namespace,
             )
-        if landed != "conflict":
+        if landed == "conflict":
+            w.flagged.add(memory_id)
+        else:
             # Every peer, or the new row itself, retired before the mark:
             # nothing was flagged.
             conflict_result = replace(conflict_result, verdict="clear", peers=[])
@@ -1241,6 +1239,7 @@ async def _set_dual_write(w: _SetWrite, ch: Any, _cfg: Any, conflict_result: Any
                 ch=ch,
                 follows=w.follows,
                 refused=refused,
+                flagged=w.flagged,
             )
         conflict_result = refused_refines(conflict_result, refused)
     return conflict_result
@@ -1308,10 +1307,18 @@ async def _set_after_write(
         degraded=_degradations.current(),
         conflict_verdict=conflict_result.verdict,
         peers=peers_out,
-        next=set_next(conflict_result.verdict, peers_out),
+        next=set_next_hint(conflict_result.verdict, peers_out),
         chunks_written=chunks_written,
-        status=str(w.memory_row.get("status") or "active"),
+        status=_stored_status(w),
     )
+
+
+def _stored_status(w: _SetWrite) -> str:
+    """The status the inserted row holds once its follow-ups ran: `conflicted` when one of
+    them flagged it (`w.flagged`: a conflict's mark, or `refuse_outranked` for a refused
+    substitution or same-key retirement), except a proposal, which keeps its status."""
+    status = str(w.memory_row.get("status") or "active")
+    return "conflicted" if w.memory_id in w.flagged and status != "proposed" else status
 
 
 def _head_attested(w: _SetWrite) -> bool:
@@ -1380,6 +1387,7 @@ async def _set_post_insert(
             follows=w.follows,
             policy=cfg.policy,
             agent=input.agent,
+            flagged=w.flagged,
         )
 
     _note_revised_value(w)
@@ -1457,3 +1465,10 @@ def _merged_into_key(existing: Any, input: Any) -> str:
     the caller's own key (or unknown)."""
     key = str(getattr(existing, "memory_key", "") or "")
     return key if key and key != input.memory_key else ""
+
+
+def _merged_into_user(existing: Any, input: Any) -> str:
+    """The user that holds the row a `merge` folded this write into, "" when it is the
+    caller's own: a read of the key under the caller's user would miss another's row."""
+    user = str(getattr(existing, "user_id", "") or "")
+    return user if user and user != input.user_id else ""

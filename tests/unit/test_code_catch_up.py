@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -149,7 +149,7 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         noted=[],
         note_answer=(True, ""),
         traces=[],
-        commits={COMMIT: int((NOW - timedelta(days=3)).timestamp())},
+        commits={COMMIT: int((NOW - timedelta(days=3)).replace(tzinfo=UTC).timestamp())},
         mirror="/mirror",
         symbols=[],
     )
@@ -283,7 +283,10 @@ async def test_a_bound_in_no_known_form_is_refused(wired, field: str, value: str
 
 
 @pytest.mark.parametrize("case", ["unknown", "refused", "unverified", "registry_unread"])
-async def test_an_unreadable_repository_answers_as_an_unknown_one(wired, case: str) -> None:
+@pytest.mark.parametrize("scope", [{}, {"prefix": ""}], ids=["scoped", "no_scope"])
+async def test_an_unreadable_repository_answers_as_an_unknown_one(
+    wired, case: str, scope: dict[str, str]
+) -> None:
     if case == "unknown":
         wired.known = False
     elif case == "refused":
@@ -292,9 +295,9 @@ async def test_an_unreadable_repository_answers_as_an_unknown_one(wired, case: s
         wired.reach[TRUNK] = None
     else:
         wired.registry_unread = True
-    out = await catch_up.handle_code_catch_up(_input(remember=True))
+    out = await catch_up.handle_code_catch_up(_input(remember=True, **scope))
     wired.known, wired.reach[TRUNK], wired.registry_unread = False, True, False
-    unknown = await catch_up.handle_code_catch_up(_input(remember=True))
+    unknown = await catch_up.handle_code_catch_up(_input(remember=True, **scope))
     assert out.model_dump(mode="json") == unknown.model_dump(mode="json")
     assert not out.coverage.indexed and out.repo == "" and out.trace_run_id == ""
     assert out.remember_cause == "nothing_returned"

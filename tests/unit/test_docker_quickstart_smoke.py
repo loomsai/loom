@@ -251,12 +251,21 @@ def test_release_gate_installs_browser_dependencies_before_running_provider_flow
     assert '--extractor-image "ghcr.io/clickhouse/loom-extractor:$VERSION"' in steps[smoke]["run"]
     matrix = workflow["jobs"]["docker"]["strategy"]["matrix"]
     images = [i["image"] for i in matrix["include"] if "image" in i]
-    assert images == ["ghcr.io/clickhouse/loom", "ghcr.io/clickhouse/loom-extractor"]
+    assert images == [
+        "ghcr.io/clickhouse/loom",
+        "ghcr.io/clickhouse/loom-extractor",
+        "ghcr.io/clickhouse/loom-transcriber",
+    ]
+    # The transcriber is the extractor Dockerfile's stt stage; the others its last.
+    targets = {i["artifact"]: i.get("target") for i in matrix["include"] if "image" in i}
+    assert targets == {"server": None, "extractor": None, "transcriber": "stt"}
+    (build,) = [s for s in workflow["jobs"]["docker"]["steps"] if s.get("id") == "build"]
+    assert build["with"]["target"] == "${{ matrix.target }}"
     # Each architecture on its own runner: no emulated build.
     assert matrix["arch"] == ["amd64", "arm64"]
     runners = {i["arch"]: i["runner"] for i in matrix["include"] if "runner" in i}
     assert runners == {"amd64": "ubuntu-latest", "arm64": "ubuntu-24.04-arm"}
-    # Tag both scanned images after the crate passes verification.
+    # Tag every scanned image after the crate passes verification.
     assert "docker-tag" in job["needs"] and workflow["jobs"]["docker-tag"]["needs"] == [
         "version",
         "preflight",
@@ -302,8 +311,8 @@ DOCKER_STUB = (
 )
 
 
-def test_docker_tag_tags_both_scanned_images_and_refuses_one(tmp_path: Path) -> None:
-    """The release's tag step, run against four scans' artifacts and a stub docker:
+def test_docker_tag_tags_every_scanned_image_and_refuses_one(tmp_path: Path) -> None:
+    """The release's tag step, run against six scans' artifacts and a stub docker:
     each image's tags name one index of its amd64 and arm64 digests."""
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text())
@@ -317,6 +326,12 @@ def test_docker_tag_tags_both_scanned_images_and_refuses_one(tmp_path: Path) -> 
     for name, image, pin, tags in (
         ("server", "ghcr.io/clickhouse/loom", "image.digest", "loom:1.2.3\nloom:1.2\n\n"),
         ("extractor", "ghcr.io/clickhouse/loom-extractor", "extractor.image.digest", "x:1.2.3\n"),
+        (
+            "transcriber",
+            "ghcr.io/clickhouse/loom-transcriber",
+            "transcriber.image.digest",
+            "t:1.2.3\n",
+        ),
     ):
         for arch in ("amd64", "arm64"):
             d = tmp_path / f"scanned-{name}-{arch}"
@@ -348,18 +363,23 @@ def test_docker_tag_tags_both_scanned_images_and_refuses_one(tmp_path: Path) -> 
         " ghcr.io/clickhouse/loom@sha256:server-amd64 ghcr.io/clickhouse/loom@sha256:server-arm64",
         "buildx imagetools create -t x:1.2.3 ghcr.io/clickhouse/loom-extractor@sha256:extractor-amd64"
         " ghcr.io/clickhouse/loom-extractor@sha256:extractor-arm64",
+        "buildx imagetools create -t t:1.2.3"
+        " ghcr.io/clickhouse/loom-transcriber@sha256:transcriber-amd64"
+        " ghcr.io/clickhouse/loom-transcriber@sha256:transcriber-arm64",
     ]
     # The pin is the index's digest, not one architecture's.
     summary = (tmp_path / "summary").read_text()
     assert "`image.digest: sha256:index-loom`" in summary
     assert "`extractor.image.digest: sha256:index-x`" in summary
+    assert "`transcriber.image.digest: sha256:index-t`" in summary
     # What sign signs: each image's index, as image@digest.
     assert (tmp_path / "output").read_text() == (
         "digests=ghcr.io/clickhouse/loom@sha256:index-loom"
-        " ghcr.io/clickhouse/loom-extractor@sha256:index-x\n"
+        " ghcr.io/clickhouse/loom-extractor@sha256:index-x"
+        " ghcr.io/clickhouse/loom-transcriber@sha256:index-t\n"
     )
 
-    # Only the highest final version takes `:latest`, on both images.
+    # Only the highest final version takes `:latest`, on every image.
     env["LATEST"] = "true"
     assert run().returncode == 0
     latest = [c for c in (tmp_path / "calls").read_text().splitlines() if " create " in c]
@@ -368,6 +388,7 @@ def test_docker_tag_tags_both_scanned_images_and_refuses_one(tmp_path: Path) -> 
         "-t ghcr.io/clickhouse/loom-extractor:latest ghcr.io/clickhouse/loom-extractor@"
         in latest[1]
     )
+    assert "-t ghcr.io/clickhouse/loom-transcriber:latest" in latest[2]
     env["LATEST"] = "false"
 
     # An index the registry cannot show fails the step instead of printing an empty pin.
@@ -384,7 +405,7 @@ def test_docker_tag_tags_both_scanned_images_and_refuses_one(tmp_path: Path) -> 
     failed = run()
     assert (
         failed.returncode != 0
-        and "expected the server's and the extractor's scans" in failed.stdout
+        and "expected the server's, the extractor's and the transcriber's scans" in failed.stdout
     )
     assert not (tmp_path / "calls").exists()  # nothing tagged
 

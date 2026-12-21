@@ -1,0 +1,5 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- stores and serves a regression suite case's evidence pins (`SuiteCase.pins`,
+-- server/knowledge/app/suite_pins.py). An older build drops a case field it does not
+-- know when it copies a case, so a publish that carries a pin waits until every live
+-- replica reports this version or later (`machines.fleet_at(PINS_MIGRATION)`).

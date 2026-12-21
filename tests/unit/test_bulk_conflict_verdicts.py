@@ -734,31 +734,31 @@ async def test_an_append_only_batch_embeds_no_replaced_value(monkeypatch) -> Non
     assert probes == []
 
 
-async def test_a_batch_reads_its_namespace_row_as_its_verdicts_read_their_peers(
+async def test_a_batch_reads_its_namespace_row_from_the_head_under_postgres(
     monkeypatch,
 ) -> None:
-    """Under Postgres the row is read with sequential consistency, as the verdicts read."""
+    """Under Postgres the row is the registry head's; no ClickHouse statement reads it."""
     from types import SimpleNamespace
 
-    from server.core import ch as ch_mod
     from server.core import pg
     from server.memory.app import bulk_set
     from server.memory.app.bulk_rows import _BulkWriteState
-    from server.memory.store import conflicts as conflicts_store
 
-    sequential: list[bool] = []
+    asked: list[str] = []
 
-    async def namespace_row(*_: Any, **__: Any) -> dict[str, Any]:
-        sequential.append(ch_mod.sequential_reads_active())
-        return {"default_conflict_policy": "auto_reinforce"}
+    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        asked.append(sql)
+        return [{"default_conflict_policy": "auto_reinforce"}]
 
-    monkeypatch.setattr(conflicts_store, "namespace_write_row", namespace_row)
-    monkeypatch.setattr(bulk_set, "get_client", lambda: object())
+    class NoMirror:
+        async def query_one(self, *_: Any, **__: Any) -> None:
+            raise AssertionError("the registry's ClickHouse mirror was read")
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg, "fetch", fetch)
+    monkeypatch.setattr(bulk_set, "get_client", NoMirror)
     batch = SimpleNamespace(org="test", namespace="personal")
     state = _BulkWriteState(memory_rows=[{"memory_key": "user_favorite_color"}])
-    monkeypatch.setattr(pg, "enabled", lambda: False)
     await bulk_set._bulk_namespace_row(batch, state)
-    monkeypatch.setattr(pg, "enabled", lambda: True)
-    await bulk_set._bulk_namespace_row(batch, state)
-    assert sequential == [False, True]
-    assert state.namespace_row == {"default_conflict_policy": "auto_reinforce"}
+    assert (state.namespace_row or {}).get("default_conflict_policy") == "auto_reinforce"
+    assert len(asked) == 1 and "FROM loom.namespaces" in asked[0]

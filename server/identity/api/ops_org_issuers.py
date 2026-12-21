@@ -38,6 +38,7 @@ OPERATIONS: list[Operation] = [
         h.handle_set,
         idempotent=True,
         audit=True,
+        audit_subject=h.set_audit_subject,
     ),
     _op("org.issuers.get", OrgIssuersGetInput, OrgIssuersOutput, h.handle_get, idempotent=True),
     _op(

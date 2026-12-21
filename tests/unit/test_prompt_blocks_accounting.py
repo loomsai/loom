@@ -109,10 +109,10 @@ async def test_rows_are_attributed_by_kind_and_context_blocks_by_name() -> None:
 
 @pytest.mark.asyncio
 async def test_two_call_ask_reports_the_sum_and_the_wire_and_ledger_carry_it(monkeypatch) -> None:
-    from tests.unit import test_ask_synth_accounting as ef_mod
+    from tests.unit.memory_ask_world import ask_memory, make_env
 
-    env = ef_mod.make_env(monkeypatch)
-    out = await ef_mod._ask(depth="raw")
+    env = make_env(monkeypatch)
+    out = await ask_memory(depth="raw")
     assert out.source == "synthesized" and out.synth_calls == 2
     first, deep = env.llm.synth_calls()
     total = _total_tokens(first[0], first[1]) + _total_tokens(deep[0], deep[1])
@@ -131,11 +131,11 @@ async def test_two_call_ask_reports_the_sum_and_the_wire_and_ledger_carry_it(mon
 
 @pytest.mark.asyncio
 async def test_a_second_ask_starts_from_zero(monkeypatch) -> None:
-    from tests.unit import test_ask_synth_accounting as ef_mod
+    from tests.unit.memory_ask_world import ask_memory, make_env
 
-    ef_mod.make_env(monkeypatch)
-    first = await ef_mod._ask(depth="excerpt")
-    second = await ef_mod._ask(depth="excerpt")
+    make_env(monkeypatch)
+    first = await ask_memory(depth="excerpt")
+    second = await ask_memory(depth="excerpt")
     assert first.synth_calls == second.synth_calls == 1
     assert first.prompt_blocks == second.prompt_blocks, "not accumulated across asks"
 

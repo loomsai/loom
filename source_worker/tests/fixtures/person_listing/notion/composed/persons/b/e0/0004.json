@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/databases/e22a680e-cf45-58f4-8100-a4ae969d034b",
+    "query": {}
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "object": "error",
+      "status": 404,
+      "code": "object_not_found",
+      "message": "object not found"
+    }
+  }
+}

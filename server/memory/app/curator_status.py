@@ -107,7 +107,7 @@ from server.observability.budget import budget_snapshot
 from server.settings import settings
 from server.tasks.app import reminders as reminder_tasks
 from server.tasks.app import run
-from server.tasks.app.budget_notifications import inbox_owned_by
+from server.tasks.app.inbox_notices import inbox_owned_by
 from server.tasks.domain.session_runs import pass_started_s, request_filed_s
 
 log = logging.getLogger(__name__)
@@ -538,9 +538,10 @@ async def _reported(org: str, ns: str, limit: int) -> tuple[list[_Listed], Curat
     namespace holds, `limit` of them. A report names one row identity, and the fact
     listed is the row at it: a target with no accepted row there, a mirrored copy and an
     address the namespace holds no document at are counted as not listed. With more
-    targets than the scan cap nothing is listed and no memory is read; with a report
-    read that failed nothing is counted either, and the answer says so: a count of 0
-    would read as no open report."""
+    targets than the scan cap, or under the Postgres authority more open reports on them
+    than `knowledge_reports_scan_cap`, nothing is listed and no memory is read; with a
+    report read that failed nothing is counted either, and the answer says so: a count
+    of 0 would read as no open report."""
     try:
         counts, found = await asyncio.gather(
             open_report_counts(org, ns), reported_targets(org, ns, store.SCAN_CAP)
@@ -552,6 +553,7 @@ async def _reported(org: str, ns: str, limit: int) -> tuple[list[_Listed], Curat
         missing=counts.missing,
         incorrect=counts.incorrect,
         outdated=counts.outdated,
+        remove=counts.remove,
         oldest_at=None if counts.oldest_at is None else _at(counts.oldest_at),
     )
     if found.filled:

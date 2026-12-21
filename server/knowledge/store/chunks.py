@@ -8,32 +8,35 @@ the vector-search SQL lives in the search service.
 
 from __future__ import annotations
 
-import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import groupby, pairwise
 from typing import Any, TypedDict, cast
 from uuid import UUID
 
+from clickhouse_connect.driver.exceptions import DatabaseError
+from clickhouse_connect.driver.external import ExternalData
 from pydantic import BaseModel, ConfigDict
 
-from server.core import rmt_carry
+from server.core import ch_params, rmt_carry
 from server.core.ch import late_send, start_guard, write_limit_s
+from server.core.ch_errors import TOO_MANY_ROWS_CODE, error_code
 from server.core.ch_writes import mirrored_insert_settings
 from server.core.hashing import sha256_document_text
 from server.core.repo_base import _CHClient, _default_client
 from server.knowledge.domain import hidden_text
 from server.knowledge.domain.chunk_metadata import read_structure
-from server.knowledge.domain.chunking import Chunk, embedding_text
+from server.knowledge.domain.chunking import Chunk, embed_input_digest, embedding_text
 from server.knowledge.domain.discussion import loom_titled
 from server.knowledge.domain.extract.structural import StructuralChunk
 from server.knowledge.domain.live_chunks import (
-    OF_REVISION_SQL,
     SUPERSESSIONS_TABLE,
     live_chunk_sql,
+    of_revision_sql,
 )
+from server.knowledge.domain.screen import HELD_UNEMBEDDED
 from server.knowledge.domain.section_value import is_noise
 from server.knowledge.domain.sources import json_object
 from server.knowledge.store import chunk_terms
@@ -43,6 +46,56 @@ from server.settings import settings
 # `ns`; the second form is for a statement that also fixes the model it binds as `em`.
 _LIVE_SQL = live_chunk_sql(namespace="ns")
 _LIVE_OF_MODEL_SQL = live_chunk_sql(namespace="ns", model="em")
+
+# `vectors_by_input`'s two statements. By address: the write's own addresses, sent as
+# the external table `listed`, with the digests as `wanted`. The probe: the digests bound
+# as a parameter, over the namespace's range for the model, and the retired ingestions of
+# the addresses whose chunks hold one of them. Either way the liveness subquery reads the
+# retired ingestions of the addresses the statement reads, not the namespace's. `LIMIT 1
+# BY` keeps one row of a digest several chunks hold and streams the rows; grouping with
+# `any(embedding)` copies each vector into the aggregation state, ten times the memory.
+_LISTED = "source_uri IN (SELECT source_uri FROM listed)"
+_PROBED = (
+    "source_uri IN (SELECT source_uri FROM loom.chunks WHERE org = {org:String}"
+    " AND namespace = {ns:String} AND embedding_model = {em:String}"
+    " AND embed_input_sha256 IN {shas:Array(String)})"
+)
+
+
+def _vectors_sql(at: str, addresses: str) -> str:
+    return (
+        "SELECT embed_input_sha256 AS sha, embedding AS vector FROM loom.chunks"
+        " WHERE org = {org:String} AND namespace = {ns:String} AND embedding_model = {em:String}"
+        f" AND {at} AND embedding_dim = {{dim:UInt16}} AND length(embedding) = {{dim:UInt16}}"
+        f" AND {live_chunk_sql(namespace='ns', model='em', addresses=addresses)}"
+        " LIMIT 1 BY embed_input_sha256"
+    )
+
+
+_VECTORS_AT_LISTED_SQL = _vectors_sql(
+    f"{_LISTED} AND embed_input_sha256 IN (SELECT sha FROM wanted)", _LISTED
+)
+# `live_inputs`: the embedding-input digests of the live chunks at the addresses of the
+# external table `listed` that hold a vector of the model's size, in chunk order. Two rows
+# of one chunk (a re-sent insert) count once.
+_LIVE_INPUTS_SQL = (
+    "SELECT source_uri, arrayMap(c -> c.2, arraySort(groupUniqArray((chunk_idx,"
+    " embed_input_sha256)))) AS inputs FROM loom.chunks"
+    " WHERE org = {org:String} AND namespace = {ns:String} AND embedding_model = {em:String}"
+    f" AND {_LISTED}"
+    " AND (embedding_dim = {dim:UInt16} OR startsWith(embed_last_error, {held:String}))"
+    f" AND {live_chunk_sql(namespace='ns', model='em', addresses=_LISTED)}"
+    " GROUP BY source_uri LIMIT {n:UInt32}"
+)
+_VECTORS_PROBED_SQL = _vectors_sql("embed_input_sha256 IN {shas:Array(String)}", _PROBED)
+# Past this many rows read the probe throws and finds nothing. ClickHouse adds up the rows
+# of the granules its index analysis keeps as it goes, so in a namespace too large for the
+# probe it stops before reading a granule, having read part of the bloom filter (about a
+# byte a chunk row). Both reads of the statement together take about 7% to 9% of the
+# namespace's range for the model for one or two digests, and two thirds for 16: the bound
+# passes a probe of two digests up to about 1,100,000 chunk rows and one of 16 up to about
+# 150,000.
+PROBE_ROWS_READ = 100_000  # not a setting: about 12 granules, what a small write may spend
 
 
 class ChunkRow(BaseModel):
@@ -105,6 +158,8 @@ class ChunkInsertRow(TypedDict):
     hidden_reason: str
     hidden_passage: str
     hidden: int
+    # `screen.HELD_UNEMBEDDED` for a chunk that holds a held value's placeholder, else ''.
+    embed_last_error: str
 
 
 def build_chunk_rows(
@@ -126,6 +181,7 @@ def build_chunk_rows(
     now: datetime,
     author: Mapping[str, str],
     hidden: Sequence[hidden_text.ChunkMark] | None = None,
+    hidden_spans: int = 0,
 ) -> list[ChunkInsertRow]:
     """One ingestion's loom.chunks rows, every column set: each chunk with its
     context (`chunk_context`) and vector, the sha256 of the text the vector was
@@ -137,9 +193,14 @@ def build_chunk_rows(
     returns and filters on. A noise section's `chunk_metadata` also carries its
     `section_value` label, judged by the sections alone for a document whose title Loom
     wrote (`discussion.loom_titled`). `hidden`: each chunk's hidden-text mark, aligned
-    with `chunks` (None: every chunk visible)."""
+    with `chunks` (None: every chunk visible). A chunk marked as holding a held value's
+    placeholder is stored with no vector, no keys and no content hash, its
+    `embed_last_error` saying why (`screen.HELD_UNEMBEDDED`), so no rebuild embeds it and
+    no duplicate count matches it. `hidden_spans`: the passages of the document default
+    reads leave out, which each chunk's metadata records when there are any."""
     marks = hidden if hidden is not None else [hidden_text.VISIBLE] * len(chunks)
     labels = _noise_labels(title, chunks, loom_titled=loom_titled(json_object(metadata)))
+    counted: dict[str, object] = {"hidden_spans": hidden_spans} if hidden_spans > 0 else {}
     return [
         {
             "org": org,
@@ -151,32 +212,32 @@ def build_chunk_rows(
             "tags": tags,
             "doc_metadata": metadata,
             "chunk_metadata": json.dumps(
-                {**chunk.meta, "revision": revision, "format": doc_format, **label},
+                {**chunk.meta, "revision": revision, "format": doc_format, **label, **counted},
                 sort_keys=True,
             ),
             "ingested_at": now,
             "doc_superseded_at": None,
             "doc_version": doc_version,
             "embedding_model": embedding_model,
-            "embedding_dim": embedding_dim,
-            "embedding": embedding,
+            "embedding_dim": 0 if held else embedding_dim,
+            "embedding": [] if held else embedding,
             "created_at": now,
-            "content_sha256": sha256_document_text(chunk.text),
+            "content_sha256": "" if held else sha256_document_text(chunk.text),
             "agent": author["agent"],
             "user_id": author["user_id"],
             "session_id": author["session_id"],
             "source_class": author["source_class"],
-            "keys": list(chunk.keys),
-            "embed_input_sha256": hashlib.sha256(
-                embedding_text(context, chunk.text).encode()
-            ).hexdigest(),
+            "keys": [] if held else list(chunk.keys),
+            "embed_input_sha256": embed_input_digest(embedding_text(context, chunk.text)),
             "hidden_reason": mark.reason,
             "hidden_passage": mark.passage,
             "hidden": mark.hidden,
+            "embed_last_error": HELD_UNEMBEDDED if held else "",
         }
         for chunk, context, embedding, label, mark in zip(
             chunks, contexts, embeddings, labels, marks, strict=True
         )
+        for held in (mark.reason == hidden_text.HELD,)
     ]
 
 
@@ -412,13 +473,21 @@ async def count_active_for_doc(
     return int(row["n"]) if row else 0
 
 
-# `chunk_metadata` with its `revision` set to `{to_rev:UInt64}`, its other keys kept. Every
-# reader parses it (`read_structure`), so the key order and spacing need not match
-# `build_chunk_rows`.
-_WITH_REVISION_SQL = (
-    "jsonMergePatch(if(chunk_metadata = '', '{}', chunk_metadata),"
-    " concat('{\"revision\":', toString({to_rev:UInt64}), '}'))"
-)
+def _with_revision_sql(revision: str) -> str:
+    """`chunk_metadata` with its `revision` set to `revision` (an SQL expression), its
+    other keys kept. Every reader parses it (`read_structure`), so the key order and
+    spacing need not match `build_chunk_rows`."""
+    return (
+        "jsonMergePatch(if(chunk_metadata = '', '{}', chunk_metadata),"
+        f" concat('{{\"revision\":', toString({revision}), '}}'))"
+    )
+
+
+def _served_sql(version: str, revision: str, live: str) -> str:
+    """The live chunks (`live`, a `live_chunk_sql` predicate) of a source's revision
+    `revision`, of any version up to `version` (SQL expressions): what a document row at
+    that version serves."""
+    return f"doc_version <= {version} AND {of_revision_sql(revision)} AND {live}"
 
 
 async def embedding_models(
@@ -435,8 +504,9 @@ async def embedding_models(
 
 
 # The live chunks of a source's revision `{rev:UInt64}`, of any version up to
-# `{v:UInt64}`: what a document row at that version serves.
-SERVED_SQL = f"doc_version <= {{v:UInt64}} AND {OF_REVISION_SQL} AND {_LIVE_SQL}"
+# `{v:UInt64}` (`_served_sql`), and their metadata at revision `{to_rev:UInt64}`.
+SERVED_SQL = _served_sql("{v:UInt64}", "{rev:UInt64}", _LIVE_SQL)
+_WITH_REVISION_SQL = _with_revision_sql("{to_rev:UInt64}")
 
 
 async def count_revision(
@@ -625,6 +695,106 @@ async def copy_revision(
     return row is not None and int(row["here"]) == int(row["there"])
 
 
+@dataclass(frozen=True, slots=True)
+class RevisionMove:
+    """One document's chunks moved to its new version with its new tags: the live chunks
+    of `revision` of any version up to `upto_version`, copied at `to_version`."""
+
+    source_uri: str
+    revision: int
+    upto_version: int
+    to_version: int
+    tags: list[str]
+
+
+def _moved(param: str, of: str = "UInt64") -> str:
+    """A moved document's value of the parameter array `param`, by its address's place in
+    `uris`."""
+    return f"{{{param}:Array({of})}}[indexOf({{uris:Array(String)}}, source_uri)]"
+
+
+_MOVED_URIS = "source_uri IN {uris:Array(String)}"
+# The stored chunks `copy_revisions` copies: for each address bound in `uris`, what its
+# document row serves (`_served_sql`) at its own version and revision. The liveness
+# subquery reads those addresses' retired ingestions alone.
+MOVED_SQL = f"{_MOVED_URIS} AND " + _served_sql(
+    _moved("vs"), _moved("revs"), live_chunk_sql(namespace="ns", addresses=_MOVED_URIS)
+)
+
+
+def moves_params(moves: Sequence[RevisionMove]) -> dict[str, Any]:
+    """The parameters `MOVED_SQL` binds for `moves`."""
+    return {
+        "uris": [m.source_uri for m in moves],
+        "vs": [m.upto_version for m in moves],
+        "revs": [m.revision for m in moves],
+        "to_vs": [m.to_version for m in moves],
+    }
+
+
+def moves_parts(moves: Sequence[RevisionMove]) -> Iterator[list[RevisionMove]]:
+    """`moves` in lists whose every parameter one statement binds fits a field."""
+    return ch_params.chunks_multi(
+        moves,
+        widths=lambda m: (
+            ch_params.rendered_width(m.source_uri),
+            ch_params.rendered_width(m.upto_version),
+            ch_params.rendered_width(m.revision),
+            ch_params.rendered_width(m.to_version),
+            ch_params.rendered_width(m.tags),
+        ),
+    )
+
+
+async def copy_revisions(
+    org: str,
+    namespace: str,
+    moves: Sequence[RevisionMove],
+    *,
+    stamp: tuple[int, int, int],
+    ch: _CHClient | None = None,
+) -> bool:
+    """Copy the live chunks of each move's revision to its `to_version` with its `tags`,
+    in the namespace, every other column and vector with them, inside ClickHouse: one
+    statement for every list of moves one set of parameters carries. A tag rewrite of
+    many documents, with nothing embedded. `stamp` is the namespace's retention stamps,
+    as `copy_revision` takes them. Whether every chunk landed."""
+    ch = ch or _default_client()
+    landed = True
+    for part in moves_parts(moves):
+        params = moves_params(part) | {
+            "org": org,
+            "ns": namespace,
+            "tags": [m.tags for m in part],
+            "rd": stamp[0],
+            "ord": stamp[1],
+            "wd": stamp[2],
+        }
+        # Picked in an inner query, as `copy_revision` picks one document's: an outer
+        # WHERE would read the replaced columns.
+        to_v = _moved("to_vs")
+        await ch.execute(
+            f"INSERT INTO loom.chunks SELECT * REPLACE ({to_v} AS doc_version,"
+            f" {_moved('tags', 'Array(String)')} AS tags,"
+            f" {_with_revision_sql(_moved('revs'))} AS chunk_metadata, now() AS created_at,"
+            " {rd:UInt16} AS retention_days, {ord:UInt16} AS org_retention_days,"
+            " {wd:UInt16} AS warm_days)"
+            " FROM (SELECT * FROM loom.chunks WHERE org = {org:String}"
+            f" AND namespace = {{ns:String}} AND {MOVED_SQL})",
+            params=params,
+            settings=mirrored_insert_settings(),
+        )
+        row = await ch.query_one(
+            f"SELECT countIf(doc_version != {to_v}) AS here,"
+            f" countIf(doc_version = {to_v}) AS there"
+            " FROM loom.chunks WHERE org = {org:String} AND namespace = {ns:String}"
+            f" AND (({MOVED_SQL}) OR ({_MOVED_URIS} AND doc_version = {to_v}))",
+            params=params,
+        )
+        landed = landed and row is not None and int(row["here"]) == int(row["there"])
+    return landed
+
+
 async def count_version(
     org: str, namespace: str, source_uri: str, doc_version: int, *, ch: _CHClient | None = None
 ) -> int:
@@ -705,6 +875,42 @@ async def live_versions_by_uri(
         },
     )
     return {str(r["source_uri"]): {int(v) for v in r["versions"]} for r in rows}
+
+
+async def live_inputs(
+    org: str,
+    namespace: str,
+    embedding_model: str,
+    embedding_dim: int,
+    source_uris: Sequence[str],
+    *,
+    ch: _CHClient | None = None,
+) -> dict[str, list[str]]:
+    """source_uri -> the embedding-input digests (`embed_input_sha256`) of its live chunks
+    under `embedding_model`, in chunk order, in one statement that reads digests and no
+    text; an address with none is absent. A chunk without an `embedding_dim` vector is
+    left out, so a document with one does not read as embedded, unless it holds a held
+    value's placeholder (`screen.HELD_UNEMBEDDED`), which no write embeds: its digest is
+    the one a cut of the same text plans. Keyed by address, not by
+    document version: a metadata edit stores a new version and keeps serving the chunks
+    of the one before. The addresses travel as an external table, so none is written
+    into the query log."""
+    if not source_uris:
+        return {}
+    ch = ch or _default_client()
+    params = {
+        "org": org,
+        "ns": namespace,
+        "em": embedding_model,
+        "dim": embedding_dim,
+        "held": HELD_UNEMBEDDED,
+    }
+    rows = await ch.query_all(
+        _LIVE_INPUTS_SQL,
+        params={**params, "n": len(source_uris)},
+        external_data=ExternalData(**_column_file("listed", "source_uri", source_uris)),
+    )
+    return {str(r["source_uri"]): [str(d) for d in r["inputs"]] for r in rows}
 
 
 async def delete_versions(
@@ -984,26 +1190,52 @@ async def vectors_by_input(
     embedding_dim: int,
     input_shas: list[str],
     *,
+    source_uris: Sequence[str] | None = None,
     ch: _CHClient | None = None,
 ) -> dict[str, list[float]]:
-    """The stored vector of each embedding input (by its sha256) this namespace
-    already embedded under `embedding_model`, live or not: the same text under
-    the same model is the same vector, and no namespace reuses another's."""
-    if not input_shas:
+    """The stored vector of each embedding input (by its sha256) this namespace's live
+    chunks hold under `embedding_model`, at `source_uris` when given: the same text under
+    the same model is the same vector, and no namespace reuses another's.
+
+    With `source_uris` the statement reads those addresses alone, a prefix of the sort
+    key, and the addresses and digests travel as external tables, so no list bounds the
+    call and none is written into the query log. Without them it probes the namespace's
+    whole range for the model, where the digests' bloom filter skips a granule holding
+    none of k digests with probability 0.975^k: a caller sends only a few that way, and a
+    probe that would read more than `PROBE_ROWS_READ` rows finds nothing."""
+    if not input_shas or (source_uris is not None and not source_uris):
         return {}
     ch = ch or _default_client()
-    rows = await ch.query_all(
-        "SELECT embed_input_sha256 AS sha, any(embedding) AS vector FROM loom.chunks"
-        " WHERE org = {org:String} AND namespace = {ns:String} AND embedding_model = {em:String}"
-        " AND embed_input_sha256 IN {shas:Array(String)} AND embedding_dim = {dim:UInt16}"
-        " AND length(embedding) = {dim:UInt16}"
-        " GROUP BY embed_input_sha256",
-        params={
-            "org": org,
-            "ns": namespace,
-            "em": embedding_model,
-            "dim": embedding_dim,
-            "shas": input_shas,
-        },
-    )
+    params: dict[str, Any] = {
+        "org": org,
+        "ns": namespace,
+        "em": embedding_model,
+        "dim": embedding_dim,
+    }
+    if source_uris is None:
+        try:
+            rows = await ch.query_all(
+                _VECTORS_PROBED_SQL,
+                params={**params, "shas": input_shas},
+                settings={"max_rows_to_read": PROBE_ROWS_READ, "read_overflow_mode": "throw"},
+            )
+        except DatabaseError as e:
+            if error_code(e) != TOO_MANY_ROWS_CODE:
+                raise
+            return {}  # the namespace is too large for a probe: its inputs are embedded
+    else:
+        tables = ExternalData(**_column_file("listed", "source_uri", source_uris))
+        tables.add_file(**_column_file("wanted", "sha", input_shas))
+        rows = await ch.query_all(_VECTORS_AT_LISTED_SQL, params=params, external_data=tables)
     return {str(r["sha"]): [float(x) for x in r["vector"]] for r in rows}
+
+
+def _column_file(name: str, column: str, values: Iterable[str]) -> dict[str, Any]:
+    """`ExternalData` file arguments for the table `name` of one String `column`, as JSON
+    lines, so a value of any bytes travels whole."""
+    return {
+        "file_name": name,
+        "data": "\n".join(json.dumps({column: v}) for v in values).encode(),
+        "fmt": "JSONEachRow",
+        "structure": [f"{column} String"],
+    }

@@ -1,5 +1,8 @@
 """Minimal client for a project tracker's documents, read over its GraphQL API with
-an API key. The tracker feed's issue and comment listings send through `graphql` too.
+an API key. Every request draws from the upstream budget of the scope its entry point
+opened (`server.clients.upstream_draw`) and reports its answer; a refused draw is
+`RateLimited`. The operator's tracker feed, which holds no source credential and paces
+its own pages, sends through `graphql_undrawn`.
 
 The key goes in the `Authorization` header as it is (the tracker's API keys take
 no `Bearer` prefix). The host is a constant here, and every id travels as a
@@ -28,6 +31,7 @@ from typing import Any
 
 import httpx
 
+from server.clients import upstream_draw
 from server.clients._checked_access import CheckedAccess, Credential
 from server.clients._http import get_client
 from server.core.capped_body import read_capped
@@ -52,7 +56,7 @@ query ProjectDocuments($id: String!, $first: Int!, $after: String) {
   project(id: $id) {
     id
     documents(first: $first, after: $after) {
-      nodes { id title updatedAt url }
+      nodes { id title updatedAt url createdAt creator { displayName } }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -85,7 +89,7 @@ query SearchDocuments($term: String!, $first: Int!, $projects: [ID!]!) {
 
 _DOCUMENT_STATE = """
 query DocumentState($id: String!) {
-  document(id: $id) { id trashed archivedAt project { id } }
+  document(id: $id) { id trashed archivedAt project { id } updatedAt url }
 }
 """
 
@@ -187,9 +191,13 @@ def _not_found(errors: list[Any]) -> bool:
     )
 
 
-def _raise_for(status: int, body: Any, what: str) -> None:
+def _errors(body: Any) -> list[Any]:
     errors = body.get("errors") if isinstance(body, dict) else None
-    errors = errors if isinstance(errors, list) else []
+    return errors if isinstance(errors, list) else []
+
+
+def _raise_for(status: int, body: Any, what: str) -> None:
+    errors = _errors(body)
     kinds = _error_kinds(errors)
     kind = kinds[0] if kinds else ""
     if status == 429 or "ratelimited" in kinds:
@@ -216,8 +224,44 @@ async def graphql(
     max_bytes: int,
     strict: bool = False,
 ) -> dict[str, Any]:
-    """The `data` of one GraphQL request, its answer read up to `max_bytes`. `strict`
-    refuses redirects and any non-2xx answer, as a checked credential does."""
+    """The `data` of one GraphQL request, drawn from the scope's upstream budget, its
+    answer read up to `max_bytes`; an answer that is no success is an error. `strict`
+    follows no redirect, as a checked credential does."""
+    try:
+        await upstream_draw.draw()
+    except upstream_draw.BudgetDenied as e:
+        raise RateLimited(what, "rate_limited", status=429, kind="ratelimited") from e
+    return await _send_graphql(
+        api_key, query, variables, what, max_bytes=max_bytes, strict=strict, drawn=True
+    )
+
+
+async def graphql_undrawn(
+    api_key: Credential,
+    query: str,
+    variables: dict[str, Any],
+    what: str,
+    *,
+    max_bytes: int,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """`graphql` with no draw and no report, for a caller that holds no source credential
+    and paces itself: the operator's tracker feed alone."""
+    return await _send_graphql(
+        api_key, query, variables, what, max_bytes=max_bytes, strict=strict, drawn=False
+    )
+
+
+async def _send_graphql(
+    api_key: Credential,
+    query: str,
+    variables: dict[str, Any],
+    what: str,
+    *,
+    max_bytes: int,
+    strict: bool,
+    drawn: bool,
+) -> dict[str, Any]:
     checked = api_key if isinstance(api_key, CheckedAccess) else None
     strict = strict or checked is not None
     if isinstance(api_key, str):
@@ -243,15 +287,21 @@ async def graphql(
                 await checked.check()
     except httpx.RequestError as e:
         raise LinearError(what, "unreachable") from e
-    if raw is None:
-        raise TooLarge(what, "too_large")
     try:
-        body = json.loads(raw)
+        body = json.loads(raw) if raw is not None else None
     except ValueError:
         body = None
-    _raise_for(resp.status_code, body, what)
-    if strict and not resp.is_success:
+    if drawn:
+        # The API answers a rate limit as a GraphQL error, often with a 200 or a 400:
+        # the budget learns it as a 429.
+        limited = resp.status_code == 429 or "ratelimited" in _error_kinds(_errors(body))
+        await upstream_draw.observed(429 if limited else resp.status_code, resp.headers)
+    if raw is None:
+        raise TooLarge(what, "too_large")
+    if resp.status_code < 400 and not resp.is_success:
+        # A redirect is not the tracker's answer: its body names no error class.
         raise LinearError(what, f"http_{resp.status_code}", status=resp.status_code)
+    _raise_for(resp.status_code, body, what)
     data = body.get("data") if isinstance(body, dict) else None
     if not isinstance(data, dict):
         raise LinearError(what, "no_data", status=resp.status_code)
@@ -431,8 +481,8 @@ async def document(api_key: Credential, document_id: str, *, max_bytes: int) -> 
 async def document_state(
     api_key: Credential, document_id: str, *, max_bytes: int = _PAGE_MAX_BYTES
 ) -> dict[str, Any]:
-    """A document's `trashed`, `archivedAt` and `project`; NotFound when the key
-    cannot see it."""
+    """A document's `trashed`, `archivedAt`, `project`, `updatedAt` and `url`, without
+    its content; NotFound when the key cannot see it."""
     what = f"document {document_id}"
     data = await graphql(
         api_key,
@@ -478,6 +528,7 @@ __all__ = [
     "document_state",
     "documents_page",
     "graphql",
+    "graphql_undrawn",
     "pause",
     "project_documents",
     "project_ids",

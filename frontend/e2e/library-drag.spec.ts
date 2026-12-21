@@ -69,7 +69,7 @@ async function serve(page: Page) {
   return { moves, nests };
 }
 
-const tree = (page: Page) => page.getByRole("navigation", { name: "Library places" });
+const tree = (page: Page) => page.getByRole("navigation", { name: "Document places" });
 const place = (page: Page, name: string) =>
   tree(page)
     .locator(".library-tree-row")
@@ -100,7 +100,7 @@ test.describe("1440 px", () => {
 
   test("a document dragged onto a collection moves there through Move to…, and leaves the list", async ({ page }) => {
     const { moves } = await serve(page);
-    await page.goto("/library?collection=col-eng");
+    await page.goto("/documents?collection=col-eng");
     await expect(row(page, "Storage tiering RFC")).toBeVisible();
     await holdOver(page, row(page, "Storage tiering RFC"), place(page, "Operations"));
     // Only the places Move to… lists take it: not its own, not one the person only reads.
@@ -123,7 +123,7 @@ test.describe("1440 px", () => {
 
   test("a selection dragged by one of its rows moves together", async ({ page }) => {
     const { moves } = await serve(page);
-    await page.goto("/library?collection=col-eng");
+    await page.goto("/documents?collection=col-eng");
     await row(page, "Storage tiering RFC").getByRole("checkbox").click();
     await row(page, "Compaction RFC").getByRole("checkbox").click();
     await holdOver(page, row(page, "Compaction RFC"), place(page, "My files"));
@@ -137,7 +137,7 @@ test.describe("1440 px", () => {
 
   test("a collection dragged onto another nests inside it, never inside itself", async ({ page }) => {
     const { nests } = await serve(page);
-    await page.goto("/library?collection=col-runbooks");
+    await page.goto("/documents?collection=col-runbooks");
     await expect(place(page, "Runbooks")).toBeVisible();
     await holdOver(page, place(page, "Runbooks"), place(page, "Operations"));
     await expect(place(page, "Engineering")).not.toHaveAttribute("data-drop");
@@ -155,7 +155,7 @@ test.describe("1440 px", () => {
     page,
   }) => {
     await serve(page);
-    await page.goto("/library?collection=col-runbooks");
+    await page.goto("/documents?collection=col-runbooks");
     await tree(page).getByRole("button", { name: "New collection" }).click();
     const title = tree(page).getByRole("textbox", { name: /^New collection/ });
     await expect(title).toBeFocused();

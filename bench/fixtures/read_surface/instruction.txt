@@ -1,0 +1,1 @@
+When two or more lookups do not depend on each other, call their tools in the same turn.

@@ -1,9 +1,15 @@
 // The Review queue's conflict decisions, and its duplicate, proposal and revision reads and
 // decisions.
 import { LONG_CALL_MS, post } from "../api";
-import type { Identity, MemoryStage, RequestOpts } from "../api";
+import type { Identity, MemoryStage, RequestOpts, ReviewCounts } from "../api";
 
 export type Scope = Pick<Identity, "org" | "namespace">;
+
+/** The open conflicts a count says wait, as a person counts them, or the conflicted rows
+ *  from a replica a release behind, which answers no `open_conflicts`; null when it says
+ *  neither. */
+export const openConflicts = (r: Pick<ReviewCounts, "total" | "open_conflicts">): number | null =>
+  r.open_conflicts ?? r.total ?? null;
 
 // ===== Conflicts (the decisions, and the pairs allowed to differ) =====
 
@@ -88,9 +94,10 @@ export async function resolveConflict(
 ): Promise<{
   resolved: boolean;
   affected_memory_ids: string[];
-  /** The namespace's conflicted count after the writes; absent from a server a release
-   *  behind, null when nothing was resolved. */
+  /** The namespace's conflicted rows, and its open conflicts as a person counts them, after the
+   *  writes (`openConflicts`); null when nothing was resolved or the count failed. */
   total?: number | null;
+  open_conflicts?: number | null;
 }> {
   const body: Record<string, unknown> = {
     org: id.org,
@@ -367,10 +374,11 @@ export interface MemoryProposal {
    *  release behind. */
   checks?: SuiteChecks | null;
   /** The namespace a copy rule's run copied the text from; "" for a proposal no rule's run
-   *  wrote, and absent from a server a release behind. */
+   *  wrote and for a source the caller does not read, and absent from a server a release
+   *  behind. */
   copied_from?: string;
-  /** `<rule_id>@<revision>` of the copy rule whose run wrote the text; set and empty with
-   *  `copied_from`. */
+  /** `<rule_id>@<revision>` of the copy rule whose run wrote the text; "" for a proposal no
+   *  rule's run wrote, and set without `copied_from` for a source the caller does not read. */
   copy_rule?: string;
   /** The proposal's citations as the server checked them for this caller on this read.
    *  Null for a proposal that cites nothing; absent from a server a release behind. */
@@ -456,6 +464,9 @@ export interface SuiteChecks {
   passed: number;
   failed: number;
   unavailable: number;
+  /** The current revision's cases whose pinned evidence changed or is gone, left out of
+   *  the counts, with or without a deciding set; absent from a server a release behind. */
+  drifted?: number;
   /** Whether an accept needs the checks satisfied; absent from a server a release behind. */
   required?: boolean;
 }
@@ -526,12 +537,12 @@ export async function listProposals(
 }
 
 /** POST /v1/memory.proposal_decide. `approvedSha256` names, per key, the hash served with
- *  the text the reviewer read, on either decision; `reason` is kept on each rejected fact.
- *  The answer holds one result per key. */
+ *  the text the reviewer read, or for a reopen the hash it was rejected with; `reason` is
+ *  kept on each rejected fact. The answer holds one result per key. */
 export async function decideProposals(
   id: Scope,
   keys: string[],
-  decision: "accept" | "reject",
+  decision: "accept" | "reject" | "reopen",
   approvedSha256: Record<string, string> = {},
   reason = "",
 ): Promise<{ decided: number; results: ProposalDecision[] }> {

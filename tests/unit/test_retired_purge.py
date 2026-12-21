@@ -46,6 +46,8 @@ WINDOW_S = 7 * 86400
 ORG = "o"
 M1, M2 = "embed-a", "embed-b"
 SETTING = "knowledge_retired_version_purge_seconds"
+# A name that alone is too long for the cursor.
+WIDE = pass_context.MAX_CURSOR
 
 # A vector of the width the column's codec is declared for.
 _VECTOR = "arrayWithConstant(3072, 0.1)"
@@ -653,7 +655,7 @@ def test_a_cursor_holds_any_key_or_a_point_before_it() -> None:
     assert worker.parse_cursor(worker.cursor_text(key)) == key
     # An address longer than the cursor column keeps its start and no version: a key
     # that sorts before the one it stands for, so the walk reads again and skips none.
-    long_key: Key = (ORG, "ns", M1, "doc://" + "é" * 2000, 7)
+    long_key: Key = (ORG, "ns", M1, "doc://" + "é" * WIDE, 7)
     text = worker.cursor_text(long_key)
     assert len(text) <= pass_context.MAX_CURSOR
     resumed = worker.parse_cursor(text)
@@ -666,10 +668,10 @@ def test_a_cursor_holds_any_key_or_a_point_before_it() -> None:
 @pytest.mark.parametrize(
     "key",
     [
-        ("o" * 2048, "ns", M1, "doc://a", 7),
-        ("org", "n" * 128, "m" * 600, "doc://a", 7),
-        ("org", "n" * 128, '"' * 300, "", 7),
-        ('\\"' * 400, "n" * 128, "m" * 600, "doc://" + "é" * 2000, 7),
+        ("o" * WIDE, "ns", M1, "doc://a", 7),
+        ("org", "n" * 128, "m" * WIDE, "doc://a", 7),
+        ("org", "n" * 128, '"' * WIDE, "", 7),
+        ('\\"' * WIDE, "n" * 128, "m" * WIDE, "doc://" + "é" * WIDE, 7),
     ],
     ids=["org", "model", "quotes", "every column"],
 )

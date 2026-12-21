@@ -61,7 +61,7 @@ for image in $IMAGES; do
   case $status in
     200) echo "$image: anyone can pull" ;;
     403)
-      echo "::warning::$image does not exist yet: this run's push creates it private, and docker-smoke fails to pull it. Set it public in $settings, then re-run the failed jobs"
+      echo "::warning::$image does not exist yet: this run's push creates it private, and the anonymous pulls and signature checks after it fail. Set it public in $settings, then re-run the failed jobs"
       ;;
     401) say "$image refuses anonymous pulls (HTTP 401), and an install pulls without signing in. In $settings, under Danger Zone, set the visibility to Public" ;;
     *) say "$image: ghcr.io answered the anonymous pull check with HTTP ${status:-no status} (an outage), so its visibility is unknown" ;;

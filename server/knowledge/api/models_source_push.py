@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from server.operations.base import CREDENTIAL
+
 
 class PushSourceInput(BaseModel):
     org: str = Field(..., description="The org.")
@@ -55,6 +57,7 @@ class PushConfirmInput(PushSourceInput):
         max_length=512,
         repr=False,
         description="The Linear webhook signing secret; empty for Notion.",
+        json_schema_extra=CREDENTIAL,
     )
 
 

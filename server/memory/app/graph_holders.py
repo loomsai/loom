@@ -44,6 +44,20 @@ def holds_graph_facts(row: Mapping[str, Any]) -> bool:
     return holds_edges(row) and row.get("sensitivity") != "high"
 
 
+def states_graph_facts(row: Mapping[str, Any]) -> bool:
+    """Whether a point write states its `relations` into the fact graph: live, unexpired,
+    not deleted and not 'high'. Unlike `holds_graph_facts`, a `valid_to` in the past is
+    kept so historical backfills match `memory.bulk_set`."""
+    if (
+        row.get("status") not in LIVE_STATUSES
+        or row.get("tombstoned_at") is not None
+        or row.get("sensitivity") == "high"
+    ):
+        return False
+    expires = parse_iso_dt(row.get("expires_at"))
+    return expires is None or expires > naive_utc_now()
+
+
 def edge_holds_value(row: Mapping[str, Any]) -> bool:
     """`EDGE_HOLDS_VALUE_SQL` for a row in hand: not deleted and not retired."""
     return row.get("tombstoned_at") is None and row.get("status") in VALUE_STATUSES

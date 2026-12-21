@@ -355,6 +355,8 @@ async def test_the_terminal_row_keeps_the_last_step_reason_and_the_verify_column
         actor="",  # the ledger row names no actor, and the terminal row keeps none
         requested_at=ledger_row["requested_at"],
         attempts=5,
+        reference="",
+        detail="",
     )
     assert t["failure_reason"] == (
         "max_attempts (5) exceeded; last: external.delete_namespace: ErasureBackendError"
@@ -634,6 +636,7 @@ def test_entity_vectors_is_in_the_census_for_both_scopes() -> None:
         "loom.code_chunks",
         "loom.code_summaries",
         "loom.conversation_embeddings",
+        "loom.conversation_states",  # counted under the Postgres authority alone
         "loom.document_rules",  # configuration its step deletes, uncounted (STEP_ONLY_TABLES)
         "loom.embedding_cache",  # deleted org-wide, uncounted: traffic refills it
         "loom.erasure_hold_waits",  # held addresses an erasure skipped (STEP_ONLY_TABLES)
@@ -651,6 +654,16 @@ def test_code_hook_events_are_counted_in_both_scopes_and_deleted_lightweight() -
     assert not {"loom.code_search_trace", "loom.code_search_outcome"} & (
         erasure_mutations.LIGHTWEIGHT_PURGE_TABLES
     )
+
+
+def test_live_handles_are_counted_in_both_scopes_by_caller_and_deleted_lightweight() -> None:
+    from server.erasure.store.predicates import HANDLE_CALLER_UP_TO
+
+    rows = [s for s in erasure_census._CENSUS if s.table == "loom.live_handles"]
+    assert [s.user_pred for s in rows] == [HANDLE_CALLER_UP_TO]
+    assert "loom.live_handles" in erasure_census.census_tables("namespace")
+    assert "loom.live_handles" in erasure_census.census_tables("user_id")
+    assert "loom.live_handles" in erasure_mutations.LIGHTWEIGHT_PURGE_TABLES
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -1019,9 +1032,10 @@ def _no_shared_history(monkeypatch) -> None:
 
 def _no_living_documents(monkeypatch) -> None:
     """The scope holds no parse record, anchor, draft or turn map written before the
-    census, and no document naming the user as its publisher or protector since
-    before it."""
+    census, no document naming the user as its publisher or protector since before it,
+    and no decision mark naming an erased decision."""
     from server.erasure.store import steps_discussion_turns
+    from server.knowledge.app import resting_documents
 
     async def none_counted(org, st, sv, *, spellings, verified_at, ch=None):
         return 0
@@ -1029,6 +1043,10 @@ def _no_living_documents(monkeypatch) -> None:
     async def none_naming(org, spellings, *, verified_at, ch=None):
         return 0
 
+    async def no_residue(org, namespaces, *, ch=None):
+        return resting_documents.NO_RESIDUE
+
+    monkeypatch.setattr(resting_documents, "erased_residue", no_residue)
     monkeypatch.setattr(living_steps, "count_before", none_counted)
     monkeypatch.setattr(living_steps, "count_drafts_before", none_counted)
     monkeypatch.setattr(living_steps, "count_document_people_before", none_naming)
@@ -1360,6 +1378,8 @@ async def test_completed_since_refuses_a_row_with_no_census_time(monkeypatch) ->
     monkeypatch.setattr(living_steps, "count_before", no_store_call)
     monkeypatch.setattr(living_steps, "delete_by_namespace", no_store_call)
     monkeypatch.setattr(living_steps, "delete_by_user", no_store_call)
+    monkeypatch.setattr(living_steps, "resting_pages_by_namespace", no_store_call)
+    monkeypatch.setattr(living_steps, "resting_pages_by_user", no_store_call)
     monkeypatch.setattr(living_steps, "count_drafts_before", no_store_call)
     monkeypatch.setattr(living_steps, "delete_drafts_by_namespace", no_store_call)
     monkeypatch.setattr(living_steps, "delete_drafts_by_user", no_store_call)
@@ -1380,7 +1400,10 @@ async def test_completed_since_deletes_parse_records_and_anchors_up_to_the_censu
 ) -> None:
     """A saga a build with no step for them completed left the parse records, anchors and
     marks in its scope: a namespace's and a user's go up to the census under the saga's
-    step name, then a recount."""
+    step name, then a recount. The pages resting on what goes are queued to settle
+    before the deletes, since a rerun after a failure finds no link row naming them, and
+    again after them with the touched documents, since an item served while the deletes
+    run reads an edge they then delete."""
     from datetime import datetime
 
     from server.cli import hygiene
@@ -1390,30 +1413,46 @@ async def test_completed_since_deletes_parse_records_and_anchors_up_to_the_censu
     spellings = [] if scope_type == "namespace" else ["alice", "alice@example.com"]
     counts = iter([5, 0])
     steps: list[Any] = []
+    resting = ("notes", "doc://rests.md")
 
     async def counted(org, st, sv, *, spellings: list[str], verified_at, ch=None):
         assert (org, st, sv, verified_at) == ("o", scope_type, scope, since)
         return next(counts)
 
+    async def resting_by_namespace(org, namespace, *, before=None, ch=None):
+        assert (org, namespace, before) == ("o", scope, since)
+        return {resting}
+
+    async def resting_by_user(org, folded, *, before=None, ch=None):
+        assert (org, list(folded), before) == ("o", spellings, since)
+        return {resting}
+
     async def by_namespace(org, namespace, *, before=None, ch=None):
         steps.append((org, namespace, before, erasure_mutations.current_saga()))
-        return 5, {("notes", "doc://built.md")}
+        return 5, {("notes", "doc://built.md"), resting}
 
     async def by_user(org, folded, *, before=None, ch=None):
         steps.append((org, list(folded), before, erasure_mutations.current_saga()))
-        return 5, {("docs", "doc://a.md")}
+        return 5, {("docs", "doc://a.md"), resting}
 
     focused: list[Any] = []
 
-    async def focus(org, *, documents, live_only=False):
-        focused.append((org, list(documents), live_only))
+    async def focus(org, *, documents, live_only=False, settle=False):
+        focused.append((org, list(documents), live_only, settle, len(steps)))
 
-    from server.knowledge.app import anchor_reconcile
+    async def no_residue(org, namespaces, *, ch=None):
+        assert (org, namespaces) == ("o", scope)
+        return resting_documents.NO_RESIDUE
+
+    from server.knowledge.app import anchor_reconcile, resting_documents
 
     monkeypatch.setattr(living_steps, "count_before", counted)
+    monkeypatch.setattr(living_steps, "resting_pages_by_namespace", resting_by_namespace)
+    monkeypatch.setattr(living_steps, "resting_pages_by_user", resting_by_user)
     monkeypatch.setattr(living_steps, "delete_by_namespace", by_namespace)
     monkeypatch.setattr(living_steps, "delete_by_user", by_user)
     monkeypatch.setattr(anchor_reconcile, "focus", focus)
+    monkeypatch.setattr(resting_documents, "erased_residue", no_residue)
     row = {"org": "o", "id": "c1"}
     left = await hygiene._living_documents_left(
         object(), row, scope_type, scope, spellings, since, resume=True
@@ -1421,10 +1460,13 @@ async def test_completed_since_deletes_parse_records_and_anchors_up_to_the_censu
     assert left == 0
     named = scope if scope_type == "namespace" else spellings
     assert steps == [("o", named, since, ("c1", "living_documents.delete"))]
-    # a user's repair has the reconcile parse the touched documents still live again, a
-    # namespace's observe the pages whose edges to its documents were scrubbed
+    # the resting pages are settled before the delete; then a user's repair has the
+    # reconcile parse the touched documents still live again, a namespace's observe the
+    # pages whose edges to its documents were scrubbed, and both settle them with the
+    # resting pages again
     touched = ("docs", "doc://a.md") if scope_type == "user" else ("notes", "doc://built.md")
-    assert focused == [("o", [touched], True)]
+    after = sorted({touched, resting})
+    assert focused == [("o", [resting], True, True, 0), ("o", after, True, True, 1)]
     assert "parse records, anchors, marks and links before the census: deleted 5; left 0" in (
         capsys.readouterr().out
     )
@@ -1480,8 +1522,9 @@ async def test_completed_since_rewrites_the_documents_naming_the_user_up_to_the_
     """A user saga a build with no rewrite for them completed left the documents of other
     writers naming the user as their publisher or protector: with `resume` the versions
     published or protected before the census are rewritten under the saga's documents
-    step, in the Postgres authority's heads and owed rows first, then counted again;
-    without it they are only counted. A namespace's go whole."""
+    step, in the Postgres authority's heads and owed rows first, then taken out of a
+    pre-copy by the saga's copy step and counted again; without it they are only counted. A
+    namespace's go whole."""
     from datetime import datetime
 
     from server.cli import hygiene
@@ -1489,7 +1532,8 @@ async def test_completed_since_rewrites_the_documents_naming_the_user_up_to_the_
 
     since = datetime(2026, 10, 17, 8, 0)
     spellings = ["alice", "alice@example.com"]
-    counts = iter([2, 0])
+    # What the count after the rewrite finds is the answer, not 0.
+    counts = iter([2, 1])
     steps: list[Any] = []
 
     async def counted(org, folded, *, verified_at, ch=None):
@@ -1504,28 +1548,103 @@ async def test_completed_since_rewrites_the_documents_naming_the_user_up_to_the_
         steps.append(("pg", org, list(folded), before, erasure_mutations.current_saga()))
         return 1
 
+    async def copy_forgotten(org, user_id):
+        steps.append(("copy", org, user_id))
+        return 1
+
     monkeypatch.setattr(living_steps, "count_document_people_before", counted)
     monkeypatch.setattr(living_steps, "scrub_document_people", scrubbed)
     monkeypatch.setattr(steps_pg, "scrub_pg_document_people", pg_scrubbed)
+    monkeypatch.setattr(saga_steps, "forget_copy_by_user", copy_forgotten)
     row = {"org": "o", "id": "c1"}
     left = await hygiene._document_people_left(
         object(), row, "user", "alice", spellings, since, resume=resume
     )
     if resume:
-        assert left == 0
+        assert left == 1
         assert steps == [
-            (store, "o", spellings, since, ("c1", "documents.tombstone")) for store in ("pg", "ch")
+            *(
+                (store, "o", spellings, since, ("c1", "documents.tombstone"))
+                for store in ("pg", "ch")
+            ),
+            ("copy", "o", "alice"),
         ]
-        assert "documents naming the user before the census: rewrote 2; left 0" in (
+        assert "documents naming the user before the census: rewrote 2; left 1" in (
             capsys.readouterr().out
         )
     else:
         assert (left, steps) == (2, [])
     assert erasure_mutations.current_saga() == ("", "")
+    done = list(steps)
     assert (
         await hygiene._document_people_left(object(), row, "namespace", "n", [], since, resume=True)
         == 0
     )
+    assert steps == done
+
+
+@pytest.mark.parametrize("resume", [True, False])
+async def test_a_repair_run_again_after_its_copy_step_failed_reaches_the_copy(
+    monkeypatch, capsys, resume
+) -> None:
+    """The run whose copy step failed left ClickHouse clean, so the next finds no document
+    to rewrite: with `resume` it still takes the user's namespaces out of a pre-copy, and
+    without it changes nothing."""
+    from datetime import datetime
+
+    from server.cli import hygiene
+    from server.erasure.store import steps_pg
+
+    since = datetime(2026, 10, 17, 8, 0)
+    steps: list[Any] = []
+
+    async def none_left(org, folded, *, verified_at, ch=None):
+        return 0
+
+    async def no_scrub(*a, **k):
+        raise AssertionError("nothing to rewrite")
+
+    async def copy_forgotten(org, user_id):
+        steps.append(("copy", org, user_id))
+        return 1
+
+    monkeypatch.setattr(living_steps, "count_document_people_before", none_left)
+    monkeypatch.setattr(living_steps, "scrub_document_people", no_scrub)
+    monkeypatch.setattr(steps_pg, "scrub_pg_document_people", no_scrub)
+    monkeypatch.setattr(saga_steps, "forget_copy_by_user", copy_forgotten)
+    row = {"org": "o", "id": "c1"}
+    left = await hygiene._document_people_left(
+        object(), row, "user", "alice", ["alice"], since, resume=resume
+    )
+    if resume:
+        assert (left, steps) == (0, [("copy", "o", "alice")])
+        line = "documents naming the user before the census: rewrote 0; left 0"
+    else:
+        assert (left, steps) == (0, [])
+        line = "documents naming the user before the census: 0"
+    assert line in capsys.readouterr().out
+
+
+async def test_a_repair_whose_copy_step_fails_fails(monkeypatch) -> None:
+    """A copy step that cannot reach the copy (no `LOOM_PG_DSN`, say) ends the run with its
+    error rather than reading as a clean repair."""
+    from datetime import datetime
+
+    from server.cli import hygiene
+
+    async def none_left(org, folded, *, verified_at, ch=None):
+        return 0
+
+    async def copy_unreachable(org, user_id):
+        raise RuntimeError("set LOOM_PG_DSN")
+
+    monkeypatch.setattr(living_steps, "count_document_people_before", none_left)
+    monkeypatch.setattr(saga_steps, "forget_copy_by_user", copy_unreachable)
+    since = datetime(2026, 10, 17, 8, 0)
+    with pytest.raises(RuntimeError, match="LOOM_PG_DSN"):
+        await hygiene._document_people_left(
+            object(), {"org": "o", "id": "c1"}, "user", "alice", ["alice"], since, resume=True
+        )
 
 
 async def test_completed_since_only_counts_parse_records_and_anchors_without_resume(
@@ -1541,13 +1660,71 @@ async def test_completed_since_only_counts_parse_records_and_anchors_without_res
     async def no_step(*a, **k):
         raise AssertionError("read-only without --resume")
 
+    async def residue(*a, **k):
+        return resting_documents.ErasedResidue(1, (("notes", "doc://a.md"),), frozenset())
+
+    from server.knowledge.app import resting_documents
+
     monkeypatch.setattr(living_steps, "count_before", counted)
+    monkeypatch.setattr(living_steps, "resting_pages_by_namespace", no_step)
     monkeypatch.setattr(living_steps, "delete_by_namespace", no_step)
+    monkeypatch.setattr(living_steps, "scrub_decision_addresses", no_step)
+    monkeypatch.setattr(resting_documents, "erased_residue", residue)
     since = datetime(2026, 10, 17, 8, 0)
     left = await hygiene._living_documents_left(
         object(), {"org": "o", "id": "c1"}, "namespace", ["lme-1"], [], since, resume=False
     )
-    assert left == 2
+    assert left == 3
+
+
+async def test_completed_since_scrubs_decision_marks_naming_an_erased_decision(
+    monkeypatch, capsys
+) -> None:
+    """Fails when a namespace's repair leaves another namespace's decision mark rows
+    naming one of its decisions that holds no row, scrubs them with nothing found before
+    the census and no residue left to count, or does not queue the pages it scrubs to
+    settle before the scrub (a rerun after it finds no residue naming them)."""
+    from datetime import datetime
+
+    from server.cli import hygiene
+    from server.knowledge.app import anchor_reconcile, resting_documents
+
+    address = "lme-1/decision:00112233445566ff"
+    pages = (("notes", "doc://a.md"),)
+    residues = iter([resting_documents.ErasedResidue(2, pages, frozenset({address}))])
+    scrubbed: list[Any] = []
+    focused: list[Any] = []
+
+    async def counted(*a, **k):
+        return 0
+
+    async def residue(org, namespaces, *, ch=None):
+        return next(residues, resting_documents.NO_RESIDUE)
+
+    async def scrub(org, named_pages, addresses, *, ch=None):
+        scrubbed.append((org, named_pages, set(addresses), erasure_mutations.current_saga()))
+        return 2
+
+    async def focus(org, *, documents, live_only=False, settle=False):
+        focused.append((org, list(documents), live_only, settle, len(scrubbed)))
+
+    async def no_step(*a, **k):
+        raise AssertionError("nothing before the census to delete")
+
+    monkeypatch.setattr(living_steps, "count_before", counted)
+    monkeypatch.setattr(living_steps, "delete_by_namespace", no_step)
+    monkeypatch.setattr(living_steps, "scrub_decision_addresses", scrub)
+    monkeypatch.setattr(resting_documents, "erased_residue", residue)
+    monkeypatch.setattr(anchor_reconcile, "focus", focus)
+    since = datetime(2026, 10, 17, 8, 0)
+    left = await hygiene._living_documents_left(
+        object(), {"org": "o", "id": "c1"}, "namespace", ["lme-1"], [], since, resume=True
+    )
+    assert left == 0
+    assert scrubbed == [("o", pages, {address}, ("c1", "living_documents.delete"))]
+    assert focused == [("o", list(pages), True, True, 0), ("o", [], True, True, 1)]
+    out = capsys.readouterr().out
+    assert "decision marks naming an erased decision: scrubbed 2; left 0" in out
 
 
 @pytest.mark.parametrize("scope_type", ["namespace", "user"])
@@ -2019,16 +2196,17 @@ async def test_erasure_export_cuts_an_erasure_failure_written_before_the_upgrade
     failed = {"erasure_id": "e1", "error": f"memory.tombstone: ValueError: {_DRIVER_TEXT}"}
     other = {"key": "k", "note": _DRIVER_TEXT}
 
-    async def _rows(org, namespace, *, limit, shown) -> list[dict[str, Any]]:
+    async def _rows(org, namespaces, *, limit, shown) -> list[dict[str, Any]]:
         return [
             {"event_type": "erasure.failed", "subject": json.dumps(failed)},
             {"event_type": "memory.set", "subject": json.dumps(other)},
         ]
 
-    monkeypatch.setattr(erasure_exports, "export_audit_namespace", _rows)
-    rows, _n, _more = await handlers._export_audit_log(
+    monkeypatch.setattr(erasure_exports, "export_audit_namespaces", _rows)
+    read, _n, _more = await handlers._export_audit_log(
         "o", "namespace", "ns", limit=10, shown=erasure_exports._EVERY
     )
+    _events, rows = await handlers._as_the_caller_reads("o", [], read)
     assert json.loads(str(rows[0]["subject"]))["error"] == "memory.tombstone: ValueError"
     assert rows[1]["subject"] == json.dumps(other)  # another event as stored
 
@@ -2196,7 +2374,7 @@ def _purge_world(monkeypatch, *, stamped: dict[str, int]) -> tuple[list[Any], li
         return sum(stamped.values())
 
     monkeypatch.setattr(erasure_ledger, "list_completed_requests", fake_completed)
-    monkeypatch.setattr("server.erasure.app.saga_steps._mirrors_of", no_mirrors)
+    monkeypatch.setattr("server.erasure.app.saga_steps.mirrors_of", no_mirrors)
     monkeypatch.setattr(stamped_rows, "count_stamped", count)
     monkeypatch.setattr(stamped_rows, "delete_stamped", delete)
     monkeypatch.setattr(erasure_health, "integrity_counts", _zero_gauges)

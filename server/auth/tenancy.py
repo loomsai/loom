@@ -69,6 +69,7 @@ from server.core.errors import (
     WrongCellError,
     caller_text,
 )
+from server.core.listed_names import quoted_name
 from server.core.logging_config import log_value
 from server.core.ttl_cache import TtlCache
 from server.settings import settings
@@ -111,6 +112,20 @@ _RECORD = (
     "INSERT INTO loom.tenancy (org) SELECT $1::text FROM loom.tenancy_mode "
     "WHERE mode = 'recording' FOR SHARE ON CONFLICT (org) DO NOTHING RETURNING 1"
 )
+_HELD = "SELECT org FROM loom.tenancy"
+
+
+async def held_orgs() -> list[str]:
+    """Every org this cell holds, one for each `loom.tenancy` row: an org with no
+    namespace yet and a deleted org, whose row is kept, among them. No org, and no read,
+    with `LOOM_CELL` unset. Read on every call, since `_held` knows only the orgs this
+    process has served and a list read once misses an org recorded since. A read that
+    fails raises."""
+    if not settings.cell:
+        return []
+    from server.core import pg
+
+    return [str(row["org"]) for row in await pg.fetch(_HELD)]
 
 
 def attributable(org: str) -> bool:
@@ -265,8 +280,8 @@ async def ensure_held(org: str | None, auth: AuthorizationClaims | None) -> None
         if reason := cell.org_name_refusal(org):
             raise ValidationError(reason)
         raise BackendUnavailableError(
-            f"org {org!r} is configured for this cell and not placed yet (attach places it, "
-            "or `loom cell update` once the cell serves)",
+            f"org {quoted_name(org)} is configured for this cell and not placed yet (attach "
+            "places it, or `loom cell update` once the cell serves)",
             operation="tenancy",
         )
     if not scoped_to(auth, org):
@@ -280,7 +295,7 @@ async def ensure_held(org: str | None, auth: AuthorizationClaims | None) -> None
         # This cell's name, another deployment's stores: the directory's record of
         # the cell is not this process's. Nothing is written; the operator looks.
         raise BackendUnavailableError(
-            f"the router places org {org!r} in cell {winner!r} under another deployment "
+            f"the router places org {quoted_name(org)} in cell {winner!r} under another deployment "
             "id than this process verified; see loom doctor",
             operation="placement",
         )
@@ -291,7 +306,8 @@ async def ensure_held(org: str | None, auth: AuthorizationClaims | None) -> None
     except Exception as e:  # re-raised as 503: the placement stands; the row lands on retry
         log.warning("tenancy: %s placed here, row unwritten: %s", log_value(org), log_value(e))
         raise BackendUnavailableError(
-            f"org {org!r} is placed in this cell but its row is not written yet: {caller_text(e)}",
+            f"org {quoted_name(org)} is placed in this cell but its row is not written yet: "
+            f"{caller_text(e)}",
             operation="tenancy",
         ) from e
     _held.add(org)
@@ -321,10 +337,10 @@ async def _refuse_suspended(org: str, auth: AuthorizationClaims | None) -> None:
 
 
 def _refuse_another_org(org: str, auth: AuthorizationClaims | None) -> None:
-    from server.auth.authz import may_act_in_org
+    from server.auth.authz import another_org_refusal, may_act_in_org
 
     if auth is not None and not may_act_in_org(auth, org):
-        raise PermissionError("token is for another org")
+        raise PermissionError(another_org_refusal(auth, org))
 
 
 async def _require_admitted(org: str, found: org_registry.RegistryAnswer) -> None:
@@ -334,7 +350,7 @@ async def _require_admitted(org: str, found: org_registry.RegistryAnswer) -> Non
     if found.missing and org_registry.holds() and not _read_lately(_absent, org):
         if not await cell.read_again():
             raise BackendUnavailableError(
-                f"this cell could not read its org registry for org {org!r}",
+                f"this cell could not read its org registry for org {quoted_name(org)}",
                 operation="org_registry",
             )
         found = await org_registry.lookup(org)
@@ -389,7 +405,7 @@ async def _require_attaching(org: str) -> None:
     """Refuse (503) a new org's recording unless the directory answers `attaching`."""
     if why := await _why_not_attaching():
         raise BackendUnavailableError(
-            f"org {org!r} is new to this cell, which records new orgs only while the "
+            f"org {quoted_name(org)} is new to this cell, which records new orgs only while the "
             f"directory answers that it is attaching ({why})",
             operation="tenancy",
         )
@@ -405,19 +421,19 @@ async def _refuse_unscoped(org: str) -> None:
             # No background reader and a router setting unset (a CLI past `recording` holds
             # no token, `_ch.check_orgs`): nothing to ask, so the org alone is named.
             raise BackendUnavailableError(
-                f"org {org!r} is not held by this cell", operation="tenancy"
+                f"org {quoted_name(org)} is not held by this cell", operation="tenancy"
             )
         answer = await cell_router.directory_answer()
         if answer == cell_router.ATTACHING:
             raise BackendUnavailableError(
-                f"org {org!r} is not held by this cell yet: attach in progress, which may "
-                "still place it here",
+                f"org {quoted_name(org)} is not held by this cell yet: attach in progress, which "
+                "may still place it here",
                 operation="tenancy",
             )
         if answer == cell_router.UNKNOWN:
             why = f"{', '.join(missing)} unset" if missing else "the directory is unreadable"
             raise BackendUnavailableError(
-                f"org {org!r} is not held by this cell, and {why}", operation="tenancy"
+                f"org {quoted_name(org)} is not held by this cell, and {why}", operation="tenancy"
             )
     raise WrongCellError(org)
 
@@ -425,7 +441,7 @@ async def _refuse_unscoped(org: str) -> None:
 def _unread(org: str, e: Exception) -> BackendUnavailableError:
     log.warning("tenancy: %s unread: %s", log_value(org), log_value(e))
     return BackendUnavailableError(
-        f"this cell cannot tell whether it holds org {org!r}: {caller_text(e)}",
+        f"this cell cannot tell whether it holds org {quoted_name(org)}: {caller_text(e)}",
         operation="tenancy",
     )
 
@@ -464,7 +480,7 @@ async def _place(org: str) -> tuple[str, str]:
     winner, deployment_id = answer.get("cell"), answer.get("deployment_id")
     if not isinstance(winner, str) or not winner or not isinstance(deployment_id, str):
         raise BackendUnavailableError(
-            f"the router's placement answer for org {org!r} names no cell",
+            f"the router's placement answer for org {quoted_name(org)} names no cell",
             operation="placement",
         )
     return winner, deployment_id
@@ -477,7 +493,8 @@ async def _read_placement(org: str) -> str | None:
     found = answer.get("cell")
     if found is not None and (not isinstance(found, str) or not found):
         raise BackendUnavailableError(
-            f"the router's placement read for org {org!r} names no cell", operation="placement"
+            f"the router's placement read for org {quoted_name(org)} names no cell",
+            operation="placement",
         )
     return found
 
@@ -485,9 +502,9 @@ async def _read_placement(org: str) -> str | None:
 def router_client() -> httpx.AsyncClient:
     """A client for many router calls in a row (`ask_router`'s `client`), which keeps its
     connection between them; the caller closes it."""
-    import httpx
+    from server.clients._http import new_client
 
-    return httpx.AsyncClient(timeout=float(settings.cell_router_timeout_s))
+    return new_client(timeout=float(settings.cell_router_timeout_s))
 
 
 async def ask_router(
@@ -509,7 +526,8 @@ async def ask_router(
     failures."""
     if missing := cell_router.unset():
         raise BackendUnavailableError(
-            f"this cell has no router for the {what} of org {org!r} ({', '.join(missing)} unset)",
+            f"this cell has no router for the {what} of org {quoted_name(org)} "
+            f"({', '.join(missing)} unset)",
             operation="placement",
         )
     import httpx
@@ -531,7 +549,7 @@ async def ask_router(
     except (httpx.HTTPError, httpx.InvalidURL, TimeoutError) as e:
         warn("%s of %s: router unreachable: %s", what, log_value(org), log_value(e))
         raise BackendUnavailableError(
-            f"the router did not answer the {what} of org {org!r}", operation="placement"
+            f"the router did not answer the {what} of org {quoted_name(org)}", operation="placement"
         ) from e
     try:
         answer = r.json()
@@ -542,14 +560,14 @@ async def ask_router(
     if r.status_code != 200:
         warn("%s of %s: router answered %s", what, log_value(org), r.status_code)
         raise BackendUnavailableError(
-            f"the router refused the {what} of org {org!r} ({r.status_code})",
+            f"the router refused the {what} of org {quoted_name(org)} ({r.status_code})",
             operation="placement",
             retry_after_s=_retry_after(r.headers.get("retry-after")),
         )
     if not isinstance(answer, dict):
         warn("%s of %s: router answered no JSON object", what, log_value(org))
         raise BackendUnavailableError(
-            f"the router's {what} answer for org {org!r} is not a JSON object",
+            f"the router's {what} answer for org {quoted_name(org)} is not a JSON object",
             operation="placement",
         )
     return answer
@@ -559,11 +577,9 @@ def _client(
     client: httpx.AsyncClient | None, limit: float
 ) -> contextlib.AbstractAsyncContextManager[httpx.AsyncClient]:
     """`client` as a context that leaves it open, else a new client closed after."""
-    import httpx
+    from server.clients._http import new_client
 
-    return (
-        contextlib.nullcontext(client) if client is not None else httpx.AsyncClient(timeout=limit)
-    )
+    return contextlib.nullcontext(client) if client is not None else new_client(timeout=limit)
 
 
 class IdentityIndexOff(BackendUnavailableError):

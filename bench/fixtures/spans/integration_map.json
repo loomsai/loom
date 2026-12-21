@@ -1,0 +1,19 @@
+{
+ "version": 1,
+ "integrations": [
+  {
+   "name": "integration-a",
+   "cohorts": [
+    "cohort-a"
+   ],
+   "read_tools": [
+    "search_notes"
+   ],
+   "lookup_tools": [
+    "lookup_*"
+   ],
+   "cutover": "2026-03-02T00:00:00Z"
+  }
+ ],
+ "holdback_attribute": "holdback"
+}

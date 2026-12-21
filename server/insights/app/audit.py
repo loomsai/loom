@@ -9,12 +9,14 @@ from functools import partial
 from typing import Any
 
 from server.auth import authz
+from server.auth.fail_closed import note_answered_unverified
 from server.code.app.groups import listed_members
 from server.core.ch import get_client
 from server.core.cursors import decode_cursor as _decode_cursor
 from server.core.cursors import encode_cursor as _encode_cursor
 from server.core.errors import AuthInsufficientError, ValidationError
 from server.erasure.domain.failure_reason import caller_audit_subject
+from server.identity.app.policy_gate import gate_row
 from server.insights.api.models_audit import AuditListInput, AuditListOutput, AuditListRow
 from server.insights.store import audit as audit_repo
 from server.knowledge.app import sources
@@ -22,6 +24,7 @@ from server.knowledge.app.removal_audit import address_sha256
 from server.knowledge.domain.source_links import document_addresses, is_slack_message_link
 from server.knowledge.domain.sources import normalize_name
 from server.memory.app.copy_rule_audit import readable_sources
+from server.observability.store.erasure_audit import erasure_rows_shown
 from server.operations.base import Role
 from server.operations.read_projection import project_rows
 
@@ -130,47 +133,59 @@ async def _require_admin(org: str, namespace: str | None, field: str, refusal: s
     call, never per row."""
     if not namespace:
         raise ValidationError(f"{field}: name the namespace the document lives in")
-    if await authz.row_reach(org, namespace, Role.ADMIN) is not True:
+    reach = await authz.row_reach(org, namespace, Role.ADMIN)
+    if reach is None:  # an admin check that could not be read: the server's refusal
+        note_answered_unverified()
+    if not reach:
         raise AuthInsufficientError(refusal)
     return namespace
 
 
-async def _document_match(input: AuditListInput) -> tuple[list[str], list[str]] | None:
-    """The (address hashes, addresses) a document check matches rows on; None when the
-    call sends none. `document` takes every address the value may name a stored document
-    by; `document_source` with `document_day` the hashes of that source's documents the
-    day's `.removed` and `.deferred` rows name, ([], []) when there are none. A blank
-    value is refused: read as no filter, it would answer every row as the check."""
+async def _document_check(input: AuditListInput) -> str | None:
+    """The namespace a document check names, once its fields are valid and the caller is
+    that namespace's admin; None when the call sends no document field. Reads no store:
+    `_document_match` does, once the namespace's history rules were asked. A blank value
+    is refused: read as no filter, it would answer every row as the check."""
     by_day = input.document_source is not None or input.document_day is not None
     if input.document is not None:
         if not input.document.strip():
             raise ValidationError("document: give the document's address or a link to it")
         if by_day:
             raise ValidationError("document: send it alone, or document_source with document_day")
-        ns = await _require_admin(
+        return await _require_admin(
             input.org,
             input.namespace,
             "document",
             "Checking a document's deletion record needs a namespace admin.",
         )
-        slack = is_slack_message_link(input.document)
-        teams = await sources.slack_team_ids(input.org, ns) if slack else ()
-        addresses = document_addresses(input.document, slack_team_ids=teams)
-        return [address_sha256(a) for a in addresses], addresses
     if not by_day:
         return None
     if input.document_source is None or input.document_day is None:
         raise ValidationError("document_source and document_day: send both")
-    # Stored lower-case, as every source op reads the name it is given.
-    source = normalize_name(input.document_source)
-    if not source:
+    if not normalize_name(input.document_source):
         raise ValidationError("document_source: give the source's name")
-    ns = await _require_admin(
+    return await _require_admin(
         input.org,
         input.namespace,
         "document_source",
         "Checking a source's deletions needs a namespace admin.",
     )
+
+
+async def _document_match(input: AuditListInput, ns: str) -> tuple[list[str], list[str]]:
+    """The (address hashes, addresses) the document check of namespace `ns` matches rows
+    on, for a call `_document_check` admitted. `document` takes every address the value
+    may name a stored document by; `document_source` with `document_day` the hashes of
+    that source's documents the day's `.removed` and `.deferred` rows name, ([], [])
+    when there are none."""
+    if input.document is not None:
+        slack = is_slack_message_link(input.document)
+        teams = await sources.slack_team_ids(input.org, ns) if slack else ()
+        addresses = document_addresses(input.document, slack_team_ids=teams)
+        return [address_sha256(a) for a in addresses], addresses
+    assert input.document_source is not None and input.document_day is not None
+    # Stored lower-case, as every source op reads the name it is given.
+    source = normalize_name(input.document_source)
     hashes = await audit_repo.removed_on_day(
         input.org, ns, source, input.document_day, limit=MAX_DAY_DOCUMENTS
     )
@@ -178,8 +193,7 @@ async def _document_match(input: AuditListInput) -> tuple[list[str], list[str]] 
 
 
 async def handle_audit_list(input: AuditListInput) -> AuditListOutput:
-    document = await _document_match(input)
-    matched = document[0] if document is not None else None
+    checked = await _document_check(input)
     ch = get_client()
     scope_where = ""
     params: dict[str, Any] = {}
@@ -187,30 +201,46 @@ async def handle_audit_list(input: AuditListInput) -> AuditListOutput:
         # The op sets skip_namespace_authz so the org-wide read reaches the
         # handler; a named namespace takes the gate here, as a read of it would
         # (restricted, collections, delegated tokens), and an empty page when it
-        # refuses, so the answer confirms nothing.
+        # refuses, so the answer confirms nothing. The check notes the namespace it
+        # admits the caller on, and the transport writes its restricted-access audit row
+        # once the handler has answered (`gates.handled`).
         from server.auth.authz import row_in_scope
-        from server.auth.context import current_auth
-        from server.identity.app.restricted_access import note_restricted_access
 
         if not await row_in_scope(input.org, input.namespace, files_row=True):
             return AuditListOutput(rows=[], next_cursor=None)
-        await note_restricted_access(
-            current_auth(),
-            op="audit.list",
-            org=input.org,
-            namespace=input.namespace,
-            transport="op",
-        )
+        await gate_row("audit.list")
         scope_where = " AND namespace = {ns:String}"
         params["ns"] = input.namespace
+        if input.namespace == "-":
+            # The org's own rows, and the erasures that span namespaces (`erasure_rows_shown`).
+            from server.auth.context import org_wide_read_hidden, readable_collections
+
+            term, bound = erasure_rows_shown(
+                input.org,
+                await org_wide_read_hidden(input.org),
+                await readable_collections(input.org),
+            )
+            scope_where += term
+            params.update(bound)
     else:
-        from server.auth.context import resolve_org_scope
+        from server.auth.context import readable_collections, resolve_org_scope
 
         scope = await resolve_org_scope(input.org)
         if not scope.accessible:
             return AuditListOutput(rows=[], next_cursor=None)
         scope_where = scope.where
         params.update(scope.params)
+        if scope.names is None:
+            # An erasure that spans namespaces files its rows under `-`, which a scope of the
+            # whole org admits; a member's lists namespaces only.
+            term, bound = erasure_rows_shown(
+                input.org, scope.hidden, await readable_collections(input.org)
+            )
+            scope_where += term
+            params.update(bound)
+    # Read after the scope gate: a call a history rule refuses reads no store.
+    document = await _document_match(input, checked) if checked is not None else None
+    matched = document[0] if document is not None else None
     if document == ([], []):
         # No document the day names; after the scope gate, which notes the read.
         return AuditListOutput(rows=[], next_cursor=None, document_sha256s=[])
@@ -230,9 +260,10 @@ async def handle_audit_list(input: AuditListInput) -> AuditListOutput:
     page = await read_page(before=before)
     # The page's last write is read again under the same cursor.
     page, has_more = await _finish_the_write(page, input.limit, partial(read_page, before=before))
-    # A copy rule run's source counts go only to a caller who reads that source, and a
-    # repository group's members only to one `code.repos` lists them to. Decided before
-    # the field projection, so a call that asks for `subject` alone gets the same.
+    # A copy's source name, and a copy rule run's source counts, go only to a caller who
+    # reads that source, and a repository group's members only to one `code.repos` lists
+    # them to. Decided before the field projection, so a call that asks for `subject`
+    # alone gets the same.
     events = [(r.event_type, r.subject) for r in page]
     readable = await readable_sources(input.org, events, op="audit.list")
     listed = await listed_members(input.org, events)

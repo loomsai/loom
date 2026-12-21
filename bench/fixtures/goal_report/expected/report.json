@@ -1,0 +1,1410 @@
+{
+  "cohorts": [
+    {
+      "addressable_share": {
+        "not_measured": "b_snippet: no score: proof failed"
+      },
+      "after_cutover": {
+        "before_after": {
+          "basis": {
+            "after": "measured",
+            "before": "measured"
+          },
+          "figures": {
+            "answer_ms": {
+              "after": 6500.0,
+              "before": 9000.0,
+              "delta_pct": -27.78
+            },
+            "calls": {
+              "after": 3.0,
+              "before": 5.0,
+              "delta_pct": -40.0
+            },
+            "definitions": {
+              "after": 900.0,
+              "before": 3000.0,
+              "delta_pct": -70.0
+            },
+            "first_evidence_ms": {
+              "after": 2600.0,
+              "before": 3600.0,
+              "delta_pct": -27.78
+            },
+            "tokens": {
+              "after": 7000.0,
+              "before": 12000.0,
+              "delta_pct": -41.67
+            },
+            "tool_calls": {
+              "after": 4.0,
+              "before": 6.0,
+              "delta_pct": -33.33
+            },
+            "turns": {
+              "after": 3.0,
+              "before": 5.0,
+              "delta_pct": -40.0
+            }
+          }
+        },
+        "fallback_rate": {
+          "weeks": [
+            {
+              "fallback": 1,
+              "in_scope": 40,
+              "integration": "integration-a",
+              "lookups": 0,
+              "rate": 0.025,
+              "week": "2026-03-02"
+            },
+            {
+              "fallback": 0,
+              "in_scope": 38,
+              "integration": "integration-a",
+              "lookups": 2,
+              "rate": 0.0,
+              "week": "2026-03-09"
+            }
+          ]
+        },
+        "notices": [
+          "Fallback rate is 2.5% for integration-a in the week of 2026-03-02: its cutover is reopened."
+        ],
+        "upstream_calls": {
+          "live_legs": {
+            "per_question": 1.0,
+            "window": [
+              "2026-03-02T00:00:00Z",
+              "2026-03-15T23:59:59Z"
+            ]
+          },
+          "per_system": 0.3
+        }
+      },
+      "answer_app": false,
+      "arm_figures": {},
+      "attribution": {
+        "b_fanout": {
+          "not_interpretable": 0.06
+        },
+        "b_snippet": {
+          "no_score": "proof failed"
+        }
+      },
+      "can_split_traffic": true,
+      "cohort": "cohort-a",
+      "decomposition": {
+        "basis": "measured",
+        "models": [
+          "model-a"
+        ],
+        "per_question": {
+          "answer_ms": 6500.0,
+          "calls": 3.0,
+          "definitions": 900.0,
+          "first_evidence_ms": 2600.0,
+          "tokens": 7000.0,
+          "tool_calls": 4.0,
+          "turns": 3.0
+        },
+        "prompt_versions": [
+          "prompt-1"
+        ],
+        "units": 120,
+        "window_end": "2026-03-15T23:59:59Z",
+        "window_start": "2026-03-02T00:00:00Z"
+      },
+      "gated": true,
+      "guarded": true,
+      "held_back": {
+        "answer_time": {
+          "delta_pct": -20.0,
+          "lb": 0.7505,
+          "ratio": 0.8,
+          "ub": 0.8543
+        },
+        "gated": true,
+        "tokens": {
+          "delta_pct": -20.0,
+          "lb": 0.7512,
+          "ratio": 0.8,
+          "ub": 0.8517
+        },
+        "units": {
+          "a0": 30,
+          "b": 30
+        }
+      },
+      "lever_caps": {
+        "definitions": 0.3857,
+        "history": 0.3,
+        "output": 0.05,
+        "tool_results": 0.25,
+        "tool_time": 0.3
+      },
+      "main": true,
+      "not_gated": "",
+      "pairs": {
+        "a0": {
+          "answer_time": {
+            "clusters": 10,
+            "delta_pct": -30.51,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.6875,
+            "n": 28,
+            "p50": {
+              "a": 9173.3,
+              "b": 6305.0
+            },
+            "p95": {
+              "a": 12398.3,
+              "b": 8398.7
+            },
+            "p95_ratio": {
+              "lb": 0.6663,
+              "ratio": 0.6774,
+              "ub": 0.6971
+            },
+            "ratio": 0.6949,
+            "ub": 0.7021
+          },
+          "calls_turns": {
+            "calls_per_turn": {
+              "a": 1.5,
+              "b": 2.0,
+              "clusters": 10,
+              "diff": 0.5,
+              "dropped": {
+                "no_ok_trial": 2
+              },
+              "lb": 0.5,
+              "n": 28,
+              "ub": 0.5
+            },
+            "model_calls": {
+              "a": 5.0,
+              "b": 3.0,
+              "clusters": 10,
+              "diff": -2.0,
+              "dropped": {
+                "no_ok_trial": 2
+              },
+              "lb": -2.0,
+              "n": 28,
+              "ub": -2.0
+            },
+            "tool_calls": {
+              "a": 6.0,
+              "b": 4.0,
+              "clusters": 10,
+              "diff": -2.0,
+              "dropped": {
+                "no_ok_trial": 2
+              },
+              "lb": -2.0,
+              "n": 28,
+              "ub": -2.0
+            }
+          },
+          "cost_of_pass": {
+            "basis": "measured",
+            "clusters": 10,
+            "delta_pct": -42.49,
+            "lb": 0.5104,
+            "n": 28,
+            "ratio": 0.5751,
+            "ub": 0.6589
+          },
+          "cost_per_answer": {
+            "a": 0.035377,
+            "b": 0.020055
+          },
+          "definitions": {
+            "clusters": 10,
+            "count": {
+              "a": 40.0,
+              "b": 9.0
+            },
+            "delta_pct": -70.0,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.3,
+            "n": 28,
+            "p50": {
+              "a": 3000.0,
+              "b": 900.0
+            },
+            "p95": {
+              "a": 3000.0,
+              "b": 900.0
+            },
+            "ratio": 0.3,
+            "ub": 0.3
+          },
+          "first_evidence_time": {
+            "basis": {
+              "a": [
+                "gold"
+              ],
+              "b": [
+                "gold"
+              ]
+            },
+            "clusters": 10,
+            "delta_pct": -29.07,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.6859,
+            "n": 28,
+            "p50": {
+              "a": 3434.0,
+              "b": 2548.7
+            },
+            "p95": {
+              "a": 4732.3,
+              "b": 3706.7
+            },
+            "p95_ratio": {
+              "lb": 0.6731,
+              "ratio": 0.7833,
+              "ub": 0.7833
+            },
+            "ratio": 0.7093,
+            "ub": 0.7324
+          },
+          "loom_cost": {
+            "a": 0.0,
+            "b": 0.0014,
+            "basis": "measured",
+            "clusters": 10,
+            "diff": 0.0014,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.0014,
+            "n": 28,
+            "ub": 0.0014
+          },
+          "quality": {
+            "excluded": 2,
+            "reason": "an arm's broken-run share exceeds the failure limit",
+            "verdict": "withheld"
+          },
+          "selection_errors": {
+            "a": {
+              "lb": 0.0769,
+              "share": 0.1429,
+              "ub": 0.2099
+            },
+            "b": {
+              "lb": 0.0115,
+              "share": 0.0714,
+              "ub": 0.1429
+            },
+            "diff": {
+              "a": 0.1429,
+              "b": 0.0714,
+              "clusters": 10,
+              "diff": -0.0714,
+              "dropped": {
+                "no_ok_trial": 2
+              },
+              "lb": -0.1556,
+              "n": 28,
+              "ub": 0.0256
+            }
+          },
+          "tokens": {
+            "basis": "measured",
+            "clusters": 10,
+            "delta_pct": -45.54,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.5399,
+            "n": 28,
+            "ratio": 0.5446,
+            "ub": 0.5492
+          },
+          "upstream_calls": {
+            "a": 6.0,
+            "b": 0.0,
+            "clusters": 10,
+            "diff": -6.0,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": -6.0,
+            "n": 28,
+            "ub": -6.0
+          }
+        },
+        "a5": {
+          "answer_time": {
+            "clusters": 10,
+            "delta_pct": -22.63,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.7649,
+            "n": 28,
+            "p50": {
+              "a": 8173.0,
+              "b": 6305.0
+            },
+            "p95": {
+              "a": 10714.3,
+              "b": 8398.7
+            },
+            "p95_ratio": {
+              "lb": 0.7604,
+              "ratio": 0.7839,
+              "ub": 0.813
+            },
+            "ratio": 0.7737,
+            "ub": 0.7844
+          },
+          "calls_turns": {
+            "calls_per_turn": {
+              "a": 1.67,
+              "b": 2.0,
+              "clusters": 10,
+              "diff": 0.33,
+              "dropped": {
+                "no_ok_trial": 2
+              },
+              "lb": 0.33,
+              "n": 28,
+              "ub": 0.33
+            },
+            "model_calls": {
+              "a": 4.0,
+              "b": 3.0,
+              "clusters": 10,
+              "diff": -1.0,
+              "dropped": {
+                "no_ok_trial": 2
+              },
+              "lb": -1.0,
+              "n": 28,
+              "ub": -1.0
+            },
+            "tool_calls": {
+              "a": 5.0,
+              "b": 4.0,
+              "clusters": 10,
+              "diff": -1.0,
+              "dropped": {
+                "no_ok_trial": 2
+              },
+              "lb": -1.0,
+              "n": 28,
+              "ub": -1.0
+            }
+          },
+          "cost_of_pass": {
+            "basis": "measured",
+            "clusters": 10,
+            "delta_pct": -23.36,
+            "lb": 0.7001,
+            "n": 28,
+            "ratio": 0.7664,
+            "ub": 0.8526
+          },
+          "cost_per_answer": {
+            "a": 0.026521,
+            "b": 0.020055
+          },
+          "definitions": {
+            "clusters": 10,
+            "count": {
+              "a": 12.0,
+              "b": 9.0
+            },
+            "delta_pct": -25.0,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.75,
+            "n": 28,
+            "p50": {
+              "a": 1200.0,
+              "b": 900.0
+            },
+            "p95": {
+              "a": 1200.0,
+              "b": 900.0
+            },
+            "ratio": 0.75,
+            "ub": 0.75
+          },
+          "first_evidence_time": {
+            "basis": {
+              "a": [
+                "gold"
+              ],
+              "b": [
+                "gold"
+              ]
+            },
+            "clusters": 10,
+            "delta_pct": -24.69,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.7246,
+            "n": 28,
+            "p50": {
+              "a": 3239.0,
+              "b": 2548.7
+            },
+            "p95": {
+              "a": 4473.0,
+              "b": 3706.7
+            },
+            "p95_ratio": {
+              "lb": 0.6977,
+              "ratio": 0.8287,
+              "ub": 0.9218
+            },
+            "ratio": 0.7531,
+            "ub": 0.7815
+          },
+          "loom_cost": {
+            "a": 0.0,
+            "b": 0.0014,
+            "basis": "measured",
+            "clusters": 10,
+            "diff": 0.0014,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.0014,
+            "n": 28,
+            "ub": 0.0014
+          },
+          "quality": {
+            "excluded": 2,
+            "reason": "an arm's broken-run share exceeds the failure limit",
+            "verdict": "withheld"
+          },
+          "selection_errors": {
+            "a": {
+              "lb": 0.0897,
+              "share": 0.1667,
+              "ub": 0.2529
+            },
+            "b": {
+              "lb": 0.0115,
+              "share": 0.0714,
+              "ub": 0.1429
+            },
+            "diff": {
+              "a": 0.1667,
+              "b": 0.0714,
+              "clusters": 10,
+              "diff": -0.0952,
+              "dropped": {
+                "no_ok_trial": 2
+              },
+              "lb": -0.2184,
+              "n": 28,
+              "ub": 0.0357
+            }
+          },
+          "tokens": {
+            "basis": "measured",
+            "clusters": 10,
+            "delta_pct": -27.42,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": 0.7189,
+            "n": 28,
+            "ratio": 0.7258,
+            "ub": 0.7322
+          },
+          "upstream_calls": {
+            "a": 5.0,
+            "b": 0.0,
+            "clusters": 10,
+            "diff": -5.0,
+            "dropped": {
+              "no_ok_trial": 2
+            },
+            "lb": -5.0,
+            "n": 28,
+            "ub": -5.0
+          }
+        }
+      },
+      "spend_share": 0.7,
+      "traffic_share": 0.6667,
+      "units": 30,
+      "verdicts": {
+        "cost": {
+          "sentence": 1,
+          "text": "Quality was not shown non-inferior (`fail`, `unresolved` or `withheld`): no saving is claimed."
+        },
+        "quality:a0": {
+          "reason": "an arm's broken-run share exceeds the failure limit",
+          "verdict": "withheld"
+        },
+        "quality:a5": {
+          "reason": "an arm's broken-run share exceeds the failure limit",
+          "verdict": "withheld"
+        },
+        "time": {
+          "sentence": 1,
+          "text": "Time saving claimed: the upper bound of B/A5 time to answer is below 1."
+        }
+      }
+    },
+    {
+      "addressable_share": {
+        "not_measured": "b_snippet did not run"
+      },
+      "after_cutover": {
+        "before_after": {
+          "not_measured": "the baseline report has no decomposition of the cohort"
+        },
+        "fallback_rate": {
+          "not_measured": "the integration map names no integration of the cohort"
+        },
+        "notices": [],
+        "upstream_calls": {
+          "live_legs": {
+            "per_question": 1.0,
+            "window": [
+              "2026-03-02T00:00:00Z",
+              "2026-03-15T23:59:59Z"
+            ]
+          },
+          "per_system": 0.3
+        }
+      },
+      "answer_app": false,
+      "arm_figures": {},
+      "attribution": {},
+      "can_split_traffic": false,
+      "cohort": "cohort-b",
+      "decomposition": {
+        "basis": "measured",
+        "models": [
+          "model-a"
+        ],
+        "per_question": {
+          "answer_ms": 6500.0,
+          "calls": 3.0,
+          "definitions": 900.0,
+          "first_evidence_ms": 2600.0,
+          "tokens": 6500.0,
+          "tool_calls": 4.0,
+          "turns": 3.0
+        },
+        "prompt_versions": [
+          "prompt-1"
+        ],
+        "units": 40,
+        "window_end": "2026-03-15T23:59:59Z",
+        "window_start": "2026-03-02T00:00:00Z"
+      },
+      "gated": false,
+      "guarded": true,
+      "held_back": null,
+      "lever_caps": {
+        "definitions": 0.4154,
+        "history": 0.3,
+        "output": 0.05,
+        "tool_results": 0.25,
+        "tool_time": 0.3
+      },
+      "main": true,
+      "not_gated": "6 units, below 30",
+      "pairs": {
+        "a0": {
+          "answer_time": {
+            "clusters": 2,
+            "delta_pct": -31.3,
+            "dropped": {},
+            "lb": 0.6864,
+            "n": 6,
+            "p50": {
+              "a": 7602.7,
+              "b": 5209.3
+            },
+            "p95": {
+              "a": 11340.0,
+              "b": 7914.3
+            },
+            "p95_ratio": {
+              "lb": 0.6884,
+              "ratio": 0.6979,
+              "ub": 0.6979
+            },
+            "ratio": 0.687,
+            "ub": 0.6876
+          },
+          "calls_turns": {
+            "calls_per_turn": {
+              "a": 1.5,
+              "b": 2.0,
+              "clusters": 2,
+              "diff": 0.5,
+              "dropped": {},
+              "lb": 0.5,
+              "n": 6,
+              "ub": 0.5
+            },
+            "model_calls": {
+              "a": 5.0,
+              "b": 3.0,
+              "clusters": 2,
+              "diff": -2.0,
+              "dropped": {},
+              "lb": -2.0,
+              "n": 6,
+              "ub": -2.0
+            },
+            "tool_calls": {
+              "a": 6.0,
+              "b": 4.0,
+              "clusters": 2,
+              "diff": -2.0,
+              "dropped": {},
+              "lb": -2.0,
+              "n": 6,
+              "ub": -2.0
+            }
+          },
+          "cost_of_pass": {
+            "basis": "measured",
+            "clusters": 2,
+            "delta_pct": -40.29,
+            "lb": 0.5555,
+            "n": 6,
+            "ratio": 0.5971,
+            "ub": 0.6288
+          },
+          "cost_per_answer": {
+            "a": 0.039006,
+            "b": 0.021738
+          },
+          "definitions": {
+            "clusters": 2,
+            "count": {
+              "a": 40.0,
+              "b": 9.0
+            },
+            "delta_pct": -70.0,
+            "dropped": {},
+            "lb": 0.3,
+            "n": 6,
+            "p50": {
+              "a": 3000.0,
+              "b": 900.0
+            },
+            "p95": {
+              "a": 3000.0,
+              "b": 900.0
+            },
+            "ratio": 0.3,
+            "ub": 0.3
+          },
+          "first_evidence_time": {
+            "basis": {
+              "a": [
+                "gold"
+              ],
+              "b": [
+                "gold"
+              ]
+            },
+            "clusters": 2,
+            "delta_pct": -31.84,
+            "dropped": {},
+            "lb": 0.6291,
+            "n": 6,
+            "p50": {
+              "a": 2993.0,
+              "b": 2287.0
+            },
+            "p95": {
+              "a": 5115.3,
+              "b": 3102.7
+            },
+            "p95_ratio": {
+              "lb": 0.6065,
+              "ratio": 0.6065,
+              "ub": 0.6509
+            },
+            "ratio": 0.6816,
+            "ub": 0.7385
+          },
+          "loom_cost": {
+            "a": 0.0,
+            "b": 0.0014,
+            "basis": "measured",
+            "clusters": 2,
+            "diff": 0.0014,
+            "dropped": {},
+            "lb": 0.0014,
+            "n": 6,
+            "ub": 0.0014
+          },
+          "quality": {
+            "band_pp": 4.0,
+            "calibrated": {
+              "delta_pp": 0.0,
+              "lb_pp": 0.0,
+              "ub_pp": 0.0
+            },
+            "clusters": 2,
+            "delta_pp": 0.0,
+            "excluded": 0,
+            "lb_pp": 0.0,
+            "margin_pp": 7.0,
+            "n": 6,
+            "reason": "few clusters (G=2): sign-flip p=0.25 does not confirm the pass",
+            "trials": {
+              "a": 3,
+              "b": 3
+            },
+            "ub_pp": 0.0,
+            "verdict": "unresolved"
+          },
+          "selection_errors": {
+            "a": {
+              "lb": 0.0,
+              "share": 0.2222,
+              "ub": 0.4444
+            },
+            "b": {
+              "lb": 0.0,
+              "share": 0.0556,
+              "ub": 0.1111
+            },
+            "diff": {
+              "a": 0.2222,
+              "b": 0.0556,
+              "clusters": 2,
+              "diff": -0.1667,
+              "dropped": {},
+              "lb": -0.3333,
+              "n": 6,
+              "ub": 0.0
+            }
+          },
+          "tokens": {
+            "basis": "measured",
+            "clusters": 2,
+            "delta_pct": -45.18,
+            "dropped": {},
+            "lb": 0.5456,
+            "n": 6,
+            "ratio": 0.5482,
+            "ub": 0.5509
+          },
+          "upstream_calls": {
+            "a": 6.0,
+            "b": 0.0,
+            "clusters": 2,
+            "diff": -6.0,
+            "dropped": {},
+            "lb": -6.0,
+            "n": 6,
+            "ub": -6.0
+          }
+        },
+        "a5": {
+          "answer_time": {
+            "clusters": 2,
+            "delta_pct": -22.68,
+            "dropped": {},
+            "lb": 0.7639,
+            "n": 6,
+            "p50": {
+              "a": 6753.0,
+              "b": 5209.3
+            },
+            "p95": {
+              "a": 9934.0,
+              "b": 7914.3
+            },
+            "p95_ratio": {
+              "lb": 0.7572,
+              "ratio": 0.7967,
+              "ub": 0.7967
+            },
+            "ratio": 0.7732,
+            "ub": 0.7827
+          },
+          "calls_turns": {
+            "calls_per_turn": {
+              "a": 1.67,
+              "b": 2.0,
+              "clusters": 2,
+              "diff": 0.33,
+              "dropped": {},
+              "lb": 0.33,
+              "n": 6,
+              "ub": 0.33
+            },
+            "model_calls": {
+              "a": 4.0,
+              "b": 3.0,
+              "clusters": 2,
+              "diff": -1.0,
+              "dropped": {},
+              "lb": -1.0,
+              "n": 6,
+              "ub": -1.0
+            },
+            "tool_calls": {
+              "a": 5.0,
+              "b": 4.0,
+              "clusters": 2,
+              "diff": -1.0,
+              "dropped": {},
+              "lb": -1.0,
+              "n": 6,
+              "ub": -1.0
+            }
+          },
+          "cost_of_pass": {
+            "basis": "measured",
+            "clusters": 2,
+            "delta_pct": -23.74,
+            "lb": 0.6686,
+            "n": 6,
+            "ratio": 0.7626,
+            "ub": 0.8878
+          },
+          "cost_per_answer": {
+            "a": 0.028505,
+            "b": 0.021738
+          },
+          "definitions": {
+            "clusters": 2,
+            "count": {
+              "a": 12.0,
+              "b": 9.0
+            },
+            "delta_pct": -25.0,
+            "dropped": {},
+            "lb": 0.75,
+            "n": 6,
+            "p50": {
+              "a": 1200.0,
+              "b": 900.0
+            },
+            "p95": {
+              "a": 1200.0,
+              "b": 900.0
+            },
+            "ratio": 0.75,
+            "ub": 0.75
+          },
+          "first_evidence_time": {
+            "basis": {
+              "a": [
+                "gold"
+              ],
+              "b": [
+                "gold"
+              ]
+            },
+            "clusters": 2,
+            "delta_pct": -24.63,
+            "dropped": {},
+            "lb": 0.675,
+            "n": 6,
+            "p50": {
+              "a": 2715.3,
+              "b": 2287.0
+            },
+            "p95": {
+              "a": 3850.0,
+              "b": 3102.7
+            },
+            "p95_ratio": {
+              "lb": 0.6994,
+              "ratio": 0.8059,
+              "ub": 0.8059
+            },
+            "ratio": 0.7537,
+            "ub": 0.8417
+          },
+          "loom_cost": {
+            "a": 0.0,
+            "b": 0.0014,
+            "basis": "measured",
+            "clusters": 2,
+            "diff": 0.0014,
+            "dropped": {},
+            "lb": 0.0014,
+            "n": 6,
+            "ub": 0.0014
+          },
+          "quality": {
+            "band_pp": 4.0,
+            "calibrated": {
+              "delta_pp": 0.0,
+              "lb_pp": 0.0,
+              "ub_pp": 0.0
+            },
+            "clusters": 2,
+            "delta_pp": 0.0,
+            "excluded": 0,
+            "lb_pp": 0.0,
+            "margin_pp": 7.0,
+            "n": 6,
+            "reason": "few clusters (G=2): sign-flip p=0.25 does not confirm the pass",
+            "trials": {
+              "a": 3,
+              "b": 3
+            },
+            "ub_pp": 0.0,
+            "verdict": "unresolved"
+          },
+          "selection_errors": {
+            "a": {
+              "lb": 0.2222,
+              "share": 0.2778,
+              "ub": 0.3333
+            },
+            "b": {
+              "lb": 0.0,
+              "share": 0.0556,
+              "ub": 0.1111
+            },
+            "diff": {
+              "a": 0.2778,
+              "b": 0.0556,
+              "clusters": 2,
+              "diff": -0.2222,
+              "dropped": {},
+              "lb": -0.3333,
+              "n": 6,
+              "ub": -0.1111
+            }
+          },
+          "tokens": {
+            "basis": "measured",
+            "clusters": 2,
+            "delta_pct": -25.21,
+            "dropped": {},
+            "lb": 0.746,
+            "n": 6,
+            "ratio": 0.7479,
+            "ub": 0.7498
+          },
+          "upstream_calls": {
+            "a": 5.0,
+            "b": 0.0,
+            "clusters": 2,
+            "diff": -5.0,
+            "dropped": {},
+            "lb": -5.0,
+            "n": 6,
+            "ub": -5.0
+          }
+        }
+      },
+      "spend_share": 0.2,
+      "traffic_share": 0.2222,
+      "units": 6,
+      "verdicts": {}
+    },
+    {
+      "addressable_share": {
+        "not_measured": "b_snippet did not run"
+      },
+      "after_cutover": {
+        "before_after": {
+          "not_measured": "the baseline report has no decomposition of the cohort"
+        },
+        "fallback_rate": {
+          "not_measured": "the decomposition ran without --integration-map"
+        },
+        "notices": [],
+        "upstream_calls": {
+          "live_legs": {
+            "per_question": 1.0,
+            "window": [
+              "2026-03-02T00:00:00Z",
+              "2026-03-15T23:59:59Z"
+            ]
+          },
+          "per_system": 0.3
+        }
+      },
+      "answer_app": true,
+      "arm_figures": {},
+      "attribution": {},
+      "can_split_traffic": false,
+      "cohort": "cohort-c",
+      "decomposition": {
+        "basis": "measured",
+        "models": [
+          "model-a"
+        ],
+        "per_question": {
+          "answer_ms": 6500.0,
+          "calls": 2.0,
+          "definitions": 900.0,
+          "first_evidence_ms": 2600.0,
+          "tokens": 5000.0,
+          "tool_calls": 3.0,
+          "turns": 2.0
+        },
+        "prompt_versions": [
+          "prompt-1"
+        ],
+        "units": 20,
+        "window_end": "2026-03-15T23:59:59Z",
+        "window_start": "2026-03-02T00:00:00Z"
+      },
+      "gated": false,
+      "guarded": false,
+      "held_back": null,
+      "lever_caps": {
+        "definitions": 0.36,
+        "history": 0.3,
+        "output": 0.05,
+        "tool_results": 0.25,
+        "tool_time": 0.3
+      },
+      "main": false,
+      "not_gated": "outside the main cohorts",
+      "pairs": {
+        "a0": {
+          "answer_time": {
+            "clusters": 2,
+            "delta_pct": -30.65,
+            "dropped": {},
+            "lb": 0.6893,
+            "n": 6,
+            "p50": {
+              "a": 9924.0,
+              "b": 7044.3
+            },
+            "p95": {
+              "a": 10970.3,
+              "b": 7757.3
+            },
+            "p95_ratio": {
+              "lb": 0.7049,
+              "ratio": 0.7071,
+              "ub": 0.7071
+            },
+            "ratio": 0.6935,
+            "ub": 0.6976
+          },
+          "calls_turns": {
+            "calls_per_turn": {
+              "a": 1.5,
+              "b": 2.0,
+              "clusters": 2,
+              "diff": 0.5,
+              "dropped": {},
+              "lb": 0.5,
+              "n": 6,
+              "ub": 0.5
+            },
+            "model_calls": {
+              "a": 5.0,
+              "b": 3.0,
+              "clusters": 2,
+              "diff": -2.0,
+              "dropped": {},
+              "lb": -2.0,
+              "n": 6,
+              "ub": -2.0
+            },
+            "tool_calls": {
+              "a": 6.0,
+              "b": 4.0,
+              "clusters": 2,
+              "diff": -2.0,
+              "dropped": {},
+              "lb": -2.0,
+              "n": 6,
+              "ub": -2.0
+            }
+          },
+          "cost_of_pass": {
+            "basis": "measured",
+            "clusters": 2,
+            "delta_pct": -45.92,
+            "lb": 0.4888,
+            "n": 6,
+            "ratio": 0.5408,
+            "ub": 0.6213
+          },
+          "cost_per_answer": {
+            "a": 0.035971,
+            "b": 0.019452
+          },
+          "definitions": {
+            "clusters": 2,
+            "count": {
+              "a": 40.0,
+              "b": 9.0
+            },
+            "delta_pct": -70.0,
+            "dropped": {},
+            "lb": 0.3,
+            "n": 6,
+            "p50": {
+              "a": 3000.0,
+              "b": 900.0
+            },
+            "p95": {
+              "a": 3000.0,
+              "b": 900.0
+            },
+            "ratio": 0.3,
+            "ub": 0.3
+          },
+          "first_evidence_time": {
+            "basis": {
+              "a": [
+                "gold"
+              ],
+              "b": [
+                "gold"
+              ]
+            },
+            "clusters": 2,
+            "delta_pct": -35.67,
+            "dropped": {},
+            "lb": 0.589,
+            "n": 6,
+            "p50": {
+              "a": 3762.0,
+              "b": 2785.7
+            },
+            "p95": {
+              "a": 4943.7,
+              "b": 2882.7
+            },
+            "p95_ratio": {
+              "lb": 0.5685,
+              "ratio": 0.5831,
+              "ub": 0.6841
+            },
+            "ratio": 0.6433,
+            "ub": 0.7025
+          },
+          "loom_cost": {
+            "a": 0.0,
+            "b": 0.0014,
+            "basis": "measured",
+            "clusters": 2,
+            "diff": 0.0014,
+            "dropped": {},
+            "lb": 0.0014,
+            "n": 6,
+            "ub": 0.0014
+          },
+          "quality": {
+            "band_pp": 4.0,
+            "calibrated": {
+              "delta_pp": 0.0,
+              "lb_pp": 0.0,
+              "ub_pp": 0.0
+            },
+            "clusters": 2,
+            "delta_pp": 0.0,
+            "excluded": 0,
+            "lb_pp": 0.0,
+            "margin_pp": 7.0,
+            "n": 6,
+            "reason": "few clusters (G=2): sign-flip p=0.25 does not confirm the pass",
+            "trials": {
+              "a": 3,
+              "b": 3
+            },
+            "ub_pp": 0.0,
+            "verdict": "unresolved"
+          },
+          "selection_errors": {
+            "a": {
+              "lb": 0.1111,
+              "share": 0.2222,
+              "ub": 0.3333
+            },
+            "b": {
+              "lb": 0.0,
+              "share": 0.0556,
+              "ub": 0.1111
+            },
+            "diff": {
+              "a": 0.2222,
+              "b": 0.0556,
+              "clusters": 2,
+              "diff": -0.1667,
+              "dropped": {},
+              "lb": -0.3333,
+              "n": 6,
+              "ub": 0.0
+            }
+          },
+          "tokens": {
+            "basis": "measured",
+            "clusters": 2,
+            "delta_pct": -47.11,
+            "dropped": {},
+            "lb": 0.5201,
+            "n": 6,
+            "ratio": 0.5289,
+            "ub": 0.538
+          },
+          "upstream_calls": {
+            "a": 6.0,
+            "b": 0.0,
+            "clusters": 2,
+            "diff": -6.0,
+            "dropped": {},
+            "lb": -6.0,
+            "n": 6,
+            "ub": -6.0
+          }
+        },
+        "a5": {
+          "not_measured": "a5 did not run"
+        }
+      },
+      "spend_share": 0.1,
+      "traffic_share": 0.1111,
+      "units": 6,
+      "verdicts": {}
+    }
+  ],
+  "deployment": {
+    "identity_skips": {
+      "legs": 200,
+      "share": 0.05,
+      "skipped": 10,
+      "window": [
+        "2026-03-02T00:00:00Z",
+        "2026-03-15T23:59:59Z"
+      ]
+    },
+    "loom_cost": {
+      "basis": "measured",
+      "per_question": 0.001,
+      "questions": 1200,
+      "window": [
+        "2026-03-02T00:00:00Z",
+        "2026-03-15T23:59:59Z"
+      ]
+    },
+    "stale_hit_rate": {
+      "rate": 0.05,
+      "sampled": 60,
+      "stale": 3,
+      "window": [
+        "2026-03-02T00:00:00Z",
+        "2026-03-15T23:59:59Z"
+      ]
+    },
+    "trend": {
+      "first_evidence_ms": 1600.0,
+      "response_tokens": 1000.0
+    }
+  },
+  "judge": {
+    "j": 0.9,
+    "source": "calibration"
+  },
+  "lint": [
+    {
+      "arm": "",
+      "code": "cohort_small",
+      "cohort": "cohort-b",
+      "message": "6 units, below 30: reported, not gated",
+      "severity": "notice",
+      "verdicts": []
+    }
+  ],
+  "modelled": [],
+  "rules": {
+    "decomposition_max_age_days": 14,
+    "guard_refused_max": 0.05,
+    "j_floor": 0.6,
+    "main_spend": 0.8,
+    "margins_pp": [
+      7.0,
+      5.0
+    ],
+    "min_units": 30,
+    "p95_guard": 1.1,
+    "resamples": 10000,
+    "saving_bound": 0.15,
+    "seed": 7,
+    "time_z": 2.8,
+    "trials": 3
+  },
+  "step": {
+    "kind": "after_cutover",
+    "name": "cutover-week-2",
+    "started_at": "2026-03-20T00:00:00Z"
+  },
+  "triggers": [
+    {
+      "figure": "12.5% of live-query turns in cohort-a",
+      "id": "dependent_chain_share",
+      "name": "dependent-chain share",
+      "reason": "",
+      "state": "not met",
+      "statement": "Dependent-chain turns are at least 20% of a main cohort's live-query turns."
+    },
+    {
+      "figure": "",
+      "id": "selection_failure",
+      "name": "selection or multi-hop failure",
+      "reason": "40 judged questions; the floor is 250",
+      "state": "not measurable",
+      "statement": "Selection errors have a lower bound of at least 10%, or multi-hop questions fail at least 15% of the time."
+    },
+    {
+      "figure": "",
+      "id": "linked_multi_hop_failure",
+      "name": "linked multi-hop failure",
+      "reason": "5 linked multi-hop and 29 single-hop questions; the floors are 50 and 200",
+      "state": "not measurable",
+      "statement": "Linked multi-hop questions fail at least 15% of the time."
+    },
+    {
+      "figure": "semantic +4.5 points (lower bound +3.2); identifier -0.5 points (lower bound -2.0)",
+      "id": "semantic_recall",
+      "name": "semantic-class recall",
+      "reason": "",
+      "state": "met",
+      "statement": "Semantic-class recall@10 gains at least 3 points while the identifier class stays non-inferior."
+    },
+    {
+      "figure": "",
+      "id": "batched_query_saving",
+      "name": "batched-query saving",
+      "reason": "no arm tagged batched_queries: the prototype is not in this run",
+      "state": "not measurable",
+      "statement": "An arm that batches its queries cuts calls, turns or tokens per question by at least 10% against B."
+    },
+    {
+      "figure": "",
+      "id": "table_default_quality",
+      "name": "table-default quality",
+      "reason": "no b_table arm in this run",
+      "state": "not measurable",
+      "statement": "B with the table format by default is non-inferior to B in answer quality, with a passing proof."
+    }
+  ]
+}

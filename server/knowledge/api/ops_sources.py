@@ -27,6 +27,8 @@ from server.knowledge.api.models_sources import (
     KnowledgeSourceRotateOutput,
     KnowledgeSourceSetRetentionInput,
     KnowledgeSourceSetRetentionOutput,
+    KnowledgeSourceSetRulesInput,
+    KnowledgeSourceSetRulesOutput,
     KnowledgeSourceSyncNowInput,
     KnowledgeSourceSyncNowOutput,
     KnowledgeSourceUpdateInput,
@@ -49,6 +51,10 @@ from server.knowledge.app.source_exclusions import (
     exclude_audit_subject,
     handle_knowledge_source_exclude,
 )
+from server.knowledge.app.source_set_rules import (
+    handle_knowledge_source_set_rules,
+    set_rules_audit_subject,
+)
 from server.knowledge.app.sources import (
     handle_knowledge_source_add,
     handle_knowledge_source_check,
@@ -59,20 +65,48 @@ from server.knowledge.app.sources import (
     handle_knowledge_source_rotate,
     handle_knowledge_source_sync_now,
     handle_knowledge_source_update,
+    sent_options,
     source_add_audit_subject,
+    source_remove_audit_subject,
     source_rotate_audit_subject,
     source_update_audit_subject,
 )
+from server.knowledge.domain import kinds
 from server.operations.base import Operation, Role
 
 
-def _add_person_fields(input: KnowledgeSourceAddInput) -> tuple[str, ...]:
-    """A person says a Slack channel's members were told: a dry run asks nothing."""
-    return ("members_notified",) if input.members_notified and not input.dry_run else ()
-
-
 def _update_person_fields(input: KnowledgeSourceUpdateInput) -> tuple[str, ...]:
-    return ("members_notified",) if input.members_notified else ()
+    # The refusal says what to do for the first field: a confirmation names its own place.
+    named = ["confirm_channels"] if input.confirm_channels else []
+    if input.members_notified:
+        named.append("members_notified")
+    # A new reaction removes stored threads; clearing one ('' or ':') removes nothing.
+    if input.optout_reaction and input.optout_reaction.strip(" :"):
+        named.append("optout_reaction")
+    named += sorted(k for k in sent_options(input.kind_options) if k in kinds.PERSON_ONLY)
+    # What a source does with the credentials its documents hold is an admin's choice.
+    if input.secret_policy is not None:
+        named.append("secret_policy")
+    if input.secret_allow_patterns is not None:
+        named.append("secret_allow_patterns")
+    return tuple(named)
+
+
+def _add_person_fields(input: KnowledgeSourceAddInput) -> tuple[str, ...]:
+    # A person's statement (an audience attestation) is theirs to give; a dry run stores none.
+    if input.dry_run:
+        return ()
+    return tuple(sorted(k for k in sent_options(input.kind_options) if k in kinds.PERSON_ONLY))
+
+
+def _remove_person_fields(input: KnowledgeSourceRemoveInput) -> tuple[str, ...]:
+    # Removing every copy for good cannot be undone; a removal that keeps them can be.
+    return ("delete_documents",) if input.delete_documents else ()
+
+
+def _exclude_person_fields(input: KnowledgeSourceExcludeInput) -> tuple[str, ...]:
+    # The handler refuses privacy mode; MCP names where a person removes for good.
+    return ("mode",) if input.mode == "privacy" else ()
 
 
 knowledge_source_list = Operation(
@@ -157,6 +191,8 @@ knowledge_source_remove = Operation(
     idempotent=False,
     required_role=Role.WRITER,
     audit=True,
+    audit_subject=source_remove_audit_subject,
+    person_fields=_remove_person_fields,
 )
 knowledge_source_sync_now = Operation(
     name="knowledge.source.sync_now",
@@ -180,9 +216,11 @@ knowledge_source_exclude = Operation(
     required_role=Role.WRITER,
     audit=True,
     audit_subject=exclude_audit_subject,
+    person_fields=_exclude_person_fields,
 )
-# An administrator, never the worker subject itself. Not idempotent: an answer is not
-# cached, so each call compares what is stored with what it is sent.
+# An administrator, never the worker subject itself. Not idempotent: each call compares
+# what is stored with what it is sent, and a resend under the same idempotency key is
+# answered with the first call's answer.
 knowledge_source_worker_assign = Operation(
     name="knowledge.source.worker_assign",
     maturity="experimental",
@@ -194,17 +232,18 @@ knowledge_source_worker_assign = Operation(
     audit=True,
     audit_subject=worker_assign_audit_subject,
 )
-# The assignment's checks with no write and no audit row. Not idempotent, as the
-# assignment: no answer is cached, and a keyed call at this role would store a replay row.
+# The assignment's checks with no write, no lease and no audit row: a resend only reads
+# again. `replays=False`: the answer is a read under the caller's access now.
 knowledge_source_worker_assign_preview = Operation(
     name="knowledge.source.worker_assign_preview",
     maturity="experimental",
     input_model=KnowledgeSourceWorkerAssignPreviewInput,
     output_model=KnowledgeSourceWorkerAssignPreviewOutput,
     handler=handle_knowledge_source_worker_assign_preview,
-    idempotent=False,
+    idempotent=True,
     required_role=Role.ADMIN,
     audit=False,
+    replays=False,
 )
 # A namespace admin; not on MCP. Not idempotent: a confirm opens a pending change once,
 # and a repeat answers change_pending.
@@ -219,6 +258,20 @@ knowledge_source_set_retention = Operation(
     destructive=True,
     audit=True,
     audit_subject=set_retention_audit_subject,
+)
+# A namespace admin; not on MCP. Not idempotent: a confirm writes each added rule once,
+# and a repeat answers the stored rule's id.
+knowledge_source_set_rules = Operation(
+    name="knowledge.source.set_rules",
+    maturity="experimental",
+    input_model=KnowledgeSourceSetRulesInput,
+    output_model=KnowledgeSourceSetRulesOutput,
+    handler=handle_knowledge_source_set_rules,
+    idempotent=False,
+    required_role=Role.ADMIN,
+    destructive=True,
+    audit=True,
+    audit_subject=set_rules_audit_subject,
 )
 
 OPERATIONS: list[Operation] = [
@@ -235,4 +288,5 @@ OPERATIONS: list[Operation] = [
     knowledge_source_worker_assign,
     knowledge_source_worker_assign_preview,
     knowledge_source_set_retention,
+    knowledge_source_set_rules,
 ]

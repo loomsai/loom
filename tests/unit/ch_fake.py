@@ -109,9 +109,15 @@ class RecordingCH:
         self._routes.append(_Route(needle, answer, times))
         return self
 
-    def _read(self, kind: str, sql: str, params: dict[str, Any] | None) -> Rows:
+    def _read(
+        self,
+        kind: str,
+        sql: str,
+        params: dict[str, Any] | None,
+        external_data: ExternalData | None = None,
+    ) -> Rows:
         params = dict(params or {})
-        self.calls.append(Statement(kind, sql, params))
+        self.calls.append(Statement(kind, sql, params, external_data=external_data))
         for route in self._routes:
             if route.matches(sql):
                 return route.rows(sql, params)
@@ -129,9 +135,10 @@ class RecordingCH:
         params: dict[str, Any] | None = None,
         *,
         settings: dict[str, Any] | None = None,
+        external_data: ExternalData | None = None,
         **_: Any,
     ) -> Rows:
-        return self._read("query_all", sql, params)
+        return self._read("query_all", sql, params, external_data)
 
     async def query_one(
         self, sql: str, params: dict[str, Any] | None = None, **_: Any
@@ -161,6 +168,7 @@ class RecordingCH:
         params: dict[str, Any] | None = None,
         settings: dict[str, Any] | None = None,
         external_data: ExternalData | None = None,
+        form_params: bool = False,
         **_: Any,
     ) -> None:
         self.calls.append(

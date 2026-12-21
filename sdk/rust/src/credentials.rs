@@ -29,11 +29,21 @@ impl std::fmt::Debug for StoredLogin {
 
 impl StoredLogin {
     pub fn from_file(path: impl Into<PathBuf>, profile: impl Into<String>) -> Result<Self, Error> {
-        let path = path.into();
-        let profile = profile.into();
-        let data = read(&path)?;
-        let entry = entry(&data, &profile)?;
-        Self::from_snapshot(path, profile, entry)
+        Self::load(path.into(), profile.into(), None)
+    }
+
+    /// The login of `profile` in the file at `path`. No server is held until the entry
+    /// is read, so an entry that cannot be read advises a sign-in at `server`, the
+    /// address the caller was given, and names the profile alone without one.
+    pub(crate) fn load(
+        path: PathBuf,
+        profile: String,
+        server: Option<&str>,
+    ) -> Result<Self, Error> {
+        let sign_in = login_command(&profile, server);
+        let data = read(&path, &sign_in)?;
+        let entry = entry(&data, &profile, &sign_in)?;
+        Self::from_snapshot(path, profile, entry, &sign_in)
     }
 
     pub fn profile(profile: impl Into<String>) -> Result<Self, Error> {
@@ -56,7 +66,8 @@ impl StoredLogin {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "default".into());
-        let data = match read(&path) {
+        let sign_in = login_command(name.trim(), Some(server));
+        let data = match read(&path, &sign_in) {
             Ok(data) => data,
             Err(_) => return Ok(None),
         };
@@ -69,11 +80,18 @@ impl StoredLogin {
         {
             return Ok(None);
         }
-        Self::from_snapshot(path, name.trim().to_owned(), entry).map(Some)
+        Self::from_snapshot(path, name.trim().to_owned(), entry, &sign_in).map(Some)
     }
 
-    fn from_snapshot(path: PathBuf, profile: String, stored: &Value) -> Result<Self, Error> {
-        let server = stored["server"].as_str().ok_or_else(login_required)?;
+    fn from_snapshot(
+        path: PathBuf,
+        profile: String,
+        stored: &Value,
+        sign_in: &str,
+    ) -> Result<Self, Error> {
+        let server = stored["server"]
+            .as_str()
+            .ok_or_else(|| login_required(sign_in))?;
         let server = validate_server(server)?;
         Ok(Self {
             path,
@@ -82,9 +100,14 @@ impl StoredLogin {
         })
     }
 
-    fn read_bound(&self) -> Result<Value, Error> {
-        let data = read(&self.path)?;
-        let stored = entry(&data, &self.profile)?;
+    /// The `loom login` that signs this profile in again at its server.
+    fn sign_in(&self) -> String {
+        login_command(&self.profile, Some(&self.server))
+    }
+
+    fn read_bound(&self, sign_in: &str) -> Result<Value, Error> {
+        let data = read(&self.path, sign_in)?;
+        let stored = entry(&data, &self.profile, sign_in)?;
         if !stored["server"]
             .as_str()
             .is_some_and(|stored| same_server(stored, &self.server))
@@ -101,8 +124,10 @@ impl StoredLogin {
     }
 
     fn obtain_until(&self, rejected: Option<&str>, deadline: Instant) -> Result<String, Error> {
-        let data = self.read_bound()?;
-        if let Some(access) = usable_access(entry(&data, &self.profile)?, rejected, 60.0) {
+        let sign_in = self.sign_in();
+        let data = self.read_bound(&sign_in)?;
+        if let Some(access) = usable_access(entry(&data, &self.profile, &sign_in)?, rejected, 60.0)
+        {
             return Ok(access.to_owned());
         }
         let parent = self
@@ -115,23 +140,23 @@ impl StoredLogin {
             Err(Error::Credentials {
                 retryable: true, ..
             }) => {
-                let data = self.read_bound()?;
-                return unavailable(entry(&data, &self.profile)?, rejected);
+                let data = self.read_bound(&sign_in)?;
+                return unavailable(entry(&data, &self.profile, &sign_in)?, rejected);
             }
             Err(error) => return Err(error),
         };
-        let mut data = self.read_bound()?;
-        let mut stored = entry(&data, &self.profile)?.clone();
+        let mut data = self.read_bound(&sign_in)?;
+        let mut stored = entry(&data, &self.profile, &sign_in)?.clone();
         if let Some(access) = usable_access(&stored, rejected, 60.0) {
             return Ok(access.to_owned());
         }
         let refresh = stored["refresh_token"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .ok_or_else(login_required)?
+            .ok_or_else(|| login_required(&sign_in))?
             .to_owned();
         // A rotating refresh token must not be spent without a publication reservation.
-        let claim = lock.claim_write()?;
+        let claim = lock.claim_write(&sign_in)?;
         let http = Client::builder()
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
@@ -157,7 +182,7 @@ impl StoredLogin {
             return unavailable(&stored, rejected);
         }
         if !status.is_success() && status.as_u16() != 404 {
-            return Err(login_required());
+            return Err(login_required(&sign_in));
         }
         let meta: Value = match meta.json() {
             Ok(meta) => meta,
@@ -224,8 +249,8 @@ impl StoredLogin {
             if let Some(profiles) = data["profiles"].as_object_mut() {
                 profiles.remove(&self.profile);
             }
-            write(&self.path, &data, &lock, &claim)?;
-            return Err(login_required());
+            write(&self.path, &data, &lock, &claim, &sign_in)?;
+            return Err(login_required(&sign_in));
         }
         if status.as_u16() == 403 && answer["error"] == "access_denied" {
             // Refused while it lasts, such as a suspended org: signing in again is refused too.
@@ -238,7 +263,7 @@ impl StoredLogin {
             });
         }
         if status.as_u16() != 200 {
-            return Err(login_required());
+            return Err(login_required(&sign_in));
         }
         if !answer.is_object() {
             return unavailable(&stored, rejected);
@@ -246,23 +271,23 @@ impl StoredLogin {
         let access = answer["access_token"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(login_required)?;
+            .ok_or_else(|| login_required(&sign_in))?;
         let refresh = answer["refresh_token"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(login_required)?;
+            .ok_or_else(|| login_required(&sign_in))?;
         crate::auth::Auth::header(access)?;
         let expires = answer
             .get("expires_in")
             .map_or(Some(3600), Value::as_u64)
             .filter(|seconds| *seconds > 0 && *seconds <= i64::MAX as u64)
-            .ok_or_else(login_required)?;
+            .ok_or_else(|| login_required(&sign_in))?;
         stored["access_token"] = access.into();
         stored["refresh_token"] = refresh.into();
         stored["expires_at"] = serde_json::json!(now() + expires as f64);
         stored["marked"] = serde_json::json!(marked || stored["marked"].as_bool() == Some(true));
         data["profiles"][&self.profile] = stored;
-        write(&self.path, &data, &lock, &claim)?;
+        write(&self.path, &data, &lock, &claim, &sign_in)?;
         Ok(access.to_owned())
     }
 
@@ -271,7 +296,7 @@ impl StoredLogin {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || login.obtain(rejected.as_deref()))
                 .await
-                .map_err(|_| login_required())?
+                .map_err(|_| login_required(&self.sign_in()))?
         })
     }
 }
@@ -314,36 +339,38 @@ pub(crate) fn same_server(a: &str, b: &str) -> bool {
     };
     a.origin() == b.origin() && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
 }
-fn read(path: &Path) -> Result<Value, Error> {
-    let data: Value = serde_json::from_slice(&fs::read(path).map_err(|_| login_required())?)
-        .map_err(|_| login_required())?;
+// `sign_in` is the `loom login` an error of `read`, `entry` or `write` advises.
+fn read(path: &Path, sign_in: &str) -> Result<Value, Error> {
+    let data: Value = serde_json::from_slice(&fs::read(path).map_err(|_| login_required(sign_in))?)
+        .map_err(|_| login_required(sign_in))?;
     if !data["profiles"].is_object() {
-        return Err(login_required());
+        return Err(login_required(sign_in));
     }
     Ok(data)
 }
-fn entry<'a>(data: &'a Value, profile: &str) -> Result<&'a Value, Error> {
+fn entry<'a>(data: &'a Value, profile: &str, sign_in: &str) -> Result<&'a Value, Error> {
     data["profiles"]
         .get(profile)
         .filter(|e| e.is_object())
-        .ok_or_else(login_required)
+        .ok_or_else(|| login_required(sign_in))
 }
 fn write(
     path: &Path,
     data: &Value,
     lock: &CredentialLock,
     claim: &WriteClaim,
+    sign_in: &str,
 ) -> Result<(), Error> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| save_failed())?;
-    serde_json::to_writer(&mut tmp, data).map_err(|_| save_failed())?;
-    tmp.flush().map_err(|_| save_failed())?;
-    tmp.as_file().sync_all().map_err(|_| save_failed())?;
-    lock.validate_write(claim)?;
-    tmp.persist(path).map_err(|_| save_failed())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| save_failed(sign_in))?;
+    serde_json::to_writer(&mut tmp, data).map_err(|_| save_failed(sign_in))?;
+    tmp.flush().map_err(|_| save_failed(sign_in))?;
+    tmp.as_file().sync_all().map_err(|_| save_failed(sign_in))?;
+    lock.validate_write(claim, sign_in)?;
+    tmp.persist(path).map_err(|_| save_failed(sign_in))?;
     Ok(())
 }
 fn now() -> f64 {
@@ -360,10 +387,68 @@ fn left(deadline: Instant, seconds: u64) -> Result<Duration, Error> {
         Ok(remaining.min(Duration::from_secs(seconds)))
     }
 }
-fn login_required() -> Error {
+fn login_required(sign_in: &str) -> Error {
     Error::Credentials {
-        message: "login session is unavailable; run `loom login` again".into(),
+        message: format!("login session is unavailable; run `{sign_in}` again"),
         retryable: false,
+    }
+}
+
+/// What a sign-in line shows for a server address it does not repeat.
+const SERVER_PLACEHOLDER: &str = "<server-url>";
+
+/// The `loom login` that signs `profile` in at `server`, as an error names it:
+/// `loom login --server <address> --profile <profile>`, one line a POSIX shell splits
+/// back into those words. The profile is always named: the shell that runs the line
+/// need not hold this process's `LOOM_PROFILE`. Without a server, where the client
+/// holds none, the line names the profile alone. The address is repeated as given
+/// when `validate_server` accepts it and it holds no `@`; no part of any other
+/// address is in the line.
+pub(crate) fn login_command(profile: &str, server: Option<&str>) -> String {
+    let mut words = vec!["loom".to_owned(), "login".to_owned()];
+    // One word when the value begins with `-`, which as a word of its own a parser
+    // reads as an option.
+    let mut option = |flag: &str, value: &str| {
+        if value.starts_with('-') {
+            words.push(format!("{flag}={value}"));
+        } else {
+            words.extend([flag.to_owned(), value.to_owned()]);
+        }
+    };
+    if let Some(server) = server.filter(|server| !server.is_empty()) {
+        let accepted = validate_server(server).is_ok() && !server.contains('@');
+        let shown = if accepted { server } else { SERVER_PLACEHOLDER };
+        option("--server", shown);
+    }
+    option("--profile", profile);
+    let line = words
+        .iter()
+        .map(|word| shell_word(word))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut shown = String::with_capacity(line.len());
+    for c in line.chars() {
+        match c {
+            c if crate::client::printable(c) => shown.push(c),
+            '\n' => shown.push_str("\\n"),
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            c if (c as u32) < 0x100 => shown.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x1_0000 => shown.push_str(&format!("\\u{:04x}", c as u32)),
+            c => shown.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    shown
+}
+
+/// `word` as a POSIX shell reads it back: bare when it holds only characters a shell
+/// reads as themselves, else between single quotes.
+fn shell_word(word: &str) -> String {
+    let bare = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if !word.is_empty() && word.chars().all(bare) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r#"'"'"'"#))
     }
 }
 fn refresh_failed() -> Error {
@@ -391,8 +476,10 @@ fn usable_access<'a>(stored: &'a Value, rejected: Option<&str>, margin: f64) -> 
         None
     }
 }
-fn save_failed() -> Error {
-    Error::Configuration("cannot save login credentials; run `loom login` again".into())
+fn save_failed(sign_in: &str) -> Error {
+    Error::Configuration(format!(
+        "cannot save login credentials; run `{sign_in}` again"
+    ))
 }
 
 #[cfg(test)]
@@ -413,10 +500,69 @@ mod tests {
         (dir, login)
     }
 
+    /// Every row of the table the Loom clients share answers its `login_rust` where the
+    /// row holds one, else its `login`. The file is read at run time from the
+    /// repository, and a missing or short file fails.
+    #[test]
+    fn the_sign_in_line_is_the_shared_tables_row() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/sign_in_commands.json"
+        );
+        let raw = fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let table: Value = serde_json::from_slice(&raw).expect("the sign-in table");
+        let rows = table["rows"].as_array().expect("the table's rows");
+        assert!(rows.len() >= 16, "the table holds {} rows", rows.len());
+        for row in rows {
+            let name = row["name"].as_str().expect("a row's name");
+            let profile = row["profile"].as_str().expect("a row's profile");
+            let expected = row
+                .get("login_rust")
+                .unwrap_or(&row["login"])
+                .as_str()
+                .expect("a row's line");
+            assert_eq!(
+                login_command(profile, row["server"].as_str()),
+                expected,
+                "{name}"
+            );
+        }
+        let placeholder = "loom login --server '<server-url>' --profile default";
+        for (profile, server, line) in [
+            // Repeated as given, not in the URL parser's form.
+            (
+                "work",
+                "https://EXAMPLE.org:443/base/",
+                "loom login --server https://EXAMPLE.org:443/base/ --profile work",
+            ),
+            ("default", "ftp://loom.example/base", placeholder),
+            ("default", "https://loom.example?", placeholder),
+        ] {
+            assert_eq!(login_command(profile, Some(server)), line, "{server}");
+        }
+    }
+
+    #[test]
+    fn a_login_built_for_a_refused_address_names_no_part_of_it() {
+        let (_dir, login) = fixture(3600.0);
+        let server = "https://ci:made-up@loom.example/base?key=word";
+        let error = StoredLogin::load(login.path.clone(), "absent".into(), Some(server))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "credential error: login session is unavailable; \
+             run `loom login --server '<server-url>' --profile absent` again"
+        );
+        for part in ["ci:made-up", "loom.example", "key=word"] {
+            assert!(!error.contains(part), "{part}");
+        }
+    }
+
     #[test]
     fn discovery_binds_checked_snapshot_not_replaced_file() {
         let (_dir, login) = fixture(3600.0);
-        let checked = read(&login.path).unwrap();
+        let checked = read(&login.path, "").unwrap();
         assert!(same_server(
             checked["profiles"]["test"]["server"].as_str().unwrap(),
             login.server()
@@ -430,6 +576,7 @@ mod tests {
             login.path.clone(),
             "test".into(),
             &checked["profiles"]["test"],
+            "",
         )
         .unwrap();
         assert_eq!(discovered.server(), "https://example.test");
@@ -488,7 +635,7 @@ mod tests {
     #[test]
     fn binding_error_precedes_refresh_lock_contention() {
         let (dir, login) = fixture(30.0);
-        let mut data = read(&login.path).unwrap();
+        let mut data = read(&login.path, "").unwrap();
         data["profiles"]["test"]["server"] = "https://other.test".into();
         fs::write(&login.path, serde_json::to_vec(&data).unwrap()).unwrap();
         let _holder =

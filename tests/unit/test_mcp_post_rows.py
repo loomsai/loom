@@ -12,12 +12,12 @@ import pytest
 
 import server.observability.budgets as budgets
 import server.transport._common as common
-from server.core import idempotency
+from server.core import idempotency, request_work
 from server.transport import post_rows
 
 
 def _op(**kw: Any) -> SimpleNamespace:
-    fields = {"audit_subject": None, "audit_namespace": None, **kw}
+    fields = {"audit_subject": None, "audit_namespace": None, "row_scoped": False, **kw}
     return SimpleNamespace(
         name="memory.set", budget_p99_ms=10, audit=True, idempotent=True, **fields
     )
@@ -37,7 +37,8 @@ def _call(**kw: Any) -> None:
         replay_headers={"X-Loom-Transport": "mcp"},
     )
     args.update(kw)
-    asyncio.run(post_rows.post_handler_rows(_op(), transport="mcp", **args))
+    op = args.pop("op", None) or _op()
+    asyncio.run(post_rows.post_handler_rows(op, transport="mcp", **args))
 
 
 @pytest.fixture()
@@ -71,6 +72,49 @@ def test_the_three_rows_go_out_in_one_round(writes: SimpleNamespace) -> None:
 def test_under_budget_and_without_a_key_only_the_audit_row(writes: SimpleNamespace) -> None:
     _call(elapsed_ms=1, idem=(None, None))
     assert writes.rows == ["audit"]
+
+
+def test_the_stored_answer_of_a_call_by_id_records_the_namespace_its_handler_noted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the idempotency row of a served call to an op addressed by a row's id
+    records another namespace than the one its handler's check noted, or anything but "-"
+    where no check noted one; or when the row of an op that names its namespace records
+    a namespace."""
+    recorded: list[str] = []
+
+    async def _store(**kw: Any) -> None:
+        recorded.append(kw["row_namespace"])
+
+    async def _ok(**_: Any) -> None:
+        return None
+
+    async def _served(op: SimpleNamespace, noted: str | None) -> None:
+        request_work.begin()
+        if noted is not None:
+            request_work.note_row_namespace("o", noted)
+        await post_rows.post_handler_rows(
+            op,
+            transport="mcp",
+            request_id="r",
+            org="o",
+            namespace="-",
+            agent="a",
+            actor="human:x",
+            input_obj=SimpleNamespace(model_dump=lambda mode: {"org": "o"}),
+            elapsed_ms=1,
+            response_body={"ok": True},
+            idem=(idempotency.Scope(key="k", org="o", subject="x"), "h"),
+            replay_headers={},
+        )
+
+    monkeypatch.setattr(budgets, "effective_budget_ms", lambda op, b: b)
+    monkeypatch.setattr(common, "emit_op_audit", _ok)
+    monkeypatch.setattr(idempotency, "store", _store)
+    asyncio.run(_served(_op(row_scoped=True), "team"))
+    asyncio.run(_served(_op(row_scoped=True), None))
+    asyncio.run(_served(_op(), "team"))
+    assert recorded == ["team", "-", ""]
 
 
 def test_a_failing_row_is_logged_not_raised(monkeypatch: pytest.MonkeyPatch, caplog) -> None:

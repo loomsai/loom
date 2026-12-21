@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from server.core.errors import ValidationError, caller_text
-from server.llm import customer
+from server.llm import customer, endpoint_posture
 from server.observability import degradations
 from server.settings import settings
 from server.tracker.api.models import (
@@ -20,7 +20,8 @@ from server.tracker.api.models import (
 from server.tracker.app import common
 from server.tracker.app import source as tsource
 from server.tracker.app.handlers import links_record
-from server.tracker.domain.errors import TrackerUnavailable
+from server.tracker.domain.contract import REL_DUPLICATE_OF, REL_REFERENCES
+from server.tracker.domain.errors import AudienceRequired, TrackerUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +33,12 @@ async def handle_tracker_similar(input: TrackerSimilarInput) -> TrackerSimilarOu
     """A search addressed to a repository reads every tracker linked to it. `issue_number`
     is the PRIMARY tracker's number (the repository's), so the other trackers are searched
     by that item's text, never by the same number — `#7` in a help desk is another item."""
-    input = common._with_default_org(input)
     linked = await common.linked_trackers(str(input.org), str(input.namespace))
     if len(linked) <= 1:
         return await _similar_one(input)
     first = await _similar_one(input.model_copy(update={"namespace": linked[0]}))
     text = str(input.text or "")
+    item: dict[str, Any] | None = None
     if int(input.issue_number or 0) > 0:
         try:
             item = await tsource.tracker_source(input.org, linked[0]).similar_item(
@@ -49,12 +50,14 @@ async def handle_tracker_similar(input: TrackerSimilarInput) -> TrackerSimilarOu
             head = f"{item.get('title') or ''}\n{item.get('body') or ''}"
             text = head + (f"\n{text}" if text.strip() else "")
     rest = input.model_copy(update={"issue_number": 0, "text": text})
-    others = await asyncio.gather(
-        *[_similar_one(rest.model_copy(update={"namespace": ns})) for ns in linked[1:]]
-        if text.strip() or rest.frames
-        else [],
-        return_exceptions=True,
-    )
+    # The others' query holds the first tracker's item, judged by that tracker too.
+    with endpoint_posture.carrying([(input.org, linked[0])] if item is not None else []):
+        others = await asyncio.gather(
+            *[_similar_one(rest.model_copy(update={"namespace": ns})) for ns in linked[1:]]
+            if text.strip() or rest.frames
+            else [],
+            return_exceptions=True,
+        )
     return _merge_similar(linked, [first, *others], int(input.top_k))
 
 
@@ -383,15 +386,22 @@ async def _similar_frames_leg(
         if kind == "incident" and not contract.provides(cfg, "core_incidents"):
             status["frames_incident"] = "not_provided"
             continue
-        rows = await src.similar_frames(
-            input.org,
-            input.namespace,
-            kind=kind,
-            frame_tokens=frame_tokens,
-            paths=paths,
-            before=before,
-            exclude=exclude,
-        )
+        try:
+            rows = await src.similar_frames(
+                input.org,
+                input.namespace,
+                kind=kind,
+                frame_tokens=frame_tokens,
+                paths=paths,
+                before=before,
+                exclude=exclude,
+            )
+        except AudienceRequired:
+            if kind != "incident":
+                raise
+            # an audience that does not reach the incidents keeps the issues scored
+            status["frames_incident"] = "not_provided"
+            continue
         for r in rows:
             hits = list(r.get("frame_hits") or [])
             hits += [False] * (len(q.frames) - len(hits))
@@ -530,7 +540,10 @@ async def _vector_query(
     text = embed_text(title, body, body_chars=int(settings.tracker_embed_body_chars))
     if not text.strip():
         return None, 0
-    vector = await get_embedder().embed(text)
+    # An item's text is the tracker's, which a code namespace's binding makes another
+    # namespace than the request's; a pasted text is the caller's own.
+    with endpoint_posture.carrying([(input.org, input.namespace)] if item is not None else []):
+        vector = await get_embedder().embed(text)
     return vector, len(vector)
 
 
@@ -631,7 +644,7 @@ async def _similar_record(
     item: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """The relation the tracker graph already records between the query item and
-    a candidate — `duplicate_of` | `related_to` | `fixed_by` — so a caller
+    a candidate — `duplicate_of` | `references` | `fixed_by` — so a caller
     can tell "this IS the same issue" from "this is the same pattern"; the leg's job stays
     recall, the verdict is the caller's. Reuses the `duplicates_of` and `fixes` readers;
     only an `issue_number` query has an anchor to read from."""
@@ -650,7 +663,7 @@ async def _similar_record(
     rel: dict[str, str] = {}
     for edge in edges:
         sid, kind = str(edge.get("source_id") or ""), str(edge.get("rel_type") or "")
-        if sid and kind in ("duplicate_of", "related_to") and rel.get(sid) != "duplicate_of":
+        if sid and kind in (REL_DUPLICATE_OF, REL_REFERENCES) and rel.get(sid) != REL_DUPLICATE_OF:
             rel[sid] = kind
     from server.tracker.domain.namespaces import ref_of
 

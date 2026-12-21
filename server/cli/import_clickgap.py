@@ -171,10 +171,13 @@ def _clickgap_canon_name(name: str) -> str:
 
 
 async def _clickgap_embed_texts(embedder: Any, texts: list[str]) -> list[list[float]]:
-    many = getattr(embedder, "embed_many", None)
-    if many is not None:
-        return cast("list[list[float]]", await many(texts))
-    return [await embedder.embed(t) for t in texts]
+    """Memory vectors, each text cut to the embedder's limit, counted."""
+    from server.embedding.documents import fit_inputs
+
+    return cast(
+        "list[list[float]]",
+        await embedder.embed_many(await fit_inputs(embedder, texts, path="memory")),
+    )
 
 
 def _clickgap_count_source(sdb: sqlite3.Connection, sqlite_path: str) -> dict[str, int] | None:

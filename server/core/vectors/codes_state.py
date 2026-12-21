@@ -331,18 +331,13 @@ async def _has_codec(ch: Any) -> bool | None:
 
 
 async def ensure_probed(ch: Any, *, reread: bool = False) -> None:
-    """Probe what this process has not probed yet: the replica check (does
-    every replica know the setting name) and this module's two facts, those
-    again with `reread`.
+    """Probe this module's two facts if this process has not yet, again with
+    `reread`.
     `CHClient.connect()` calls it, so every process that talks to ClickHouse —
     server, workers, a CLI, a bench importing the services — builds the same
     vector reads; a process that skipped the probe would send every chunk read
     without the codes flag. Never raises."""
-    from server.core.vectors import quantized_setting
-
     try:
-        if quantized_setting.quantized_codes_state() is None:
-            await quantized_setting.probe_vector_search_settings(ch)
         if reread or _state.probed_at is None:
             await probe(ch)
     except Exception as e:  # noqa: BLE001 — a probe must never fail a connect

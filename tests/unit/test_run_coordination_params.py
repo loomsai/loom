@@ -152,6 +152,23 @@ def test_a_failed_slice_raises_its_own_error() -> None:
         asyncio.run(query_all_sliced(ch, "SELECT", {"ids": IDS}, "ids", concurrency=4))
 
 
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_a_slice_past_its_ceiling_raises_and_one_at_it_is_read(concurrency: int) -> None:
+    """Fails when a ceiling is not bound as the statement's limit, or a slice answering
+    more rows than it is returned instead of refused."""
+    widest = max(len(part) for part in chunks(IDS))
+    ch = RecordingCH().on("SELECT", lambda _sql, params: [{"id": v} for v in params["ids"]])
+    read = query_all_sliced(ch, "SELECT", {"ids": IDS}, "ids", ceiling=widest)
+    assert len(asyncio.run(read)) == len(IDS)
+    assert {s.params["lim"] for s in ch.statements()} == {widest + 1}
+    with pytest.raises(RuntimeError, match="more than"):
+        asyncio.run(
+            query_all_sliced(
+                _Slow(), "SELECT", {"ids": IDS}, "ids", concurrency=concurrency, ceiling=widest - 1
+            )
+        )
+
+
 # 5,000 runs of 128-character ids over 20 namespaces of 64 characters: past what one
 # field carries, so a statement that binds the list whole fails here.
 STATE_PAIRS = [

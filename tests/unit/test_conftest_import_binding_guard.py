@@ -160,7 +160,9 @@ def test_a_module_imported_under_a_patch_is_imported_again_with_the_real_names(
     monkeypatch.setenv("PYTHONPATH", str(_REPO))
     pytester.makeconftest(_INNER_CONFTEST)
     pytester.makepyfile(test_inner=_INNER_TESTS)
-    result = pytester.runpytest_subprocess("-p", "no:randomly", "-p", "no:cacheprovider")
+    result = pytester.runpytest_subprocess(
+        "-p", "no:randomly", "-p", "no:cacheprovider", timeout=600
+    )
     result.assert_outcomes(passed=3)
 
 
@@ -180,7 +182,9 @@ def test_a_function_left_in_the_llm_cache_fails_the_test(
         "from tests.unit.conftest import _provider_clients_left_as_found  # noqa: F401\n"
     )
     pytester.makepyfile(test_inner=_PROVIDER_TESTS)
-    result = pytester.runpytest_subprocess("-p", "no:randomly", "-p", "no:cacheprovider")
+    result = pytester.runpytest_subprocess(
+        "-p", "no:randomly", "-p", "no:cacheprovider", timeout=600
+    )
     result.assert_outcomes(passed=1, errors=1)
     result.stdout.fnmatch_lines(["*test double in a provider cache: server.llm.client._cached*"])
 
@@ -207,5 +211,58 @@ def test_a_provider_key_left_installed_is_gone_before_the_next_test(
         "from tests.unit.conftest import _provider_keys_left_empty  # noqa: F401\n"
     )
     pytester.makepyfile(test_inner=_PROVIDER_KEY_TESTS)
-    result = pytester.runpytest_subprocess("-p", "no:randomly", "-p", "no:cacheprovider")
+    result = pytester.runpytest_subprocess(
+        "-p", "no:randomly", "-p", "no:cacheprovider", timeout=600
+    )
     result.assert_outcomes(passed=2)
+
+
+_PASS_TESTS = """
+import pytest
+
+from server.core import org_registry
+from server.workers import pass_context
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _a_pass_bound_for_the_module():
+    # Bound before the guard's own setup for each test, so only the guard's unbinding keeps
+    # it from the tests; checked here at the end, so a guard that does not put it back after
+    # a test errors.
+    ctx = pass_context.begin("m")
+    yield
+    assert pass_context.current() is ctx and org_registry._pass.get()[0] == "m"
+    pass_context.clear()
+
+
+def test_a_pass_left_bound():
+    pass_context.begin("w")
+
+
+def test_a_registry_pass_left_bound():
+    org_registry.begin_pass("r")
+
+
+def test_the_next_test_starts_with_no_pass_bound():
+    assert pass_context.current() is None and org_registry._pass.get() is None
+"""
+
+
+def test_a_pass_left_bound_fails_the_test(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(_REPO))
+    pytester.makeconftest(
+        "from tests.unit.conftest import _pass_context_left_as_found  # noqa: F401\n"
+    )
+    pytester.makepyfile(test_inner=_PASS_TESTS)
+    result = pytester.runpytest_subprocess(
+        "-p", "no:randomly", "-p", "no:cacheprovider", timeout=600
+    )
+    result.assert_outcomes(passed=3, errors=2)
+    result.stdout.fnmatch_lines(
+        [
+            "*test left a pass of 'w' in pass_context and a pass of 'w' in org_registry bound*",
+            "*test left a pass of 'r' in org_registry bound*",
+        ]
+    )

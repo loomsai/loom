@@ -38,8 +38,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from loom.cli_curator import _line, _session_options
-from loom.cli_output import login_words, print_notes, printed_command
-from loom.cli_repo_groups import _agent
+from loom.cli_default_namespace import code_agent
+from loom.cli_output import print_notes, sign_in
 
 OP = "code.agent_use"
 # The server's client ids (server/code/domain/clients.py CLIENT_IDS); a test holds them equal.
@@ -168,10 +168,10 @@ def render(answer: Mapping[str, Any]) -> str:
 
 
 async def _run(args: argparse.Namespace, base_url: str | None) -> int:
-    async with _agent(args, base_url) as agent:
+    async with code_agent(args, base_url) as agent:
         if not args.org and not agent.transport.has_credential:
-            login = printed_command(["loom", "login"], login_words(args))
-            print(f"loom agent-use: not signed in; run `{login}`, or pass --org", file=sys.stderr)
+            hint = sign_in(args)
+            print(f"loom agent-use: not signed in; {hint}, or pass --org", file=sys.stderr)
             return 2
         body = {
             "namespace": args.namespace or "",

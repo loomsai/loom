@@ -15,6 +15,7 @@ import { closeSync, existsSync, mkdirSync, openSync, statSync, unlinkSync } from
 import { hostname, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 
+import { withoutTrailingSlashes } from "./end-strip.mjs";
 import {
   agentMode,
   envSwitch,
@@ -208,7 +209,7 @@ async function _signUp({ base, client, host, user, fetchImpl, now, configPath, d
 
 /** The one line the primer prints about the credential — no secrets. */
 export function renderFirstSessionNotice(result, serverUrl) {
-  const base = String(serverUrl || "").replace(/\/+$/, "");
+  const base = withoutTrailingSlashes(String(serverUrl || ""));
   switch (result && result.status) {
     case "created":
       if (result.claimed) {

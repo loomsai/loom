@@ -14,9 +14,12 @@ import pytest
 
 from server.core.pg_lease import PublicationPending
 from server.knowledge.app import document_removals as app
+from server.knowledge.app import source_governance, source_rules
 from server.knowledge.app.document_state import HeadFacts
 from server.knowledge.app.removal_audit import DEFERRED, REMOVED, address_sha256
-from server.knowledge.domain.removals import NIL_DOC_ID, NoHolds, Removal, deferral_id
+from server.knowledge.domain.removals import NIL_DOC_ID, Decided, NoHolds, Removal, deferral_id
+from server.knowledge.domain.source_rules import Rule, RuleSet, parse_rule
+from server.knowledge.domain.sources import KnowledgeSource
 from server.knowledge.store import document_removals as store
 from server.memory.domain.provenance import pipeline_actor_var
 
@@ -24,6 +27,7 @@ ORG, NS = "acme", "team"
 DOC_A = "11111111-1111-1111-1111-111111111111"
 DOC_B = "22222222-2222-2222-2222-222222222222"
 ACTOR = "worker:knowledge-retention"
+RETENTION, RULE = Decided("retention"), Decided("rule")
 
 
 def _head(doc_id: str = DOC_A, *, deleted: bool = False, tags: Sequence[str] = ()) -> HeadFacts:
@@ -96,7 +100,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
         return {h: rs[0] for h, rs in found.items()}
 
     async def latest(org: str, ns: str, hashes: Sequence[str], **_: Any):
-        found = pick(hashes, lambda r: r["state"] != "cancelled")
+        found = pick(hashes, lambda r: r["kind"] == "privacy" and r["state"] != "cancelled")
         return {h: rs[0] for h, rs in found.items()}
 
     async def removed_records(org: str, ns: str, hashes: Sequence[str], **_: Any):
@@ -146,6 +150,7 @@ async def _remove(uris: Sequence[str], *, held: Any = None, pass_id: str = "p1",
         pass_id=pass_id,
         actor=ACTOR,
         held=held or NoHolds(),
+        decided=kw.pop("decided", RETENTION),
         **kw,
     )
 
@@ -185,6 +190,24 @@ async def test_a_held_document_is_deferred_and_stays(world: _World) -> None:
     assert rec["state"] == "deferred" and rec["hold_ids"] == [7, 9]
     assert world.tombstoned == [(["doc://b"], app.REVIEW_ROUTE, ACTOR)]
     assert [a[0] for a in world.audits] == [REMOVED, DEFERRED]
+
+
+async def test_a_removal_settles_requests_once_with_its_removed_records(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.knowledge.app import removal_requests
+
+    seen: list[list[Removal]] = []
+
+    async def after_removals(org: str, ns: str, removals: Sequence[Removal]) -> int:
+        seen.append(list(removals))
+        return 0
+
+    monkeypatch.setattr(removal_requests, "after_removals", after_removals)
+    world.heads = {"doc://a": _head(), "doc://b": _head(DOC_B)}
+    await _remove(["doc://a", "doc://b"], held=_Holds({"doc://a": (7,)}))
+    ((removed,),) = seen
+    assert (removed.source_uri, removed.state, removed.kind) == ("doc://b", "removed", "privacy")
 
 
 async def test_a_retry_writes_over_its_record(world: _World) -> None:
@@ -232,6 +255,14 @@ async def test_a_removal_takes_a_privacy_cause(world: _World, cause: str) -> Non
         await _remove(["doc://a"], cause=cause)
 
 
+async def test_a_revoked_credential_removes_for_privacy(world: _World) -> None:
+    world.heads = {"doc://a": _head()}
+    result = await _remove(["doc://a"], cause="credential_revoked")
+    assert result.removed == ["doc://a"]
+    (rec,) = world.records("doc://a")
+    assert (rec["kind"], rec["cause"], rec["state"]) == ("privacy", "credential_revoked", "removed")
+
+
 async def test_a_removal_takes_at_most_its_addresses(world: _World) -> None:
     with pytest.raises(ValueError):
         await _remove([f"doc://{i}" for i in range(app.MAX_ADDRESSES + 1)])
@@ -243,11 +274,25 @@ async def test_candidates_are_counted_once_and_cancelled_with_their_change(
 ) -> None:
     world.heads = {"doc://a": _head(), "doc://b": _head()}
     n = await app.record_candidates(
-        ORG, NS, ["doc://a", "doc://b"], cause="rule", source=None, change_id="c1", deletes_at=None
+        ORG,
+        NS,
+        ["doc://a", "doc://b"],
+        cause="rule",
+        source=None,
+        change_id="c1",
+        deletes_at=None,
+        decided=RULE,
     )
     assert n == 2
     again = await app.record_candidates(
-        ORG, NS, ["doc://a"], cause="rule", source=None, change_id="c2", deletes_at=None
+        ORG,
+        NS,
+        ["doc://a"],
+        cause="rule",
+        source=None,
+        change_id="c2",
+        deletes_at=None,
+        decided=RULE,
     )
     assert again == 0  # an open record of the cause stands
     await _remove(["doc://b"], cause="rule", change_id="c1")
@@ -257,6 +302,94 @@ async def test_candidates_are_counted_once_and_cancelled_with_their_change(
         "doc://b": "removed",
     }
     assert await app.removal_of(ORG, NS, "doc://a") is None
+
+
+async def test_a_held_rule_match_is_deferred_under_its_rule_and_removed_at_release(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a rule's deferral keeps the rule id of the candidate it writes over
+    (another rule's, or none): the release would cancel it while its rule is active, and
+    the swept rule never deletes it."""
+    world.heads = {"doc://a": _head(), "doc://b": _head()}
+    for uri, change_id, rule_id in (("doc://a", "pc_2", "r_3"), ("doc://b", "pc_1", "r_1")):
+        await app.record_candidates(
+            ORG,
+            NS,
+            [uri],
+            cause="rule",
+            source=None,
+            change_id=change_id,
+            deletes_at=None,
+            decided=RULE,
+            rule_id=rule_id,
+        )
+    assert {r["source_uri"]: r["rule_id"] for r in world.rows.values()} == {
+        "doc://a": "r_3",
+        "doc://b": "r_1",  # another rule's pending change
+    }
+    held = _Holds({"doc://a": (7,), "doc://b": (7,)})
+    await _remove(["doc://a", "doc://b"], cause="rule", rule_id="r_3", held=held)
+    deferred = [await app.removal_of(ORG, NS, u) for u in ("doc://a", "doc://b")]
+    assert [(r.state, r.rule_id) for r in deferred if r] == [("deferred", "r_3")] * 2
+
+    kind, value, keys = parse_rule("recording", "title_contains", {"text": "salary"}, "")
+
+    async def rules_of(src: KnowledgeSource) -> RuleSet:
+        return RuleSet((Rule("r_3", kind, value, keys, "", "", datetime.now(UTC)),))
+
+    monkeypatch.setattr(source_rules, "rules_of", rules_of)
+    src = KnowledgeSource(org=ORG, namespace=NS, name="tracker", kind="recording", source_id="s-1")
+    verdicts = await source_governance.rule_verdicts(src, [r for r in deferred if r])
+    assert set(verdicts.values()) == {"remove"}
+
+
+@pytest.mark.parametrize(("stored", "want"), [("rule", "rule"), ("", "retention")])
+async def test_a_removal_written_over_a_record_keeps_how_it_was_decided(
+    world: _World, stored: str, want: str
+) -> None:
+    """Fails when a removal written over a candidate replaces the mechanism the
+    candidate names, or leaves one that names none (written before records named one)
+    without the removal's own."""
+    world.heads = {"doc://a": _head()}
+    await app.record_candidates(
+        ORG,
+        NS,
+        ["doc://a"],
+        cause="rule",
+        source=None,
+        change_id="c1",
+        deletes_at=None,
+        decided=RULE,
+    )
+    (candidate,) = world.records("doc://a")
+    candidate["mechanism"] = stored
+    await _remove(["doc://a"], cause="rule", change_id="c1", decided=RETENTION)
+    (rec,) = world.records("doc://a")
+    assert (rec["removal_id"], rec["state"]) == (candidate["removal_id"], "removed")
+    assert rec["mechanism"] == want
+
+
+@pytest.mark.retirement_records
+async def test_a_pass_s_retirement_never_writes_over_its_privacy_removal(world: _World) -> None:
+    """Fails when one pass's retirement record of an address takes the key of the privacy
+    record the pass wrote there: the retirement's candidate would hide the privacy
+    removal the purge reads."""
+    world.heads = {"doc://a": _head()}
+    await _remove(["doc://a"], pass_id="p1")
+    await app.record_retiring(
+        ORG,
+        NS,
+        ["doc://a"],
+        cause="store_retired",
+        source_name="tracker",
+        pass_id="p1",
+        actor=ACTOR,
+        decided=Decided("lookup"),
+    )
+    records = {r["kind"]: (r["removal_id"], r["state"]) for r in world.records("doc://a")}
+    assert records.keys() == {"privacy", "restorable"}
+    assert records["privacy"][1] == "removed"
+    assert records["privacy"][0] != records["restorable"][0]
 
 
 async def test_set_state_keeps_to_the_transitions(world: _World) -> None:
@@ -290,6 +423,7 @@ async def test_a_restorable_deferral_is_one_record_per_cause(world: _World) -> N
             source_name="tracker",
             pass_id="p",
             actor=ACTOR,
+            decided=Decided("source_removed"),
         )
         assert n == 1
     (rec,) = world.records("doc://a")
@@ -301,7 +435,14 @@ async def test_a_restorable_deferral_is_one_record_per_cause(world: _World) -> N
     assert [a[0] for a in world.audits] == [DEFERRED, DEFERRED]
     with pytest.raises(ValueError):
         await app.defer_restorable(
-            ORG, NS, {"doc://a": (4,)}, cause="retention", source_name="t", pass_id="p", actor=ACTOR
+            ORG,
+            NS,
+            {"doc://a": (4,)},
+            cause="retention",
+            source_name="t",
+            pass_id="p",
+            actor=ACTOR,
+            decided=RETENTION,
         )
 
 

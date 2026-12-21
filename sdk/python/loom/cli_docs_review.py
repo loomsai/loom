@@ -529,12 +529,13 @@ async def _address(args: argparse.Namespace, agent: Agent, cmd: str) -> tuple[st
         )
         return namespace, source_uri, await _whole_id(agent, namespace, source_uri, args, cmd)
     listed = [
-        *((r["namespace"], r["source_uri"], r["draft_id"]) for r in _saved(agent)),
+        *((r["namespace"], r["source_uri"], r["draft_id"], agent.org) for r in _saved(agent)),
         *_stale_drafts(agent),
     ]
     known = sorted({hit for hit in listed if hit[2].startswith(args.draft_id)})
     if len(known) == 1:
-        return known[0]
+        namespace, source_uri, draft_id, agent.org = known[0]
+        return namespace, source_uri, draft_id
     warn("cli.diff_needs_uri", cmd=cmd)
     raise Stop(EXIT_FAILED)
 
@@ -569,17 +570,14 @@ def _saved(agent: Agent) -> list[DraftsListingRow]:
     return list(listing.get("rows") or [])
 
 
-def _stale_drafts(agent: Agent) -> list[tuple[str, str, str]]:
-    """(namespace, source_uri, draft_id) of each open draft the saved stale listing named."""
+def _stale_drafts(agent: Agent) -> list[tuple[str, str, str, str]]:
+    """(namespace, source_uri, draft_id, org) of each open draft the saved stale listing
+    this run reads named (`cli_docs_marks.saved_listing`)."""
     from loom import cli_docs_marks
 
-    listing = _load(cli_docs_marks.STALE_LISTING_FILE)
-    if listing.get("server") != agent.transport.base_url or listing.get("org") != agent.org:
-        return []
+    rows, org = cli_docs_marks.saved_listing(agent.transport.base_url, agent.org)
     return [
-        (r["namespace"], r["source_uri"], d)
-        for r in listing.get("rows") or []
-        for d in r.get("draft_ids") or []
+        (r["namespace"], r["source_uri"], d, org) for r in rows for d in r.get("draft_ids") or []
     ]
 
 
@@ -698,7 +696,7 @@ async def _set_rules(
 ) -> dict[str, Any]:
     """Store `fields` of the document rules: a collection's through
     collection.document_rules_set, a namespace's through namespace.register with its
-    stored owner and tags (a register replaces the tags whole)."""
+    stored owner and tags."""
     if namespace.startswith(COLLECTION_PREFIX):
         body = {"namespace": namespace, **fields, "client_channel": "cli"}
         answer: dict[str, Any] = await agent.call("collection.document_rules_set", body)

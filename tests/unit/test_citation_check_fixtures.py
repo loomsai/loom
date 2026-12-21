@@ -39,12 +39,13 @@ from server.knowledge.domain.extract import parse_artifact, structural
 from tests.fixtures.office_files import docx, pdf, pptx, slide, sp, wp
 from tests.fixtures.parquet_files import parquet
 from tests.fixtures.xlsx_files import cell, sheet, workbook
+from tests.unit.embedder_tokens import window_spec
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "knowledge"
 PAGE = Path(__file__).resolve().parents[2] / "docs" / "features" / "knowledge.md"
-# The default chunk size and stride, and a window small enough that chunk edges cut
+# The default window and stride share, and the smallest window, at which chunk edges cut
 # these short files mid-line.
-WINDOWS = ((1500, 1230), (120, 90))
+WINDOWS = ((400, 0.82), (32, 0.75))
 SPANS_PER_CHUNK = 12
 MAX_SPAN_CHARS = 200
 SEED = 7
@@ -114,12 +115,12 @@ def _cut(name: str, raw: bytes) -> Iterator[tuple[str, str, str, list[str]]]:
     and at each window: a format read from its bytes has the extracted path alone."""
     artifact = extract(raw, name)
     parsed = parse_artifact(artifact.to_json(), fmt=artifact.format, max_bytes=1 << 30)
-    for size, stride in WINDOWS:
+    for budget, share in WINDOWS:
         if artifact.format not in BINARY_PARSED:
             content = raw.decode("utf-8")
-            plain = chunk_document(content, size=size, stride=stride)
+            plain = chunk_document(content, spec=window_spec(budget, share))
             yield artifact.format, "text", content, [c.text for c in plain]
-        cut = structural.chunk_artifact(parsed, size=size, stride=stride)
+        cut = structural.chunk_artifact(parsed, spec=window_spec(budget, share))
         yield artifact.format, "extracted", render_text(parsed).content, [c.text for c in cut]
 
 
@@ -248,16 +249,28 @@ def _joins(a: str, b: str) -> bool:
     return all(c.isalnum() or c == "_" for c in (a, b)) and bool(a) and bool(b)
 
 
+class _CharCounter:
+    """A tokenizer whose every character is a token, as one counts a dense text in
+    pieces of words."""
+
+    model_name = "char-test"
+    max_input_tokens = None
+
+    def count_tokens(self, text: str) -> int:
+        return len(text)
+
+
 def test_a_quote_that_takes_in_a_word_a_chunk_edge_cut_is_the_known_miss() -> None:
-    """A chunk is a window of characters, so it can start or end inside a word. A quote
-    that takes in that piece of a word is not the document's words, and the matcher says
-    its characters are there (the answer's `partial_word`); the same quote without the
-    piece is found."""
+    """A window ends at a boundary near the longest end that fits, but where none stands
+    within reach it starts or ends inside a word. A quote that takes in that piece of a
+    word is not the document's words, and the matcher says its characters are there (the
+    answer's `partial_word`); the same quote without the piece is found."""
     edges = cut = 0
+    spec = window_spec(WINDOWS[1][0], WINDOWS[1][1], counter=_CharCounter())
     for file in sorted(FIXTURES.iterdir()):
         content = file.read_text(encoding="utf-8")
         compared = compared_text(content)
-        for chunk in chunk_document(content, size=WINDOWS[1][0], stride=WINDOWS[1][1]):
+        for chunk in chunk_document(content, spec=spec):
             words = [m.span() for m in _WORD.finditer(chunk.text)]
             end = chunk.char_start + len(chunk.text)
             for at_start in (True, False):
@@ -279,7 +292,7 @@ def test_a_quote_that_takes_in_a_word_a_chunk_edge_cut_is_the_known_miss() -> No
                 cut += 1
                 assert locate_each(compared, [with_piece]) == [("", True)], with_piece
                 assert _token(compared, without), without
-    print(f"\nchunk edges at a {WINDOWS[1][0]}-character window: {edges}, inside a word: {cut}")
+    print(f"\nchunk edges at a {WINDOWS[1][0]}-token window: {edges}, inside a word: {cut}")
     assert cut, "no chunk edge of the fixtures falls inside a word"
 
 

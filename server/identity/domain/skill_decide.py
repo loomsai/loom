@@ -11,7 +11,7 @@ I/O.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -158,13 +158,67 @@ def names_other_evidence(state: SkillState, entries: Iterable[Entry]) -> bool:
 
 def no_publisher(sign_in_required: bool, other_admin_grants: int) -> str:
     """Why a draft may have nobody to publish it; empty when someone may. A publish
-    needs a person: without sign-in no caller is one. With it, it needs an
-    administrator who saved no part of the revision: `other_admin_grants` counts the
-    live admin grants of the namespace that name nobody who did. The code is a hint
+    needs a person: without sign-in a call without a token is none. Else it needs an
+    administrator: `other_admin_grants` counts the live admin grants of the namespace
+    that name someone who may publish it other than the caller. The code is a hint
     read from grants: `planned` and the reviewer rule alone decide a publish."""
     if not sign_in_required:
         return SIGN_IN_OFF
     return "" if other_admin_grants else NO_OTHER_ADMIN
+
+
+# Where a person publishes: `skill.decide` is no tool of an agent's connection.
+_WHERE = "from the dashboard, the CLI or an SDK; an agent's tool connection does not publish"
+
+
+def _either(names: Sequence[str], more: bool, namespace: str) -> str:
+    """`a`, `a or b`, `a, b or c`, or with `more` `a, b, c or another administrator of
+    <namespace>`."""
+    listed = [*names, f"another administrator of {namespace}"] if more else list(names)
+    if len(listed) == 1:
+        return listed[0]
+    return f"{', '.join(listed[:-1])} or {listed[-1]}"
+
+
+def draft_next(
+    namespace: str,
+    *,
+    code: str,
+    self_publish: bool,
+    publishers: Sequence[str],
+    more: bool,
+    agent: bool = False,
+) -> str:
+    """What happens to a draft a call stored, in two sentences: it is not served, and who
+    may publish it, from the hint (`no_publisher`, `self_publish`, `publishers`). Over an
+    agent's tool connection, or with a token that is not the person's own (`agent`), a
+    self-publish is left to the person: that call is not theirs to publish from, and an
+    agent may have sent it."""
+    saved = "The draft is not served until it is published."
+    if code == SIGN_IN_OFF:
+        return (
+            "The draft is not served, and nobody can publish it without a token: the "
+            "server runs without sign-in, so a call without one is no person."
+        )
+    if self_publish and agent:
+        return (
+            f"{saved} The person whose token saved it may publish it themselves, from the "
+            "dashboard, the CLI or an SDK, after reading it: tell them, and do not publish "
+            "it for them."
+        )
+    if self_publish:
+        return f"{saved} You may publish it yourself {_WHERE}."
+    if publishers:
+        return f"{saved} {_either(publishers, more, namespace)} can publish it {_WHERE}."
+    if code == NO_OTHER_ADMIN:
+        return (
+            f"{saved} No other administrator of {namespace} holds a grant, so it may have "
+            "nobody to publish it: grant the admin role to a second person. Until then, an "
+            "org administrator, or a person whose token carries the admin role, can "
+            "publish it if they saved no part of it or the namespace does not require "
+            "independent review."
+        )
+    return f"{saved} An administrator of {namespace} publishes it {_WHERE}."
 
 
 def matching(reviewers: set[str], contributors: Iterable[str]) -> list[str]:

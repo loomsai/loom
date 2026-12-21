@@ -1,0 +1,43 @@
+{
+  "corpora": [
+    {
+      "name": "encyclopedia-1536",
+      "model": "text-embedding-3-large",
+      "dims": 1536,
+      "rows": 1000000,
+      "columns": {
+        "id": "_id",
+        "text": "text",
+        "embedding": "text-embedding-3-large-1536-embedding"
+      },
+      "files": {
+        "train-00000-of-00026.parquet": "27519d7104c8ac6d0f51ac18e8ac23b29d67cbab8465bc3302b458ca3dcbbb78",
+        "train-00001-of-00026.parquet": "26c2339d6318674a8e12cb95efc09bc7447fe87513f52dcd40155af74f6389a3",
+        "train-00002-of-00026.parquet": "16ff6f597d91ee684054b49397c3ada56e71b2acc9a37b8868531c9c500a76b6",
+        "train-00003-of-00026.parquet": "5f1cbe4a09d30a14751c01be7c194daa1110b1d0bd56e448d3a4bec54c03989c",
+        "train-00004-of-00026.parquet": "04f9dc0f796c4e1f46378c3ddb6b9074a0c5c02b6b031b052e53648064baad6f",
+        "train-00005-of-00026.parquet": "3da2f928fcb9f937d7f639d9ce30bdeb2637a4a0c1f3fa30243cbd7245a6b91c",
+        "train-00006-of-00026.parquet": "0e517fa2b51923a8239204a55d99a5d769a320e8b8bb599cb6e596d0f5aef10c",
+        "train-00007-of-00026.parquet": "17c90cb46fcc8ba50243669536bb3c77cdd03c7b50ebff270bbfd9abd9372689",
+        "train-00008-of-00026.parquet": "979928f18cf96e56e89bf6d8eb6925d6d4b68c926030f98fe834719756e6b42b",
+        "train-00009-of-00026.parquet": "b8a0b1d6cb6d5b0695fedcad92d084f38bbc34acfc2d05e682d37f8de713bfe0",
+        "train-00010-of-00026.parquet": "2895564d6ead394a645efe52a1def1f4dd2e2031dc95022a5175bd798bea180f",
+        "train-00011-of-00026.parquet": "49b8ab75cd51d24c47703524367e156797ffc611c9af66904c15d50d8924a577",
+        "train-00012-of-00026.parquet": "9e7029fd89aa73b5d1f313a021dd74b95d3d4147aad24fe7c9d67a1a4e6388c3",
+        "train-00013-of-00026.parquet": "9f5a07500685aaf132e671d567ef4f55a0683ea9f5eaacea264d989d199efc86",
+        "train-00014-of-00026.parquet": "25d6f7d53249f78684905447260d6b2b3dd9bf082894fe43573bb32a504acaff",
+        "train-00015-of-00026.parquet": "3fadbc6ad6305aff16680a78d16921e37d3d5c919b7b13fe5c3172cfa353816e",
+        "train-00016-of-00026.parquet": "2ae041eb77327e8e1df2d3b541f105a71448ccaa9b4c1f5c47f649fa8aa0e297",
+        "train-00017-of-00026.parquet": "b0603494c3738ba86f33bdf36b6fe7611ca26cd4705a24e08335b3a21532ea4d",
+        "train-00018-of-00026.parquet": "713df5db4f4681debede5e659d81887eab8d4aef5bc61f93c20134889f6a1fef",
+        "train-00019-of-00026.parquet": "39a7f069cb8f1cac22e2c94628ad8bac41c15f24c502a9e0e7bfe94e86f15c22",
+        "train-00020-of-00026.parquet": "261cab4224a30c71c35f891435af9e5f9fc864c6d2cb25c25b9abf714a3be2ad",
+        "train-00021-of-00026.parquet": "8f8abbf95bf3a81f1615209fa3b0b53661965a31ada34879ceb8358cdd115749",
+        "train-00022-of-00026.parquet": "75e26dc278da54611eb9cc21d5a90c46bd960ec5fc57ea0084849e96165c01f3",
+        "train-00023-of-00026.parquet": "3ea6b169252e342b3a2e2251fb111dad9dba4c569052f8647d93a735c311fbf3",
+        "train-00024-of-00026.parquet": "78faf63bc2cbef22052724cde4ec88afee7c59b9f570a0a65c914cad8ca154b5",
+        "train-00025-of-00026.parquet": "44b1b03eee0c918b60ad83306f6e0d4384114763dd796540f83a90bb80553fc3"
+      }
+    }
+  ]
+}

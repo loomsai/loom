@@ -1,0 +1,6 @@
+{
+  "outcome": "failed",
+  "probe": "revocation",
+  "rule": "revoked_listed",
+  "enumeration_complete": false
+}

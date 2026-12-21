@@ -128,13 +128,17 @@ def _build_llm_client(provider: str, model: str, *, fake_label: str, warn: str) 
     """Construct a client for (provider, model). Shared by the default and
     per-model-override selectors so the provider/fake/error branch lives once.
     A keyed provider (openai / anthropic) with its API key missing falls back
-    to the fake client (logging `warn`) under `fake_label` — keeps the OSS
-    dev container booting keyless.
+    to the fake client under `fake_label`, logging `warn` where diagnostics are public
+    (`_kept` caches such a client only there) — keeps the OSS dev container booting
+    keyless.
     """
     import logging
 
+    from server.core.diagnostics import public_diagnostics
+
     if provider_key_missing(provider):
-        logging.getLogger(__name__).warning(warn)
+        if public_diagnostics():
+            logging.getLogger(__name__).warning(warn)
         from server.llm.fake import FakeLLMClient
 
         return FakeLLMClient(model=fake_label)
@@ -170,6 +174,25 @@ def _build_llm_client(provider: str, model: str, *, fake_label: str, warn: str) 
     raise ValueError(f"unknown llm provider: {provider!r}")
 
 
+def _kept(*providers: str) -> bool:
+    """Whether a client just built for `providers` may be cached. A keyed provider with no
+    key logs a warning as its client is built (`_build_llm_client`), but not where
+    diagnostics are not public, which drop the line: such a client is built again,
+    uncached, until a call where they are logs it. A client built cleanly is cached
+    wherever it is built."""
+    from server.core.diagnostics import public_diagnostics
+
+    return public_diagnostics() or not any(provider_key_missing(p) for p in providers if p)
+
+
+def _fallback_provider() -> str:
+    """The provider of LOOM_LLM_FALLBACK_MODEL, "" when it names none."""
+    from server.settings import settings
+
+    fallback = settings.llm_fallback_model.strip()
+    return settings.provider_of(fallback) if fallback else ""
+
+
 def get_llm_client() -> LLMClient:
     """Returns the LLM client configured by `settings.llm_provider` — which
     `Settings` has already resolved (explicit value, else
@@ -192,7 +215,10 @@ def get_llm_client() -> LLMClient:
                 "enable real conversation extraction / entity tagging."
             ),
         )
-        _cached = _with_fallback(client, settings.llm_model)
+        built = _with_fallback(client, settings.llm_model)
+        if not _kept(settings.llm_provider, _fallback_provider()):
+            return built
+        _cached = built
     return _cached
 
 
@@ -260,7 +286,10 @@ def get_llm_client_for_model(model: str | None) -> LLMClient:
     wrapped = _wrapped_cache.get(wkey)
     if wrapped is not None:
         return wrapped
-    return _remember(_wrapped_cache, wkey, _with_fallback(_override_client(model), model))
+    built = _with_fallback(_override_client(model), model)
+    if not _kept(settings.provider_of(model), _fallback_provider()):
+        return built
+    return _remember(_wrapped_cache, wkey, built)
 
 
 def get_llm_client_without_fallback(model: str, *, reasoning_effort: str = "") -> LLMClient:
@@ -268,6 +297,16 @@ def get_llm_client_without_fallback(model: str, *, reasoning_effort: str = "") -
     stage whose thresholds were measured on this model, where another model's answer
     would be acted on as if it were this one's. `reasoning_effort` asks an OpenAI
     model for that effort (at least); other providers have no such field."""
+    from server.settings import settings
+
+    if not model.strip():
+        model = settings.llm_model
+
+    if not model.strip():
+        from server.llm.fake import FakeLLMClient
+
+        return FakeLLMClient(model="fake-echo-1")
+
     client = _override_client(model)
     if reasoning_effort and client.provider == "openai":
         from server.llm.openai import OpenAILLMClient
@@ -300,4 +339,6 @@ def _override_client(model: str) -> LLMClient:
             f"back to the fake LLM client for stage override model={model!r}."
         ),
     )
+    if not _kept(provider):
+        return client
     return _remember(_override_cache, key, client)

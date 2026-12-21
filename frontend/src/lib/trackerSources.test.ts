@@ -1,19 +1,29 @@
 import { describe, expect, it } from "vitest";
 import { joinState } from "./joinActions";
 import {
+  audienceOf,
   canAdminister,
+  contractRows,
+  danglingLine,
   FEED_ERROR_TEXT,
   feedErrorText,
   feedProviderLabel,
   feedUnfilled,
   trackerVerbs,
   freshnessOf,
+  idBasisLine,
   mappingProblems,
   namespaceLabel,
   namespaceState,
+  notProvidedRows,
   operatorOwned,
+  samplesLine,
   sortSources,
+  templatesLine,
+  type TemplateReadiness,
+  type TrackerContractReport,
   type TrackerSource,
+  type TrackerSourceCheckResult,
   type TrackerSourceNamespace,
 } from "./trackerSources";
 
@@ -195,14 +205,18 @@ describe("trackerVerbs", () => {
   const admin = { org: "dev", roles: ["admin"] };
 
   it("a writer session holding the grants manages a public tracker", () => {
-    expect(trackerVerbs(source({ namespaces: [pub] }), "dev", writer)).toEqual({ manage: true, reason: "" });
+    expect(trackerVerbs(source({ namespaces: [pub] }), "dev", writer)).toEqual({
+      manage: true,
+      reason: "",
+      audience: [],
+    });
   });
   it("a private namespace needs an admin-role token of the org, whatever the grant", () => {
     const mixed = source({ namespaces: [pub, priv] });
     const v = trackerVerbs(mixed, "dev", writer);
     expect(v.manage).toBe(false);
     expect(v.reason).toMatch(/admin-role token of this org/);
-    expect(trackerVerbs(mixed, "dev", admin)).toEqual({ manage: true, reason: "" });
+    expect(trackerVerbs(mixed, "dev", admin)).toEqual({ manage: true, reason: "", audience: ["tracker-priv"] });
     expect(trackerVerbs(mixed, "dev", { org: "other", roles: ["admin"] }).manage).toBe(false);
     expect(trackerVerbs(mixed, "dev", null).manage).toBe(false);
   });
@@ -219,6 +233,67 @@ describe("trackerVerbs", () => {
       expect(v.manage).toBe(false);
       expect(v.reason).toMatch(/every namespace/);
     }
+  });
+  it("offers a private namespace's audience to its admin, whatever the other namespaces say", () => {
+    const notPub = ns({ namespace: "tracker-pub", member_role: "viewer" });
+    const notPriv = ns({ namespace: "tracker-priv2", classification: "restricted", member_role: "writer" });
+    const v = trackerVerbs(source({ namespaces: [notPub, priv, notPriv] }), "dev", admin);
+    expect(v.manage).toBe(false);
+    expect(v.audience).toEqual(["tracker-priv"]);
+    // admin held without an admin-role token, or no private namespace: none
+    expect(trackerVerbs(source({ namespaces: [notPub, priv] }), "dev", writer).audience).toEqual([]);
+    expect(trackerVerbs(source({ namespaces: [pub] }), "dev", admin).audience).toEqual([]);
+  });
+});
+
+describe("audienceOf", () => {
+  it("reads one entry per line, trimmed and once each, and declares none for two empty fields", () => {
+    expect(audienceOf(" Acme/kj \n\nAcme/kj\nAcme/cases", "fleet\n  ")).toEqual({
+      containers: ["Acme/kj", "Acme/cases"],
+      values: ["fleet"],
+    });
+    expect(audienceOf("", "billing")).toEqual({ containers: [], values: ["billing"] });
+    expect(audienceOf(" \n", "\n")).toBeNull();
+  });
+  it("types a check's audiences as the server sends them", () => {
+    const check: TrackerSourceCheckResult = {
+      name: "kj",
+      database: "loom_tracker",
+      reachable: true,
+      contract: { ok: true, summary: "ok" },
+      audiences: [
+        {
+          namespace: "tracker-priv",
+          declared: false,
+          ok: false,
+          problem: "private namespace tracker-priv declares no audience",
+          containers: 0,
+          values: 0,
+          tables: {},
+          unmatched_containers: [],
+          unmatched_count: 0,
+          notes: [],
+        },
+      ],
+    };
+    expect(check.audiences?.map((a) => [a.namespace, a.ok])).toEqual([["tracker-priv", false]]);
+  });
+});
+
+describe("idBasisLine and danglingLine", () => {
+  it("says what item ids follow, and nothing for a server that does not say", () => {
+    expect(idBasisLine({ id_basis: "upstream_id", id_note: "" })).toBe("ids follow upstream_id");
+    const note = "ids follow source_id; moves need item_aliases";
+    expect(idBasisLine({ id_basis: "source_id", id_note: note })).toBe(note);
+    expect(idBasisLine({})).toBeNull();
+  });
+
+  it("counts the dangling edges by reason, or says why they are unchecked", () => {
+    const d = { sampled: 9, dangling: 2, by_reason: { issue: 1, change: 1 }, note: "" };
+    expect(danglingLine(d)).toBe("dangling edges: 2 of 9 sampled (change 1, issue 1)");
+    expect(danglingLine({ ...d, dangling: 0, by_reason: {} })).toBe("dangling edges: 0 of 9 sampled");
+    const unchecked = { sampled: 0, dangling: 0, by_reason: {}, note: "unchecked: TimeoutError" };
+    expect(danglingLine(unchecked)).toBe("dangling edges: unchecked: TimeoutError");
   });
 });
 
@@ -237,5 +312,103 @@ describe("mappingProblems", () => {
   it("asks for the items table first when it is absent, and nothing for no mapping", () => {
     expect(mappingProblems(null)).toEqual([]);
     expect(mappingProblems({ version: 1, tables: {} })).toEqual(["Pick the table that holds your items."]);
+  });
+});
+
+describe("contractRows", () => {
+  it("says which columns of a present optional table are read another way or as a default", () => {
+    const report: TrackerContractReport = {
+      ok: true,
+      summary: "ok",
+      optional_present: ["core_incidents", "slack_threads"],
+      aliased: { core_incidents: { has_test: "toUInt8(metadata.has_test.:Bool)" } },
+      defaulted: { core_incidents: { url: "''", closed_at: "toDateTime(0)" } },
+    };
+    expect(contractRows(report).filter((r) => !r.required)).toEqual([
+      {
+        table: "core_incidents",
+        required: false,
+        state: "aliased",
+        detail: "optional, present; read another way: has_test; not provided: url, closed_at",
+      },
+      { table: "slack_threads", required: false, state: "ok", detail: "optional, present" },
+    ]);
+  });
+
+  it("says how a present snapshot table's rows are counted", () => {
+    const report: TrackerContractReport = {
+      ok: true,
+      summary: "ok",
+      optional_present: ["component_risk_snapshot", "release_items"],
+      defaulted: { component_risk_snapshot: { bugs_without_test: "0" } },
+      current: { component_risk_snapshot: "latest per component in 7 days" },
+    };
+    expect(contractRows(report).filter((r) => !r.required)).toEqual([
+      {
+        table: "component_risk_snapshot",
+        required: false,
+        state: "aliased",
+        detail: "optional, present; not provided: bugs_without_test; counted: latest per component in 7 days",
+      },
+      { table: "release_items", required: false, state: "ok", detail: "optional, present" },
+    ]);
+  });
+
+  it("tells a refused optional table and the undescribed ones from absent ones", () => {
+    const report: TrackerContractReport = {
+      ok: true,
+      summary: "ok",
+      optional_present: ["release_items"],
+      refused: ["checks"],
+      undescribed: ["component_risk_snapshot", "core_incidents"],
+    };
+    expect(contractRows(report).filter((r) => !r.required)).toEqual([
+      { table: "release_items", required: false, state: "ok", detail: "optional, present" },
+      { table: "checks", required: false, state: "refused", detail: "optional, not read: access refused to this user" },
+      {
+        table: "component_risk_snapshot",
+        required: false,
+        state: "unknown",
+        detail: "optional, not described: reads that need it run",
+      },
+      {
+        table: "core_incidents",
+        required: false,
+        state: "unknown",
+        detail: "optional, not described: reads that need it run",
+      },
+    ]);
+  });
+});
+
+describe("readiness", () => {
+  const row = (over: Partial<TemplateReadiness>): TemplateReadiness => ({
+    template: "item",
+    access: "public",
+    status: "ready",
+    not_provided: [],
+    parts_not_provided: {},
+    when_not_provided: {},
+    inputs: [],
+    ...over,
+  });
+
+  it("lists each template not provided, then each part a ready one leaves out", () => {
+    const rows = [
+      row({ template: "escalation_context", status: "not_provided", not_provided: ["support_cases"] }),
+      row({ template: "incident_context", parts_not_provided: { rca: ["core_incidents.rca_confidence"] } }),
+      row({ template: "flaky", status: "unchecked", parts_not_provided: { x: ["y"] } }),
+      row({}),
+    ];
+    expect(notProvidedRows(rows)).toEqual([
+      { template: "escalation_context", part: "", missing: ["support_cases"] },
+      { template: "incident_context", part: "rca", missing: ["core_incidents.rca_confidence"] },
+    ]);
+    expect(templatesLine(18, 4)).toBe("18 ready · 4 not provided");
+  });
+
+  it("says what each table's sample held", () => {
+    expect(samplesLine({ github_issues: "zero", github_prs: "empty" })).toBe("github_issues zero, github_prs empty");
+    expect(samplesLine(undefined)).toBe("");
   });
 });

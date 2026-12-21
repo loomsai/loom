@@ -244,6 +244,13 @@ async def _linked_scan(
     return out
 
 
+def rows_scope(org: str, tracker_ns: str, rows: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """The trackers whose PRs `rows` hold, read under the caller's grant: the bound one's,
+    and each linked tracker's whose rows `_linked_scan` kept (it names it on the row)."""
+    linked = {str(r["tracker_namespace"]) for r in rows if r.get("tracker_namespace")}
+    return [(org, tracker_ns), *((org, t) for t in sorted(linked))]
+
+
 async def _code_history_rows(
     org: str, ns: str, plan: ScanPlan, *, limit: int
 ) -> list[dict[str, Any]]:

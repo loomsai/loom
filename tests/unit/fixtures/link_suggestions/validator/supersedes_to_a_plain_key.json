@@ -1,0 +1,19 @@
+{
+  "case": "Only a decision at a decision key can retire: a stored row typed decision under another key is left out, since accepting it would retire nothing.",
+  "new_rows": [
+    {"label": "N1", "key": "decision:7c1e0f9a2b4d6e83", "value": "Export from the event stream. This replaces the nightly ledger dump, which we no longer run.", "tags": ["source_role:user"], "kind": "decision", "status": "decided", "stage": "decided"}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "export/nightly-dump", "value": "Export from a nightly dump of the ledger.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "replaces the nightly ledger dump", "reason": "The new decision says the nightly dump is no longer run.", "relation": "supersedes"}
+    ]
+  },
+  "expect": {
+    "kept": [],
+    "drops": {"not_decision_key": 1}
+  }
+}

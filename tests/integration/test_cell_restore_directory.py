@@ -163,8 +163,8 @@ class OfflineClickHouse:
         raise AssertionError(sql)
 
     async def query_all(self, sql, params=None):
-        if "loom.instances" in sql:
-            return []
+        if "loom._provider_participants" in sql:
+            return []  # every process stopped
         if "loom._migrations" in sql:
             from server.core.paths import MIGRATIONS_DIR
             from server.core.schema.migrate import _checksum

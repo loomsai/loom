@@ -34,7 +34,11 @@ from server.tracker.domain.errors import TrackerUnavailable
 from server.tracker.store.source.rows import similar_row
 from tests.unit._tracker_config import tracker_credentials_json, tracker_sources_json
 
+pytestmark = pytest.mark.usefixtures("seed_relations")
+
 ORG, NS, REPO = "clickhouse", "tracker-clickhouse", "ClickHouse/ClickHouse"
+# A standard namespace's item clause, before the statement's own predicate
+SCOPE = "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND "
 T0 = datetime(2026, 8, 31, 14, 38, 18)
 
 
@@ -49,11 +53,10 @@ def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
     hd.reset_fit_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG, raising=False)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{NS}"}}'),
+        tracker_sources_json(f'{{"{REPO}": "{NS}"}}', org=ORG),
         raising=False,
     )
     monkeypatch.setattr(
@@ -604,7 +607,7 @@ async def test_empty_draft_is_refused_after_the_gate_and_an_outage_is_named(monk
 
 
 @pytest.mark.asyncio
-async def test_a_recorded_related_to_is_never_promoted_to_duplicate(monkeypatch) -> None:
+async def test_a_recorded_references_link_is_never_promoted_to_duplicate(monkeypatch) -> None:
     s = _Src()
     s.items[119601] = {
         "kind": "issue",
@@ -617,7 +620,7 @@ async def test_a_recorded_related_to_is_never_promoted_to_duplicate(monkeypatch)
         "created_at": T0,
         "has_embedding": False,
     }
-    s.edges = [{"source_id": f"{REPO}#31768", "rel_type": "related_to"}]
+    s.edges = [{"source_id": f"{REPO}#31768", "rel_type": "references"}]
     _wire(monkeypatch, s)
     # the filed item's own text is the query; it is excluded and walled at its creation
     out = await hd.handle_tracker_duplicate_check(
@@ -627,8 +630,8 @@ async def test_a_recorded_related_to_is_never_promoted_to_duplicate(monkeypatch)
     assert all(c[1]["before"] == T0 for c in s.calls if c[0] == "lexical")
     top = out.items[0]
     assert top["number"] == 31768 and top["confidence"] >= 0.9  # the score alone says duplicate
-    assert top["relation"] == "related" and top["relation_recorded"] == "related_to"
-    assert "recorded relation: related_to" in top["evidence"]
+    assert top["relation"] == "related" and top["relation_recorded"] == "references"
+    assert "recorded relation: references" in top["evidence"]
     assert out.verdict == "related" and not out.tracker_unavailable
     # a recorded duplicate_of is a duplicate whatever the score says
     s.edges = [{"source_id": f"{REPO}#31768", "rel_type": "duplicate_of"}]
@@ -699,7 +702,7 @@ async def test_fix_path_reads_the_fix_prs_files_once_and_names_them(monkeypatch)
     assert out.legs["fix_path"] == "tracker_unavailable" and not out.tracker_unavailable
     assert dc.path_overlap(["Parsers/P.cpp", "x.h"], ["src/Parsers/P.cpp"]) == ["Parsers/P.cpp"]
     assert dc.path_overlap(["src/Parsers/P.cpp"], ["Parsers/P.cpp"]) == ["src/Parsers/P.cpp"]
-    assert dc.cap_relation("duplicate", "related_to") == "related"
+    assert dc.cap_relation("duplicate", "references") == "related"
     assert dc.cap_relation("related", "duplicate_of") == "duplicate"
     assert dc.cap_relation("none", "duplicate_of") == "none"
     assert dc.cap_relation("duplicate", "fixed_by") == "duplicate"
@@ -878,16 +881,33 @@ async def test_gold_and_negative_statements_carry_the_predicate_the_period_and_t
     s = src.TrackerSource(ORG, NS)
     assert await s.duplicate_gold(ORG, NS, limit=50) == []
     sql, params = up.calls[-1]
-    assert "is_private = 0 AND state_reason = 'duplicate'" in sql
-    assert "rel_type = 'related_to'" in sql and "t.created_at < d.created_at" in sql
-    assert params == {"repos": [REPO], "limit": 50}
+    assert f"{SCOPE}state_reason = 'duplicate'" in sql
+    assert "rel_type IN {refs:Array(String)}" in sql and "t.created_at < d.created_at" in sql
+    # the seed's spellings of `references`: its name and its alias
+    assert params == {"scope_repos": [REPO], "limit": 50, "refs": ["references", "related_to"]}
     since, until = T0 - timedelta(days=700), T0
     assert await s.duplicate_negatives(ORG, NS, since=since, until=until, limit=7, seed=5) == []
     sql, params = up.calls[-1]
     assert "state_reason IN ('completed', 'not planned')" in sql
-    assert sql.count("NOT IN (SELECT") == 2 and "rel_type IN ('related_to', 'duplicate_of')" in sql
+    assert "rel_type IN {linked:Array(String)}" in sql
+    # an edge excludes a negative only when its other end is a row the namespace reads: the
+    # negative is one, so both ends are, and both ends of such an edge are excluded; a row
+    # is matched under its id and its source_id form, the two an edge end may name it by.
+    # Each set is one `IN`, so the linked ends and the readable ids are each built once
+    flat = " ".join(sql.split())
+    assert "AND NOT (arrayExists(form -> form IN (SELECT arrayJoin([from_id, to_id])" in flat
+    assert flat.count("IN (SELECT arrayJoin([from_id, to_id])") == 1
+    assert flat.count(f"AS f WHERE {SCOPE}1") == 2
+    assert "AND arrayAll(e -> e IN (SELECT f FROM" in flat and ", [from_id, to_id])" in flat
     assert "cityHash64(source_id, {seed:UInt64})" in sql and "is_private = 0" in sql
-    assert params == {"repos": [REPO], "since": since, "until": until, "limit": 7, "seed": 5}
+    assert params == {
+        "scope_repos": [REPO],
+        "since": since,
+        "until": until,
+        "limit": 7,
+        "seed": 5,
+        "linked": ["duplicate_of", "references", "related_to"],
+    }
     # Every candidate reader carries QA's version_affected
     await s.similar_lexical(
         ORG,
@@ -1683,7 +1703,9 @@ async def test_a_restricted_namespace_borrows_the_standard_fit(monkeypatch) -> N
         "tracker-y": _NS(ORG, "tracker-y", False),
         "tracker-other": _NS("other", "tracker-other", False),
     }
-    monkeypatch.setattr(qn, "configured_namespaces", lambda: dict(table))
+    monkeypatch.setattr(
+        qn, "org_namespaces", lambda org: {k: v for k, v in table.items() if v.org == org}
+    )
     monkeypatch.setattr(
         qn,
         "tracker_namespace",

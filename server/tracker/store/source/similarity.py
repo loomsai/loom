@@ -10,6 +10,7 @@ from typing import Any
 
 from server.core import bm25
 from server.settings import settings
+from server.tracker.domain.contract import REL_DUPLICATE_OF, REL_REFERENCES
 from server.tracker.store.source.base import SourceBase
 from server.tracker.store.source.rows import similar_row, split_source, str_list, upstream_dt
 
@@ -37,7 +38,7 @@ class SimilarReads(SourceBase):
         if not repos or int(number) <= 0:
             return None
         refs = [f"{repo}#{int(number)}" for repo in repos]
-        priv = self._privacy()
+        priv = self._item_scope()
         issues, prs = await asyncio.gather(
             self._rows(
                 "similar_item_issue",
@@ -93,7 +94,7 @@ class SimilarReads(SourceBase):
         repos = self.repos()
         if not repos:
             return {}
-        priv = self._privacy()
+        priv = self._item_scope()
         ttl = float(settings.tracker_similar_idf_ttl_s)
         budget = int(settings.tracker_live_bisect_budget_ms)
         vocab, totals = await asyncio.gather(
@@ -103,9 +104,9 @@ class SimilarReads(SourceBase):
                         SELECT arrayJoin(arrayDistinct(tokens(lower(
                                    concat(title, ' ', substring(body, 1, 6000)))))) AS tok
                         FROM {self.db}.github_issues FINAL
-                        WHERE {priv}splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
+                        WHERE {priv}1
                     ) GROUP BY tok HAVING df >= 3""",
-                {"repos": repos},
+                {},
                 cache_key=["vocab", repos],
                 budget_ms=budget,
                 ttl_s=ttl,
@@ -115,8 +116,8 @@ class SimilarReads(SourceBase):
                 f"""SELECT count() AS n, avg(length(tokens(lower(title)))) AS avg_lt,
                            avg(length(substring(body, 1, 6000)) / 6) AS avg_lb
                     FROM {self.db}.github_issues FINAL
-                    WHERE {priv}splitByChar('#', source_id)[1] IN {{repos:Array(String)}}""",
-                {"repos": repos},
+                    WHERE {priv}1""",
+                {},
                 cache_key=["totals", repos],
                 budget_ms=budget,
                 ttl_s=ttl,
@@ -191,10 +192,9 @@ class SimilarReads(SourceBase):
                                 {{toks:Array(String)}}) AS tf_b,
                        length(tt) AS lt, length(substring(body, 1, 6000)) / 6 AS lb
                 FROM {self.db}.{table} FINAL
-                WHERE {self._privacy()}(hasAnyTokens(title, {{variants:Array(String)}})
+                WHERE {self._item_scope()}(hasAnyTokens(title, {{variants:Array(String)}})
                        OR hasAnyTokens(body, {{variants:Array(String)}}))
                   {wall} {excl}
-                  AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
             )
             ORDER BY bm25 DESC, created_at DESC
             LIMIT {{limit:UInt32}}
@@ -204,7 +204,6 @@ class SimilarReads(SourceBase):
             "toks": toks,
             "idf": [float(x) for x in idf][: len(toks)],
             "variants": variants,
-            "repos": repos,
             "limit": lim,
             "k1": bm25.K1,
             "b": bm25.B,
@@ -253,8 +252,6 @@ class SimilarReads(SourceBase):
             return []
         from server.tracker.domain.similar import case_variants
 
-        if kind == "incident":
-            self._require_restricted("incidents")
         # every spelling the index may hold: as passed, lower, UPPER, Capitalised
         # — the body index answered `alterRefreshParams` only in lower case
         # (verified live) while `tokens(body)` keeps the case
@@ -262,7 +259,7 @@ class SimilarReads(SourceBase):
         wall = "AND created_at < {before:DateTime64(3)}" if before else ""
         excl = "AND source_id != {exclude:String}" if exclude else ""
         lim = max(1, min(int(limit), 500))
-        params: dict[str, Any] = {"toks": toks, "variants": variants, "repos": repos, "limit": lim}
+        params: dict[str, Any] = {"toks": toks, "variants": variants, "limit": lim}
         if before:
             params["before"] = before
         if exclude:
@@ -276,14 +273,14 @@ class SimilarReads(SourceBase):
                            substring(body, 1, 20000), {{toks:Array(String)}})) AS frame_hits,
                        CAST([] AS Array(UInt8)) AS path_hits
                 FROM {self.db}.github_issues FINAL
-                WHERE {self._privacy()}hasAnyTokens(body, {{variants:Array(String)}})
+                WHERE {self._item_scope()}hasAnyTokens(body, {{variants:Array(String)}})
                   {wall} {excl}
-                  AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
                 ORDER BY created_at DESC
                 LIMIT {{limit:UInt32}}
             """
         else:
             params["paths"] = [p for p in paths if p] or ["\x00loom-no-path"]
+            scope = await self._restricted_scope("core_incidents", what="incidents")
             sql = f"""
                 SELECT 'incident' AS kind, source_id, url, title, created_at, closed_at,
                        '' AS state_reason, primary_component,
@@ -294,7 +291,8 @@ class SimilarReads(SourceBase):
                        arrayMap(f -> arrayExists(s -> endsWith(s, f), stack_functions),
                                 {{paths:Array(String)}}) AS path_hits
                 FROM {self.db}.core_incidents FINAL
-                WHERE (hasAnyTokens(body, {{variants:Array(String)}})
+                WHERE {scope}
+                  AND (hasAnyTokens(body, {{variants:Array(String)}})
                        OR arrayExists(s -> arrayExists(f -> endsWith(s, f),
                                                        {{paths:Array(String)}}), stack_functions))
                   {wall} {excl}
@@ -346,7 +344,7 @@ class SimilarReads(SourceBase):
             params["before"] = before
         if exclude:
             params["exclude"] = exclude
-        priv = self._privacy()
+        priv = self._item_scope()
         parts: list[str] = []
         if "issue" in kinds:
             parts.append(f"""
@@ -395,7 +393,7 @@ class SimilarReads(SourceBase):
             return []
         refs = [f"{repo}#{int(number)}" for repo in repos]
         wall = "AND created_at < {before:DateTime64(3)}" if before else ""
-        priv = self._privacy()
+        priv = self._item_scope()
         sql = f"""
             WITH (SELECT embedding FROM {self.db}.github_issues FINAL
                   WHERE {priv}source_id IN {{refs:Array(String)}} LIMIT 1) AS q
@@ -407,12 +405,11 @@ class SimilarReads(SourceBase):
               AND arraySum(arrayMap(x -> abs(x), embedding)) > 0
               AND arraySum(arrayMap(x -> abs(x), q)) > 0
               {wall}
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
             ORDER BY distance ASC
             LIMIT {{limit:UInt32}}
         """
         lim = max(1, min(int(limit), 200))
-        params: dict[str, Any] = {"refs": refs, "repos": repos, "limit": lim}
+        params: dict[str, Any] = {"refs": refs, "limit": lim}
         if before:
             params["before"] = before
         rows = await self._rows(
@@ -429,25 +426,31 @@ class SimilarReads(SourceBase):
     async def duplicate_gold(self, org: str, ns: str, *, limit: int = 500) -> list[dict[str, Any]]:
         """The positives of the duplicate fit (the duplicate gold, read here
         for the weekly refit): the issues QA closed as `duplicate` whose
-        `related_to` edge names an OLDER issue, each with its creation time
+        `references` edge names an OLDER issue, each with its creation time
         (the replay's wall) and its targets. Newest first. A pass-time read,
         budgeted as a scan (106 rows in ~200 ms live)."""
         repos = self.repos()
         if not repos:
             return []
+        refs = await self._spellings(REL_REFERENCES)
+        if not refs:
+            return []
         lim = max(1, min(int(limit), 2000))
-        priv = self._privacy()
+        priv = self._item_scope()
+        # each issue under every form an edge end names it by; a target matched under two
+        # forms is one target
+        forms = self._end_forms("github_issues")
         sql = f"""
             SELECT d.source_id AS dup, d.created_at AS dup_created,
                    groupArray(t.source_id) AS targets
-            FROM (SELECT id, source_id, created_at FROM {self.db}.github_issues FINAL
-                  WHERE {priv}state_reason = 'duplicate'
-                    AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}) AS d
+            FROM (SELECT f AS end_id, source_id, created_at FROM {self.db}.github_issues FINAL
+                  ARRAY JOIN {forms} AS f WHERE {priv}state_reason = 'duplicate') AS d
             JOIN {self.db}.edges AS e
-              ON (e.from_id = d.id OR e.to_id = d.id) AND e.rel_type = 'related_to'
-            JOIN (SELECT id, source_id, created_at FROM {self.db}.github_issues FINAL
-                  WHERE {priv}splitByChar('#', source_id)[1] IN {{repos:Array(String)}}) AS t
-              ON t.id = if(e.from_id = d.id, e.to_id, e.from_id)
+              ON (e.from_id = d.end_id OR e.to_id = d.end_id)
+             AND e.rel_type IN {{refs:Array(String)}}
+            JOIN (SELECT f AS end_id, source_id, created_at FROM {self.db}.github_issues FINAL
+                  ARRAY JOIN {forms} AS f WHERE {priv}1) AS t
+              ON t.end_id = if(e.from_id = d.end_id, e.to_id, e.from_id)
             WHERE t.created_at < d.created_at
             GROUP BY dup, dup_created
             ORDER BY dup_created DESC
@@ -456,8 +459,8 @@ class SimilarReads(SourceBase):
         rows = await self._rows(
             "duplicate_gold",
             sql,
-            {"repos": repos, "limit": lim},
-            cache_key=[repos, lim],
+            {"limit": lim, "refs": refs},
+            cache_key=[repos, lim, refs],
             budget_ms=int(settings.tracker_live_bisect_budget_ms),
             ttl_s=3600.0,
         )
@@ -483,33 +486,49 @@ class SimilarReads(SourceBase):
     ) -> list[dict[str, Any]]:
         """The negatives of the duplicate fit: issues of the
         same period closed `completed` or `not planned` that carry no
-        `related_to` / `duplicate_of` edge in either direction — a
-        hash-ordered sample of `limit`, the same rows every pass for one
-        `seed`. A negative nobody labelled as a duplicate is the known noise
-        of this set. Budgeted as a scan (5,077 candidates live)."""
+        `references` / `duplicate_of` edge in either direction to an issue
+        or PR the namespace reads — a hash-ordered sample of `limit`, the
+        same rows every pass for one `seed`. A negative nobody labelled as a
+        duplicate is the known noise of this set. A pass-time read, budgeted
+        as a scan: the period's issues, the two relations, and once the ids
+        of every issue and PR the namespace reads."""
         repos = self.repos()
         if not repos:
             return []
+        linked = await self._spellings(REL_REFERENCES, REL_DUPLICATE_OF)
+        if not linked:
+            return []
         lim = max(1, min(int(limit), 5000))
+        readable = self._readable_ids("github_issues", "github_prs")
+        # a candidate is readable, so an edge counts when both its ends are readable: one
+        # `IN` over both ends builds the readable set once; the candidate matches under
+        # every form `_end_in` gives
+        linked_ends = (
+            f"SELECT arrayJoin([from_id, to_id]) FROM {self.db}.edges"
+            " WHERE rel_type IN {linked:Array(String)}"
+            f" AND arrayAll(e -> e IN ({readable}), [from_id, to_id])"
+        )
         sql = f"""
             SELECT source_id, created_at
             FROM {self.db}.github_issues FINAL
-            WHERE {self._privacy()}state_reason IN ('completed', 'not planned')
+            WHERE {self._item_scope()}state_reason IN ('completed', 'not planned')
               AND created_at >= {{since:DateTime64(3)}} AND created_at <= {{until:DateTime64(3)}}
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
-              AND id NOT IN (SELECT from_id FROM {self.db}.edges
-                             WHERE rel_type IN ('related_to', 'duplicate_of'))
-              AND id NOT IN (SELECT to_id FROM {self.db}.edges
-                             WHERE rel_type IN ('related_to', 'duplicate_of'))
+              AND NOT ({self._end_in("github_issues", linked_ends)})
             ORDER BY cityHash64(source_id, {{seed:UInt64}})
             LIMIT {{limit:UInt32}}
         """
-        params = {"repos": repos, "since": since, "until": until, "limit": lim, "seed": int(seed)}
+        params = {
+            "since": since,
+            "until": until,
+            "limit": lim,
+            "seed": int(seed),
+            "linked": linked,
+        }
         rows = await self._rows(
             "duplicate_negatives",
             sql,
             params,
-            cache_key=[repos, since, until, lim, seed],
+            cache_key=[repos, since, until, lim, seed, linked],
             budget_ms=int(settings.tracker_live_bisect_budget_ms),
             ttl_s=3600.0,
         )

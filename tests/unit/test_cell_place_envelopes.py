@@ -176,11 +176,10 @@ def native_fingerprint(monkeypatch):
         self_signup="closed",
         self_signup_org="",
         code_org="",
-        tracker_org="",
         trusted_issuers=lambda: set(),
     )
     monkeypatch.setattr(cell, "settings", configured)
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
 
     def native(client_id):
         configured.oidc_client_id = client_id

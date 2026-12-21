@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { publishSiteDiscovery } from "./site-discovery.mjs";
+import { agentRoutes, publishSiteDiscovery, siteHeaders } from "./site-discovery.mjs";
 import { englishSectionRoutes, routesMissingFromSitemap } from "./sitemap-sections.mjs";
 
 const output = new URL("../.vercel/output/", import.meta.url);
@@ -51,18 +51,16 @@ const telemetryRoutes = telemetryFunctions.map(({ path, handler, modules }) => {
   return { src: `^${path}$`, dest: path };
 });
 
-const agentIndexRedirects = ["", "-full"].map((suffix) => ({
-  src: `^/llms${suffix}\\.txt$`,
-  status: 308,
-  headers: { Location: `/docs/llms${suffix}.txt` },
-}));
 const aliasRedirects = [...publicPages].map(([path, destination]) => ({
   src: `^${destination}/?$`,
   status: 308,
   headers: { Location: path },
 }));
 const staticRoot = new URL("static/", output);
-const translationRedirects = publishSiteDiscovery(staticRoot, {
+for (const { dest } of agentRoutes) {
+  if (!existsSync(new URL(dest.slice(1), staticRoot))) throw new Error(`Missing agent file: ${dest}`);
+}
+const discoveryRoutes = publishSiteDiscovery(staticRoot, {
   root: [...publicPages.keys()],
   aliases: [...publicPages.values()],
   homeLocales,
@@ -77,9 +75,10 @@ for (const name of ["docs/sitemap.xml", "sitemap.xml"]) {
 }
 const publicPaths = new Set(siteRoutes.map(({ src }) => src));
 config.routes = [
-  ...agentIndexRedirects,
+  siteHeaders,
+  ...agentRoutes,
   ...aliasRedirects,
-  ...translationRedirects,
+  ...discoveryRoutes,
   ...telemetryRoutes,
   ...siteRoutes,
   ...config.routes.filter(({ src }) => !publicPaths.has(src)),

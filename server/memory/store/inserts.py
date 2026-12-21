@@ -127,8 +127,10 @@ async def insert_embedding_rows(
     copies of the rows go in before them (`vector_index.write_index_rows`).
 
     `delivered`: a delivery's send, which runs under its delivery lease and takes no
-    fence under Postgres (`refusals.publication`). A shared row's repair keeps its fence
-    either way.
+    fence under Postgres (`refusals.publication`). Any other send is a content send there:
+    it commits a content delivery row instead of taking the fence (`content_deliveries`),
+    and under ClickHouse alone every send takes it. A shared row's repair holds its fence
+    on ClickHouse and a held job under Postgres (`shared.repair_shared_embeddings`).
 
     Return the input rows whose publication or bounded orphan cleanup was acknowledged.
     """
@@ -151,7 +153,7 @@ async def insert_embedding_rows(
     # read inside them is normally a cache hit with no statement.
     await vector_index.read_targets(rows)
     async with refusals.publication(
-        ch, rows, embeddings=True, retired=retired, delivered=delivered
+        ch, rows, embeddings=True, retired=retired, delivered=delivered, content=not delivered
     ) as admitted:
         if admitted:
             # Taken again right before the index insert: the build's waits allow a

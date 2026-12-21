@@ -16,7 +16,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from server.core.tag_sql import tag_predicate
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.app.search.anchor_pool import _enforce_agent_scope, _stamp_row_owner
 from server.memory.app.search.sql import (
@@ -83,7 +82,9 @@ def test_anchor_pool_where_carries_the_agent_predicate() -> None:
     params = {}
     parts = _anchor_pool_where(_inp(agent="bot", run_id="r", tags=["k"]), params)
     assert parts.index(AGENT) < parts.index("e.run_id = {run_id:String}")
-    assert parts.index("e.run_id = {run_id:String}") < parts.index(tag_predicate("e"))
+    assert parts.index("e.run_id = {run_id:String}") < parts.index(
+        "hasAny(e.tags, {tags:Array(String)})"
+    )
 
 
 def test_anchor_pool_where_is_unchanged_for_a_cross_agent_request() -> None:

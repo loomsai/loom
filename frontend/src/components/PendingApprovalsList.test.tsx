@@ -26,7 +26,7 @@ function renderList(items: AdminPending[]) {
 }
 
 describe("PendingApprovalsList", () => {
-  it("says why an org admin sees a request on a namespace nobody administers", () => {
+  it("says why a request on a namespace nobody administers is shown", () => {
     renderList([
       request("orphan", "bob", false),
       request("team", "carol", true),
@@ -35,16 +35,16 @@ describe("PendingApprovalsList", () => {
     ]);
     const rows = screen.getAllByRole("button", { name: /Review/ });
     expect(rows).toHaveLength(4);
-    expect(rows[0]).toHaveTextContent("no admin: org admins decide");
+    expect(rows[0]).toHaveTextContent("no admin yet: you may decide it");
     expect(rows[1]).not.toHaveTextContent("no admin");
     expect(rows[2]).not.toHaveTextContent("no admin");
-    expect(rows[3]).toHaveTextContent("no maintainer: org admins decide");
+    expect(rows[3]).toHaveTextContent("no maintainer yet: you may decide it");
   });
 
-  it("names both queues an org admin is shown when nothing waits", () => {
+  it("names both queues when nothing waits", () => {
     renderList([]);
     expect(screen.getByText(/Join requests on namespaces you admin show up here/)).toHaveTextContent(
-      "for an org admin those on namespaces nobody administers",
+      "those on namespaces nobody administers that you may decide",
     );
   });
 });

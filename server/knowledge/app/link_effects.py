@@ -50,6 +50,7 @@ from server.knowledge.store import document_links, document_marks
 from server.knowledge.store.document_links import BOTH_KINDS, RESTS_ON, LinkRow
 from server.knowledge.store.document_marks import DocIdentity
 from server.knowledge.store.documents import DocumentRow
+from server.settings import settings
 
 log = logging.getLogger("loom.knowledge.link_effects")
 
@@ -637,7 +638,9 @@ async def plan_links(
             if d is not None:
                 warnings += d.warnings
             if item.fm_decisions is not None and item.fm_links:
-                warnings += rules.decision_key_in_supersedes(item.fm_links, item.key[0])
+                warnings += rules.decision_key_in_supersedes(
+                    item.fm_links, item.key[0], limit=settings.knowledge_replaces_max
+                )
             wave.outcomes[item.key] = replace(
                 outcome,
                 link_warnings=warnings,

@@ -1,0 +1,7 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads knowledge_source_max_documents above 200,000 and decodes an assigned source with
+-- max_documents above it (`MAX_DOCUMENTS_MIGRATION` in
+-- server/knowledge/domain/sources.py). settings.set takes the setting above
+-- 200,000 only once every live process runs this version (`machines.fleet_at`), since an
+-- older build ignores such an override; until then a repository's documents are held to
+-- the older build's default.

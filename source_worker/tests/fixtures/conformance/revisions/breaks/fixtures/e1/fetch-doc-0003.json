@@ -1,0 +1,15 @@
+{
+  "name": "fetch-page",
+  "arguments": {
+    "id": "doc-0003"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "<page id=\"doc-0003\">\n<title>Capacity review</title>\n<content>\n# Capacity review\n\nEach quarter the team reviews disk and memory headroom.\n</content>\n</page>"
+      }
+    ],
+    "isError": false
+  }
+}

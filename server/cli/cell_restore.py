@@ -19,6 +19,7 @@ from server.cli import cell_control
 from server.cli import cell_restore_pg as local
 from server.cli._ch import OrgNotHeld, check_org_free, connect_verified, disconnect, writes
 from server.core import cell, cell_identity, pg, retirement
+from server.core.background import retrieve_task
 from server.router import directory
 from server.router import restore as protocol
 from server.settings import settings
@@ -52,7 +53,7 @@ class Budget:
 
     async def call[T](self, work: Awaitable[T], *, cleanup: bool = False) -> T:
         task = asyncio.create_task(cell_control.captured(lambda: _admitted(work, cleanup)))
-        task.add_done_callback(pg.retrieve_task)
+        task.add_done_callback(retrieve_task)
         try:
             done, _ = await asyncio.wait({task}, timeout=self.left(cleanup=cleanup))
             if not done:

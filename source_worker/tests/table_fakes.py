@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,8 @@ OPTIONAL = {
     "fresh_until": "fresh_until",
     "container": "repository",
 }
+# A column a field profile keeps, as the body statement reads it: `name` AS kept_<n>.
+_KEPT = re.compile(r"`(\w+)`\)? AS (kept_\d+)")
 # 2026-01-05T00:00:00Z in milliseconds: the time of the first scripted row.
 START_MS = 1_767_571_200_000
 _UNESCAPES = {
@@ -107,6 +110,21 @@ class Row:
     deleted: int = 0
     private: int | None = 0
     container: str = ""
+    # The row's other columns, by name: only a field profile reads them.
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _json_size(values: list[Any]) -> int:
+    """The bytes of the JSON ClickHouse's `toJSONString` writes for a tuple of the kept
+    columns' `values`: compact, UTF-8 as it is, and a slash escaped. Half of a surrogate
+    pair counts the three bytes the table holds."""
+    written = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+    return len(written.replace("/", "\\/").encode("utf-8", "surrogatepass"))
+
+
+def _default(value: Any) -> Any:
+    """`defaultValueOfArgumentType` of a value: its type's empty value, NULL for a NULL."""
+    return None if value is None else type(value)()
 
 
 def _unescaped(value: str) -> str:
@@ -180,7 +198,10 @@ class Table(httpx.AsyncBaseTransport):
         if instead is not None:
             return instead
         rows = getattr(self, "_" + kind)(statement, values)
-        return httpx.Response(200, json={"meta": [], "data": rows, "rows": len(rows)})
+        # Escaped as ASCII: half of a surrogate pair in a row reads back as ClickHouse's
+        # answer of its bytes does (`json.loads` with `surrogatepass`).
+        answer = json.dumps({"meta": [], "data": rows, "rows": len(rows)})
+        return httpx.Response(200, content=answer.encode())
 
     def _readonly(self, statement: str, values: dict[str, str]) -> list[dict[str, Any]]:
         return [{"readonly": self.readonly}]
@@ -222,17 +243,28 @@ class Table(httpx.AsyncBaseTransport):
         row = self._one(values)
         if row is None:
             return []
-        too_large = row.body is not None and len(row.body.encode()) > int(values["text_bytes"])
+        bound = int(values["text_bytes"])
         date = row.date if ".`updated_at`" in statement else row.at
         answer = {
-            "title": row.title,
-            "too_large": int(too_large),
-            "body": "" if too_large else row.body,
-            "link": row.link,
             "at": str(row.at),
             "date": None if date is None else str(date),
             **self._marks_of(statement, row),
         }
+        if " AS kept_" in statement:
+            named = {COLUMNS["id"]: row.id, "title": row.title, "body": row.body, "link": row.link}
+            named = {**named, "tags": row.tags, **row.extra}
+            kept = [(name, named[name], alias) for name, alias in _KEPT.findall(statement)]
+            assert "length(toJSONString(tuple(" in statement, statement
+            too_large = _json_size([value for _, value, _ in kept]) > bound
+            answer["too_large"] = int(too_large)
+            answer.update({alias: _default(v) if too_large else v for _, v, alias in kept})
+            return [answer]
+        # `length` counts the bytes the table holds, half of a surrogate pair's three too.
+        held = None if row.body is None else row.body.encode("utf-8", "surrogatepass")
+        too_large = held is not None and len(held) > bound
+        body = "" if too_large else row.body
+        answer["too_large"] = int(too_large)
+        answer.update(title=row.title, body=body, link=row.link)
         if " AS tags" in statement:
             answer["tags"] = row.tags
         return [answer]

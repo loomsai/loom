@@ -1377,6 +1377,116 @@ def test_a_summary_names_ten_branches_and_five_repositories_and_counts_every_bra
     assert item.repos == [f"org/r{n}" for n in range(5)]
 
 
+WITH_USER_INFO = "https://ci:made-up@git.example/acme/api.git"
+NAMED = "https://git.example/acme/api.git"
+
+
+def _store_with_user_info(mem: _MemCH) -> None:
+    """Make the newest save's stored repository a URL that holds user info."""
+    mem.rows[-1]["repo"] = mem.revisions[-1]["repo"] = WITH_USER_INFO
+
+
+def test_a_briefs_repository_is_stored_and_served_without_the_user_info_of_its_url(
+    mem, fleet
+) -> None:
+    """Fails when a save stores the user info of the URL it is sent, when `repos` or the
+    workstream header of `session.brief_get` or a summary of `session.brief_list` names
+    a stored repository with its user info, or names it twice beside the same URL
+    without it, or when a save that sends no `repo` carries a stored one forward with
+    its user info."""
+    key = "work/api"
+    _save(brief_key=key, repo=WITH_USER_INFO, branch="main", sections={"goal": "g"})
+    assert mem.rows[-1]["repo"] == mem.revisions[-1]["repo"] == NAMED
+    _store_with_user_info(mem)
+    _save(brief_key=key, repo="org/docs", branch="feat/x", sections={"status": "s"})
+    _save(brief_key=key, repo=NAMED, branch="feat/x", sections={"status": "t"})
+
+    got = _get(key)
+    assert got.repos == [NAMED, "org/docs"]
+    head = f"Workstream api; branches: main, feat/x; repositories: {NAMED}, org/docs."
+    assert got.rendered.startswith(head)
+    _store_with_user_info(mem)  # the head too
+    [summary] = _list(key_prefixes=[key])
+    assert (summary.repo, summary.repos) == (NAMED, [NAMED, "org/docs"])
+    assert "made-up" not in got.model_dump_json() + summary.model_dump_json()
+
+    _save(brief_key=key, branch="feat/x", sections={"status": "u"})
+    assert mem.rows[-1]["repo"] == NAMED
+
+
+def test_the_repo_filter_of_the_list_is_read_by_the_rule_and_matches_what_is_stored(
+    mem, fleet
+) -> None:
+    """Fails when `session.brief_list` hands the store a `repo` filter that holds the
+    user info of a URL. The filter matches the stored column: a revision stored with
+    user info is found by neither spelling of its URL, and again once a save stores the
+    value read."""
+    _save(brief_key="work/api", repo=NAMED, branch="main", sections={"goal": "g"})
+    assert _keys(repo=WITH_USER_INFO) == _keys(repo=NAMED) == {"work/api"}
+    assert _keys(repo=WITH_USER_INFO, branch="main") == {"work/api"}
+    _store_with_user_info(mem)
+    assert _keys(repo=WITH_USER_INFO) == _keys(repo=NAMED) == set()
+    assert _keys() == {"work/api"}
+    _save(brief_key="work/api", branch="main", sections={"status": "later"})
+    assert _keys(repo=WITH_USER_INFO) == {"work/api"}
+
+
+def test_the_row_a_delete_writes_holds_the_repository_without_the_user_info_of_its_url(
+    mem, fleet
+) -> None:
+    """Fails when the row `session.brief_delete` writes over a head whose stored
+    repository is a URL with user info holds that user info."""
+    key = "work/api"
+    _save(brief_key=key, repo=NAMED, branch="main", sections={"goal": "g"})
+    _store_with_user_info(mem)
+    out = asyncio.run(
+        h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key=key))
+    )
+    assert out.deleted is True
+    written = mem.rows[-1]
+    assert written["tombstoned_at"] is not None
+    assert written["repo"] == NAMED
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        "ci:made-up@git.example/acme/api",
+        "https:///ci:made-up@git.example/acme/api",
+        "https:///made-up@git.example/acme/api",
+    ],
+    ids=["no-scheme", "past-the-scheme", "login-after-an-empty-authority"],
+)
+def test_a_stored_repository_the_type_refuses_is_answered_empty(mem, fleet, refused: str) -> None:
+    """Fails when a stored repository the wire type of a repository reference refuses (a
+    value that, as read, may still hold user info: with no scheme at its start, past the
+    scheme it starts with, or after an empty authority) is named in `repos` of
+    `session.brief_get`, answered as `repo` or in `repos` by `session.brief_list`,
+    carried forward by a save that sends no `repo`, or written to the row a delete
+    writes."""
+    key = "work/api"
+    _save(brief_key=key, repo="org/docs", branch="main", sections={"goal": "g"})
+    _save(brief_key=key, repo=NAMED, branch="feat/x", sections={"status": "s"})
+    mem.rows[-1]["repo"] = mem.revisions[-1]["repo"] = refused
+
+    got = _get(key)
+    assert got.repos == ["org/docs"]
+    [summary] = _list(key_prefixes=[key])
+    assert (summary.repo, summary.repos) == ("", ["org/docs"])
+    assert "made-up" not in got.model_dump_json() + summary.model_dump_json()
+
+    _save(brief_key=key, branch="feat/x", sections={"status": "u"})
+    assert mem.rows[-1]["repo"] == ""
+    mem.rows[-1]["repo"] = mem.revisions[-1]["repo"] = refused
+    out = asyncio.run(
+        h.handle_session_brief_delete(SessionBriefDeleteInput(**IDENT, brief_key=key))
+    )
+    assert out.deleted is True
+    written = mem.rows[-1]
+    assert written["tombstoned_at"] is not None
+    assert written["repo"] == ""
+
+
 def test_mine_is_true_only_for_the_callers_saves(mem, monkeypatch) -> None:
     from server.settings import settings
     from tests.unit.principals import acting_as, principal

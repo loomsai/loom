@@ -1,4 +1,4 @@
-"""Calibration client — the similarity thresholds in effect for a namespace
+"""Calibration client — the similarity thresholds calibration gives a namespace
 and where they came from (`source`: `namespace` = a per-namespace corpus,
 `cluster` = the boot probe, `scalar` = no probe ran, the settings apply).
 
@@ -21,7 +21,7 @@ class CalibrationClient:
         self._agent = agent
 
     async def get(self) -> dict[str, Any]:
-        """The effective calibration for this agent's namespace, shaped as
+        """The calibration this agent's namespace gets, shaped as
         `loom.ops.CalibrationGetOutput` (percentiles are zero when
         `source == "scalar"`)."""
         return await self._agent.transport.post(

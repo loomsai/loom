@@ -17,7 +17,7 @@ export interface PlanePage {
 
 export const PLANE_PAGES: Record<string, PlanePage | null> = {
   claims: { view: "memories", page: "Memories" },
-  documents: { view: "knowledge", page: "Library" },
+  documents: { view: "knowledge", page: "Documents" },
   graph: { view: "graph", page: "Graph" },
   "code index": { view: "code", page: "Repositories" },
   tracker: { view: "code", page: "Repositories", arriveFocus: "trackers-heading" },
@@ -28,8 +28,7 @@ export const PLANE_PAGES: Record<string, PlanePage | null> = {
   conversations: { view: "sessions", page: "Conversations" },
   profile: { view: "profile", page: "Profile" },
   conflicts: { view: "admin:review_queue", page: "Review queue", admin: true },
-  // Erasures are a tab of the Audit log, which no link opens: it opens on its events.
-  erasure: null,
+  erasure: { view: "admin:legal_holds", page: "Holds and erasures", query: { tab: "erasures" }, admin: true },
   scratchpad: null,
   checkpoints: null,
   decisions: null,

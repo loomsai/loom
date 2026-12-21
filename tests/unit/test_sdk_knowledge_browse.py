@@ -101,7 +101,8 @@ def test_get_sends_a_record_time_or_a_revision_and_returns_the_whole_answer() ->
     """Fails when `get` drops a time field, sends one a caller did not give, hands back
     None for a past-time answer that says what it covers, or returns today's document
     from a server that did not read the field."""
-    covered = {**FOUND, "as_recorded": "exact", "history_coverage": {"complete": True}}
+    past = {"clock": "record", "complete": True}
+    covered = {**FOUND, "as_recorded": "exact", "history_coverage": past}
     at = datetime(2024, 3, 1, 9, 0, tzinfo=timezone(timedelta(hours=2)))
     out, body = _call(covered, lambda a: a.knowledge.get("a.md", known_as_of=at))
     assert (body["known_as_of"], out) == ("2024-03-01T09:00:00+02:00", covered)
@@ -111,7 +112,11 @@ def test_get_sends_a_record_time_or_a_revision_and_returns_the_whole_answer() ->
     assert body["revision"] == 2 and "known_as_of" not in body
     _, plain = _call(FOUND, lambda a: a.knowledge.get("a.md"))
     assert not {"known_as_of", "revision"} & set(plain)
-    absent = {"found": False, "source_uri": "b.md", "history_coverage": {"complete": False}}
+    absent = {
+        "found": False,
+        "source_uri": "b.md",
+        "history_coverage": {"clock": "record", "complete": False},
+    }
     out, _ = _call(absent, lambda a: a.knowledge.get("b.md", revision=2))
     assert out == absent
     with pytest.raises(PastTimeNotAnswered) as raised:

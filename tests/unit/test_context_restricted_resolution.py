@@ -156,3 +156,37 @@ def test_org_admin_sees_nothing_when_the_directory_is_unreadable(world, monkeypa
 def test_auth_disabled_resolves_verbatim(world) -> None:
     set_current_auth(None)
     assert asyncio.run(resolve_my_namespaces(ORG, subject="alice@x")) == []
+
+
+def test_a_rollup_scope_binds_more_hidden_names_than_one_parameter_carries(
+    world, monkeypatch, tmp_path
+) -> None:
+    """1,100 restricted namespaces the gate refuses a `*`-claim org admin, their names
+    longer together than one parameter may be: the scope binds them in parameters that
+    each fit and together hold every name once, and the filter, run on clickhouse-local
+    by a client that refuses a longer parameter, admits the standard names and neither
+    the first hidden name nor the last. Resolved again, the scope is equal: a cursor
+    bound to its parameters resumes. Fails when the list is bound whole, and when a
+    name in a later parameter is admitted."""
+    from server.auth.context import admitted
+    from server.core.ch_params import fits
+    from tests.unit.clickhouse_local import CLICKHOUSE, FieldBoundCH
+
+    if CLICKHOUSE is None:
+        pytest.skip("clickhouse binary not installed")
+    many = [f"r{i:063d}" for i in range(1100)]
+    assert not fits(many)
+    world["restricted"] = frozenset(many)
+    set_current_auth(_flat(["*"], roles=(Role.ORG_ADMIN,)))
+    scope = asyncio.run(resolve_org_scope(ORG))
+    bound = [part for name, part in scope.params.items() if name.startswith("ns_hidden")]
+    assert scope.accessible and len(bound) == 2 and all(fits(part) for part in bound)
+    assert [name for part in bound for name in part] == many
+    again = asyncio.run(resolve_org_scope(ORG))
+    assert (again.where, again.params) == (scope.where, scope.params)
+
+    ch = FieldBoundCH(tmp_path)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    names = ["shop", many[0], "team", many[-1]]
+    assert asyncio.run(admitted(scope, names)) == ["shop", "team"]
+    assert ch.statements == 1

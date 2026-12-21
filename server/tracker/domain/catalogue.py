@@ -22,10 +22,14 @@ Everything here is text → dataclasses; the readers live in
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from server.settings import settings
+from server.tracker.domain.columns import INSTANCE_VERSION, INSTANCES
+from server.tracker.domain.contract import SETTING_INPUT, ContractReport, lacking_in
+from server.tracker.domain.current import CURRENT, rule_needs
 
 PUBLIC = "public"
 RESTRICTED = "restricted"
@@ -315,11 +319,161 @@ def extract_anchors(question: str, *, known_components: tuple[str, ...] = ()) ->
 
 @dataclass(frozen=True)
 class Template:
+    """One named read and every input it decides on: the tables and `table.column`s
+    without which it answers nothing true. A missing input, or a column served by a
+    default, answers `not_provided` naming it; nothing is computed from a default."""
+
     name: str
     access: str  # public | restricted
     reader: str  # TrackerSource method
     title: str  # section heading
     cites: str  # what a row cites: source_id/url
+    # each required
+    needs: tuple[str, ...] = ()
+    # groups of which one, wholly held, will do
+    needs_any: tuple[tuple[str, ...], ...] = ()
+    # (step parameter, inputs): needed only when the parameter is set
+    needs_when: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # (part, inputs): a part of the answer, left out and named when an input is lacking
+    parts: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # display columns: a default renders blank and never decides a row, count or verdict
+    shows: tuple[str, ...] = ()
+
+    def inputs(self) -> frozenset[str]:
+        """Every input the template declares, deciding or shown."""
+        return frozenset(
+            [
+                *self.needs,
+                *(n for group in self.needs_any for n in group),
+                *(n for _, group in self.needs_when for n in group),
+                *(n for _, group in self.parts for n in group),
+                *self.shows,
+            ]
+        )
+
+
+def current_table(t: Template) -> str | None:
+    """The snapshot table whose current rows `t` counts: the one whose rule inputs
+    (`current.rule_needs`) it needs. None for a template over no snapshot table, or over
+    one only in a part, which says what it counted itself."""
+    return next((table for table in CURRENT if set(rule_needs(table)) <= set(t.needs)), None)
+
+
+def step_needs(t: Template, params: Mapping[str, Any]) -> tuple[str, ...]:
+    """`t.needs`, plus the inputs of each `needs_when` whose parameter is set (non-empty),
+    each once in declaration order: two parameters may add the same input."""
+    extra = (n for param, group in t.needs_when if params.get(param) for n in group)
+    return tuple(dict.fromkeys((*t.needs, *extra)))
+
+
+def parts_lacking(
+    t: Template, report: ContractReport | None, *, settings_set: frozenset[str]
+) -> dict[str, list[str]]:
+    """Each part of `t` whose inputs the source lacks, with those inputs. A part's table
+    not known to be there lacks too: the part is left out and named, never read into a
+    failure of the whole answer."""
+    return {
+        part: miss
+        for part, inputs in t.parts
+        if (miss := lacking_in(report, inputs, unknown_lacks=True, settings_set=settings_set))
+    }
+
+
+def parts_alone_lacking(t: Template, parts: Mapping[str, Sequence[str]]) -> list[str]:
+    """What `t` lacks as a whole when its answer is only its parts (no `needs`, each
+    `needs_any` group one part's inputs) and every part is in `parts`, the parts the
+    source lacks: each part's lacking inputs, once. [] for any other template, or with a
+    part held. A table the check left undescribed passes the alternatives but lacks as a
+    part, so a source can pass the alternatives and hold no part."""
+    if t.needs or not t.parts or any(part not in parts for part, _ in t.parts):
+        return []
+    if not set(t.needs_any) <= {group for _, group in t.parts}:
+        return []
+    return list(dict.fromkeys(n for part, _ in t.parts for n in parts[part]))
+
+
+def readiness(
+    report: ContractReport | None, *, settings_set: frozenset[str]
+) -> list[dict[str, Any]]:
+    """Each template's readiness on a source: `ready`, or `not_provided` with the
+    deciding inputs the source lacks; the parts it would leave out and the inputs a
+    step parameter would need, each with what is lacking. Without a report every
+    template is `unchecked` and lists only its inputs."""
+    out: list[dict[str, Any]] = []
+    for t in TEMPLATES.values():
+        row: dict[str, Any] = {
+            "template": t.name,
+            "access": t.access,
+            "status": "unchecked",
+            "inputs": sorted(t.inputs()),
+        }
+        if report is not None:
+            parts = parts_lacking(t, report, settings_set=settings_set)
+            lacking = lacking_in(
+                report, t.needs, any_of=t.needs_any, settings_set=settings_set
+            ) or parts_alone_lacking(t, parts)
+            when = {
+                param: miss
+                for param, group in t.needs_when
+                if (miss := lacking_in(report, group, settings_set=settings_set))
+            }
+            row.update(
+                status="not_provided" if lacking else "ready",
+                not_provided=lacking,
+                parts_not_provided=parts,
+                when_not_provided=when,
+            )
+        out.append(row)
+    return out
+
+
+def _of(table: str, cols: str) -> tuple[str, ...]:
+    """`table.col` for each of the space-separated `cols`."""
+    return tuple(f"{table}.{c}" for c in cols.split())
+
+
+_ISSUES, _PRS, _INCIDENTS, _CASES = "github_issues", "github_prs", "core_incidents", "support_cases"
+# the instance snapshot table and its version column
+_INSTANCES, _VERSION = INSTANCES, INSTANCE_VERSION
+_LIFECYCLE, _MENTIONS = "slack_incidents", "rel_instance_mentions"
+
+
+def _current(table: str, *inputs: str) -> tuple[str, ...]:
+    """`inputs`, read over `table`'s current rows, after the inputs its rule decides on
+    (`current.rule_needs`), each once."""
+    return tuple(dict.fromkeys((*rule_needs(table), *inputs)))
+
+
+# A snapshot row without its counts reads as zero bugs and no gap: the
+# columns both snapshot templates, and the risk reader itself, need
+RISK_SNAPSHOT = _current(
+    "component_risk_snapshot",
+    "component_risk_snapshot.total_bugs",
+    "component_risk_snapshot.gap_ratio",
+)
+# The inputs that read the incident a context names: its table, and the repository
+# whose numbers name it
+INCIDENT_HEAD = (_INCIDENTS, SETTING_INPUT + "incident")
+# The incident's recorded root cause: the three columns that make it one, and those
+# shown beside them
+RCA_PART = _of(_INCIDENTS, "rca_confidence rca_caused_by_prs rca_fix_prs")
+RCA_SHOWN = _of(
+    _INCIDENTS,
+    "rca_backport_pending rca_affected_versions rca_same_root_cause rca_duplicates_of rca_notes",
+)
+_MENTIONS_SHOWN = _of(_MENTIONS, "spoken_name mention_count")
+# A customer's three parts; the template needs one of them whole
+_CUSTOMER_PARTS = (
+    ("escalations", (_CASES, *_of(_CASES, "org_name created_at"))),
+    ("instances", _current(_INSTANCES, *_of(_INSTANCES, "org_name state"))),
+    ("incidents", (_LIFECYCLE, *_of(_LIFECYCLE, "affected_orgs created_at"))),
+)
+# The snapshot's columns a risk row shows beside its counts
+_RISK_SHOWN = _of(
+    "component_risk_snapshot",
+    "risk_score trend_delta open_bugs critical_bugs core_incident_count support_case_count "
+    "reviewer_no_test_count",
+)
 
 
 TEMPLATES: dict[str, Template] = {
@@ -331,6 +485,12 @@ TEMPLATES: dict[str, Template] = {
             "escalation_context",
             "Escalation, its graph and the instances it names",
             "support case, linked docs",
+            needs=(_CASES, SETTING_INPUT + "escalation"),
+            parts=(("instances", (_MENTIONS,)),),
+            shows=(
+                *_of(_CASES, "url body severity_level primary_component created_at closed_at"),
+                *_MENTIONS_SHOWN,
+            ),
         ),
         Template(
             "incident_context",
@@ -338,6 +498,23 @@ TEMPLATES: dict[str, Template] = {
             "incident_context",
             "Incident, its lifecycle and the PRs that fix it",
             "incident, linked PRs",
+            needs_any=(INCIDENT_HEAD, (_LIFECYCLE,)),
+            # the root cause and the instances are read with the incident, and need it
+            parts=(
+                ("rca", (*INCIDENT_HEAD, *RCA_PART)),
+                ("lifecycle", (_LIFECYCLE,)),
+                ("instances", (*INCIDENT_HEAD, _MENTIONS)),
+            ),
+            shows=(
+                *_of(_INCIDENTS, "url closed_at"),
+                *RCA_SHOWN,
+                *_of(
+                    _LIFECYCLE,
+                    "channel_name title status lifecycle_state urgency created_at resolved_at "
+                    "mttr_seconds affected_orgs affected_instances rca_status url",
+                ),
+                *_MENTIONS_SHOWN,
+            ),
         ),
         Template(
             "customer_state",
@@ -345,6 +522,17 @@ TEMPLATES: dict[str, Template] = {
             "customer_state",
             "Customer: escalations, instances, incidents",
             "support cases, instances",
+            needs_any=tuple(group for _, group in _CUSTOMER_PARTS),
+            parts=_CUSTOMER_PARTS,
+            shows=(
+                *_of(
+                    _CASES,
+                    "url severity_level primary_component spoken_name version_affected "
+                    "cloud_provider closed_at",
+                ),
+                *_of(_INSTANCES, f"{_VERSION} tier cloud"),
+                *_of(_LIFECYCLE, "title status resolved_at url"),
+            ),
         ),
         Template(
             "area_incidents",
@@ -352,6 +540,13 @@ TEMPLATES: dict[str, Template] = {
             "incidents_in_area",
             "Core incidents in this area",
             "incidents",
+            needs=(_INCIDENTS,),
+            needs_when=(
+                ("component", _of(_INCIDENTS, "primary_component")),
+                ("path_prefix", _of(_INCIDENTS, "top_function")),
+                ("untested", _of(_INCIDENTS, "has_test")),
+            ),
+            shows=_of(_INCIDENTS, "url error_type error_name signal closed_at time_to_fix_days"),
         ),
         Template(
             "area_escalations",
@@ -359,6 +554,17 @@ TEMPLATES: dict[str, Template] = {
             "escalations_in_area",
             "Support escalations in this area",
             "support cases",
+            needs=(_CASES, f"{_CASES}.created_at"),
+            # a component is matched as text too: escalations carry coarse components
+            needs_when=(
+                ("component", _of(_CASES, "primary_component body")),
+                ("term", _of(_CASES, "body")),
+            ),
+            shows=_of(
+                _CASES,
+                "url severity severity_level org_name spoken_name cloud_provider cloud_region "
+                "cloud_tier version_affected error_name has_test closed_at first_response_days",
+            ),
         ),
         Template(
             "customers_in_area",
@@ -366,6 +572,12 @@ TEMPLATES: dict[str, Template] = {
             "customers_in_area",
             "Customers who escalated in this area",
             "support cases grouped by customer",
+            needs=(_CASES, *_of(_CASES, "org_name created_at severity_level closed_at")),
+            needs_when=(
+                ("component", _of(_CASES, "primary_component body")),
+                ("term", _of(_CASES, "body")),
+            ),
+            shows=_of(_CASES, "version_affected"),
         ),
         Template(
             "similar_bugs",
@@ -373,6 +585,16 @@ TEMPLATES: dict[str, Template] = {
             "similar_bugs",
             "Issues (and, restricted, incidents and escalations) that mention this",
             "bugs",
+            needs=("qa_bugs", "qa_bugs.body"),
+            needs_when=(
+                ("component", _of("qa_bugs", "primary_component")),
+                ("version", _of("qa_bugs", "affected_versions")),
+            ),
+            shows=_of(
+                "qa_bugs",
+                "url severity_level labels has_test reactions_total closed_at error_type "
+                "top_function",
+            ),
         ),
         Template(
             "area_open_issues",
@@ -380,9 +602,23 @@ TEMPLATES: dict[str, Template] = {
             "open_issues_by_component",
             "Open issues in this component",
             "issues",
+            needs=_of(_ISSUES, "primary_component"),
+            needs_when=(("severities", _of(_ISSUES, "severity_level")),),
         ),
         Template(
-            "component_risk", PUBLIC, "component_risk_latest", "Component risk snapshot", "snapshot"
+            "component_risk",
+            PUBLIC,
+            "component_risk_latest",
+            "Component risk snapshot",
+            "snapshot",
+            needs=RISK_SNAPSHOT,
+            shows=(
+                *_RISK_SHOWN,
+                *_of(
+                    "component_risk_snapshot",
+                    "bugs_with_test bugs_without_test avg_time_to_fix_days",
+                ),
+            ),
         ),
         Template(
             "release_blockers",
@@ -390,10 +626,28 @@ TEMPLATES: dict[str, Template] = {
             "release_blockers_with_fixes",
             "Release blockers and whether their fixes merged",
             "blocker issues, fixing PRs",
+            needs=(
+                "release_items",
+                *_of("release_items", "issue_repo status issue_state"),
+            ),
+            parts=(("fixes", _of(_PRS, "is_merged")),),
         ),
-        Template("changelog", PUBLIC, "changelog_entries", "Changelog entries", "PRs"),
         Template(
-            "prs_touching", PUBLIC, "prs_touching_prefix", "Merged PRs touching this path", "PRs"
+            "changelog",
+            PUBLIC,
+            "changelog_entries",
+            "Changelog entries",
+            "PRs",
+            needs=_of(_PRS, "is_merged changelog_category minor_version"),
+            needs_when=(("term", _of(_PRS, "changelog_entry")),),
+        ),
+        Template(
+            "prs_touching",
+            PUBLIC,
+            "prs_touching_prefix",
+            "Merged PRs touching this path",
+            "PRs",
+            needs=_of(_PRS, "affected_file_paths is_merged"),
         ),
         Template(
             "person_activity",
@@ -401,6 +655,14 @@ TEMPLATES: dict[str, Template] = {
             "person_activity",
             "What this person merged, reviewed, opened",
             "PRs, issues",
+            needs_any=(_of(_ISSUES, "author"), _of(_PRS, "author")),
+            parts=(
+                ("merged", _of(_PRS, "author")),
+                ("reviewing", _of(_PRS, "reviewers")),
+                ("opened_issues", _of(_ISSUES, "author")),
+                ("escalated", (_CASES, *_of(_CASES, "author created_at"))),
+            ),
+            shows=_of(_CASES, "url severity_level org_name closed_at"),
         ),
         Template(
             "test_gaps",
@@ -408,9 +670,16 @@ TEMPLATES: dict[str, Template] = {
             "test_gap_components",
             "Components by untested-bug ratio",
             "snapshot",
+            needs=(*RISK_SNAPSHOT, "component_risk_snapshot.bugs_without_test"),
+            shows=_RISK_SHOWN,
         ),
         Template(
-            "flaky", PUBLIC, "flaky_issues_matching", "Flaky-test issues naming this test", "issues"
+            "flaky",
+            PUBLIC,
+            "flaky_issues_matching",
+            "Flaky-test issues naming this test",
+            "issues",
+            needs=_of(_ISSUES, "is_flaky_test"),
         ),
         Template("item", PUBLIC, "items_by_number", "The issue / PR record", "issue or PR"),
         Template(
@@ -419,6 +688,9 @@ TEMPLATES: dict[str, Template] = {
             "slack_threads_matching",
             "Slack incident / on-call / release threads",
             "threads",
+            needs=("slack_threads", *_of("slack_threads", "created_at is_bot")),
+            needs_when=(("channel", ("slack_threads.channel_name",)),),
+            shows=_of("slack_threads", "url reply_count participants severity_level"),
         ),
         Template(
             "version_exposure",
@@ -426,6 +698,12 @@ TEMPLATES: dict[str, Template] = {
             "version_exposure",
             "Cloud instances running this release",
             "instance dump",
+            needs=_current(_INSTANCES, *_of(_INSTANCES, f"{_VERSION} org_id")),
+            parts=(
+                ("running", _of(_INSTANCES, "state")),
+                ("by_tier", _of(_INSTANCES, "tier cloud state")),
+                ("top_orgs", _of(_INSTANCES, "org_name")),
+            ),
         ),
         Template(
             "version_limits",
@@ -433,6 +711,11 @@ TEMPLATES: dict[str, Template] = {
             "version_limits",
             "Instances pinned below a version, and why",
             "instance dump",
+            needs=_current(
+                _INSTANCES,
+                *_of(_INSTANCES, "has_version_limit version_limit_max version_limit_reason org_id"),
+            ),
+            shows=_of(_INSTANCES, "org_name"),
         ),
         Template(
             "duplicates",
@@ -448,6 +731,12 @@ TEMPLATES: dict[str, Template] = {
             "open_issue_counts_by_severity",
             "Open issues by component and severity",
             "issues, counted per cell",
+            needs=_of(_ISSUES, "primary_component"),
+            parts=(
+                ("untested", _of(_ISSUES, "has_test")),
+                ("flaky", _of(_ISSUES, "is_flaky_test")),
+                ("bisected", _of(_ISSUES, "triage_bisect_outcome")),
+            ),
         ),
     )
 }
@@ -876,14 +1165,24 @@ _RULES = (
 
 
 __all__ = [
+    "INCIDENT_HEAD",
     "PUBLIC",
+    "RCA_PART",
+    "RCA_SHOWN",
     "RESTRICTED",
+    "RISK_SNAPSHOT",
+    "SETTING_INPUT",
     "TEMPLATES",
     "Anchors",
     "Plan",
     "Step",
     "Template",
+    "current_table",
     "extract_anchors",
+    "parts_alone_lacking",
+    "parts_lacking",
     "plan",
+    "readiness",
+    "step_needs",
     "template_names",
 ]

@@ -41,6 +41,8 @@ from server.core import readiness
 from server.core.errors import caller_text
 from server.core.ttl_cache import TtlCache
 from server.llm import customer
+from server.memory.store import calibration as calibration_store
+from server.memory.store import pg_calibration
 from server.memory.store.rows import next_version
 from server.observability import degradations
 from server.settings import settings
@@ -590,9 +592,9 @@ async def calibrate_embedder(
             with customer.system():
                 async with asyncio.TaskGroup() as calls:
                     va = calls.create_task(
-                        embedder.embed(a) if query else embed_shrinking(embedder, a)
+                        embedder.embed(a) if query else embed_shrinking(embedder, a, path="memory")
                     )
-                    vb = calls.create_task(embed_shrinking(embedder, b))
+                    vb = calls.create_task(embed_shrinking(embedder, b, path="memory"))
         return _cosine(va.result(), vb.result())
 
     # Code calibration passes its positives as both positive corpora: each pair is
@@ -751,10 +753,8 @@ def calibration_from_payload(payload: str) -> CalibrationResult | None:
 async def _read_shared(model: str) -> tuple[CalibrationResult | None, bool]:
     """(the shared row's calibration or None, whether the table was readable)."""
     global _shared_read_warned
-    from server.memory.store.calibration import fetch_global_calibration
-
     try:
-        row = await fetch_global_calibration(shared_key(model))
+        row = await calibration_store.fetch_global_calibration(shared_key(model))
     except Exception as e:  # noqa: BLE001 — no shared row readable: the local probe serves
         if not _shared_read_warned:
             _shared_read_warned = True
@@ -775,11 +775,10 @@ async def _read_shared(model: str) -> tuple[CalibrationResult | None, bool]:
 async def publish_calibration(c: CalibrationResult) -> bool:
     """Write `c` as the shared calibration for its embedder. False (logged)
     when the write fails; the caller keeps serving `c` either way."""
-    from server.memory.store.calibration import write_global_calibration
     from server.observability.instance import instance_label
 
     try:
-        await write_global_calibration(
+        await calibration_store.write_global_calibration(
             {
                 "embedder_model": shared_key(c.embedder_model),
                 "thresholds_json": json.dumps(asdict(c), sort_keys=True),
@@ -875,49 +874,33 @@ def stop_refresh_loop() -> None:
 
 
 def clear_ns_overrides() -> None:
-    """Drop the per-NS cache so the next read fetches fresh from CH."""
+    """Drop the per-NS cache so the next read fetches the stored row."""
     _ns_calibrations.clear()
 
 
 def namespace_calibration_row(org: str, namespace: str, c: CalibrationResult) -> dict[str, Any]:
     """One `loom.namespace_calibration_result` row (ReplacingMergeTree(version)) for
-    `c`: what `get_namespace_calibration` reads back. `embedder_model` holds the
-    space's key (`shared_key`). The nanosecond version makes a re-run replace the
-    prior result. `persist_namespace_calibration` writes it."""
+    `c`, or under the Postgres authority one `loom.namespace_calibration` row: what
+    `get_namespace_calibration` reads back. `embedder_model` holds the space's key
+    (`shared_key`). The nanosecond version makes a re-run replace the prior result.
+    `persist_namespace_calibration` writes it."""
     return {
         "org": org,
         "namespace": namespace,
         "embedder_model": shared_key(c.embedder_model),
-        "similar_p10": c.similar_p10,
-        "similar_p25": c.similar_p25,
-        "similar_p50": c.similar_p50,
-        "similar_p75": c.similar_p75,
-        "distractor_p50": c.distractor_p50,
-        "distractor_p90": c.distractor_p90,
-        "noise_floor": c.noise_floor,
-        "rerank_skip_above": c.rerank_skip_above,
-        "hyde_fallback_threshold": c.hyde_fallback_threshold,
-        "query_rewrite_threshold": c.query_rewrite_threshold,
-        "abstain_threshold": c.abstain_threshold,
-        "conflict_threshold": c.conflict_threshold,
-        "duplicate_threshold": c.duplicate_threshold,
+        **{n: getattr(c, n) for n in pg_calibration.THRESHOLDS},
         "similar_pairs_n": c.similar_pairs_n,
         "distractor_pairs_n": c.distractor_pairs_n,
-        "rule_paraphrase_p10": c.rule_paraphrase_p10,
-        "rule_distractor_p90": c.rule_distractor_p90,
-        "instruction_close_threshold": c.instruction_close_threshold,
         "calibrated_at": datetime.now(UTC),
         "version": next_version(),
     }
 
 
 async def persist_namespace_calibration(org: str, namespace: str, c: CalibrationResult) -> None:
-    """Write `c` as the namespace's calibration row through the client's attributed,
-    retried insert, then drop the process cache so the next read fetches it."""
-    from server.core.ch import get_client
-
-    await get_client().insert(
-        "loom.namespace_calibration_result", [namespace_calibration_row(org, namespace, c)]
+    """Write `c` as the namespace's calibration row, then drop the process cache so the next
+    read fetches it."""
+    await calibration_store.write_namespace_calibration(
+        namespace_calibration_row(org, namespace, c)
     )
     clear_ns_overrides()
 
@@ -944,28 +927,18 @@ async def get_namespace_calibration_stored_key(org: str, namespace: str) -> str 
     record its embedding space is probed and rewritten under the key.
     """
     try:
-        from server.core.ch import get_client
-
-        row = await get_client().query_one(
-            """
-            SELECT embedder_model
-            FROM loom.namespace_calibration_result FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-            LIMIT 1
-            """,
-            params={"org": org, "ns": namespace},
-        )
+        return await calibration_store.fetch_namespace_model(org, namespace)
     except Exception as e:  # noqa: BLE001 — no row read: the worker may calibrate
         log.debug("ns calibration key lookup failed (%s); treating as missing", e)
         return None
-    return str(row["embedder_model"]) if row is not None else None
 
 
 async def get_namespace_calibration(org: str, namespace: str) -> CalibrationResult | None:
-    """Per-namespace calibration override from
-    `loom.namespace_calibration_result`, else None (caller falls through
-    to the cluster-wide `get_calibration()`). Cached per process for
-    `memory_calibration_namespace_ttl_s`, so a row written on another replica serves here within it.
+    """Per-namespace calibration override from `loom.namespace_calibration_result`, or under
+    the Postgres authority `loom.namespace_calibration`, else None (caller falls through to
+    the cluster-wide `get_calibration()`). Cached per process for
+    `memory_calibration_namespace_ttl_s`, so a row written on another replica serves here
+    within it.
     """
     key = (org, namespace)
     hit = _ns_calibrations.get(key)
@@ -981,29 +954,9 @@ async def get_namespace_calibration(org: str, namespace: str) -> CalibrationResu
             return None
 
     try:
-        from server.core.ch import get_client
-
-        ch = get_client()
-        row = await ch.query_one(
-            """
-            SELECT
-                embedder_model,
-                similar_p10, similar_p25, similar_p50, similar_p75,
-                distractor_p50, distractor_p90,
-                noise_floor, rerank_skip_above, hyde_fallback_threshold,
-                query_rewrite_threshold, abstain_threshold,
-                conflict_threshold, duplicate_threshold,
-                similar_pairs_n, distractor_pairs_n,
-                rule_paraphrase_p10, rule_distractor_p90, instruction_close_threshold
-            FROM loom.namespace_calibration_result FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-            LIMIT 1
-            """,
-            params={"org": org, "ns": namespace},
-        )
+        row = await calibration_store.fetch_namespace_calibration(org, namespace)
     except Exception as e:  # noqa: BLE001 — cache None: the global calibration serves
-        # Table missing or CH down — cache None so we don't hammer CH
-        # on every search.
+        # Table missing or a store down — cache None so we don't hammer it on every search.
         log.debug("ns calibration lookup failed (%s); caching None briefly", e)
         degradations.partial("memory", "namespace_calibration_unread", e)
         _miss(key, caller_text(e))
@@ -1017,27 +970,13 @@ async def get_namespace_calibration(org: str, namespace: str) -> CalibrationResu
         _miss(key, "")
         return None
 
+    gates: dict[str, Any] = {n: float(row[n]) for n in pg_calibration.THRESHOLDS}
     result = CalibrationResult(
         similar_pairs_n=int(row["similar_pairs_n"]),
         distractor_pairs_n=int(row["distractor_pairs_n"]),
-        similar_p10=float(row["similar_p10"]),
-        similar_p25=float(row["similar_p25"]),
-        similar_p50=float(row["similar_p50"]),
-        similar_p75=float(row["similar_p75"]),
-        distractor_p50=float(row["distractor_p50"]),
-        distractor_p90=float(row["distractor_p90"]),
-        noise_floor=float(row["noise_floor"]),
-        rerank_skip_above=float(row["rerank_skip_above"]),
-        hyde_fallback_threshold=float(row["hyde_fallback_threshold"]),
-        query_rewrite_threshold=float(row["query_rewrite_threshold"]),
-        abstain_threshold=float(row["abstain_threshold"]),
-        conflict_threshold=float(row["conflict_threshold"]),
-        duplicate_threshold=float(row["duplicate_threshold"]),
         embedder_model=served,
         is_fake=False,
-        rule_paraphrase_p10=float(row["rule_paraphrase_p10"]),
-        rule_distractor_p90=float(row["rule_distractor_p90"]),
-        instruction_close_threshold=float(row["instruction_close_threshold"]),
+        **gates,
     )
     _ns_calibrations.put(key, (time.monotonic(), result, ""))
     return result

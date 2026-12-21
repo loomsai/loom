@@ -27,6 +27,7 @@ names the file). Skips without LOOM_BASE_URL and LOOM_CH_HOST.
 
 from __future__ import annotations
 
+import asyncio
 import random
 import time
 import uuid
@@ -596,7 +597,8 @@ async def test_a_reopen_commits_the_postgres_head_and_search_reads_it_active(
         hits = team.call(
             "memory.search", ANA, agent="*", query="We ship the export on Friday.", top_k=5
         )["results"]
-        return next((h for h in hits if h["memory_id"] == row["memory_id"]), None)
+        # A search hit names its row by key: it serves no memory_id.
+        return next((h for h in hits if h["memory_key"] == team.key), None)
 
     hit = wait_until(served, max_wait=60, description="the reopened decision in search")
     assert hit is not None and hit.get("status", "active") == "active", hit
@@ -729,6 +731,116 @@ def _searched(team: _Team, query: str, *, reviewed_only: bool) -> list[str]:
         bodies="full",
     )["results"]
     return [h["memory_key"] for h in hits]
+
+
+# ------------------------------------------------------------------ check flags
+
+RUSSIA_SAID = "Let's roll out payments in Russia at 18%."
+
+
+async def _glossary_and_types(team: _Meeting) -> None:
+    """The namespace defines `Rusk` and its entity graph types `russia` as a location,
+    each read back as the extractor reads it."""
+    from server.core.ch import get_client
+    from server.identity.api.models_namespace_catalog import NamespaceRegisterOntologyInput
+    from server.identity.app.namespace_ontology import handle_namespace_register_ontology
+    from server.memory.api.models_bulk import MemoryBulkSetInput, _BulkSetEntry
+    from server.memory.app.bulk_set import handle_memory_bulk_set
+    from server.memory.app.check_flag_inputs import glossary_terms
+    from server.memory.store import entity_type_rows
+
+    team.call(
+        "memory.set",
+        agent="-",
+        memory_key="definition/rusk",
+        memory_type="definition",
+        value={"term": "Rusk", "body": "The payments partner we launch with."},
+    )
+    await handle_namespace_register_ontology(
+        NamespaceRegisterOntologyInput(
+            org=team.org, namespace=team.ns, kind="entity_type", name="location", status="accepted"
+        )
+    )
+    entry = _BulkSetEntry(
+        memory_key="markets", value="Payments launch in Russia first.", entities=["russia"]
+    )
+    await handle_memory_bulk_set(
+        MemoryBulkSetInput(org=team.org, namespace=team.ns, agent="markets", entries=[entry]),
+        entity_types={"markets": {"russia": "location"}},
+    )
+
+    async def ready() -> bool:
+        types = await entity_type_rows.entity_types(
+            get_client(), org=team.org, namespace=team.ns, entities=["russia"]
+        )
+        return types == {"russia": "location"} and "Rusk" in await glossary_terms(team.org, team.ns)
+
+    for _ in range(50):
+        if await ready():
+            return
+        await asyncio.sleep(0.2)
+    raise AssertionError("the definition and the entity type were not readable in 10 s")
+
+
+def _checks(team: _Meeting) -> list[str] | None:
+    """The check lines of ANA's context.pack once it prints the meeting's decision; None
+    before."""
+    pack = team.call(
+        "context.pack", ANA, agent="*", query="roll out payments in Russia", token_budget=4000
+    )
+    rendered = str(pack["rendered"])
+    if team.key not in rendered:
+        return None
+    return [ln for ln in rendered.splitlines() if ln.lstrip().startswith("Check the ")]
+
+
+@pytest.mark.asyncio
+async def test_a_meeting_decision_carries_check_flags_a_confirm_reviews(
+    control_plane_url: str, meeting_model: None
+) -> None:
+    """I18-1 (AC-T8): fails when a meeting decision's number, typed name and near-term
+    spelling of a glossary term are not flagged with their field and offsets, when a
+    confirm leaves a flag open or context.pack still prints its check line, or when a
+    Slack decision carries flags."""
+    team = _Meeting(control_plane_url, "check-flags")
+    await _glossary_and_types(team)
+    team.uri = await lineage.add_meeting(
+        team.org, team.ns, said=(("Ben", RUSSIA_SAID), ("Ana Ruiz", "The demo is on Monday."))
+    )
+    (team.key,) = await lineage.mine(team.org, team.ns, team.uri)
+    mid = (await lineage.rows(team.org, team.ns))[team.key]["memory_id"]
+    row = team.by_id(mid)
+    flags = row["check_flags"]
+    got = {(f["category"], f["text"], f["suggestion"]) for f in flags}
+    assert {("number", "18%", ""), ("name", "Russia", ""), ("term_near", "Russia", "Rusk")} <= got
+    texts = {"quote": row["quote"]["text"]}
+    for f in flags:
+        assert f["reviewed"] is False, f
+        if f["field"] in texts:
+            assert texts[f["field"]][f["char_start"] : f["char_end"]] == f["text"], f
+        assert f["char_end"] > f["char_start"], f
+        assert f["offset_text"] == "12:34 into the recording", f
+        assert f["recording_file"] == 1, f
+    assert "check_flags_open" in _leads(team, mid)["reasons"]
+
+    checks = wait_until(
+        lambda: _checks(team) or None, max_wait=60, description="the decision's check lines"
+    )
+    assert checks is not None
+    assert "Check the number 18% at 12:34 into the recording" in checks, checks
+    assert "Check the name Russia at 12:34 into the recording, it may be Rusk" in checks, checks
+
+    reviewed = team.review(ANA, row, "confirm")
+    assert reviewed["check_flags_reviewed"] == len(flags)
+    after = team.by_id(mid)
+    assert after["check_flags"] and all(f["reviewed"] for f in after["check_flags"])
+    assert "check_flags_open" not in _leads(team, mid)["reasons"]
+    # The decision still prints, with no check line.
+    assert _checks(team) == []
+
+    thread = await lineage.add_thread(team.org, team.ns)
+    chat = team.by_id(await lineage.thread_decision(team.org, team.ns, thread))
+    assert chat["origin"] == "chat" and chat["check_flags"] == []
 
 
 # ------------------------------------------------------------------ refused edges
@@ -922,6 +1034,7 @@ async def test_a_released_hold_retiring_the_meeting_leaves_a_decision_marked_wro
     from server.knowledge.api.models_knowledge import KnowledgeBulkDeleteInput
     from server.knowledge.app import document_removals
     from server.knowledge.app.writes import handle_knowledge_bulk_delete
+    from server.knowledge.domain.removals import Decided
     from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
     from server.memory.domain.provenance import pipeline_actor
 
@@ -936,10 +1049,13 @@ async def test_a_released_hold_retiring_the_meeting_leaves_a_decision_marked_wro
         source_name="calls",
         pass_id="p_hold",
         actor=SYNC_WORKER_ACTOR,
+        decided=Decided("lookup"),
     )
     assert deferred == 1
-    record = await document_removals.removal_of(team.org, team.ns, team.uri)
-    assert record is not None and record.state == "deferred", record
+    (record,) = await document_removals.removals_where(
+        team.org, team.ns, state="deferred", kind="restorable", limit=2
+    )
+    assert record.source_uri == team.uri, record
     with pipeline_actor(SYNC_WORKER_ACTOR):
         await handle_knowledge_bulk_delete(
             KnowledgeBulkDeleteInput(org=team.org, namespace=team.ns, source_uris=[team.uri])

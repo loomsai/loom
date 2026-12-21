@@ -142,6 +142,8 @@ class World:
                 scan=False,
                 include_cache=False,
                 include_marked=True,
+                unpriced_marked=True,
+                groups=None,
                 ch=self,  # type: ignore[arg-type]
             )
         )
@@ -377,7 +379,7 @@ def test_a_refresh_between_the_two_reads_is_counted_once(world: World, monkeypat
     assert world.summary_ops() == 2
     assert len(reads) == 2, "the scan saw the newer marks, so the statement ran again"
     # Without the check, marks older than the scan count the folded rows twice.
-    sql = cost_store._rollup_summary_sql("", dims=[], include_marked=True)
+    sql = cost_store._rollup_summary_sql("", dims=[], include_marked=True, unpriced_marked=True)
     stale = asyncio.run(world.query_all(sql, _summary_params(world, _now().date().replace(day=1))))
     assert sum(int(r["ops"]) for r in stale if not r["is_mark"]) == 4
 
@@ -386,7 +388,7 @@ def test_the_summary_reads_the_rollup_once_and_the_marks_by_the_key(world: World
     world.insert(_now() - timedelta(minutes=5), _now() - timedelta(minutes=5))
     world.cutover()
     world.refresh()
-    sql = cost_store._rollup_summary_sql("", dims=[], include_marked=True)
+    sql = cost_store._rollup_summary_sql("", dims=[], include_marked=True, unpriced_marked=True)
     params = _summary_params(world, _now().date().replace(day=1))
     plan = "\n".join(r[0] for r in world.query("EXPLAIN PLAN " + sql, params).result_rows)
     assert plan.count(f"ReadFromMergeTree ({world.db}.agent_cost_rollup_daily)") == 1, plan

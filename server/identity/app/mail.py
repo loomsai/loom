@@ -4,7 +4,9 @@ set: `grants.invite`'s invitation link and its notice to a person granted at onc
 verifies a self-service org sign-up, and the list of a person's orgs that `/org/find` sends.
 A failed send is logged and reported as not sent: the invitation stands, and whoever made
 it copies the link instead, the grant stands untold, or the request waits in the
-dashboard."""
+dashboard. A removal of documents for good tells the namespace's admins which source lost
+how many documents and why, never a title, an address or who asked: the removal is recorded
+first, and a failed send leaves it standing."""
 
 from __future__ import annotations
 
@@ -17,11 +19,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
-from urllib.parse import unquote, urlsplit
+from typing import NamedTuple
+from urllib.parse import quote, unquote, urlsplit
 
 import idna
 
-from server.core.naming import validate_namespace_name
+from server.core.naming import fits_namespace
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -30,6 +33,13 @@ log = logging.getLogger(__name__)
 def link_base() -> str:
     """The configured URL every emailed link starts with; "" when the setting names none."""
     return settings.public_base_url.strip().rstrip("/")
+
+
+def sources_panel_url(namespace: str) -> str:
+    """The namespace's Documents page with its Sources panel open, under `link_base()`; a
+    relative address when the setting names none. Every build serves /library, which the
+    page moves to /documents."""
+    return f"{link_base()}/library?namespace={quote(namespace, safe='')}&sources=open"
 
 
 def can_send() -> bool:
@@ -57,10 +67,7 @@ def _headers(to: str, *, lead: str, namespace: str) -> tuple[EmailMessage, str]:
     """The message's headers, and how its text names the namespace."""
     # The email goes out as the operator's address, and any viewer can register a namespace
     # under free text, so it names one only in the shape the server gives names.
-    try:
-        named = validate_namespace_name(namespace) == namespace
-    except ValueError:
-        named = False
+    named = fits_namespace(namespace)
     msg = _addressed(to, f"{lead} to {namespace if named else 'a namespace'} on Loom")
     return msg, f"the Loom namespace {namespace}" if named else "a Loom namespace"
 
@@ -118,6 +125,56 @@ def _org_list(to: str, orgs: list[tuple[str, str]]) -> EmailMessage:
         "If you did not ask, ignore this email.\n"
     )
     return msg
+
+
+class RemovalCounts(NamedTuple):
+    """What a removal for good found of one source: every copy, those a legal hold keeps
+    until it is released, and those still being removed."""
+
+    documents: int
+    held: int = 0
+    pending: int = 0
+
+
+def _privacy_removal(
+    to: str, *, source: str, namespace: str, counts: RemovalCounts | None, reason: str, url: str
+) -> EmailMessage:
+    """Which source of which namespace lost how many documents for good, and why: the
+    counts when given, else "the documents" and what a legal hold does to them; never a
+    title, an address or the requester, since a title can itself be the private fact."""
+    named = fits_namespace(namespace)
+    msg = _addressed(
+        to, f"Documents removed for good in {namespace if named else 'a namespace'} on Loom"
+    )
+    where = f"the Loom namespace {namespace}" if named else "a Loom namespace"
+    if counts is None:
+        said = [
+            f"The documents of the source {source} in {where} are removed for good ({reason}) "
+            "and cannot be restored.",
+            "A copy under a legal hold is deleted when the hold is released.",
+        ]
+    else:
+        said = [
+            f"{_documents(counts.documents)} of the source {source} in {where} "
+            f"{_are(counts.documents)} removed for good ({reason}) and cannot be restored."
+        ]
+        if counts.held:
+            said.append(
+                f"{counts.held} {_are(counts.held)} under a legal hold and deleted when the "
+                "hold is released."
+            )
+        if counts.pending:
+            said.append(f"{counts.pending} {_are(counts.pending)} still being deleted.")
+    msg.set_content(" ".join(said) + f"\n\nThe source's documents in Loom:\n{url}\n")
+    return msg
+
+
+def _documents(n: int) -> str:
+    return f"{n} document" + ("" if n == 1 else "s")
+
+
+def _are(n: int) -> str:
+    return "is" if n == 1 else "are"
 
 
 def _send(msg: EmailMessage) -> None:
@@ -190,6 +247,25 @@ async def send_org_list(to: str, orgs: list[tuple[str, str]]) -> bool:
     """Mail `to` the sign-in link of each of its orgs, as (org, link) pairs; True when the
     mail server took it."""
     return await _deliver(lambda: _org_list(to, orgs))
+
+
+async def send_privacy_removal(
+    to: str,
+    *,
+    source: str,
+    namespace: str,
+    counts: RemovalCounts | None,
+    reason: str,
+    url: str,
+) -> bool:
+    """Tell `to`, an admin of `namespace` checked by the caller as mailable, that documents
+    of `source` were removed for good (`counts`, None when withheld); True when the mail
+    server took it."""
+    return await _deliver(
+        lambda: _privacy_removal(
+            to, source=source, namespace=namespace, counts=counts, reason=reason, url=url
+        )
+    )
 
 
 async def _deliver(build: Callable[[], EmailMessage]) -> bool:

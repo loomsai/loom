@@ -1,5 +1,5 @@
 """`loom review show|confirm|correct|reject|withdraw`, against a server answering
-memory.get_by_id, decision.chain and decision.review as the wire models serve them. These tests fail when `show` prints other
+memory.get_by_id, memory.chain and decision.review as the wire models serve them. These tests fail when `show` prints other
 lines than the decision, its origin and confirmation, why a review is closed to the
 caller in the server's words, the quote as served (its offset text, never one made from
 milliseconds), its check flags and its full hash; when `--history` prints a record
@@ -65,6 +65,8 @@ FLAG = CheckFlagOut(
     char_end=69,
     offset_ms=754_000,
     said_at=SAID,
+    recording_file=1,
+    offset_text="12:34 into the recording",
 )
 
 
@@ -147,10 +149,11 @@ class _Server:
             return httpx.Response(
                 200, json={"build_commit": "abc1234", "schema_version": "1", "ops": ops}
             )
-        if op == "decision.chain":
+        if op == "memory.chain":
             self.chains.append(json.loads(request.content))
             seed = {"memory_key": "decision:redis", "outcome": "Drop the Redis session cache"}
-            return httpx.Response(200, json={"seed_decision": seed, "nodes": []})
+            answer = {"seed": seed["memory_key"], "seed_decision": seed, "nodes": [], "edges": []}
+            return httpx.Response(200, json=answer)
         if op == "decision.review_queue":
             self.queued.append(json.loads(request.content))
             return httpx.Response(200, json=self.queue.pop(0))
@@ -230,6 +233,39 @@ def test_the_confirm_command_show_prints_names_the_session_of_its_run(
     assert session_of(command) == ("acme", at, "work")
     assert (again.action, again.memory_id, again.namespace) == ("confirm", MID, "eng")
     assert (again.from_file, again.dry_run) == (str(saved), False)
+
+
+def test_show_prints_the_check_lines_agent_text_prints(
+    server: _Server, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when `show` words a flag otherwise than context.pack does, prints a name and
+    its near-term flag as two lines, or prints a flag a person already checked."""
+    from server.memory.domain.check_flags import check_lines as server_lines
+
+    later = FLAG.model_copy(
+        update={
+            "offset_ms": 5_000,
+            "recording_file": 2,
+            "offset_text": "0:05 into recording 2 of 2",
+        }
+    )
+    russia = later.model_copy(update={"category": "name", "text": "Russia"})
+    flags = [
+        later,
+        russia,
+        russia.model_copy(update={"category": "term_near", "suggestion": "Rusk"}),
+        FLAG.model_copy(update={"category": "term", "text": "HPA", "reviewed": True}),
+        FLAG.model_copy(update={"category": "term", "text": "edge", "offset_text": ""}),
+    ]
+    server.answer = _decision(check_flags=flags)
+    assert _run() == 0
+    printed = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("Check ")]
+    assert printed == [
+        "Check the number 18 at 0:05 into recording 2 of 2",
+        "Check the name Russia at 0:05 into recording 2 of 2, it may be Rusk",
+        "Check the term edge",
+    ]
+    assert printed == server_lines(flags)
 
 
 def test_the_quote_offset_is_the_served_text(
@@ -572,9 +608,10 @@ def test_correct_and_reject_send_their_flags_only_with_apply(
         "Not decided here",
         SHA,
     )
+    # The command to withdraw carries the --org the run was given.
     assert capsys.readouterr().out == (
         f"Marked as wrong. Withdraw the mark with: loom review withdraw {MID} --namespace eng"
-        " --apply\n"
+        " --apply --org acme\n"
     )
     assert _act("correct", "--sha256", SHA, "--apply") == 2  # nothing to correct
 
@@ -611,6 +648,12 @@ def test_at_a_terminal_correct_and_reject_send_the_shown_hash_after_a_yes(
     assert f"Send {argv[0]} for this text? [y/N] " in captured.err
     if argv[0] == "correct":
         assert "outcome: Drop the Redis session cache -> Keep it at 80 MB" in captured.out
+        ((chain,),) = [server.chains]
+        assert {k: chain.get(k) for k in ("direction", "depth", "max_hops")} == {
+            "direction": "why",
+            "depth": 1,
+            "max_hops": None,
+        }
     ((sent,),) = [server.reviews]
     assert sent["action"] == argv[0] and sent["if_match_sha256"] == SHA
     assert {k: sent[k] for k in body} == body
@@ -702,9 +745,12 @@ def test_list_prints_a_two_line_block_per_row_and_the_next_page(
         quote=QueueQuote(text="ship it", speaker=""),
     )
     flagged = _queue_row(quote=QueueQuote(**later.model_dump()))
+    russia = FLAG.model_copy(update={"category": "name", "text": "Russia"})
     flagged.check_flags = [
         FLAG,
-        FLAG.model_copy(update={"category": "name", "text": "Russia", "suggestion": "Rusk"}),
+        russia,
+        russia.model_copy(update={"category": "term_near", "suggestion": "Rusk"}),
+        FLAG.model_copy(update={"category": "term", "text": "HPA", "reviewed": True}),
     ]
     server.queue.append(_page(flagged, chat, next_cursor="eyJ0Ijo"))
     assert _list_cmd("--origin", "meeting", "--mine") == 0

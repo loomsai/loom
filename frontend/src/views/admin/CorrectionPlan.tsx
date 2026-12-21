@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import {
@@ -11,6 +11,7 @@ import {
   type CorrectionReportLine,
 } from "../../api/corrections";
 import { NameBadge } from "../../components/AgentBadge";
+import { confirmAction } from "../../components/ConfirmDialog";
 import { DiffView } from "../../components/DiffView";
 import { PageLink, referencePage } from "../../components/PageLink";
 import { Alert, MetaList, MetaRow, Panel, SectionHeading, Unavailable } from "../../components/ui";
@@ -21,8 +22,10 @@ import { ApiError } from "../../lib/errors";
 import { errorLine } from "../../lib/errorWords";
 import { fmtInt, formatValue } from "../../lib/format";
 import { useMounted } from "../../lib/hooks";
+import { reviewDecided } from "../../lib/state";
 import { CorrectionReasonDialog } from "./CorrectionReasonDialog";
 import { Passage } from "./CuratorDraftReview";
+import { ReportNames } from "./reportNames";
 
 const ACTION: Record<string, string> = { revise: "Revise", add: "Add", procedure: "Revise procedure" };
 const READERS: Record<string, string> = { namespace: "Everyone who reads this namespace", user: "One user" };
@@ -68,8 +71,29 @@ const SOURCE_CHANGED = new Set(["superseded", "missing", "too_large"]);
 const DECIDABLE = new Set(["awaiting_review", "partly_applied"]);
 
 export const PLAN_STALE_WARNING =
-  "A target or a source changed since this plan was prepared. Accepting will mark it stale and publish nothing.";
+  "A target or a source changed since this plan was prepared. Accepting checks every item again first: if a target or a source still differs, the plan is marked stale and none of its items that are not published yet is published.";
 export const PLAN_CHANGED = "The plan changed since you opened it. Read it again before accepting.";
+
+/** What the accept's confirm says: of a plan an accept would mark stale, that; of one with
+ *  every item published, that it settles the reports still open; else what it publishes of
+ *  the items not published yet. A procedure revision serves at once, under test. */
+function acceptConfirmText(left: CorrectionPlanItem[], openReports: number, warned: boolean): string {
+  if (warned) return `${PLAN_STALE_WARNING} An accept is not undone.`;
+  if (left.length === 0)
+    return `Every item is published. The accept resolves what it can of the ${openReports === 0 ? "reports" : openReports === 1 ? "report" : `${fmtInt(openReports)} reports`} still open.`;
+  const procedures = left.filter((item) => item.action === "procedure").length;
+  const facts = left.length - procedures;
+  const said: string[] = [];
+  if (facts > 0)
+    said.push(
+      `${facts === 1 ? "1 item is" : `${fmtInt(facts)} items are`} published as shown, and readers are served ${facts === 1 ? "it" : "them"} from now on.`,
+    );
+  if (procedures > 0)
+    said.push(
+      `${procedures === 1 ? "1 procedure revision is" : `${fmtInt(procedures)} procedure revisions are`} published and served at once, and ${procedures === 1 ? "it stays" : "each stays"} under test until its procedure's evaluation keeps it or restores the graph before it.`,
+    );
+  return [...said, "An accept is not undone: a later correction replaces what it published."].join(" ");
+}
 
 /** A revision's name: the head of its content hash. */
 const short = (sha256: string) => sha256.slice(0, 12);
@@ -91,7 +115,7 @@ function outcomeWords(outcome: CorrectionOutcome): string {
 }
 
 /** What an accept did with one report the plan resolves: the words that follow the
- *  report's id. */
+ *  report's link. */
 function reportWords(line: CorrectionReportLine): string {
   if (line.state === "resolved") return `resolved on revision ${line.resolution_revision ?? ""}`;
   if (line.state === "dismissed") return "was dismissed";
@@ -102,11 +126,13 @@ function reportWords(line: CorrectionReportLine): string {
   return `stays open: ${why}`;
 }
 
-/** A report's id as the link to it on the Review queue's Reports tab. */
+/** A report as the link to it on the Review queue's Reports tab, named by what it is
+ *  about (`ReportNames`). */
 function ReportLink({ reportId, namespace }: { reportId: string; namespace: string }) {
+  const reportName = useContext(ReportNames);
   return (
-    <PageLink view="admin:review_queue" query={{ tab: "reports", report: reportId }} namespace={namespace}>
-      {reportId}
+    <PageLink view="admin:review_queue" query={{ tab: "reports", report: reportId }} namespace={namespace} mono={false}>
+      {reportName(reportId)}
     </PageLink>
   );
 }
@@ -137,9 +163,10 @@ export interface CorrectionPlanProps {
  * Accept sends the hash of the plan that is shown, so a plan that changed since is refused
  * and not published. The server decides who may accept: the button works only where its
  * `actions` names the call, and stays in view with the reason where they do not. A plan
- * whose target or source changed can still be sent: the server stores it stale and
- * publishes nothing. Every value, passage and reference is drawn as text; a report's id
- * and a run's reference are the link to that record's page.
+ * whose target or source changed can still be sent: the server checks every item again
+ * and, where one still differs, stores the plan stale and publishes none of the items not
+ * published yet. Every value, passage and reference is drawn as text; a report and a
+ * run's reference are the link to that record's page, a report's named by what it is about.
  */
 export function CorrectionPlan({ org, namespace, correction, state, onChanged }: CorrectionPlanProps) {
   const [busy, setBusy] = useState(false);
@@ -162,7 +189,10 @@ export function CorrectionPlan({ org, namespace, correction, state, onChanged }:
   const reports = correction.reports ?? [];
   const published = new Set(outcomes.filter((o) => o.state === "applied").map((o) => o.item));
   // An accept judges only the items it has not published.
-  const warned = decidable && items.some((item) => !published.has(item.item) && staleNow(item));
+  const left = items.filter((item) => !published.has(item.item));
+  const warned = decidable && left.some(staleNow);
+  // An accept that publishes nothing new is not called a publish.
+  const publishes = !warned && left.length > 0;
 
   useEffect(() => {
     // The buttons leave with the decision: the focus they held goes to the plan's heading.
@@ -172,12 +202,23 @@ export function CorrectionPlan({ org, namespace, correction, state, onChanged }:
   const accept = async () => {
     if (inFlight.current) return;
     inFlight.current = true;
+    // An accept is not undone, so a stray click asks first.
+    const yes = await confirmAction({
+      title: publishes ? "Accept and publish this plan?" : "Accept this plan?",
+      message: acceptConfirmText(left, reports.filter((report) => report.state === "open").length, warned),
+      confirmLabel: publishes ? "Accept and publish" : "Accept",
+    });
+    if (!yes || !mounted.current) {
+      inFlight.current = false;
+      return;
+    }
     decided.current = true;
     setBusy(true);
     setLine(null);
     setChanged(false);
     try {
       await applyCorrection({ org, namespace }, correction.correction_id, correction.plan_sha256 ?? "");
+      reviewDecided();
       // The read that follows serves what the accept did with each item and report.
       if (mounted.current) onChanged();
     } catch (error) {
@@ -227,7 +268,7 @@ export function CorrectionPlan({ org, namespace, correction, state, onChanged }:
             ))}
             {reports.map((report) => (
               <li key={`report:${report.report_id}`} className="min-w-0 break-words">
-                Report <ReportLink reportId={report.report_id} namespace={namespace} /> {reportWords(report)}
+                <ReportLink reportId={report.report_id} namespace={namespace} /> {reportWords(report)}
               </li>
             ))}
           </ul>
@@ -248,7 +289,7 @@ export function CorrectionPlan({ org, namespace, correction, state, onChanged }:
               reason={actions.includes("apply") ? null : acceptRefusal(correction.action_reasons?.apply ?? "")}
             >
               <BusyButton type="primary" htmlType="button" busy={busy} onClick={() => void accept()}>
-                Accept and publish
+                {publishes ? "Accept and publish" : "Accept"}
               </BusyButton>
             </Unavailable>
             {actions.includes("cancel") && (
@@ -278,6 +319,7 @@ export function CorrectionPlan({ org, namespace, correction, state, onChanged }:
             // What an accept sent before left here is about the plan as it was.
             setLine(null);
             setChanged(false);
+            reviewDecided();
             onChanged();
           }}
         />
@@ -352,7 +394,9 @@ function References({
           const page = reference.ref ? referencePage(reference.ref) : null;
           return (
             <li key={`${i}:${reference.ref}`} className="min-w-0 break-all">
-              {page ? (
+              {page?.query.report ? (
+                <ReportLink reportId={page.query.report} namespace={namespace} />
+              ) : page ? (
                 <PageLink view={page.view} query={page.query} namespace={namespace}>
                   {reference.ref}
                 </PageLink>

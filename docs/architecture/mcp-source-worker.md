@@ -40,7 +40,10 @@ contract between the two. Running the worker is in its
   approved profile by digest and checks that it admits the organization.
 - `source_worker/loom_source_worker/main.py` (`main`) turns logging off and parses the
   configuration before it serves; `profile_digests` computes the digests that records
-  and grants are bound to.
+  and grants are bound to, and `profile_fields` the field profile of each.
+- `source_worker/loom_source_worker/field_profile.py` (`FieldProfile.apply`) keeps only
+  the fields a profile allows of a record and redacts them before the record leaves the
+  worker ([field profiles](#field-profiles)).
 
 ## Invariants
 
@@ -69,6 +72,10 @@ contract between the two. Running the worker is in its
   `resources/unsubscribe`, which the transport enforces.
 - Loom's own credentials never reach the remote server, and the worker keeps, indexes
   and logs no document content.
+- Under a field profile, no field of a record outside its keep paths and no kept value
+  before its redaction leaves the worker, and a record the profile cannot be applied to
+  leaves nothing. The document's id, and the revision and times its listing or table row
+  gives it, leave whatever the profile keeps.
 
 ## Trust boundary
 
@@ -297,9 +304,126 @@ digest. Each record and grant names one digest, so only the records of a profile
 digest changed are rewritten: the old version refuses them as `denied` once rewritten
 and the new one until then, which the README's procedure keeps short by switching
 straight after the rewrite. An absent `authorization` block and an absent `search`
-mapping are not part of a profile's digest: only a profile that carries one hashes it,
-with every field and default, so a profile without one has the same digest under a
-build that knows neither.
+mapping are not part of a profile's digest, and neither is a read mapping's absent field
+profile: only a profile that carries one hashes it, with every field and default, so a
+profile without one has the same digest under a build that knows none of them.
+
+## Field profiles
+
+A field profile names which fields of an upstream record may leave the worker, and how
+the kept ones are redacted first:
+
+```json
+{
+  "keep": ["id", "status", "contact.email", "items[].sku"],
+  "redact": { "contact.email": "domain" }
+}
+```
+
+A path names object keys joined by `.`, and a key followed by `[]` steps into each
+element of the array it holds. A path holds at most 8 keys, each 1 to 128 characters
+with no space, dot or bracket. `keep` holds 1 to 500 paths and `redact` at most 500,
+each inside `keep` and none inside another redaction's path, so the order they are
+written in changes nothing. A refusal names a path by its entry, `keep[<n>]` or
+`redact[<n>]` counted from 0 in the order written, never by its text, and a key beside
+`keep` and `redact` by `fields`, the object that holds it. `drop` deletes the
+value, `mask` replaces it with `"masked"`, and `domain` replaces an email address of at
+most 254 characters with its lower-cased domain and any other value with `"masked"`.
+Over the record above,
+
+```json
+{
+  "id": "r-1",
+  "status": "open",
+  "contact": { "email": "pat@example.com", "phone": "+1 555 0100" },
+  "notes": "call back"
+}
+```
+
+leaves as `{"id": "r-1", "status": "open", "contact": {"email": "example.com"}}`, with two
+fields dropped and one value redacted.
+
+The worker copies what the keep paths reach into a new object and redacts the copy,
+before any other path reads the record; the record itself is not changed. A key no keep
+path names, and a value of another type than a keep path needs below it, is left out and
+counted; a kept field that is absent is skipped. A record that is not an object is
+refused whole, and so is one in which a value kept whole has another type than a
+redaction's path needs inside it, since that value may hold the field the redaction is
+for. Nothing of a refused record leaves.
+
+A profile applies wherever a record leaves the worker:
+
+- A read mapping's `fields` (`readers/mcp_mapped.py`) reads every fetched record. Every
+  path the fetch reads lies inside `keep`, and no redaction lies at, above or inside the
+  id, revision, date or access paths, or the mapping is refused at load. Without a
+  `text_path` the document's text is the record's rendering, one `path: value` line per
+  kept value (`field_profile.render`). The listing gives the document only its id,
+  revision and modified time: a listed title, link, author or creation time did not pass
+  the profile and fills nothing. A refused record counts `profile_refused`, and the turn
+  goes on.
+- A resource profile's `read.fields` (`mcp_client.py`) reads the document object a live
+  read returns, under the same rules. An empty `text_path` reads the object's rendering,
+  and a refused object answers `unsupported`. A search row is not read through it, so
+  under one each row answers its id as its title.
+- A table profile's `fields` (`readers/table.py`) makes a row the record of the columns
+  its keep paths name, and the row's statement selects no other content column. The
+  copy's title, link, tags and text are the record's columns of those names, the text
+  its rendering when the body column is not kept as text. A row whose kept columns take
+  more than the text bound together as JSON, as ClickHouse's `toJSONString` writes them,
+  is read with none of them and counts `too_large`. The answer writes the same JSON with
+  the indentation of nested values added, so it passes the statement's result bound,
+  sixteen times the text bound, only for a value nested more than twenty levels deep.
+  The row's id, times and revision are read whatever the profile keeps.
+
+A rendering that passes the reader's text bound is refused as soon as its lines so far
+pass it, and so is a record nested deeper than 64 objects and arrays: a mapping or a
+table row counts that document `too_large`, and a live read answers `unsupported`. A
+rendering that would write NaN or an infinity, which JSON has no number for, is refused
+too: a mapping or a table row counts that document `failed`, and a live read answers
+`unsupported`.
+
+A document read through a profile is put at a revision that folds in the profile's
+digest (`<revision>~f<16 hex of the digest>`), so a changed profile sends each document
+again at the next pass that lists it, and the sync engine puts no document a reader
+built through another profile. Each commit of a turn carries what the profile did:
+`fields_dropped`, `redactions_domain`, `redactions_mask`, `redactions_drop` and
+`profile_refused`. Loom shows the last turn's in the source's sync block as `fields`
+(`dropped`, `redactions` by form, `refused`), adds a refused document to
+`unconverted_reasons`, and counts them in `loom.source.fields_dropped`,
+`loom.source.redactions` and `loom.source.profile_refused`, with no source label.
+
+A field profile is part of the digest of the mapping, resource profile or table profile
+that holds it, so a profile that gains or changes one is approved again, and one without
+it keeps its digest. Each commit of a turn whose reader is bound names the digest of its
+field profile (`fields_digest`, '' for none), and Loom keeps the last one in the source's
+sync state. A commit that names another marks the state `profile_changed` at the turn's
+claim, and `sync.profile_changed` says that some copies may hold what the earlier field
+profile let leave (`server/knowledge/domain/source_worker_schedule.py`, `fields_read`).
+A profile digest that changed with the field profile as it was sets no mark and sends
+nothing again, since a revision folds in the field profile alone. Each commit of a full
+turn claimed after the mark notes on it a document it sent no put for that may hold a
+copy (`profile_refused`, `failed`, `too_large`, `over_budget`, `access_missing`,
+`withheld_n1`, or `over_cap_moved`: a document the source's limit kept out that moved,
+whose copy stays at the id listed, or at the id it moved to when the id listed holds
+none), so a listing that spans turns is judged whole (`profile_noted`). The full listing
+that completes clears the mark when none of its turns noted one and its last commit
+says its absence check ran to its end (`absence_checked`) and retired every copy it
+found absent. A listing that ran no check keeps it: one resumed from a checkpoint, as a
+rewrite of more documents than a turn sends is, names only the rest, and one that names
+no document reports nothing absent. So does one whose check the turn's time cut, or
+whose retirement the share guard holds, and either way the note is cleared for the next
+listing. A `selected` source names each document it holds and has no absence check to
+run.
+
+`loom-source-sync spec-check` checks the field profile of a mapping or a table profile
+as the worker loads it, and `qualify` runs the same checks first; the credential rule
+does not read `fields`, whose paths are the upstream record's. `qualify --offline` then
+prints the first recorded record of a spec with a field profile as it would leave the
+worker, control characters written as `\xNN` and half of a surrogate pair as `\uNNNN`,
+and `loom-source-sync --check` prints how many paths each profile keeps and redacts.
+The worker's configuration is the only place a profile is enforced; the routes file may
+state it for an administrator to read
+([worker provisioning](mcp-source-worker-boundary.md#worker-provisioning)).
 
 ## What it does not do
 

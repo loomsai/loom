@@ -28,9 +28,13 @@ TURN_TIMEOUT_S = 120  # not a setting: execution ceiling for one operator CLI tu
 # Version 3 allows a repository with no sealed token, which an application key syncs.
 # Version 4 adds feed_documents and the documents view.
 # Version 5 adds feed_filters, the ignore lists the composer applies.
-SCHEMA_VERSION = 5
+# Version 6 adds comment ignore lists and the shared composer's documents.
+# Version 7 adds `upstream_id` to the item tables, and the item views derive ids from it.
+SCHEMA_VERSION = 7
 _DOCUMENTS_VERSION = 4
 _FILTERS_VERSION = 5
+_COMMENT_FILTERS_VERSION = 6
+_UPSTREAM_ID_VERSION = 7
 # not a setting: the issues one read and one insert compose; the rebuild cursor moves by it.
 DOCUMENT_BATCH = 500
 # not a setting: the repository rows one read of a list change takes.
@@ -164,6 +168,10 @@ async def initialize(ch: _CHClient, org: str, owner_uuid: str) -> None:
             # An older record gains every table before the marker that requires them; an
             # older CLI refuses the record from then on.
             uncertain(True)
+            if version < _COMMENT_FILTERS_VERSION:
+                # The next sync of each repository composes its documents again, with
+                # the head lines, the Markdown hygiene and the repository tag.
+                await _restart_rebuilds(ch, org)
             await ch.insert("feed_owner", [_owner_row(org, owner_uuid)])
             uncertain(False)
             # The row's version is the record server's clock; after a rollback the older
@@ -378,13 +386,15 @@ _PROVIDERS = {
 
 async def _ignored(ch: _CHClient, org: str, version: int) -> domain.Filters:
     """The ignore lists as they are now, read under the record writer's lease; a record
-    that predates them has none."""
+    that predates them has none. Only a record of `_COMMENT_FILTERS_VERSION` or later
+    holds a comment login, since `ignore` refuses one on an older record."""
     if version < _FILTERS_VERSION:
         return domain.Filters()
     listed = await store.filters(ch, org)
     return domain.Filters(
         labels=frozenset(row["value"] for row in listed if row["kind"] == "label"),
         logins=frozenset(row["value"] for row in listed if row["kind"] == "login"),
+        comment_logins=frozenset(row["value"] for row in listed if row["kind"] == "comment_login"),
     )
 
 
@@ -423,6 +433,8 @@ async def _compose(
             domain.document_row(
                 issue,
                 by_issue.get(issue["number"], []),
+                repo=row["repository"],
+                container_label="Team" if spec.name == "linear" else "Repository",
                 private=private or int(issue["number"]) in held,
                 observed=observed,
                 ignored=ignored,
@@ -476,6 +488,11 @@ async def _publish(
         for table, items in tables.items():
             # Readers can learn this table's part before repository metadata.
             stamped = [item | {"is_private": int(proof.private)} for item in items]
+            if version < _UPSTREAM_ID_VERSION:
+                # An older record's item tables have no `upstream_id` until `init` adds it,
+                # and its views derive ids from `source_id` until then.
+                for item in stamped:
+                    item.pop("upstream_id", None)
             await store.put_items(
                 ch, table, stamped, identity(row["org"], spec.actor), row["repository"]
             )
@@ -758,14 +775,18 @@ async def ignore(
     add: dict[str, list[str]],
     remove: dict[str, list[str]],
 ) -> dict[str, Any]:
-    """Put labels and logins on the record's ignore lists or take them off, then report
-    both lists: each value with the number of stored issues it hides from the documents.
-    A change sets every repository's rebuild cursor to the first issue, so the next
-    `sync` of a repository, or `documents --rebuild`, composes its documents again."""
+    """Put labels, logins and comment logins on the record's ignore lists or take them
+    off, then report the lists: each label and login with the number of stored issues it
+    hides from the documents, and each comment login with the number of stored issue
+    comments it hides. A change sets every repository's rebuild cursor to the first
+    issue, so the next `sync` of a repository, or `documents --rebuild`, composes its
+    documents again."""
     changes = domain.filter_changes(add, remove)
     version = await require_owner(ch, org, owner_uuid)
     if version < _FILTERS_VERSION:
         raise domain.FeedInputError("record predates ignore lists; rerun init")
+    if version < _COMMENT_FILTERS_VERSION and any(k == "comment_login" for k, _ in changes):
+        raise domain.FeedInputError("record predates comment ignore lists; rerun init")
     if changes:
         async with fenced(_key(await store.database_uuid(ch))) as uncertain:
             await require_owner(ch, org, owner_uuid)
@@ -793,8 +814,12 @@ async def ignore(
     labels, logins = await store.hidden_counts(
         ch, org, sorted(ignored.labels), sorted(ignored.logins)
     )
+    comments = await store.hidden_comment_counts(ch, org, sorted(ignored.comment_logins))
     return {
         "labels": {v: {"documents_hidden": labels.get(v, 0)} for v in sorted(ignored.labels)},
         "logins": {v: {"documents_hidden": logins.get(v, 0)} for v in sorted(ignored.logins)},
+        "comment_logins": {
+            v: {"comments_hidden": comments.get(v, 0)} for v in sorted(ignored.comment_logins)
+        },
         "schema_version": version,
     }

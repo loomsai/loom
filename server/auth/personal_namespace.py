@@ -22,6 +22,7 @@ from typing import Any, Final
 from server.auth.directory import directory
 from server.auth.grant_claims import account_change
 from server.auth.sharing import is_personal
+from server.core import pg, pg_grants, pg_registry
 from server.core.errors import GrantBusyError
 from server.core.naming import is_sso_namespace_name, slugify
 from server.core.ttl_cache import TtlCache
@@ -142,6 +143,11 @@ async def namespace_owner(ch: Any, org: str, namespace: str) -> str | None:
     """Who owns `namespace` (its row's `owner_email`), None with no row."""
     from server.core.ch import sequential_reads
 
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("owner_email",), "org = $1 AND namespace = $2", org, namespace
+        )
+        return str(rows[0]["owner_email"]) if rows else None
     with sequential_reads():  # a row another replica just provisioned
         row = await ch.query_one(
             """
@@ -201,17 +207,25 @@ async def ensure_personal_namespace_cached(
         # Any spelling of the person, in any case, counts, as it does at the
         # gate: a person granted under their verified email already has a namespace.
         subjects = [s.lower() for s in await subject_aliases(org, subject, ch=ch)]
-        owned = await ch.query_one(
-            """
+        if pg.enabled():
+            owned = await pg_grants.exists(
+                f"org = $1 AND lower(subject) = ANY($2::text[]) AND {LIVE_GRANT}", org, subjects
+            )
+        else:
+            owned = (
+                await ch.query_one(
+                    """
             SELECT 1 FROM loom.namespace_grants FINAL
             WHERE org = {org:String}
               AND lower(subject) IN {subs:Array(String)}
               AND {live}
             LIMIT 1
             """.replace("{live}", LIVE_GRANT),
-            params={"org": org, "subs": subjects},
-        )
-        if owned is None:
+                    params={"org": org, "subs": subjects},
+                )
+                is not None
+            )
+        if not owned:
             await ensure_personal_namespace(ch, org, subject)
         _seen.put(key, True)
     except PersonalNamespaceBusy:

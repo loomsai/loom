@@ -1,11 +1,12 @@
 """Documents at scale: load a synthetic document corpus straight into ClickHouse, then
 measure every `knowledge.search` leg through a running server against fixed bars.
 
-Offline and free: no provider and no model is called. The server under test runs the fake
-3,072-dimension embedder (`LOOM_EMBEDDING_MODEL=fake-ngram-3072`); the stored vectors are
-random. Rows are generated inside ClickHouse (`INSERT … SELECT FROM numbers()`) under the
-org `scale-docs`, and the run refuses a ClickHouse that holds any other organization's
-rows: it loads, merges and, in some legs, alters `loom.chunks`.
+Without `--corpus` the run is offline and free: no provider and no model is called. The
+server under test runs the fake 3,072-dimension embedder
+(`LOOM_EMBEDDING_MODEL=fake-ngram-3072`); the stored vectors are random. Rows are
+generated inside ClickHouse (`INSERT … SELECT FROM numbers()`) under the org
+`scale-docs`, and the run refuses a ClickHouse that holds any other organization's rows:
+it loads, merges and, in some legs, alters `loom.chunks`.
 
 The shape (`--size full`; `fifth` divides every count by five, for a host with less than
 60 GB of free disk or 32 GB of memory):
@@ -32,6 +33,25 @@ not fail the run. A missed bar exits 1.
 
     PYTHONPATH=$PWD .venv/bin/python -m bench.documents_scale --size fifth \\
         --leg semantic --leg semantic-source --leg lexical --leg hybrid
+
+The `permissioned` leg (`bench/documents_scale_remedy.py`) measures permission-filtered
+search on a mirror and picks its remedy by a fixed rule. Mirror reads need a server with
+auth on: the run then signs its own tokens with this checkout's `.env` key, and without
+auth the leg is "not built". With `--corpus` (`bench/documents_scale_corpus.py`) `a` and
+the mirrors hold the corpus's texts and vectors, so the server must embed with the
+corpus's model, a provider's, and every leg's searches spend on it:
+
+    PYTHONPATH=$PWD .venv/bin/python -m bench.documents_scale --size full \\
+        --leg permissioned --corpus encyclopedia-1536 --corpus-dir <dir>
+
+The `analyst-isolation` leg (`bench/documents_scale_analyst.py`) measures the semantic
+search while `insights.query` saturates a separate analyst compute: it needs a server
+with `LOOM_CH_ANALYST_HOST` set, and a URL of each compute, which reaches every replica of
+its cluster `default` (a server with no such cluster takes one URL per node):
+
+    PYTHONPATH=$PWD .venv/bin/python -m bench.documents_scale --size full \\
+        --leg analyst-isolation --serving-ch-url https://loom:<password>@<serving>:8443 \\
+        --analyst-ch-url https://loom:<password>@<analyst>:8443
 """
 
 from __future__ import annotations
@@ -48,27 +68,36 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from bench import documents_scale_corpus as corpus_files
+from bench.documents_scale_corpus import ACCESS_KINDS, AccessKind, CorpusSpec
 from bench.scale_load import (
     BASE_TS,
     EMBED_DIM,
     EMBED_MODEL,
     MONTH_S,
+    LoopResult,
     _env,
     _error_code,
     _pct,
     _save,
+    call_outcome,
     ch_client,
     flush_logs,
     op_reads,
     open_loop,
+    open_loop_at,
     own_stores,
+    schedule,
 )
+
+if TYPE_CHECKING:
+    from bench.documents_scale_remedy import Distribution
 
 ORG = "scale-docs"
 NS_A, NS_B, NS_B0, NS_C, NS_BACKFILL = "a", "b", "b0", "c", "backfill"
@@ -85,6 +114,8 @@ MAX_IN_FLIGHT = 128
 LIVE_VERSION = 3  # a document's live version; 1 and 2 are its retired ones
 RETIRED_AGE_S = 400 * 86400
 DATED_SPAN_S = 36 * MONTH_S
+# A date filter's lower bound, halfway back through the dated times.
+DATED_SINCE = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE_TS - DATED_SPAN_S // 2))
 GRANULE = 8192  # loom.chunks and loom.chunk_supersessions index granularity
 # 37 syllables: three of them spell each of 37^3 = 50,653 words.
 SYLLABLES = [c + v for c in "bdfgklmn" for v in "aeiou"][:37]
@@ -97,6 +128,7 @@ PURGE_WORKER = "knowledge_retired_purge"
 # and the next follows five minutes later: eight passes in all.
 PURGE_DRAIN_S = 2 * 3600
 UPLOAD_OP = "knowledge.source.worker.put"
+BULK_ADD = "knowledge.bulk_add"
 
 
 @dataclass(frozen=True)
@@ -212,14 +244,16 @@ CHUNK_COLUMNS = {
     "hidden_reason": "''",
     "hidden_passage": "''",
     "hidden": "0",
+    "embed_last_error": "''",
 }
 
 
-def _rows_sql(first: int, count: int, largest: int, versions: int) -> str:
+def _rows_sql(first: int, count: int, largest: int, versions: int, corpus: str = "") -> str:
     """One row per chunk of documents `first` to `first + count - 1` in each of
     `versions` versions (the live one, then the retired ones): its address, version and
     text. The first `largest` documents are the source `src00/`; the rest spread evenly
-    over the other eleven."""
+    over the other eleven. With `corpus` (a numbered corpus table) chunk `n` takes the
+    text of corpus row `n` in place of drawn words, and its vector as `vec`."""
     uri = (
         f"concat('src', leftPad(toString(if(d < {largest}, 0, 1 + (d - {largest}) % "
         f"{SOURCES - 1})), 2, '0'), '/doc', toString(d))"
@@ -228,14 +262,25 @@ def _rows_sql(first: int, count: int, largest: int, versions: int) -> str:
         f"arrayStringConcat(arrayMap(i -> {_WORD_SQL}, "
         f"arrayMap(j -> {_RANK_SQL}, range({WORDS_PER_CHUNK}))), ' ')"
     )
+    chunks = f"""
+            SELECT number AS d, x % {CHUNKS_PER_DOC} AS c,
+                {LIVE_VERSION} - intDiv(x, {CHUNKS_PER_DOC}) AS v, d * {CHUNKS_PER_DOC} + c AS n
+            FROM numbers({first}, {count}) ARRAY JOIN range({CHUNKS_PER_DOC * versions}) AS x"""
+    vec = ""
+    if corpus:
+        lo, hi = first * CHUNKS_PER_DOC, (first + count) * CHUNKS_PER_DOC
+        words, vec = "corpus_text", ", corpus_vec AS vec"
+        chunks = f"""
+            SELECT g.d AS d, g.c AS c, g.v AS v, g.n AS n, k.text AS corpus_text,
+                k.embedding AS corpus_vec
+            FROM ({chunks}) AS g INNER JOIN (
+                SELECT r, text, embedding FROM {corpus} WHERE r >= {lo} AND r < {hi}
+            ) AS k ON k.r = g.n"""
     return f"""
         SELECT d, c, v, n, {uri} AS uri, lower(hex(MD5(toString(n)))) AS h,
             concat({words}, if(n % {PLANT_EVERY} = 0 AND v = {LIVE_VERSION}, {_LITERALS_SQL}, ''))
-                AS text
-        FROM (
-            SELECT number AS d, x % {CHUNKS_PER_DOC} AS c,
-                {LIVE_VERSION} - intDiv(x, {CHUNKS_PER_DOC}) AS v, d * {CHUNKS_PER_DOC} + c AS n
-            FROM numbers({first}, {count}) ARRAY JOIN range({CHUNKS_PER_DOC * versions}) AS x
+                AS text{vec}
+        FROM ({chunks}
         )
     """
 
@@ -255,6 +300,64 @@ def own_document_stores(ch: Any) -> None:
             )
 
 
+# Each loom.documents column the loader writes, as it generates it from one row of
+# `_rows_sql`: the document of a live first chunk.
+DOCUMENT_COLUMNS = {
+    "org": "{org:String}",
+    "namespace": "{ns:String}",
+    "source_uri": "uri",
+    "title": _TITLE_SQL,
+    "content": _TITLE_SQL,
+    "tags": "['scale']",
+    "metadata": _META_SQL,
+    "version": _VERSION_SQL,
+    "ingested_at": f"toDateTime({BASE_TS})",
+    "content_sha256": f"lower(hex(SHA256({_TITLE_SQL})))",
+    "actor": "'scale-load'",
+    "source_class": "{cls:String}",
+    "revision": "v",
+}
+
+
+def insert_rows(
+    ch: Any,
+    namespace: str,
+    rows: str,
+    *,
+    source_class: str = "asserted",
+    chunk_columns: dict[str, str] | None = None,
+    document_columns: dict[str, str] | None = None,
+) -> None:
+    """The chunk of each row `rows` selects (the columns of `_rows_sql`) and the document
+    of each live first chunk, into `namespace`. `chunk_columns` and `document_columns`
+    replace or add columns of `CHUNK_COLUMNS` and `DOCUMENT_COLUMNS`."""
+    params = {"org": ORG, "ns": namespace, "cls": source_class}
+    settings = {"max_insert_threads": 2, "max_threads": 4}
+    for table, columns, where in (
+        ("chunks", {**CHUNK_COLUMNS, **(chunk_columns or {})}, ""),
+        (
+            "documents",
+            {**DOCUMENT_COLUMNS, **(document_columns or {})},
+            f" WHERE c = 0 AND v = {LIVE_VERSION}",
+        ),
+    ):
+        ch.command(
+            f"INSERT INTO loom.{table} ({', '.join(columns)}) "
+            f"SELECT {', '.join(columns.values())} FROM ({rows}){where}",
+            parameters=params,
+            settings=settings,
+        )
+
+
+def corpus_chunk_columns(corpus: CorpusSpec) -> dict[str, str]:
+    """The chunk columns of a row that carries a corpus vector as `vec`."""
+    return {
+        "embedding_model": f"'{corpus.model}'",
+        "embedding_dim": str(corpus.dims),
+        "embedding": "CAST(vec AS Array(BFloat16))",
+    }
+
+
 def load_documents(
     ch: Any,
     namespace: str,
@@ -264,31 +367,19 @@ def load_documents(
     versions: int = 1,
     source_class: str = "asserted",
     batch: int = 5_000,
+    corpus: CorpusSpec | None = None,
 ) -> None:
     """`docs` documents of `CHUNKS_PER_DOC` chunks into `namespace`: each live chunk and
     document row and, with `versions` above 1, the retired versions' chunks and their
-    supersession rows. `largest`: the documents of `src00/` (every one when None)."""
-    params = {"org": ORG, "ns": namespace, "cls": source_class}
+    supersession rows. `largest`: the documents of `src00/` (every one when None).
+    `corpus`: chunk `n` takes corpus row `n`'s text and vector."""
     big = docs if largest is None else largest
-    settings = {"max_insert_threads": 2, "max_threads": 4}
+    over = corpus_chunk_columns(corpus) if corpus else None
     for first in range(0, docs, batch):
-        rows = _rows_sql(first, min(batch, docs - first), big, versions)
-        ch.command(
-            f"INSERT INTO loom.chunks ({', '.join(CHUNK_COLUMNS)}) "
-            f"SELECT {', '.join(CHUNK_COLUMNS.values())} FROM ({rows})",
-            parameters=params,
-            settings=settings,
+        rows = _rows_sql(
+            first, min(batch, docs - first), big, versions, corpus.numbered if corpus else ""
         )
-        ch.command(
-            "INSERT INTO loom.documents (org, namespace, source_uri, title, content, tags, "
-            "metadata, version, ingested_at, content_sha256, actor, source_class, revision) "
-            f"SELECT {{org:String}}, {{ns:String}}, uri, {_TITLE_SQL}, {_TITLE_SQL}, ['scale'], "
-            f"{_META_SQL}, {_VERSION_SQL}, toDateTime({BASE_TS}), "
-            f"lower(hex(SHA256({_TITLE_SQL}))), 'scale-load', {{cls:String}}, v "
-            f"FROM ({rows}) WHERE c = 0 AND v = {LIVE_VERSION}",
-            parameters=params,
-            settings=settings,
-        )
+        insert_rows(ch, namespace, rows, source_class=source_class, chunk_columns=over)
         print(f"  {namespace}: {min(docs, first + batch):,}/{docs:,} documents", flush=True)
     if versions > 1:
         load_supersessions(ch, namespace, docs, versions - 1)
@@ -332,13 +423,15 @@ def text_index_bytes(ch: Any) -> int:
     )
 
 
-def ensure_loaded(ch: Any, shape: Shape) -> dict[str, Any] | None:
+def ensure_loaded(ch: Any, shape: Shape, corpus: CorpusSpec | None = None) -> dict[str, Any] | None:
     """Load the corpus of `shape` and merge it, unless this ClickHouse already holds it
     (None then). A partial load, or one of another size, is refused: so is one that holds
     every chunk row but not its supersession rows, or whose chunk rows are not merged
     into one part. Parts that hold no row of `a`, `b` or `b0` are not counted, so writes
     into a namespace the load does not use (the `backfill` leg's, or a source worker's
-    uploads to a source there) leave a later call runnable."""
+    uploads to a source there) leave a later call runnable. With `corpus`, `a`'s chunk
+    `n` holds corpus row `n` (its text and vector, of the corpus's model), and a load of
+    `a` with other vectors is refused."""
 
     def count(table: str, namespaces: list[str], what: str = "count()") -> int:
         return int(
@@ -354,6 +447,13 @@ def ensure_loaded(ch: Any, shape: Shape) -> dict[str, Any] | None:
     if held == shape.chunk_rows:
         retired = count("chunk_supersessions", [NS_B, NS_C])
         parts = count("chunks", loaded, "uniqExact(_part)")
+        model = corpus.model if corpus else EMBED_MODEL
+        models = count("chunks", [NS_A], f"groupUniqArray(embedding_model) = ['{model}']")
+        if not models:
+            raise SystemExit(
+                f"this ClickHouse holds a's chunks of another model than {model}: start from "
+                "an empty store"
+            )
         if retired == shape.b_supersessions + shape.c_supersessions and parts == 1:
             return None
         raise SystemExit(
@@ -367,7 +467,7 @@ def ensure_loaded(ch: Any, shape: Shape) -> dict[str, Any] | None:
             f"--size {shape.name}: start from an empty store"
         )
     t0 = time.monotonic()
-    load_documents(ch, NS_A, shape.a_docs, largest=shape.a_largest_docs)
+    load_documents(ch, NS_A, shape.a_docs, largest=shape.a_largest_docs, corpus=corpus)
     load_documents(ch, NS_B, shape.b_docs, versions=LIVE_VERSION, source_class="imported")
     load_documents(ch, NS_B0, shape.b_docs, source_class="imported")
     load_supersessions(ch, NS_C, shape.c_supersessions, 1)
@@ -386,6 +486,41 @@ def ensure_loaded(ch: Any, shape: Shape) -> dict[str, Any] | None:
 # --- a leg --------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Tokens:
+    """The bearer headers a run sends to a server with auth on: an admin of the org on
+    its ops, a platform admin on the deployment's admin routes. Empty with auth off."""
+
+    ops: dict[str, str] = field(default_factory=dict)
+    admin: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def on(self) -> bool:
+        return bool(self.ops)
+
+
+# The mirror rows below which no row of the leg is evidence: 3,000,000 chunks in one
+# namespace, until an operator passes a deployment's own count with `--target-rows`.
+TARGET_ROWS = 3_000_000
+TOKEN_TTL_S = 7 * 86400  # a run of every leg takes days at its longest
+
+
+@dataclass(frozen=True)
+class Permissioned:
+    """The options of the `permissioned` leg."""
+
+    corpus: CorpusSpec | None = None
+    access: tuple[AccessKind, ...] = ACCESS_KINDS
+    distribution: Distribution | None = None  # None: the corpora's own readers
+    mirror_rows: int = TARGET_ROWS
+    target_rows: int = TARGET_ROWS
+    queries: int = 100
+    c_min_set_rows: int = 100_000
+    keep_remedy_tables: bool = False
+    index_wait_s: float = 7200
+    keep_index: bool = False
+
+
 @dataclass
 class Run:
     base_url: str
@@ -395,9 +530,17 @@ class Run:
     seconds: float
     rng: random.Random
     load: dict[str, Any]
+    tokens: Tokens = field(default_factory=Tokens)
+    permissioned: Permissioned = field(default_factory=Permissioned)
+    # Clients of the serving compute and of the analyst compute (`--serving-ch-url`,
+    # `--analyst-ch-url`), whose replicas' query logs the analyst leg reads.
+    serving_ch: tuple[Any, ...] = ()
+    analyst_ch: tuple[Any, ...] = ()
 
 
 Reads = dict[str, Any]
+# Saves a row as it is measured, so a run cut short keeps what it measured.
+Keep = Callable[[dict[str, Any]], None]
 
 
 @dataclass(frozen=True)
@@ -441,9 +584,9 @@ class Case:
         }
 
 
-def registered_workers(base_url: str) -> set[str]:
+def registered_workers(base_url: str, headers: dict[str, str] | None = None) -> set[str]:
     """The names of the workers the server under test registers."""
-    r = httpx.get(f"{base_url}/v1/admin/workers.status", timeout=30)
+    r = httpx.get(f"{base_url}/v1/admin/workers.status", timeout=30, headers=headers or {})
     r.raise_for_status()
     return set(r.json()["workers"])
 
@@ -498,7 +641,9 @@ def measure_case(run: Run, case: Case, rate: float) -> dict[str, Any]:
     errors: Counter[str] = Counter()
 
     async def drive() -> int:
-        async with httpx.AsyncClient(base_url=run.base_url, timeout=120) as http:
+        async with httpx.AsyncClient(
+            base_url=run.base_url, timeout=120, headers=run.tokens.ops
+        ) as http:
 
             async def one(i: int) -> None:
                 t = time.perf_counter()
@@ -527,6 +672,7 @@ def measure_case(run: Run, case: Case, rate: float) -> dict[str, Any]:
         "failed": dict(errors),
         "p50_ms": round(_pct(lat, 0.50), 1),
         "p95_ms": round(_pct(lat, 0.95), 1),
+        "p99_ms": round(_pct(lat, 0.99), 1),
         "clickhouse": op_reads(run.ch, SEARCH, t0, t1, len(bodies)),
         "statement": statement_reads(run.ch, case.statement, t0, t1),
         "host_load_1m": round(os.getloadavg()[0], 1),
@@ -568,7 +714,7 @@ def run_case(
 ) -> dict[str, Any]:
     """One case: "not built" when the build lacks it, else its setup and both rates.
     `keep` gets the row after each rate, so a run cut short keeps what it measured."""
-    with httpx.Client(base_url=run.base_url, timeout=120) as http:
+    with httpx.Client(base_url=run.base_url, timeout=120, headers=run.tokens.ops) as http:
         r = http.post(f"/v1/{SEARCH}", json=case.body(run))
     if r.status_code != 200:
         return {"misses": [f"the probe search answered {r.status_code}: {r.text[:200]}"]}
@@ -592,19 +738,57 @@ def run_case(
     return out
 
 
-def free_server(base_url: str) -> dict[str, Any]:
-    """The build and embedder of the server under test, refusing one that would call a
-    provider: its embedder must be the fake one the corpus is loaded for."""
+def free_server(base_url: str, corpus: CorpusSpec | None = None) -> dict[str, Any]:
+    """The build and embedder of the server under test. Without `corpus` its embedder
+    must be the fake one the random vectors are loaded for, so the run calls no provider.
+    With `corpus` it must be the corpus's model at the corpus's width: the server embeds
+    the held-out query texts, and a fake embedder would rank nothing the corpus holds."""
     health = httpx.get(f"{base_url}/v1/health", timeout=30).json()
-    if health.get("embedding_model") != EMBED_MODEL:
+    model = health.get("embedding_model")
+    if corpus is None:
+        if model != EMBED_MODEL:
+            raise SystemExit(
+                f"the server embeds with {model!r}: start it with "
+                f"LOOM_EMBEDDING_MODEL={EMBED_MODEL}"
+            )
+        return {"build": health.get("build_commit"), "embedding_model": EMBED_MODEL}
+    dims = health.get("embedding_dim_configured")
+    if health.get("fake_embedding") or (model, dims) != (corpus.model, corpus.dims):
         raise SystemExit(
-            f"the server embeds with {health.get('embedding_model')!r}: start it with "
-            f"LOOM_EMBEDDING_MODEL={EMBED_MODEL}"
+            f"the server embeds with {model!r} at {dims} dimensions"
+            f"{' (a fake embedder)' if health.get('fake_embedding') else ''}; corpus "
+            f"{corpus.name} holds {corpus.model!r} at {corpus.dims}"
         )
-    return {"build": health.get("build_commit"), "embedding_model": EMBED_MODEL}
+    return {"build": health.get("build_commit"), "embedding_model": model, "embedding_dim": dims}
 
 
-def serves_loaded_store(base_url: str) -> None:
+def auth_on(base_url: str) -> bool:
+    """Whether the server refuses a search that carries no token."""
+    body = {"org": ORG, "namespace": NS_A, "query": word(0), "top_k": 1, "rerank": "none"}
+    return httpx.post(f"{base_url}/v1/{SEARCH}", json=body, timeout=120).status_code == 401
+
+
+def bearer(org: str, role: str) -> dict[str, str]:
+    """The header of a `role` of `org` over every namespace, signed with the key
+    `bench_tokens` loaded."""
+    from server.auth.jwt import mint_token
+
+    token = mint_token(f"bench-{role}", org, ["*"], [role], ttl_seconds=TOKEN_TTL_S)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def bench_tokens(base_url: str) -> Tokens:
+    """The run's tokens: none with auth off, else an admin of the org and a platform
+    admin, signed with the key of this checkout's `.env`."""
+    if not auth_on(base_url):
+        return Tokens()
+    from server.auth import keyring
+
+    keyring.load_for_offline_mint()
+    return Tokens(ops=bearer(ORG, "admin"), admin=bearer("*", "platform_admin"))
+
+
+def serves_loaded_store(base_url: str, headers: dict[str, str] | None = None) -> None:
     """Refuse a server that does not read the ClickHouse this run loaded: a semantic
     search in `a` returns a hit there. The run sets rate limits and, in `backfill`, writes
     documents through the server, into whatever store it is on."""
@@ -617,7 +801,7 @@ def serves_loaded_store(base_url: str) -> None:
         "namespace_scope": "this",
         "rerank": "none",
     }
-    r = httpx.post(f"{base_url}/v1/{SEARCH}", json=body, timeout=120)
+    r = httpx.post(f"{base_url}/v1/{SEARCH}", json=body, timeout=120, headers=headers or {})
     if r.status_code != 200:
         raise SystemExit(
             f"a search in {ORG}/{NS_A} through {base_url} answered {r.status_code}: {r.text[:200]}"
@@ -629,12 +813,13 @@ def serves_loaded_store(base_url: str) -> None:
         )
 
 
-def allow_rate(base_url: str, rate: float) -> None:
+def allow_rate(base_url: str, rate: float, headers: dict[str, str] | None = None) -> None:
     """Raise the search rate limit of the harness's namespaces and org to carry `rate`
     searches a second: the default sustains three a second in one namespace."""
     limit = {"op_class": SEARCH, "capacity": 4 * rate, "rate": 2 * rate}
-    with httpx.Client(base_url=base_url, timeout=30) as http:
-        for scope in ({"org": ORG}, *({"namespace": ns} for ns in (NS_A, NS_B, NS_B0))):
+    namespaces = (NS_A, NS_B, NS_B0, *map(corpus_files.mirror_namespace, ACCESS_KINDS))
+    with httpx.Client(base_url=base_url, timeout=30, headers=headers or {}) as http:
+        for scope in ({"org": ORG}, *({"namespace": ns} for ns in namespaces)):
             http.post("/v1/admin/ratelimit.set", json={**scope, **limit}).raise_for_status()
 
 
@@ -698,10 +883,6 @@ def _needle(chunks: Callable[[Shape], int]) -> Callable[[Run], str]:
         return rng.choice((uuid, line))
 
     return draw
-
-
-def _dated_since(run: Run) -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE_TS - DATED_SPAN_S // 2))
 
 
 def _alter_dated_at(action: str) -> Callable[[Run], str]:
@@ -773,13 +954,13 @@ CASES: dict[str, tuple[Case, ...]] = {
         Case(
             "date-filter, column not stored",
             NS_A,
-            extra=(("since", _dated_since),),
+            extra=(("since", DATED_SINCE),),
             setup=_alter_dated_at("CLEAR"),
         ),
         Case(
             "date-filter, column stored",
             NS_A,
-            extra=(("since", _dated_since),),
+            extra=(("since", DATED_SINCE),),
             setup=_alter_dated_at("MATERIALIZE"),
         ),
     ),
@@ -835,7 +1016,7 @@ CASES: dict[str, tuple[Case, ...]] = {
 # --- the legs that are not a search at a rate ------------------------------------------
 
 
-def upload(run: Run) -> dict[str, Any]:
+def upload(run: Run, _keep: Keep) -> dict[str, Any]:
     """A source worker's uploads over `run.seconds`, read from system.query_log: the most
     rows one of their statements read, against the copies the sync holds plus 1,000. The
     worker is the operator's: with no upload in the window the leg is not built."""
@@ -865,14 +1046,76 @@ def upload(run: Run) -> dict[str, Any]:
     }
 
 
-def backfill(run: Run) -> dict[str, Any]:
+def backfill_batch(
+    rng: random.Random, i: int, size: int, addresses: int | None = None
+) -> dict[str, Any]:
+    """Call `i` of a back-fill: `knowledge.bulk_add` with `replace` of `size` documents of
+    `CHUNKS_PER_DOC` chunks of drawn words into `backfill`, at the addresses from
+    `i * size` on, wrapped at `addresses` when set."""
+
+    def text() -> str:
+        return "\n\n".join(query_text(rng, WORDS_PER_CHUNK) for _ in range(CHUNKS_PER_DOC))
+
+    first = i * size
+    numbers = (first + j for j in range(size))
+    return {
+        "org": ORG,
+        "namespace": NS_BACKFILL,
+        "replace": True,
+        "entries": [
+            {"source_uri": f"{LARGEST}doc{n % addresses if addresses else n}", "content": text()}
+            for n in numbers
+        ],
+    }
+
+
+async def backfill_writer(
+    http: httpx.AsyncClient,
+    rng: random.Random,
+    docs_per_s: float,
+    seconds: float,
+    *,
+    batch: int = 20,
+    addresses: int | None = None,
+    answered: Callable[[str, float], None] | None = None,
+    stop: asyncio.Event | None = None,
+    max_in_flight: int = MAX_IN_FLIGHT,
+) -> LoopResult:
+    """A back-fill at `docs_per_s` documents a second for `seconds`, open loop: calls of
+    `backfill_batch` of `batch` documents each on `http`, which carries the server and the
+    writer's token, at most `max_in_flight` at once. `addresses` wraps the addresses, so
+    most calls replace documents an earlier one wrote; None writes new ones.
+    `answered(outcome, ms)` gets each call's outcome (`scale_load.call_outcome`, or the
+    transport error's name) and its time. Call `i`'s body is drawn in a thread, so drawing
+    it delays no other send of the event loop, from a generator of its own seeded by `i`
+    and one draw of `rng`: the bodies follow from `rng` whatever order the threads run
+    in. Once `stop` is set no further call starts."""
+    note = answered or (lambda _outcome, _ms: None)
+    seed = rng.getrandbits(64)
+
+    async def write(i: int) -> None:
+        drawn = random.Random(f"{seed}:{i}")
+        body = await asyncio.to_thread(backfill_batch, drawn, i, batch, addresses)
+        t = time.perf_counter()
+        try:
+            r = await http.post(f"/v1/{BULK_ADD}", json=body)
+        except httpx.HTTPError as e:
+            note(type(e).__name__, (time.perf_counter() - t) * 1000)
+            return
+        note(call_outcome(r), (time.perf_counter() - t) * 1000)
+
+    times = schedule([(seconds, docs_per_s / batch)])
+    return await open_loop_at(times, max_in_flight, write, span_s=seconds, stop=stop)
+
+
+def backfill(run: Run, _keep: Keep) -> dict[str, Any]:
     """Ten minutes of `knowledge.bulk_add` with `replace` at the op's rate class beside
     one semantic search a second: the search's p95 against twice its bar, the most active
     parts one loom.chunks partition reached (bar 300), and the parts thirty minutes
     after the end without an OPTIMIZE (bar 30)."""
     from server.core.ratelimit import DEFAULT_LIMITS, op_class_for
 
-    rate = DEFAULT_LIMITS[op_class_for("knowledge.bulk_add")].rate
+    rate = DEFAULT_LIMITS[op_class_for(BULK_ADD)].rate
     seconds = 2 * run.seconds  # both rates' time: ten minutes by default
     stop = threading.Event()
     failed: Counter[str] = Counter()
@@ -882,36 +1125,30 @@ def backfill(run: Run) -> dict[str, Any]:
         while not stop.wait(1.0):
             peak.append(_most_parts(sampler))
 
-    def body(i: int, entries: int = 20) -> dict[str, Any]:
-        # 2,000 addresses, so most calls replace documents an earlier call wrote.
-        def text() -> str:
-            return "\n\n".join(query_text(run.rng, WORDS_PER_CHUNK) for _ in range(CHUNKS_PER_DOC))
-
-        uris = [f"{LARGEST}doc{(i * 20 + j) % 2000}" for j in range(entries)]
-        return {
-            "org": ORG,
-            "namespace": NS_BACKFILL,
-            "replace": True,
-            "entries": [{"source_uri": u, "content": text()} for u in uris],
-        }
-
-    probe = httpx.post(f"{run.base_url}/v1/knowledge.bulk_add", json=body(0, 1), timeout=120)
+    probe = httpx.post(
+        f"{run.base_url}/v1/{BULK_ADD}",
+        json=backfill_batch(run.rng, 0, 1),
+        timeout=120,
+        headers=run.tokens.ops,
+    )
     if "replace" in (probe.json().get("ignored_args") or []):
         return {"not_built": "the build ignores replace"}
     peak = [_most_parts(run.ch)]
 
-    async def write(http: httpx.AsyncClient, i: int) -> None:
-        try:
-            r = await http.post("/v1/knowledge.bulk_add", json=body(i))
-        except httpx.HTTPError as e:
-            failed[type(e).__name__] += 1
-            return
-        if r.status_code != 200:
-            failed[f"{r.status_code}:{_error_code(r)}"] += 1
+    def write_failed(outcome: str, _ms: float) -> None:
+        if outcome != "ok":
+            failed[outcome] += 1
+
+    rng = random.Random(run.rng.random())  # the writer's own: the search draws from run.rng
 
     async def writes() -> None:
-        async with httpx.AsyncClient(base_url=run.base_url, timeout=120) as http:
-            await open_loop(int(rate * seconds), rate, MAX_IN_FLIGHT, lambda i: write(http, i))
+        async with httpx.AsyncClient(
+            base_url=run.base_url, timeout=120, headers=run.tokens.ops
+        ) as http:
+            # 2,000 addresses, so most calls replace documents an earlier call wrote.
+            await backfill_writer(
+                http, rng, 20 * rate, seconds, addresses=2000, answered=write_failed
+            )
 
     writer = threading.Thread(target=lambda: asyncio.run(writes()), daemon=True)
     watcher = threading.Thread(target=sample, daemon=True)
@@ -946,9 +1183,27 @@ def backfill(run: Run) -> dict[str, Any]:
     }
 
 
-SPECIAL: dict[str, Callable[[Run], dict[str, Any]]] = {
+def permissioned(run: Run, keep: Keep) -> dict[str, Any]:
+    """Permission-filtered search at four shares on two access models
+    (`bench/documents_scale_remedy.py`)."""
+    from bench.documents_scale_remedy import permissioned_leg
+
+    return permissioned_leg(run, keep)
+
+
+def analyst_isolation(run: Run, keep: Keep) -> dict[str, Any]:
+    """Search with insights.query saturating a separate analyst compute
+    (`bench/documents_scale_analyst.py`)."""
+    from bench.documents_scale_analyst import analyst_isolation as leg
+
+    return leg(run, keep)
+
+
+SPECIAL: dict[str, Callable[[Run, Keep], dict[str, Any]]] = {
     "upload": upload,
     "backfill": backfill,
+    "permissioned": permissioned,
+    "analyst-isolation": analyst_isolation,
 }
 LEGS = (
     "semantic",
@@ -963,13 +1218,15 @@ LEGS = (
     "retired",
     "purge",
     "backfill",
+    "permissioned",
+    "analyst-isolation",
 )
 
 
 def run_legs(run: Run, legs: list[str], out: str, result: dict[str, Any]) -> int:
     """Run `legs` in order, saving each row as it is measured; the number of rows that
     missed a bar."""
-    workers = registered_workers(run.base_url)
+    workers = registered_workers(run.base_url, run.tokens.admin)
     missed = 0
 
     def keep(name: str) -> Callable[[dict[str, Any]], None]:
@@ -981,7 +1238,7 @@ def run_legs(run: Run, legs: list[str], out: str, result: dict[str, Any]) -> int
 
     for leg in legs:
         rows = (
-            {leg: SPECIAL[leg](run)}
+            {leg: SPECIAL[leg](run, keep(leg))}
             if leg in SPECIAL
             else {c.name: run_case(run, c, workers, keep(c.name)) for c in CASES[leg]}
         )
@@ -1004,6 +1261,75 @@ def run_legs(run: Run, legs: list[str], out: str, result: dict[str, Any]) -> int
     return missed
 
 
+def _permissioned_args(p: argparse.ArgumentParser) -> None:
+    default = Permissioned()
+    g = p.add_argument_group("the permissioned leg")
+    g.add_argument("--corpus", help="a corpus of bench/corpora/documents_scale.json")
+    g.add_argument("--corpus-dir", type=Path, help="the directory holding the corpus's files")
+    g.add_argument(
+        "--access", action="append", choices=ACCESS_KINDS, help="an access model; default: both"
+    )
+    g.add_argument(
+        "--distribution",
+        type=Path,
+        help="the deployment's readers as JSON (counts only); default: the corpora's own",
+    )
+    g.add_argument(
+        "--mirror-rows", type=int, default=default.mirror_rows, help="rows of each mirror"
+    )
+    g.add_argument(
+        "--target-rows",
+        type=int,
+        default=default.target_rows,
+        help="the mirror size below which no row is evidence",
+    )
+    g.add_argument(
+        "--queries", type=int, default=default.queries, help="held-out queries a cell sends"
+    )
+    g.add_argument(
+        "--c-min-set-rows",
+        type=int,
+        default=default.c_min_set_rows,
+        help="the rows of an access set that gets a graph partition of its own",
+    )
+    g.add_argument(
+        "--keep-remedy-tables", action="store_true", help="leave the bench_remedy database"
+    )
+    g.add_argument(
+        "--index-wait",
+        type=float,
+        default=default.index_wait_s,
+        help="seconds to wait for a's graph to serve",
+    )
+    g.add_argument("--keep-index", action="store_true", help="leave a's method at hnsw")
+
+
+def _permissioned(args: argparse.Namespace, corpus: CorpusSpec | None) -> Permissioned:
+    """The leg's options; a `--distribution` file that is not one stops the run here,
+    before anything is loaded."""
+    from bench.documents_scale_remedy import read_distribution
+
+    return Permissioned(
+        corpus=corpus,
+        access=tuple(dict.fromkeys(args.access or ACCESS_KINDS)),
+        distribution=read_distribution(args.distribution) if args.distribution else None,
+        mirror_rows=args.mirror_rows,
+        target_rows=args.target_rows,
+        queries=args.queries,
+        c_min_set_rows=args.c_min_set_rows,
+        keep_remedy_tables=args.keep_remedy_tables,
+        index_wait_s=args.index_wait,
+        keep_index=args.keep_index,
+    )
+
+
+def _ch_at(url: str) -> Any:
+    """A client of the ClickHouse replica `url` names."""
+    import clickhouse_connect
+
+    return clickhouse_connect.get_client(dsn=url, settings={"max_execution_time": 0})
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     p.add_argument("--size", choices=tuple(SIZES), required=True)
@@ -1012,19 +1338,45 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base-url", help="the server under test; default: LOOM_BASE_URL")
     p.add_argument("--seconds", type=float, default=300, help="seconds at each rate")
     p.add_argument("--out", help="default: bench/out/documents_scale/<size>.json")
+    g = p.add_argument_group("the analyst-isolation leg")
+    g.add_argument(
+        "--serving-ch-url",
+        action="append",
+        default=[],
+        help="the serving compute, as http(s)://user:password@host:port; it reaches every "
+        "replica of its cluster `default`: repeat it for each node of a server with none",
+    )
+    g.add_argument(
+        "--analyst-ch-url",
+        action="append",
+        default=[],
+        help="the analyst compute (LOOM_CH_ANALYST_HOST), as above",
+    )
+    _permissioned_args(p)
     args = p.parse_args(argv)
     env = _env(args.env)
     base_url = args.base_url or env.get("LOOM_BASE_URL", "")
     if not base_url:
         raise SystemExit("no server: pass --base-url or set LOOM_BASE_URL")
+    if args.corpus and not args.corpus_dir:
+        raise SystemExit("--corpus needs --corpus-dir, the directory holding its files")
+    legs = args.leg or list(LEGS)
+    corpus = corpus_files.check(args.corpus, args.corpus_dir) if args.corpus else None
+    options = _permissioned(args, corpus)
     out = args.out or f"bench/out/documents_scale/{args.size}.json"
-    server = free_server(base_url)
+    server = free_server(base_url, corpus)
     ch = ch_client(env)
     own_document_stores(ch)
     shape = SIZES[args.size]
+    if corpus is not None:
+        corpus_files.stage(ch, corpus, args.corpus_dir)
+        mirror = options.mirror_rows if "permissioned" in legs else 0
+        corpus_files.require_rows(
+            ch, corpus, max(shape.a_chunks, mirror), f"--size {shape.name} with this mirror"
+        )
     # An earlier run's file of this size keeps its load figures and the legs it ran.
     result: dict[str, Any] = json.loads(Path(out).read_text()) if Path(out).exists() else {}
-    loaded = ensure_loaded(ch, shape)
+    loaded = ensure_loaded(ch, shape, corpus)
     if loaded is not None or result.get("size", shape.name) != shape.name:
         result = {"load": loaded or {}}
     result.setdefault("legs", {})
@@ -1035,12 +1387,23 @@ def main(argv: list[str] | None = None) -> int:
         "memory_gb": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30),
     }
     _save(out, result)
-    serves_loaded_store(base_url)
-    allow_rate(base_url, max(RATES))
+    tokens = bench_tokens(base_url)
+    serves_loaded_store(base_url, tokens.ops)
+    allow_rate(base_url, max(RATES), tokens.admin)
     run = Run(
-        base_url, env, ch, shape, args.seconds, random.Random(), result.setdefault("load", {})
+        base_url,
+        env,
+        ch,
+        shape,
+        args.seconds,
+        random.Random(),
+        result.setdefault("load", {}),
+        tokens,
+        options,
+        tuple(_ch_at(url) for url in args.serving_ch_url),
+        tuple(_ch_at(url) for url in args.analyst_ch_url),
     )
-    missed = run_legs(run, args.leg or list(LEGS), out, result)
+    missed = run_legs(run, legs, out, result)
     print(f"--size {shape.name}: {missed} rows missed a bar; wrote {out}")
     return 1 if missed else 0
 

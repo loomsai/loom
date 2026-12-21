@@ -96,8 +96,10 @@ import httpx
 
 from loom import _checkout, cli_output
 from loom.cli_declaration import agent_options
+from loom.cli_default_namespace import take_identity
 from loom.cli_output import print_notes
-from loom.errors import LoomError
+from loom.credentials import SERVER_HELP
+from loom.errors import LoomError, NotAppliedError
 from loom.skills import FolderError, FolderFiles, read_folder
 
 if TYPE_CHECKING:
@@ -122,7 +124,8 @@ LIST_PAGE_ROWS = 200
 # The words `--scope` takes and the `namespace_scope` each sends.
 # tests/unit/test_sdk_skill_commands.py holds the values to the op's.
 SCOPES = {"this": "this", "all": "all_mine"}
-# How many of the namespaces a list left unread its text names; `--json` holds them all.
+# How many of the namespaces a list left unread its text names; `--json` holds every
+# name the answer's coverage holds.
 SKIPPED_NAMED = 20
 # The classes `--source-class` takes: the ones a caller may declare for text that is not
 # its own. tests/unit/test_sdk_skill_save_command.py holds them to the server's set.
@@ -282,7 +285,9 @@ high and one filed under a user are refused, and nothing is saved.
     --namespace team --name deploy-rules --description "Rules to read before a deploy"
 
 A saved revision is a draft: the namespace's writers read it, and no session is served
-it until an administrator other than its author, signed in as a person, publishes it.
+it until an administrator signed in as a person publishes it. The command prints what
+the server says happens next: who may publish the draft, and whether you may yourself,
+which an administrator may where the namespace does not require independent review.
 
 What the server did not apply or could not read is printed on standard error; with
 --json it is in ignored_args and degraded.
@@ -316,7 +321,8 @@ be read or --from is given with a folder, or the server does not serve skill.get
 
 _PUBLISH_HELP = """Publish a revision of a namespace's skill: every reader of the namespace
 is served it. An administrator of the namespace, signed in as a person, who saved no
-part of the revision may.
+part of the revision may; where the namespace does not require independent review, one
+who saved part of it may too, and the publish is recorded as theirs.
 
   loom skill publish team/deploy-notes --revision 3 --sha256 <content_sha256>
   loom skill publish team/deploy-notes --revision 3 --sha256 <content_sha256> --apply
@@ -325,8 +331,11 @@ part of the revision may.
 it). The command sends the two flags as given and fills neither from a read: the server
 publishes only a revision that still holds the files you saw.
 
-Without --apply nothing is published: the command prints the revision, its hash and
-author, its state now and after, and the command that publishes it.
+Without --apply nothing is published: the server judges the publish without making it
+(skill.decide with dry_run), and the command prints the revision, its hash and author,
+its state now and after, and the command that publishes it, or the server's refusal.
+During a rolling upgrade a server of an older build makes the publish instead; the
+command then says so and exits 2.
 
 What the server did not apply or could not read is printed on standard error, also
 after a plan printed with --json, which holds neither; with --apply --json it is in the
@@ -334,7 +343,8 @@ answer's ignored_args and degraded.
 
 Exit 0 when the plan was printed or the revision was published, 1 when there is no such
 revision or the plan shows the publish would be refused, 2 when the skill is not named
-<namespace>/<name> or the server does not serve skill.decide.
+<namespace>/<name> or the server does not serve skill.decide or does not judge a decision
+without making it.
 """
 
 _REJECT_HELP = """Reject the open draft of a namespace's skill, with the reason. An
@@ -346,8 +356,10 @@ administrator of the namespace may.
 A rejected revision is kept and its writers read it. It can be published later, and a
 new save replaces it as the latest revision.
 
-Without --apply nothing is rejected: the command prints the revision, its hash and
-author, its state now and after, and the command that rejects it.
+Without --apply nothing is rejected: the server judges the reject without making it,
+and the command prints the revision, its hash and author, its state now and after, and
+the command that rejects it, or the server's refusal. During a rolling upgrade a server
+of an older build makes the reject instead; the command then says so and exits 2.
 
 What the server did not apply or could not read is printed on standard error, also
 after a plan printed with --json, which holds neither; with --apply --json it is in the
@@ -355,7 +367,8 @@ answer's ignored_args and degraded.
 
 Exit 0 when the plan was printed or the revision was rejected, 1 when there is no such
 revision or the plan shows the reject would be refused, 2 when the skill is not named
-<namespace>/<name> or the server does not serve skill.decide.
+<namespace>/<name> or the server does not serve skill.decide or does not judge a decision
+without making it.
 """
 
 _ARCHIVE_HELP = """Archive a namespace's skill: no revision of it is served. An
@@ -367,8 +380,11 @@ administrator of the namespace may.
 The revisions stay, and the latest can be published again. To remove text, use
 loom skill delete.
 
-Without --apply nothing is archived: the command prints the published revision, its
-hash and author, the skill's state now and after, and the command that archives it.
+Without --apply nothing is archived: the server judges the archive without making it,
+and the command prints the published revision, its hash and author, the skill's state
+now and after, and the command that archives it, or the server's refusal. During a
+rolling upgrade a server of an older build makes the archive instead; the command then
+says so and exits 2.
 
 What the server did not apply or could not read is printed on standard error, also
 after a plan printed with --json, which holds neither; with --apply --json it is in the
@@ -376,7 +392,8 @@ answer's ignored_args and degraded.
 
 Exit 0 when the plan was printed or the skill was archived, 1 when there is no such
 skill or the plan shows nothing is served, 2 when the skill is not named
-<namespace>/<name> or the server does not serve skill.decide.
+<namespace>/<name> or the server does not serve skill.decide or does not judge a decision
+without making it.
 """
 
 _DELETE_HELP = """Delete one revision of a namespace's skill, or the whole skill. An
@@ -421,7 +438,7 @@ def _caller_flags(p: Any) -> None:
     p.add_argument("--json", action="store_true", help="print the answer as JSON")
     p.add_argument(
         "--server",
-        help="server URL (default: LOOM_BASE_URL, else the one `loom login` signed in to)",
+        help=SERVER_HELP,
     )
     p.add_argument("--profile", help="credentials profile (default: LOOM_PROFILE or 'default')")
 
@@ -436,7 +453,9 @@ def add_parser(sub: Any) -> None:
     )
     actions = p.add_subparsers(dest="action", required=True)
     listing = _action(actions, "list", "list the skills the server holds", _LIST_HELP)
-    listing.add_argument("--namespace", help="namespace to list under (default: the token's first)")
+    listing.add_argument(
+        "--namespace", help="namespace to list under (default: your token's default)"
+    )
     listing.add_argument(
         "--scope",
         choices=tuple(SCOPES),
@@ -483,7 +502,9 @@ def add_parser(sub: Any) -> None:
     _caller_flags(show)
     check = _action(actions, "check", "check a folder and list the operations it names", _HELP)
     check.add_argument("dir", help="the skill folder: it holds SKILL.md")
-    check.add_argument("--namespace", help="namespace to check under (default: the token's first)")
+    check.add_argument(
+        "--namespace", help="namespace to check under (default: your token's default)"
+    )
     _caller_flags(check)
     save = _action(actions, "save", "save a folder as a namespace's next draft", _SAVE_HELP)
     save.add_argument("dir", nargs="?", help="the skill folder: it holds SKILL.md")
@@ -702,13 +723,17 @@ def render_list(answer: dict[str, Any], count: str = "", session: Sequence[str] 
             line += f"  [{skill.get('state')}{open_draft}]"
         lines.append(line)
     lines.append(count or _count_line(answer))
-    skipped = answer.get("namespaces_skipped") or []
-    if skipped:
+    skipped, unnamed = _not_read(answer)
+    if skipped or unnamed:
         # The count above is of the namespaces read: these qualify it.
-        more = len(skipped) - SKIPPED_NAMED
-        rest = f" and {more:,} more (--json names them all)" if more > 0 else ""
+        more = max(len(skipped) - SKIPPED_NAMED, 0) + unnamed
+        named = ", ".join(skipped[:SKIPPED_NAMED])
+        if not named:
+            named = f"{unnamed:,} namespaces"
+        elif more:
+            named += f" and {more:,} more" + ("" if unnamed else " (--json names them all)")
         lines += [
-            f"Not read: {', '.join(str(name) for name in skipped[:SKIPPED_NAMED])}{rest}",
+            f"Not read: {named}",
             "  A list reads the namespace addressed and a capped number of your others. "
             "To list one of these:",
             f"  loom skill list --namespace <namespace> --scope this{tail}",
@@ -721,6 +746,18 @@ def render_list(answer: dict[str, Any], count: str = "", session: Sequence[str] 
             f"  loom namespace take-up <namespace>{tail}",
         ]
     return "\n".join(_shown(line) for line in lines)
+
+
+def _not_read(answer: dict[str, Any]) -> tuple[list[str], int]:
+    """The namespaces a list left unread past the fan-out's cap that its coverage names,
+    and how many more it counts without naming them."""
+    legs = [
+        leg
+        for leg in (answer.get("coverage") or {}).get("legs") or []
+        if leg.get("reason") == "fanout_limit"
+    ]
+    names = [str(name) for leg in legs for name in leg.get("namespaces") or []]
+    return names, sum(int(leg.get("namespaces_more") or 0) for leg in legs)
 
 
 def _text(text: object) -> str:
@@ -776,13 +813,15 @@ def lineage_line(answer: dict[str, Any]) -> str:
 # frontend/src/views/skills/revision.ts).
 _NO_PUBLISHER = {
     "sign_in_off": (
-        "Nobody can publish this draft: the server runs without sign-in, so no caller is "
-        "a person. Turn sign-in on."
+        "Nobody can publish this draft without a token: the server runs without sign-in, "
+        "so a call without one is no person."
     ),
     "no_other_admin": (
         "No other administrator of {namespace} holds a grant, so this draft may have "
-        "nobody to publish it. Grant the admin role to a second person; an administrator "
-        "whose token carries the role can publish it now."
+        "nobody to publish it. Grant the admin role to a second person; until then, an "
+        "org administrator, or a person whose token carries the admin role, can publish "
+        "it if they saved no part of it or the namespace does not require independent "
+        "review."
     ),
 }
 
@@ -906,11 +945,15 @@ async def _session(
         **agent_options(),
     )
     try:
-        # The identity, from the token unless given, as `loom call` reads it.
-        claims = agent.transport.token_claims()
-        agent.org = args.org or (claims.org if claims else None) or "dev"
-        agent.namespace = namespace or (
-            claims.namespaces[0] if claims and claims.namespaces else "local"
+        # The identity, from the token unless given. An action with no --namespace
+        # option (`show --builtin`) reads it quietly: what the namespace token stands
+        # for is printed with the skill.
+        await take_identity(
+            agent,
+            f"loom skill {args.action}",
+            org=args.org or "",
+            namespace=namespace or "",
+            quiet="namespace" not in vars(args),
         )
         yield agent
     finally:
@@ -1343,8 +1386,13 @@ def render_saved(answer: dict[str, Any], expected: int, *, findings: bool = True
             f"saved {name} revision {answer.get('revision')} as a draft "
             f"(content_sha256 {answer.get('content_sha256')})"
         )
-        waits = no_publisher_line(answer.get("no_publisher"), answer.get("namespace")) or (
-            "Waits for an administrator other than its author, signed in as a person."
+        # The server's own words for what happens next; a server one release behind
+        # answers none, and its code, or a line that holds whatever the rule, stands in.
+        waits = (
+            answer.get("next")
+            or no_publisher_line(answer.get("no_publisher"), answer.get("namespace"))
+            or f"The draft is not served until an administrator of {answer.get('namespace')} "
+            "publishes it."
         )
         lines = [*(_note_line("finding", f) for f in found), line, waits]
         return "\n".join(_shown(printed) for printed in lines)
@@ -1376,6 +1424,14 @@ def _save(args: argparse.Namespace, server: str | None) -> int:
         return 2
     if args.from_memory:
         return cli_skill_from_memory.save(args, server)
+    try:
+        # What the save sends and the plan prints: what names the repository, alone. The
+        # server stores it as a label and resolves no repository from it, so the
+        # reduction goes for every value (`_checkout.repo_reference`).
+        args.source_repo = _checkout.repo_reference(args.source_repo or "", option="--source-repo")
+    except ValueError as e:
+        print(f"loom skill save: {e}; nothing was sent", file=sys.stderr)
+        return 2
     folder = Path(args.dir)
     try:
         files = read_folder(folder)
@@ -1706,33 +1762,6 @@ def _diff(args: argparse.Namespace, server: str | None) -> int:
     return 0
 
 
-# What each decision makes of a revision in a state, as `skill.decide` does; a state it
-# does not name is refused by the server.
-_AFTER = {
-    "publish": {
-        "draft": "published",
-        "rejected": "published",
-        "withdrawn": "published",
-        "published": "published",
-    },
-    "reject": {"draft": "rejected", "rejected": "rejected"},
-    "archive": {"published": "archived", "archived": "archived"},
-}
-
-
-def _misplaced(decision: str, answer: dict[str, Any], now: str) -> bool:
-    """Whether the server refuses the decision for where the revision read stands among
-    the skill's, whatever its state: only the latest revision is published, and of the
-    drafts only the open one is rejected. A publish is planned from a read with
-    `history`, which holds a `save` act for each revision that was not deleted."""
-    revision = int(answer.get("revision") or 0)
-    if decision == "publish":
-        saves = [h for h in answer.get("history") or [] if h.get("act") == "save"]
-        return revision < max((int(h.get("revision") or 0) for h in saves), default=0)
-    open_draft = int((answer.get("open_draft") or {}).get("revision") or 0)
-    return decision == "reject" and now == "draft" and revision != open_draft
-
-
 def _unserved(answer: dict[str, Any]) -> list[str]:
     """The names of an answer's `operations` the server does not serve, in the order
     answered; none for an answer without the field."""
@@ -1750,27 +1779,31 @@ def _unserved_lines(names: list[str]) -> list[str]:
     return [head, *(f"  {name}" for name in names)]
 
 
-def decision_plan(decision: str, answer: dict[str, Any], sha256: str = "") -> dict[str, Any] | None:
-    """What a decision would do, from a read of the skill: the revision, its hash and
-    author, the state now and after, and for a publish the operations the revision
-    names that the server does not serve. `state_after` is empty when the server would
-    refuse. An archive reads the skill and is planned on the skill's state; None when
-    the read found nothing to decide."""
+def decision_plan(
+    decision: str, answer: dict[str, Any], judged: dict[str, Any] | str | None
+) -> dict[str, Any] | None:
+    """What a decision would do: from a read of the skill (`answer`), the revision, its
+    hash and author and the state now; from the server's dry run of the decision
+    (`judged`: its answer, or the message of the refusal it would get), the state after
+    and whether the publish would be the caller's own (`self_published`); for a publish,
+    the operations the revision names that the server does not serve. `state_after` is
+    empty and `refused` holds the server's words when it would refuse. An archive is
+    planned on the skill's state; None when the read found nothing to decide."""
     if not answer.get("found"):
         return None
-    now = str(answer.get("state") if decision == "archive" else answer.get("revision_state"))
-    after = "" if _misplaced(decision, answer, now) else _AFTER[decision].get(now, "")
-    # A hash that names other files than the revision holds now is refused.
-    approved = decision != "publish" or sha256 == answer.get("content_sha256")
+    state = "state" if decision == "archive" else "revision_state"
+    now = str(answer.get(state) or "")
+    after = str(judged.get(state) or "") if isinstance(judged, dict) else ""
     return {
         "decision": decision,
         "revision": int(answer.get("revision") or 0),
         "content_sha256": str(answer.get("content_sha256") or ""),
         "author": str(answer.get("author") or "-"),
         "state_now": now,
-        "state_after": after if approved else "",
-        "sha256_matches": approved,
-        "changes": approved and bool(after) and after != now,
+        "state_after": after,
+        "refused": "" if isinstance(judged, dict) else str(judged),
+        "changes": bool(after) and after != now,
+        "self_published": isinstance(judged, dict) and bool(judged.get("self_published")),
         "unknown_operations": _unserved(answer) if decision == "publish" else [],
     }
 
@@ -1786,21 +1819,72 @@ def render_decision_plan(skill: str, plan: dict[str, Any], command: str) -> str:
         *_unserved_lines(plan["unknown_operations"]),
     ]
     run = ""
-    if not plan["sha256_matches"]:
-        lines.append(
-            "nothing was decided: the --sha256 given is not this revision's content_sha256. "
-            "Read the revision again."
-        )
-    elif not plan["state_after"]:
-        lines.append(f"nothing was decided, and `{plan['decision']}` would be refused.")
+    if plan["refused"]:
+        lines.append(f"nothing was decided, and `{plan['decision']}` would be refused:")
+        lines.append(f"  {plan['refused']}")
     elif not plan["changes"]:
         lines.append("nothing was decided, and nothing would change.")
     else:
+        if plan["self_published"]:
+            lines.append("You contributed to this revision: the publish is recorded as yours.")
         lines.append(f"nothing was decided. To {plan['decision']}:")
         # A line feed and a tab of the quoted note stay as they are: a shell would send
         # the escape printed in their place. The command holds the caller's own words.
         run = "\n  " + _shown(command, keep="\t\n")
     return "\n".join(_shown(line) for line in lines) + run
+
+
+# The statuses of a refusal the caller can act on: the server would answer the decision
+# the same. Any other failure (a token it does not take, a limit, the server's own)
+# raises, as a decision's does.
+def _refusal_status(status: int) -> bool:
+    return 400 <= status < 500 and status not in (401, 429)
+
+
+async def _preview(
+    args: argparse.Namespace,
+    server: str | None,
+    asked: dict[str, Any],
+    sent: dict[str, Any],
+    namespace: str,
+) -> tuple[dict[str, Any], dict[str, Any] | str | None] | None:
+    """The read of the skill and the server's dry run of the decision, in one session:
+    the dry run's answer, or the message of the refusal it would get (None when the read
+    found nothing). None, said on standard error, when the server does not serve
+    `skill.get` or `skill.decide`, or does not judge a decision without making it, or
+    when a replica of an older build made it instead (`NotAppliedError`)."""
+    async with _session(args, server, namespace) as agent:
+        caps = await agent.capabilities()
+        for op in (GET_OP, DECIDE_OP):
+            if not caps.has(op):
+                _not_served(args, op)
+                return None
+        if "dry_run" not in (caps.ops[DECIDE_OP].get("request_fields") or ()):
+            print(
+                f"loom skill {args.action}: this server does not judge a decision before it "
+                "is made. Read the revision with `loom skill show`, then run the command "
+                "with --apply.",
+                file=sys.stderr,
+            )
+            return None
+        read = await agent.call(GET_OP, **asked, consumer=INSPECT_CONSUMER)
+        if not read.get("found"):
+            return read, None
+        try:
+            return read, await agent.call(DECIDE_OP, **sent, dry_run=True)
+        except NotAppliedError:
+            # A replica of an older build answered: it ignored `dry_run` and decided.
+            print(
+                f"loom skill {args.action}: a server of an older build made the decision "
+                "instead of judging it. Read the skill with `loom skill show` to see its "
+                "state.",
+                file=sys.stderr,
+            )
+            return None
+        except LoomError as e:
+            if not _refusal_status(e.status):
+                raise
+            return read, str(e.detail.get("message") or e)
 
 
 def render_decided(skill: str, answer: dict[str, Any]) -> str:
@@ -1841,13 +1925,11 @@ def _decide(args: argparse.Namespace, server: str | None) -> int:
         _print_notes(args, answer)
         return 0
     asked: dict[str, Any] = {"name": name, "revision": sent.get("revision", 0)}
-    if decision == "publish":
-        # The plan of a publish needs the number of the latest revision.
-        asked["history"] = True
-    read = _read(args, server, asked, namespace)
-    if read is None:
+    previewed = asyncio.run(_preview(args, server, asked, sent, namespace))
+    if previewed is None:
         return 2
-    plan = decision_plan(decision, read, sent.get("approved_sha256", ""))
+    read, judged = previewed
+    plan = decision_plan(decision, read, judged)
     if plan is None:
         print_notes(read)
         print(f"loom skill {decision}: no such skill or revision", file=sys.stderr)

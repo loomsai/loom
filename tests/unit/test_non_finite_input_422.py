@@ -130,7 +130,7 @@ def test_a_route_body_refused_by_a_validator_has_its_message_and_no_ctx(
     r = _post(client, "/entry", {"name": "n", "note": "refused"})
     assert r.status_code == 422
     assert r.json()["detail"] == [
-        {"type": "value_error", "loc": ["body", "note"], "msg": "Value error, note is refused"}
+        {"type": "value_error", "loc": ["body", "note"], "msg": "note is refused"}
     ]
 
 

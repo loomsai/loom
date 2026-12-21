@@ -1,19 +1,29 @@
 """code.review_brief's `rationale` section: the token check names what a diff adds of a
 row's rejected options and a constraint's settings, the section orders constraints and
 `check` rows first within its own budget, and `decisions_for_paths` reads the trunk's
-decision rows per path through `memory.for_file`, gated on the trunk namespace."""
+decision rows per path through `memory.for_file`, gated on the trunk namespace and on a
+request that reads the whole namespace."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
 
 from server.code.app.index import review_brief as rb
+from server.core.errors import IdentityIncompleteError
+from server.identity.domain.read_scope import (
+    ReadFilters,
+    bind_request_read_filters,
+    clear_request_read_filters,
+)
 from server.memory.api.models_for_file import MemoryForFileOutput, _MemoryForFileHit
 from server.memory.app import code_plane_reads
 from server.observability import degradations
+from tests.unit.principals import acting_as, principal
 
 DECISION = (
     "Decided spill into sorted runs because a set on disk costs a seek per row. "
@@ -385,7 +395,7 @@ async def test_decisions_for_paths_merges_paths_worst_state_and_orders_constrain
     since = {("src/b.cpp", "design/a"): "c1"}
     rev = {("src/a.cpp", "design/a"): "a0", ("src/b.cpp", "design/a"): "b1"}
     monkeypatch.setattr(for_file, "listing_rows", _listing(_for_file, since, rev))
-    rows, left, full, _, _ = await code_plane_reads.decisions_for_paths(
+    rows, left, full, *_ = await code_plane_reads.decisions_for_paths(
         "acme", "code-widgets", ["src/a.cpp", "src/b.cpp", "src/a.cpp"], limit=5
     )
     assert left == [] and full == 0
@@ -446,7 +456,7 @@ async def test_a_row_to_check_is_kept_ahead_of_the_row_cap(
 
     monkeypatch.setattr(code_link_reads, "readable_namespaces", _readable)
     monkeypatch.setattr(for_file, "listing_rows", _listing(_for_file))
-    rows, left, full, _, _ = await code_plane_reads.decisions_for_paths(
+    rows, left, full, *_ = await code_plane_reads.decisions_for_paths(
         "acme", "code-widgets", ["src/a.cpp"], limit=8, first=rb.has_check
     )
     assert rows[0]["memory_key"] == "design/spill" and len(rows) == 8 and len(left) == 1
@@ -502,7 +512,7 @@ async def test_a_path_whose_read_reached_its_ceiling_is_never_clear(
 
     monkeypatch.setattr(code_link_reads, "readable_namespaces", _readable)
     monkeypatch.setattr(for_file, "listing_rows", _listing(_for_file))
-    rows, left, full, _, _ = await code_plane_reads.decisions_for_paths(
+    rows, left, full, *_ = await code_plane_reads.decisions_for_paths(
         "acme", "code-widgets", ["src/a.cpp", "src/b.cpp"], limit=8, first=rb.has_check
     )
     assert full == 1 and rows[0]["memory_key"] == "design/spill"
@@ -863,13 +873,129 @@ async def test_a_typed_untagged_or_conflicted_decision_is_read_and_checked(
         "acme", "code-widgets", ["src/a.cpp"], limit=8, first=rb.has_check
     )
     # selected by type or tag, not by tag alone, among active and conflicted rows
-    (stmt,) = ch.statements("FROM loom.memory FINAL")
+    (stmt,) = ch.statements("whole_only")
+    assert "FROM loom.memory FINAL" in stmt.sql
     assert stmt.params["whole_only"] == 1 and stmt.params["tags"] == []
     assert stmt.params["statuses"] == ["active", "conflicted"]
     assert "(memory_type = 'decision' OR hasAny(tags, ['decision', 'constraint']))" in stmt.sql
     assert [(r["memory_key"], r["status"]) for r in read.served] == [("design/spill", status)]
     sec = _section(read.served, DIFF)
     assert sec["verdict"] == "check" and sec["rows"][0]["names"] == ["DB::SpillingHashSet"]
+
+
+def _trunk_with_a_decision(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[str]]:
+    """A trunk that holds one decision, written by user `u2`, on `src/a.cpp`: the client
+    that records the memory statements, and the grant and link reads made, by name."""
+    from server.memory.app import code_link_reads
+    from server.memory.store import code_links as store_links
+    from tests.unit.ch_fake import RecordingCH
+
+    row = {
+        "memory_id": "m1",
+        "memory_key": "design/spill",
+        "memory_type": "decision",
+        "value": json.dumps(DECISION),
+        "tags": ["decision"],
+        "confidence": 1.0,
+        "pinned": 0,
+        "status_text": "active",
+        "agent": "alice",
+        "user_id": "u2",
+        "session_id": "s2",
+        "matched_files": ["src/a.cpp"],
+    }
+    ch = RecordingCH().on("FROM loom.memory FINAL", [row])
+    ch.install(monkeypatch, "server.memory.app.for_file")
+    reads: list[str] = []
+
+    async def _readable(org: str, nss: set[str]) -> set[str]:
+        reads.append("grant")
+        return nss
+
+    async def _no_links(*a: Any, **k: Any) -> list[dict[str, Any]]:
+        reads.append("links")
+        return []
+
+    monkeypatch.setattr(code_link_reads, "readable_namespaces", _readable)
+    monkeypatch.setattr(store_links, "for_paths", _no_links)
+    monkeypatch.setattr(
+        "server.code.app.memory_links.trunk_namespace", lambda org, ns: "code-widgets"
+    )
+    return ch, reads
+
+
+@contextmanager
+def _bound(auth: Any, result: ReadFilters | Exception | None) -> Iterator[None]:
+    """`result` bound for `auth` as the read-scope gate binds it, a scope or the refusal
+    of one that does not resolve, and dropped after the block. None binds nothing: the
+    token alone decides."""
+    if result is not None:
+        bind_request_read_filters(auth, result)
+    try:
+        yield
+    finally:
+        clear_request_read_filters()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claims", "bound"),
+    [
+        ({"read_user_id": "u1"}, None),
+        ({"read_scope": "own_user"}, ReadFilters("own_user", "u1", None)),
+        ({"read_scope": "own_session"}, ReadFilters("own_session", "u1", "s1")),
+        # an `own_session` token and a request that names no session: no scope resolves
+        ({"read_scope": "own_session"}, None),
+        # the same, with the refusal bound for the request
+        ({"read_scope": "own_session"}, IdentityIncompleteError("no session_id")),
+    ],
+    ids=["pinned_user", "own_user", "own_session", "unresolved_scope", "bound_refusal"],
+)
+async def test_a_narrowed_request_reads_no_decision_row(
+    monkeypatch: pytest.MonkeyPatch,
+    claims: dict[str, str],
+    bound: ReadFilters | Exception | None,
+) -> None:
+    """The rows statement binds no user or session, so a request narrowed to one user or
+    session, or whose scope does not resolve, reads nothing: no grant, no memory
+    statement, no link. With no path to read it is answered as every request is."""
+    ch, reads = _trunk_with_a_decision(monkeypatch)
+    auth = principal("viewer", org="acme", namespaces=("code-widgets",), **claims)
+    with acting_as(auth), _bound(auth, bound):
+        read = await code_plane_reads.decisions_for_paths(
+            "acme", "code-widgets", ["src/a.cpp"], limit=8, first=rb.has_check
+        )
+        no_paths = await code_plane_reads.decisions_for_paths("acme", "code-widgets", [], limit=8)
+    assert ch.calls == [] and reads == []
+    assert read == code_plane_reads.DecisionRows([], [], narrowed=True)
+    assert no_paths == code_plane_reads.DecisionRows([], [])
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_reads_the_whole_namespace_reads_the_decision_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token with no read scope claim is not narrowed: the grant, the rows statement
+    with no user or session bound, and the link read are made, and the row is served."""
+    ch, reads = _trunk_with_a_decision(monkeypatch)
+    with acting_as(principal("viewer", org="acme", namespaces=("code-widgets",))):
+        read = await code_plane_reads.decisions_for_paths(
+            "acme", "code-widgets", ["src/a.cpp"], limit=8, first=rb.has_check
+        )
+    assert not read.narrowed and not read.refused
+    assert [r["memory_key"] for r in read.served] == ["design/spill"]
+    assert reads[:2] == ["grant", "links"]  # the trunk's grant first, then the read
+    (stmt,) = ch.statements("whole_only")
+    assert stmt.params["org"] == "acme" and stmt.params["ns"] == "code-widgets"
+    assert not {"scope_uid", "scope_sid"} & set(stmt.params)
+
+
+def test_a_narrowed_read_makes_the_rationale_unknown() -> None:
+    """A section over a read that was not made for a narrowed request is never `none`:
+    a decision the request cannot read may govern the change."""
+    sec = rb.rationale_section([], "", narrowed=True, budget_tokens=0)
+    assert sec["verdict"] == "unknown" and sec["causes"] == ["read_scope_narrowed"]
+    assert sec["rows"] == [] and sec["rows_total"] == 0
 
 
 def test_rationale_is_unlimited_by_default_but_honors_a_positive_cap():

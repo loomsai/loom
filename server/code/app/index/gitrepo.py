@@ -20,13 +20,14 @@ import signal
 import struct
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
 from typing import TypedDict
 
 from server.code.app.index.git_proxy import GitProxyRefused, NetworkGit
+from server.core.errors import EgressRefused
 from server.settings import settings
 
 logger = logging.getLogger("loom.code_index.git")
@@ -365,6 +366,8 @@ async def _network_git(
     except GitProxyRefused as e:
         # The fixed reason, as any failed fetch: the tier's health records it.
         raise GitError(e.reason) from None
+    except EgressRefused as e:
+        raise GitError(e.message) from None  # fixed too: Health names the host
     return done.returncode, done.stdout, done.stderr
 
 
@@ -1431,31 +1434,61 @@ async def last_commits(
         h: i for i, h in enumerate((await run(git_dir, "rev-list", "--first-parent", rng)).split())
     }
     for part in batched(wanted, _LOG_PATHS):
+        text = await _git(git_dir, *_NAMED_LOG, rng, "--", *part)
+        for ref, names in _named_commits(text):
+            ranked = CommitRef(ref.sha, ref.author, ref.time, ranks.get(ref.sha, 0))
+            for name in names:
+                out.setdefault(name, ranked)
+    return out
+
+
+async def first_commits(git_dir: str, head: str, paths: Sequence[str]) -> dict[str, CommitRef]:
+    """path -> the newest first-parent commit reachable from `head` that added it: the
+    start of the path's current life. A deleted and re-added path dates from the re-add,
+    a moved file from the move (`--no-renames`), and a file added on a branch from the
+    merge that brought it to the first-parent line. A path with no add found (a grafted
+    history) is absent, never dated at the epoch. One `git log` per `_LOG_PATHS` paths,
+    each named literally."""
+    wanted = sorted(set(paths))
+    out: dict[str, CommitRef] = {}
+    for part in batched(wanted, _LOG_PATHS):
         text = await _git(
             git_dir,
-            "--literal-pathspecs",
-            "log",
-            "--first-parent",
-            "--diff-merges=first-parent",
-            "--no-renames",
-            f"--format=%x1e{_COMMIT_FORMAT}",
-            "--name-only",
-            "-z",
-            rng,
+            *_NAMED_LOG,
+            "--diff-filter=A",
+            "--end-of-options",
+            _object_id(head),
             "--",
             *part,
         )
-        # each block: the commit line, a NUL, a newline, then each name NUL-terminated
-        for block in text.split("\x1e"):
-            head_line, _, names = block.partition("\0")
-            ref = _commit_ref(head_line.strip())
-            if ref is None:
-                continue
-            ranked = CommitRef(ref.sha, ref.author, ref.time, ranks.get(ref.sha, 0))
-            for name in names.removeprefix("\n").split("\0"):
-                if name and name not in out:
-                    out[name] = ranked
+        for ref, names in _named_commits(text):
+            for name in names:
+                out.setdefault(name, ref)
     return out
+
+
+# The first-parent log of the commits that changed some named paths, each with the names
+# it changed: a merge counts on its first parent, a rename as its old and its new path.
+_NAMED_LOG = (
+    "--literal-pathspecs",
+    "log",
+    "--first-parent",
+    "--diff-merges=first-parent",
+    "--no-renames",
+    f"--format=%x1e{_COMMIT_FORMAT}",
+    "--name-only",
+    "-z",
+)
+
+
+def _named_commits(text: str) -> Iterator[tuple[CommitRef, list[str]]]:
+    """Each commit of a `_NAMED_LOG` output, newest first, with the names it changed:
+    each block is the commit line, a NUL, a newline, then each name NUL-terminated."""
+    for block in text.split("\x1e"):
+        head_line, _, names = block.partition("\0")
+        ref = _commit_ref(head_line.strip())
+        if ref is not None:
+            yield ref, [name for name in names.removeprefix("\n").split("\0") if name]
 
 
 async def first_parent_times(git_dir: str, sha: str, limit: int) -> list[tuple[str, int]]:

@@ -4,15 +4,17 @@ code.review_brief.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
 from server.code.api.models_common import _CodeIdentity, _drop_unset_overlay, _PrPostImage
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 from server.tasks.api.models_run import LinkedRun
 
 
-class CodePrCheckInput(_CodeIdentity):
+class CodePrCheckInput(_CodeIdentity, ReplyChars):
     """A PR draft asks whether a PR like it already exists. Every field is
     defaulted; the handler raises ValidationError after the gate when
     neither a title, changed paths nor an issue number is given."""
@@ -40,7 +42,7 @@ class CodePrCheckOutput(BaseModel):
     # [{pr_number, state: open|merged|closed, title, author, opened_at, merged_at,
     #   closed_at, relation: duplicate|related, score, evidence: [str], shared_paths,
     #   files_total, linked_issues, labels, found_by: [leg], features}]
-    items: list[dict[str, Any]] = Field(default_factory=list)
+    items: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # the top candidate sits in the upper related band: a human should look
     undecided: bool = False
     # heuristic (every leg read) | lower_bound (a leg was unavailable) | unavailable
@@ -50,7 +52,7 @@ class CodePrCheckOutput(BaseModel):
     # rows read per leg, or "unavailable: <reason>"
     legs: dict[str, Any] = Field(default_factory=dict)
     # what the draft became: title_tokens, paths, symbols, issues
-    draft: dict[str, Any] = Field(default_factory=dict)
+    draft: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # Id of this call's trace row; pass it to `code.outcome`.
     trace_run_id: str = ""
 
@@ -60,7 +62,7 @@ class CodePrCheckOutput(BaseModel):
 # ============================================================
 
 
-class CodeReviewBriefInput(_CodeIdentity, _PrPostImage):
+class CodeReviewBriefInput(_CodeIdentity, _PrPostImage, ReplyChars):
     """A merged PR's review brief: the point read of what the ingest built at merge —
     touched symbols with callers and fan-in, coverage verdicts, setting facts,
     regression history, blame of the deleted lines, path classes, the tracker record and
@@ -238,7 +240,7 @@ class CodeReviewBriefOutput(BaseModel):
     # `rows` (the trunk code namespace) or an earlier run row cite, at most
     # `code_review_brief_rationale_rows`; its verdict does not read them, and neither its
     # `tokens` nor a `token_budget` counts them.
-    sections: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    sections: Annotated[dict[str, dict[str, Any]], CONTENT] = Field(default_factory=dict)
     # Id of this call's trace row; pass it to `code.outcome`.
     trace_run_id: str = ""
     # The order the symbols section was served in: `reading` when the request asked for it

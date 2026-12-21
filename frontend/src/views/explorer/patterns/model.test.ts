@@ -8,6 +8,7 @@ import {
   duplicateFrom,
   emptyFacets,
   filterBoard,
+  flagFacets,
   heat,
   issuesForCell,
   neighbourNumbers,
@@ -71,6 +72,24 @@ describe("buildBoard: cells and snapshot rows become the matrix", () => {
     expect(mt.gap?.gap_ratio).toBeCloseTo(0.7173);
     expect(mt.gap?.trend_delta).toBeCloseTo(0.2729);
     expect(b.rows[2].gap).toBeNull();
+  });
+
+  it("keeps untested unknown, never 0, when the tracker records no linked tests", () => {
+    const b = buildBoard(
+      BOARD_ROWS.map((r) => ({ ...r, untested: null })),
+      GAP_ROWS,
+    );
+    expect(b.rows[0].untested).toBeNull();
+    expect(b.rows[0].cells.get("medium")).toMatchObject({ open: 27, untested: null, flaky: 1 });
+    // a flag chip keeps no cell: none is known to hold an untested issue
+    const f = { ...emptyFacets(), flags: new Set(["untested" as const]) };
+    expect(filterBoard(b, f).rows).toEqual([]);
+    expect(filterBoard(b, emptyFacets()).rows[0].untested).toBeNull();
+    // so the board offers no untested chip, unless one was already chosen
+    expect(flagFacets(b, new Set())).toEqual(["flaky", "bisected"]);
+    expect(flagFacets(b, f.flags)).toEqual(["untested", "flaky", "bisected"]);
+    expect(flagFacets(buildBoard(BOARD_ROWS, GAP_ROWS), new Set())).toEqual(["untested", "flaky", "bisected"]);
+    expect(flagFacets(null, new Set())).toEqual(["untested", "flaky", "bisected"]);
   });
 
   it("drops zero cells and a snapshot row with no open issue is not a row", () => {
@@ -318,13 +337,13 @@ describe("trackerGraphFrom: the selected issue's typed, directed neighbourhood",
         rel_type: "duplicate_of",
         direction: "out",
       }),
-      // 119601 → 116490 is `related_to`
+      // a `references` row is a linked issue, never a duplicate
       duplicateFrom({
         source_id: "ClickHouse/ClickHouse#4",
         title: "rel",
         severity: "low",
         url: "",
-        rel_type: "related_to",
+        rel_type: "references",
         direction: "out",
       }),
       duplicateFrom({
@@ -345,7 +364,7 @@ describe("trackerGraphFrom: the selected issue's typed, directed neighbourhood",
     expect(g.edges.map((e) => [e.from, e.to, e.rel, e.label])).toEqual([
       ["2", "1", "duplicate_of", "duplicate of"],
       ["1", "3", "duplicate_of", "duplicate of"],
-      ["1", "4", "related_to", "related to"],
+      ["1", "4", "references", "references"],
     ]);
   });
 

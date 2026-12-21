@@ -41,11 +41,13 @@ async def expand(
     standing: Standing,
     limits: Limits,
     deadline: float,
+    org: str,
 ) -> Expansion:
-    """Resolve all selected people/groups under one source observation."""
+    """Resolve all selected people/groups under one source observation, for the source's
+    `org`, whose own SCIM users decide beside the cell's."""
     with query_tag("knowledge.crawl.expand"):
         async with asyncio.timeout_at(deadline):
-            observation = _Expansion(options, account, standing, limits, deadline)
+            observation = _Expansion(options, account, standing, limits, deadline, org)
             return await observation.run()
 
 
@@ -57,8 +59,9 @@ class _Expansion:
         standing: Standing,
         limits: Limits,
         deadline: float,
+        org: str,
     ) -> None:
-        self.options, self.account = options, account
+        self.options, self.account, self.org = options, account, org
         self.standing, self.limits = standing, limits
         self.deadline = deadline
         self.customer = ""
@@ -129,7 +132,7 @@ class _Expansion:
         if old is not None and old != person:
             raise VendorError("crawl person changed")
         # A person SCIM deactivated or deleted, under any address, is left out of the turn.
-        denied = await scim.any_deactivated(list(person.addresses))
+        denied = await scim.any_deactivated(list(person.addresses), org=self.org)
         await self.guard()
         admitted = None if denied else person
         for spelling in (person.id, *person.addresses):

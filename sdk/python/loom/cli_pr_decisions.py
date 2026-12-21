@@ -85,6 +85,11 @@ _FIELDS: Final = "body,url,headRefName,files,changedFiles"
 # Degraded parts of the sent description, each with a line of its own.
 _BODY_PARTS: Final = frozenset({"block_markers_broken", "body_too_long"})
 _PR_PATH = re.compile(r"/pull/\d+/?$")
+# What the command says of a `--repo`, and of an origin, that `_checkout.unnamed` holds
+# back: neither line holds a part of the value, and each names what `--repo` takes here.
+_TAKEN: Final = f"a {_checkout.HOSTED}; loom pr decisions takes no other name."
+REPO_NOT_NAMED: Final = f"--repo names no repository: pass {_TAKEN}"
+ORIGIN_NOT_NAMED: Final = f"this checkout's origin names no repository: pass --repo with {_TAKEN}"
 
 
 def _pr_number(text: str) -> int:
@@ -229,8 +234,17 @@ def _gh(
 def _repository(args: argparse.Namespace, checkout: _checkout.Checkout | None) -> str:
     """The repository to act on, host/owner/name: `--repo`, else gh's default repository
     of a checkout of a github.com repository (a fork's names its upstream), else the
-    checkout's origin; '' with not_readable printed when none is named."""
+    checkout's origin; '' with a line printed when none is named: not_readable, or for a
+    `--repo` or an origin that `_checkout.unnamed` holds back the line that prints none
+    of it."""
     if args.repo:
+        if _checkout.unnamed(args.repo):
+            _fail(REPO_NOT_NAMED)
+            return ""
+        # The reduction for every value: the command compares it with the URL of the
+        # pull request, hands its owner and name to gh, and sends it to
+        # `decision.pr_block`, a read that derives the repository's id from it and
+        # stores nothing.
         repo = _checkout.canonical_remote(args.repo)
         named = args.repo
     else:
@@ -242,8 +256,13 @@ def _repository(args: argparse.Namespace, checkout: _checkout.Checkout | None) -
         full = _checkout.canonical_remote(viewed) or _checkout.canonical_remote(
             f"{GITHUB}/{viewed}"
         )
-        repo = full or (checkout.remote if checkout else "")
+        # The host/owner/name: the first three parts of a checkout's remote, which holds
+        # every part of its origin's path.
+        repo = full or ("/".join(checkout.remote.split("/")[:3]) if checkout else "")
         named = viewed or PR_LINES["this_directory"]
+        if not repo and checkout and _checkout.unnamed(_checkout.origin_repo(checkout.root)):
+            _fail(ORIGIN_NOT_NAMED)
+            return ""
     if not repo:
         _fail(PR_LINES["not_readable"].format(repo=named))
     return repo
@@ -278,9 +297,10 @@ def _github_pr(
         # `--head` matches the branch name alone, which a PR from any fork may share: the
         # newest whose head owner owns the remote the branch is pushed to, as gh's own
         # lookup reads it (else origin's owner, else `repo`'s). `_run` refused no number
-        # outside a checkout.
+        # outside a checkout. Each is a host, an owner and a name or more parts: the owner
+        # is the second.
         pushed = checkout and (_checkout.push_remote(checkout.root, branch) or checkout.remote)
-        owner = _checkout.owner_name(pushed or repo).split("/")[0]
+        owner = (pushed or repo).split("/")[1]
         view = next((pr for pr in view if _head_owner(pr) == owner), None)
     if not isinstance(view, Mapping):
         if args.apply:

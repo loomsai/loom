@@ -17,12 +17,13 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from server.code.domain.agent_use import OUTCOME_WINDOW_S, Window
 from server.code.domain.hook_events import FOLLOWS
+from server.core.content_tag import CONTENT
 
 # The steps one timeline holds; a session with more says `truncated`.
 # not a setting: the bound of what one timeline reads, merges and caches
@@ -61,7 +62,9 @@ class TimelineStep(BaseModel):
     op: str = Field(
         default="", description="The code op called, or the one that answered a local step."
     )
-    query: str = Field(default="", description="The call's query text; '' when query_hidden.")
+    query: Annotated[str, CONTENT] = Field(
+        default="", description="The call's query text; '' when query_hidden."
+    )
     query_hidden: bool = Field(
         default=False,
         description=(
@@ -72,7 +75,7 @@ class TimelineStep(BaseModel):
     route: str = Field(
         default="", description="The route the call took, as hybrid; validation_failed if refused."
     )
-    returned_paths: list[str] = Field(
+    returned_paths: Annotated[list[str], CONTENT] = Field(
         default_factory=list, description="The first 10 paths the call returned."
     )
     returned_ids: list[str] = Field(
@@ -85,7 +88,9 @@ class TimelineStep(BaseModel):
     origin: str = Field(default="", description="Who made the call: tool, hook, worker or unknown.")
     trace_run_id: str = Field(default="", description="The call's trace id, or a local answer's.")
     tool: str = Field(default="", description="The agent's tool, as Read or Bash:cat.")
-    path: str = Field(default="", description="Repository-relative path read or searched.")
+    path: Annotated[str, CONTENT] = Field(
+        default="", description="Repository-relative path read or searched."
+    )
     start_line: int = Field(default=0, description="First line of a ranged read; 0 for none.")
     end_line: int = Field(default=0, description="Last line of a ranged read; 0 for none.")
     decision: str = Field(
@@ -117,7 +122,9 @@ class TimelineStep(BaseModel):
 
 
 class TouchedSet(BaseModel):
-    paths: list[str] = Field(default_factory=list, description="Up to 200, by name.")
+    paths: Annotated[list[str], CONTENT] = Field(
+        default_factory=list, description="Up to 200, by name."
+    )
     symbols: list[str] = Field(default_factory=list, description="Up to 200 symbol ids.")
 
 

@@ -373,3 +373,48 @@ async def test_over_mcp_the_budget_is_clamped_and_the_reply_stays_under_48000_ch
     assert block["total_tokens"] <= 12_000
     assert "budget clamped to 12,000 over MCP" in block["summary"]
     assert block["left_out_count"] > 0 and reply_chars(reply) <= 48_000
+
+
+async def _mcp_read(http: httpx.AsyncClient, arguments: dict[str, Any], query: str) -> Any:
+    response = await http.post(
+        f"/mcp{query}",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "loom_code_read", "arguments": arguments},
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert not result.get("isError"), result
+    return result
+
+
+async def test_under_a_connection_budget_a_bundle_fits_itself_and_names_what_it_left_out(
+    control_plane_url: str, mint_test_token: Callable[..., str]
+) -> None:
+    """`code.read` fits its own reply (`self`): under the connection's `?reply_chars=` the
+    bundle plans within a quarter of it in tokens, the transport cuts nothing, and a file
+    it left out is read by its own path."""
+    org, namespace = unique_org("read-bundle-budget"), "code-bundle"
+    files, symbols = _files(4, 40, 30)
+    await _seed(org, namespace, files, symbols)
+    token = mint_test_token(org=org, namespaces=[namespace], roles=["viewer"])
+    base = {"org": org, "namespace": namespace, "token_budget": 20_000}
+    async with httpx.AsyncClient(
+        base_url=control_plane_url, headers={"Authorization": f"Bearer {token}"}, timeout=60
+    ) as http:
+        result = await _mcp_read(http, {**base, "prefix": "pkg/"}, "?reply_chars=12000")
+        text = result["content"][0]["text"]
+        assert len(text) <= 12_000 and reply_chars(result["structuredContent"]) <= 12_000
+        reply = json.loads(text)
+        assert "cut" not in reply and "truncated" not in reply, "the bundle fitted itself"
+        block = reply["bundle"]
+        assert block["total_tokens"] <= bundle.effective_max(12_000)
+        assert block["left_out_count"] > 0 and block["left_out"]
+        rest = block["left_out"][0]["path"]
+        again = await _mcp_read(http, {**base, "prefix": rest}, "?reply_chars=12000")
+        assert [f["path"] for f in json.loads(again["content"][0]["text"])["bundle"]["files"]] == [
+            rest
+        ]

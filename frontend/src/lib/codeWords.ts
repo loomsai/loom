@@ -39,7 +39,7 @@ export function sinceHeader(
       const why =
         receipts === "off"
           ? "catch-up positions are not saved on this deployment"
-          : "no catch-up of yours here in the last 190 days";
+          : "no catch-up of yours is still saved here";
       return `Since ${at}, the last 30 days (${why}), ${what}`;
     }
   }

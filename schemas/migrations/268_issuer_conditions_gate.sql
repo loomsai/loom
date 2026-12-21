@@ -1,0 +1,5 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- enforces an end-user issuer's required claim conditions (`ISSUER_CONDITIONS_MIGRATION` in
+-- server/auth/org_issuers.py). org.issuers.set writes a non-empty `required_claims` only
+-- once every live process runs this version (`machines.fleet_at`): an older build would
+-- accept a token the conditions refuse.

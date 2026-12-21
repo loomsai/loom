@@ -137,7 +137,12 @@ async def test_restoring_a_high_row_writes_no_embedding_row() -> None:
             raise AssertionError("no embeddings row for a high row")
 
     await restore._restore_embedding_mirror(
-        _CH(), SimpleNamespace(), SimpleNamespace(sensitivity="high"), "semantic", version=1
+        _CH(),
+        SimpleNamespace(),
+        SimpleNamespace(sensitivity="high"),
+        "semantic",
+        version=1,
+        status="active",
     )
 
 

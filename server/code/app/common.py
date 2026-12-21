@@ -19,6 +19,8 @@ from server.code.app.spans import (
     set_code_span_attributes,
 )
 from server.core.background import create_deferred_task
+from server.core.diagnostics import public_diagnostics
+from server.core.error_summary import error_summary
 from server.core.errors import PreconditionFailedError, ValidationError, caller_text
 from server.core.relative_paths import without_dot_slashes
 from server.core.ttl_cache import TtlCache
@@ -85,15 +87,10 @@ def require_code_intel() -> None:
 def plane_org_for(op_name: str) -> str:
     """The org an op is authorized against — and its handler reads — when the
     body names none. code.* defaults to the code plane (its handler's
-    `resolve_code_identity`), tracker.* to the tracker org (which falls back to
-    the code org: the two planes mirror one repository). Every
-    other op returns "", and an absent org is the verified token's own single
-    org (`server.transport.gates.resolve_org`)."""
-    if op_name.startswith("code."):
-        return str(settings.code_org)
-    if op_name.startswith("tracker."):
-        return str(settings.tracker_org or settings.code_org or "")
-    return ""
+    `resolve_code_identity`). Every other op, tracker.* among them (a tracker
+    namespace belongs to one org), returns "", and an absent org is the verified
+    token's own single org (`server.transport.gates.resolve_org`)."""
+    return str(settings.code_org) if op_name.startswith("code.") else ""
 
 
 # The gate's refusal of the default code namespace for this request, if any: the
@@ -236,6 +233,14 @@ def invalidate_index_as_of(org: str, ns: str) -> None:
     _AS_OF_CACHE.pop((org, ns))
 
 
+# (org, ns) whose failed freshness read was logged in the last 30 s. A failed read is not
+# cached, and a fan-out, a handler and its trace write each read the block, so one failing
+# store would otherwise log a line per read.
+_AS_OF_UNREAD_LOGGED: TtlCache[tuple[str, str], bool] = TtlCache(
+    30.0, name="code.as_of_unread_logged", maxsize=2000
+)
+
+
 # (org, ns) -> (note, failed read's text or ""). Sixty seconds per namespace; the count
 # behind it is `table_counts`' fingerprint-cached scan, held a minute while the entry is
 # building and ten otherwise (code_context).
@@ -348,6 +353,12 @@ async def index_as_of(repo: CodeRepo, org: str, ns: str) -> dict[str, Any]:
         _AS_OF_CACHE.put((org, ns), (block, lag_failure))
         return dict(block)
     except Exception as err:  # noqa: BLE001 — unknown freshness, not an error
+        # The note names only a non-Loom error's type; this line keeps its ClickHouse code
+        # or SQLSTATE.
+        # Where diagnostics are not public the line is dropped: it keeps no key.
+        if public_diagnostics() and (org, ns) not in _AS_OF_UNREAD_LOGGED:
+            _AS_OF_UNREAD_LOGGED.put((org, ns), True)
+            logger.warning("code index freshness of %s/%s unread: %s", org, ns, error_summary(err))
         degradations.partial("code_index", "as_of_unread", err)
         return {}
 

@@ -162,8 +162,9 @@ async def model_command() -> AsyncIterator[None]:
     async with participant_command():
         keeper: asyncio.Task[SystemExit | KeyboardInterrupt | None] | None = None
         try:
-            await load_active_configuration()
+            # A live override can allow the saved local model server's host.
             loaded = await _adopt_overrides()
+            await load_active_configuration()
             keeper = asyncio.create_task(
                 _keep_overrides(loaded), name="loom-cli-settings-overrides"
             )

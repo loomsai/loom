@@ -264,3 +264,63 @@ test("LOOM_API_KEY is saved for the helper of Claude Code's plugin, never over a
     for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a session whose LOOM_API_KEY is not printable ASCII is told so and, beside a saved token, which token the Loom tools send", async () => {
+  const { srv, url, sent } = await server();
+  const refusal =
+    "Loom: the token from LOOM_API_KEY must be printable ASCII: " +
+    "it holds a line break or another character outside printable ASCII";
+  const odd = "sk-made\tup-key";
+  const config = (dir) => path.join(dir, ".loom", "config.json");
+  const beside = home({ token: "cfg.tok", url });
+  const alone = home(null);
+  try {
+    // Claude Code shows the person the line; the session's context holds it and the notice after it.
+    const told = JSON.parse(await run(beside, { LOOM_BASE_URL: url, LOOM_API_KEY: odd }));
+    assert.equal(told.systemMessage, refusal);
+    assert.equal(told.hookSpecificOutput.hookEventName, "SessionStart");
+    const context = told.hookSpecificOutput.additionalContext;
+    const notice = "Loom: the hooks use LOOM_API_KEY, which Claude Code does not pass to the loom MCP tools.";
+    assert.ok(context.startsWith(`${refusal}\n\n${notice}`), context);
+    assert.ok(context.includes("and send another token saved there."), context);
+    // The token to save is the hooks' once it is corrected.
+    const fix = `correct the LOOM_API_KEY token, then save it as \`token\` in ${config(beside)} and restart Claude Code.`;
+    assert.ok(context.endsWith(`Tell the user once: ${fix}\n`), context);
+    assert.equal(context.includes("save the LOOM_API_KEY token"), false, context);
+    assert.doesNotMatch(JSON.stringify(told), /sk-made|up-key|cfg\.tok/);
+    assert.equal(JSON.parse(fs.readFileSync(config(beside), "utf8")).token, "cfg.tok");
+    // Nothing saved: the token is saved where the helper reads, so the helper
+    // finds a token, refuses it too and signs nobody up; the line is all that is said.
+    const only = JSON.parse(await run(alone, { LOOM_BASE_URL: url, LOOM_API_KEY: odd }));
+    assert.deepEqual(only, {
+      systemMessage: refusal,
+      hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: `${refusal}\n` },
+    });
+    assert.equal(JSON.parse(fs.readFileSync(config(alone), "utf8")).token, odd);
+    // Nothing is sent with the token, and nothing without one in its place.
+    assert.deepEqual(sent, []);
+  } finally {
+    srv.close();
+    for (const dir of [beside, alone]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a saved token that is not printable ASCII is named alone, whatever server it was saved for", async () => {
+  const { srv, url, sent } = await server();
+  const dir = home({ token: "sk-made\tup-key", url: SAVED_FOR });
+  const refusal =
+    `Loom: the token from ${path.join(dir, ".loom", "config.json")} must be printable ASCII: ` +
+    "it holds a line break or another character outside printable ASCII";
+  try {
+    // The Loom tools send no bearer for that token: no line says they send it to the entry's server.
+    const told = JSON.parse(await run(dir, { LOOM_BASE_URL: url }));
+    assert.deepEqual(told, {
+      systemMessage: refusal,
+      hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: `${refusal}\n` },
+    });
+    assert.deepEqual(sent, []);
+  } finally {
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

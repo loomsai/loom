@@ -709,7 +709,7 @@ describe("the search's answer card", () => {
     unmount();
     window.__LOOM_ASSISTANT = false;
     render(<HeaderSearch />);
-    expect(field()).toHaveAttribute("placeholder", "Search profile, memories, library…");
+    expect(field()).toHaveAttribute("placeholder", "Search profile, memories, documents…");
   });
 
   it("draws numbers inside emphasis, code and list items, with no raw Markdown and no duplicate keys", async () => {

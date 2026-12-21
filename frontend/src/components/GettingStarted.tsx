@@ -19,7 +19,7 @@ import {
   type OnboardingStep,
 } from "../lib/onboarding";
 import { AddMemoryDialog } from "../flows/AddMemoryDialog";
-import { DOCS_MCP_URL } from "../lib/docsLinks";
+import { docsUrl } from "../lib/docsLinks";
 import { ExternalLink, Loading, Panel } from "./ui";
 import type { Identity } from "../api";
 
@@ -341,7 +341,7 @@ export function GettingStarted({
                   >
                     {connect === "none" ? "Create a token" : "Create another token"}
                   </Button>
-                  <ExternalLink href={DOCS_MCP_URL} size="sm">
+                  <ExternalLink href={docsUrl("features/integrations/mcp-clients.md")} size="sm">
                     Learn more: connecting an agent
                   </ExternalLink>
                 </div>

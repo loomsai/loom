@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAuthDisabled, isProxyMode, storedToken, type MyNamespaceEntry, type WhoAmI } from "../api";
-import { OP_MIN_ROLE, type RepoRow, canCall, canCallCodeRepos, canCallOn } from "./canCall";
+import { OP_MIN_ROLE, canCall, canCallCodeRepos } from "./canCall";
+import { type RepoRow, canCallOn } from "./namespaceUpdate";
 import { must } from "../test/must";
 import { generatedOpsText } from "../test/opNames";
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
+from server.core import hosts
 from server.core.ch import CHClient
 from server.insights.store.analytics_export import ENTITIES, parquet
 
@@ -75,7 +76,7 @@ def s3_client(*, role_arn: str = "", region: str = "") -> Any:
 
     session = boto3.Session(region_name=region or None)
     if role_arn:
-        creds = session.client("sts").assume_role(
+        creds = hosts.guard_boto_client(session.client("sts")).assume_role(
             RoleArn=role_arn, RoleSessionName="loom-analytics-export"
         )["Credentials"]
         session = boto3.Session(
@@ -84,7 +85,7 @@ def s3_client(*, role_arn: str = "", region: str = "") -> Any:
             aws_session_token=creds["SessionToken"],
             region_name=region or None,
         )
-    return session.client("s3")
+    return hosts.guard_boto_client(session.client("s3"))
 
 
 def check_credentials(*, role_arn: str = "", region: str = "") -> None:
@@ -97,7 +98,8 @@ def check_credentials(*, role_arn: str = "", region: str = "") -> None:
         return
     import boto3
 
-    boto3.Session(region_name=region or None).client("sts").get_caller_identity()
+    sts = hosts.guard_boto_client(boto3.Session(region_name=region or None).client("sts"))
+    sts.get_caller_identity()
 
 
 def s3_put(new_client: Callable[[], Any], bucket: str, *, expected_owner: str = "") -> Put:

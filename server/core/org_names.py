@@ -10,6 +10,8 @@ import string
 from collections.abc import Iterable
 from typing import Literal
 
+from server.core.listed_names import quoted_name
+
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # Host labels a deployment serves itself under: an org of one of these names would shadow
 # them. Sign-up and a cell's newly configured orgs refuse one, a platform admin's org.create
@@ -72,11 +74,11 @@ def label_refusal(name: str) -> str:
     """Why `name` is not a DNS label a new org may take ('' when it is)."""
     if not _LABEL.fullmatch(name):
         return (
-            f"org name {name!r} is not a DNS label: 1 to 63 of a-z, 0-9 and '-', "
+            f"org name {quoted_name(name)} is not a DNS label: 1 to 63 of a-z, 0-9 and '-', "
             "starting and ending with a letter or digit"
         )
     if name.startswith("xn--"):
-        return f"org name {name!r} starts with 'xn--', the prefix of an encoded name"
+        return f"org name {quoted_name(name)} starts with 'xn--', the prefix of an encoded name"
     return ""
 
 
@@ -85,7 +87,7 @@ def refusal(name: str, taken: frozenset[str], *, reserved_ok: bool = False) -> s
     if reason := label_refusal(name):
         return reason
     if name in taken and not reserved_ok:
-        return f"org name {name!r} is reserved"
+        return f"org name {quoted_name(name)} is reserved"
     return ""
 
 
@@ -95,7 +97,10 @@ def chosen_refusal(name: str, taken: frozenset[str], *, reserved_ok: bool = Fals
     if reason := refusal(name, taken, reserved_ok=reserved_ok):
         return reason
     if name.startswith(PERSONAL_PREFIX):
-        return f"org name {name!r} starts with {PERSONAL_PREFIX!r}, the prefix of personal orgs"
+        return (
+            f"org name {quoted_name(name)} starts with {PERSONAL_PREFIX!r}, "
+            "the prefix of personal orgs"
+        )
     return ""
 
 

@@ -16,6 +16,8 @@ from server.core.errors import BadConfigError
 from server.knowledge.app import source_probes
 from server.knowledge.domain.sources import items_from_config, parse_config
 
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
 PROJECT = "0b6d7a52-1c1e-4c2b-9a4e-5d0f3b1e2a01"
 OTHER = "7e3f9c10-8a2b-4d5e-b6f7-0123456789ab"
 CONFIG = {"project_ids": [PROJECT, OTHER]}

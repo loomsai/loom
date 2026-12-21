@@ -11,13 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
 from server.core.background import create_deferred_task
+from server.core.errors import ModelEndpointInsecure
 from server.core.llm_free import reads_llm_free
-from server.llm import customer
+from server.llm import customer, endpoint_posture
 from server.observability import degradations
 from server.settings import settings
 from server.settings.budgets import llm_max_tokens
@@ -102,6 +103,7 @@ async def _read_window(
     versions: list[str],
     bounds: tuple[datetime | None, datetime | None],
     text: str,
+    carried: Sequence[tuple[str, str]],
 ) -> tuple[dict[int, dict[str, Any]], list[int], str]:
     """(rows by number, vector order, status): the window's PRs and the
     report's nearest among them. Status "" when read."""
@@ -111,6 +113,7 @@ async def _read_window(
         "window",
         lambda: source.window_prs(org, tracker_ns, versions, before=wall, after=floor),
         text,
+        carried=carried,
     )
     if read is None:  # the scan's candidates stand
         return {}, [], "window_unavailable"
@@ -122,20 +125,26 @@ async def _read_window(
 
 
 async def _read_and_embed(
-    window: str, read: Callable[[], Awaitable[Any]], text: str
+    window: str,
+    read: Callable[[], Awaitable[Any]],
+    text: str,
+    *,
+    carried: Sequence[tuple[str, str]],
 ) -> tuple[list[dict[str, Any]], list[float]] | None:
     """A window read and the report's embedding, both run to their end: a held
     embed is raised even when the read failed first. None when either failed.
-    `read` is a callable because a source without `window_prs` fails on the call."""
+    `read` is a callable because a source without `window_prs` fails on the call.
+    `carried` names the namespaces whose text `text` is, which judge its embedding."""
 
     async def rows_of() -> list[dict[str, Any]]:
         return list(await read())
 
-    rows, vector = await asyncio.gather(
-        rows_of(),
-        _embed(text) if text.strip() else asyncio.sleep(0, result=[]),
-        return_exceptions=True,
-    )
+    with endpoint_posture.carrying(carried):  # the embedding's task starts inside
+        rows, vector = await asyncio.gather(
+            rows_of(),
+            _embed(text) if text.strip() else asyncio.sleep(0, result=[]),
+            return_exceptions=True,
+        )
     if isinstance(vector, customer.HOLDS):
         raise vector  # the org's model calls are held: the request answers that
     for leg, failed in (("tracker", rows), ("embedder", vector)):
@@ -156,17 +165,27 @@ def start_prefetch(
     before: datetime | None,
     report_at: datetime | None,
     text: str,
+    carried: Sequence[tuple[str, str]],
 ) -> asyncio.Task[tuple[dict[int, dict[str, Any]], list[int], str]] | None:
     """The fusion's reads as a task that runs beside the diff scan (they need
     only the window, not the scan's answer); None when there is no source or
-    nothing bounds the window."""
+    nothing bounds the window. `carried`: the namespaces whose text `text` is (the
+    tracker, for its issue's text), which judge its embedding."""
     if source is None:
         return None
     bounds = _window_bounds(versions, before, report_at)
     if bounds is None:
         return None
     return create_deferred_task(
-        _read_window(source, org, tracker_ns, versions=versions, bounds=bounds, text=text)
+        _read_window(
+            source,
+            org,
+            tracker_ns,
+            versions=versions,
+            bounds=bounds,
+            text=text,
+            carried=carried,
+        )
     )
 
 
@@ -296,12 +315,15 @@ async def rerank_stage(
     extras: list[bi.Candidate] | None = None,
     cued: list[int] | None = None,
     timeout_s: float | None = None,
+    carried: Sequence[tuple[str, str]],
 ) -> tuple[list[bi.Candidate], dict[str, Any]]:
     """One LLM call over the fused top `top`, waiting at most `timeout_s`
     (default `code_bisect_rerank_timeout_s`). It runs when the caller asks (`rerank`) or
     when the fused top is weak (see `fu.WEAK_MARGIN` for the measured gain). The wider
     window's `extras` ride along, held back unless the model is confident and they share
-    evidence. Any failure keeps the fused order, and so do LLM-free reads."""
+    evidence. The call is judged by `carried` too, the tracker whose PRs and issue text
+    the prompt holds. Any failure keeps the fused order, a call held for its endpoint
+    (`ModelEndpointInsecure`) included, and so do LLM-free reads."""
     if not (force or weak) or not pool or not text.strip() or reads_llm_free():
         return pool, {}
     from server.llm.client import get_llm_client_for_model
@@ -325,26 +347,27 @@ async def rerank_stage(
         )
     model = str(settings.code_bisect_llm_rerank_model)
     try:
-        result = await asyncio.wait_for(
-            get_llm_client_for_model(model).complete(
-                system=_RERANK_SYSTEM,
-                user="\n".join(lines),
-                max_tokens=llm_max_tokens("code_bisect_rerank"),
-                response_format={"type": "json_object"},
-            ),
-            timeout=float(
-                settings.code_bisect_rerank_timeout_s if timeout_s is None else timeout_s
-            ),
-        )
+        with endpoint_posture.carrying(carried):
+            result = await asyncio.wait_for(
+                get_llm_client_for_model(model).complete(
+                    system=_RERANK_SYSTEM,
+                    user="\n".join(lines),
+                    max_tokens=llm_max_tokens("code_bisect_rerank"),
+                    response_format={"type": "json_object"},
+                ),
+                timeout=float(
+                    settings.code_bisect_rerank_timeout_s if timeout_s is None else timeout_s
+                ),
+            )
         body = result.text[result.text.find("{") : result.text.rfind("}") + 1]
         ranking = [x for x in json.loads(body).get("ranking", []) if isinstance(x, dict)]
+    except ModelEndpointInsecure as e:
+        # Held unsent (logged where held), as a rerank keeps its input order.
+        return _fused_order(pool, extras, weak, e)
     except customer.HOLDS:
-        raise
+        raise  # the org's model calls are held: the request answers that
     except Exception as e:  # noqa: BLE001 — the fused order stands
-        degradations.partial("llm", "bisect_rerank_skipped", e)
-        logger.info("bisect rerank failed: %s", e)
-        trigger = "weak" if weak else "asked"
-        return [*pool, *(extras or [])], {"status": "failed", "trigger": trigger}
+        return _fused_order(pool, extras, weak, e)
     picked = [
         (head[int(x["i"]) - 1].pr_number, float(x.get("p") or 0.0))
         for x in ranking
@@ -373,6 +396,16 @@ async def rerank_stage(
     }
 
 
+def _fused_order(
+    pool: list[bi.Candidate], extras: list[bi.Candidate] | None, weak: bool, e: Exception
+) -> tuple[list[bi.Candidate], dict[str, Any]]:
+    """The fused order with the wider window's extras after it, for a rerank that failed
+    or was held (`e`)."""
+    degradations.partial("llm", "bisect_rerank_skipped", e)
+    logger.info("bisect rerank failed: %s", e)
+    return [*pool, *(extras or [])], {"status": "failed", "trigger": "weak" if weak else "asked"}
+
+
 async def wide_extras(
     source: Any,
     org: str,
@@ -386,11 +419,12 @@ async def wide_extras(
     in_window: set[int],
     text: str,
     paths: list[str],
+    carried: Sequence[tuple[str, str]],
 ) -> tuple[list[bi.Candidate], dict[int, dict[str, Any]]]:
     """The weak path's second window — 12 releases below the failing one (or 180 days with
     none named), minus what the first window already held — fused on its own; its top
     `fu.WIDE_EXTRAS` ride into the rerank, never ahead of the first window without evidence.
-    `([], {})` on any failure or with no source."""
+    `([], {})` on any failure or with no source. `carried` as for `start_prefetch`."""
     if source is None:
         return [], {}
     wide = bi.versions_between(good, bad, master=master, lookback=12) if versions else []
@@ -402,6 +436,7 @@ async def wide_extras(
         "wide window",
         lambda: source.window_prs(org, tracker_ns, wide, before=report_at, after=floor),
         text,
+        carried=carried,
     )
     if read is None:  # the first window stands
         return [], {}

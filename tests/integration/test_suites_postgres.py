@@ -95,8 +95,15 @@ def _admin(org: str, ns: str) -> Any:
 
 
 async def _publish(
-    org: str, ns: str, expected: int, case_id: str, *, source_uris: list[str] | None = None
+    org: str,
+    ns: str,
+    expected: int,
+    case_id: str,
+    *,
+    source_uris: list[str] | None = None,
+    pins: list[dict[str, str]] | None = None,
 ) -> Any:
+    case = {"case_id": case_id, "kind": "decline", "prompt": "Which law applies?"}
     body = KnowledgeSuitesPublishInput(
         org=org,
         namespace=ns,
@@ -105,7 +112,7 @@ async def _publish(
         memory_keys=[KEY],
         memory_key_prefixes=[],
         source_uris=source_uris,
-        cases=[{"case_id": case_id, "kind": "decline", "prompt": "Which law applies?"}],
+        cases=[{**case, "pins": pins or []}],
     )
     with acting_as(_admin(org, ns)):
         return await suites_app.handle_knowledge_suites_publish(body)
@@ -475,6 +482,52 @@ async def test_a_revision_reads_the_document_selection_in_force_at_it(
         ("d", []),
     ]
     assert (await _get(org, ns)).revision == 4
+
+
+async def _commit_document(org: str, ns: str, uri: str, text: str, over: Any = None) -> Any:
+    """A revision of the document at `uri`, over the row `over` when given, that Postgres
+    committed and ClickHouse has not received: no delivery worker runs on this test's
+    database."""
+    from server.knowledge.store import documents as documents_repo
+    from server.knowledge.store import pg_documents
+
+    row = documents_repo.build_document_row(
+        prior=None,
+        org=org,
+        namespace=ns,
+        source_uri=uri,
+        content=text,
+        version=time.time_ns(),
+        revision=over["revision"] + 1 if over else 1,
+    )
+    await pg_documents.commit(
+        [row],
+        over={uri: over["version"]} if over else {},
+        targets={uri: pg_documents.DOCUMENT_ROW | pg_documents.RETIRE_OLDER},
+    )
+    return row
+
+
+async def test_a_document_pin_reads_the_head_postgres_committed(
+    stores: Any, scope: tuple[str, str]
+) -> None:
+    """Fails when a document pin is resolved or checked from ClickHouse's rows alone: a
+    revision Postgres committed and ClickHouse has not received would then be refused as
+    no document, or read as drift, and a rewrite would not."""
+    org, ns = scope
+    uri = "handbook/refunds.md"
+    first = await _commit_document(org, ns, uri, "Refunds within thirty days.")
+    pin = {"kind": "document_revision", "key": uri}
+    assert (await _publish(org, ns, 0, "a", pins=[pin])).written
+    got = await _get(org, ns)
+    (stored,) = got.cases[0].pins
+    assert (stored.revision, stored.digest) == ("1", first["content_sha256"])
+    assert got.drifted == []
+    assert await _ch_rows("loom.documents", org, ns) == []
+
+    await _commit_document(org, ns, uri, "Refunds within fourteen days.", over=first)
+    assert (await _get(org, ns)).drifted == ["a"]
+    assert await _ch_rows("loom.documents", org, ns) == []
 
 
 async def test_an_orgs_deletion_takes_its_suite_rows_batch_by_batch(

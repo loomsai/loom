@@ -322,11 +322,13 @@ def test_a_scoped_token_lists_a_capped_claim_while_its_grant_is_live(ch: _CH) ->
 def test_a_subject_revocation_is_read_from_clickhouse(ch: _CH) -> None:
     now = int(datetime.now(UTC).timestamp())
     ch.revoked["alice"] = {"jti": "alice", "issued_before": now}
-    assert asyncio.run(rev.subjects_revoked(["alice"], issued_at=now - 10))
-    assert not asyncio.run(rev.subjects_revoked(["alice"], issued_at=now + 10))
+    assert asyncio.run(rev.subjects_revoked(["alice"], issued_at=now - 10, org=""))
+    assert not asyncio.run(rev.subjects_revoked(["alice"], issued_at=now + 10, org=""))
     ch.revoked["alice"] = {"jti": "alice", "issued_before": None}
-    assert asyncio.run(rev.subjects_revoked(["alice"], issued_at=now + 10)), "revoked outright"
-    assert not asyncio.run(rev.subjects_revoked(["bob"], issued_at=now))
+    assert asyncio.run(rev.subjects_revoked(["alice"], issued_at=now + 10, org="")), (
+        "revoked outright"
+    )
+    assert not asyncio.run(rev.subjects_revoked(["bob"], issued_at=now, org=""))
 
 
 def test_the_mint_time_revocation_read_is_sequentially_consistent(
@@ -343,7 +345,7 @@ def test_the_mint_time_revocation_read_is_sequentially_consistent(
         return await read(sql, params)
 
     monkeypatch.setattr(ch, "query_all", _recording)
-    asyncio.run(rev.subjects_revoked(["alice"], issued_at=0))
+    asyncio.run(rev.subjects_revoked(["alice"], issued_at=0, org=""))
     assert consistent == [True]
 
 
@@ -358,9 +360,9 @@ def test_several_subjects_are_checked_for_a_revocation_in_one_read(ch: _CH) -> N
     ch.query_all = _counting  # type: ignore[method-assign]
     now = int(datetime.now(UTC).timestamp())
     ch.revoked["bob"] = {"jti": "bob", "issued_before": None}
-    assert asyncio.run(rev.subjects_revoked(["u-bob", "bob", "u-bob"], issued_at=now))
-    assert not asyncio.run(rev.subjects_revoked(["u-bob"], issued_at=now))
-    assert not asyncio.run(rev.subjects_revoked([], issued_at=now))
+    assert asyncio.run(rev.subjects_revoked(["u-bob", "bob", "u-bob"], issued_at=now, org=""))
+    assert not asyncio.run(rev.subjects_revoked(["u-bob"], issued_at=now, org=""))
+    assert not asyncio.run(rev.subjects_revoked([], issued_at=now, org=""))
     # Each subject's own row and the operator cutoff and SCIM revocation beside it.
     cut, scim = rev.CUTOFF_PREFIX, rev.SCIM_PREFIX
     assert reads == [

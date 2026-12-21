@@ -27,10 +27,10 @@ import base64
 import json
 import logging
 import time
-import urllib.error
-import urllib.request
 from typing import Any
 
+from server.clients import _http
+from server.core.diagnostics import public_diagnostics
 from server.observability.worker_queue import LoopBoundQueue
 from server.settings import settings
 
@@ -157,20 +157,20 @@ def _trace_is_sampled(trace_id_hex: str) -> bool:
         return False
 
 
-def _post_score(body: dict[str, Any]) -> None:
-    """One blocking POST. Called only from a worker thread."""
+async def _post_score(body: dict[str, Any]) -> None:
+    """One POST to the configured address. It follows no redirect: an answer that is
+    no success, a redirect included, raises."""
     auth = _auth_header()
     if auth is None:
         return
-    url = settings.langfuse_url.rstrip("/") + "/api/public/scores"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode(),
+    resp = await _http.get_client().post(
+        settings.langfuse_url.rstrip("/") + "/api/public/scores",
+        content=json.dumps(body).encode(),
         headers={"Authorization": auth, "Content-Type": "application/json"},
-        method="POST",
+        timeout=settings.langfuse_timeout_s,
+        follow_redirects=False,
     )
-    with urllib.request.urlopen(req, timeout=settings.langfuse_timeout_s) as r:
-        r.read()
+    resp.raise_for_status()
 
 
 async def _post_one(body: dict[str, Any]) -> None:
@@ -180,7 +180,7 @@ async def _post_one(body: dict[str, Any]) -> None:
         _dropped_breaker_open += 1
         return
     try:
-        await asyncio.to_thread(_post_score, body)
+        await _post_score(body)
         _circuit_record(True)
         _posted += 1
     except Exception as e:  # noqa: BLE001 — a failed POST counts toward the breaker
@@ -375,8 +375,11 @@ def post_score(
     One live-API quirk worth recording: a score posted against a trace id that
     does not exist returns 200 with an id and is then never queryable. It is
     silently dropped, so callers must pass a real trace id.
+
+    Where diagnostics are not public no score is posted: the span processor exports
+    none of that trace's spans, so the score would name a trace Langfuse never gets.
     """
-    if not enabled() or not trace_id or not name:
+    if not enabled() or not trace_id or not name or not public_diagnostics():
         return False
     body: dict[str, Any] = {
         "traceId": trace_id,

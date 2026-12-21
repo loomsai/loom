@@ -11,6 +11,7 @@ the entries on their own clone.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -53,7 +54,7 @@ ENTRIES = [
 @pytest.fixture(autouse=True)
 def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(repos, "configured_repos", lambda: list(ENTRIES))
-    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: {})
+    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: [])
 
 
 def _readable(unreadable: set[str] = frozenset(), unchecked: set[str] = frozenset()):  # type: ignore[assignment]
@@ -186,6 +187,32 @@ def test_a_check_that_could_not_run_is_the_servers_failure_never_an_unknown_bran
         nr.resolve_branch(ORG, "kj@26.10", _readable(unchecked={"code-kj-26-7"}), _never_hidden)
     )
     assert got == "code-kj-26-10"
+
+
+@pytest.mark.parametrize("branch", ["26.9", "x" * 100_000], ids=["plain", "long"])
+def test_an_unknown_branch_names_the_branch_within_the_bound(branch: str) -> None:
+    """Fails when the refusal of a branch the repository does not index, or of branches
+    that could not be checked, repeats a name that cannot be listed (in its message or
+    its `branch` field), or changes a byte of the answer for a name that can."""
+    listed = len(branch) < 100
+    err = _unknown_branch(f"Acme/kj@{branch}")
+    assert err.message == (
+        f"'Acme/kj' indexes no branch {repr(branch) if listed else '(name not shown)'} "
+        "that you can read. Readable branches: master, 26.10, 26.7."
+    )
+    assert err.extra["branch"] == (branch if listed else "")
+    assert err.extra["repository"] == "Acme/kj"
+    assert err.extra["branches"] == ["master", "26.10", "26.7"]
+    assert len(json.dumps(err.to_detail())) < 2_000
+
+    name = f"kj@{branch}"
+    with pytest.raises(PermissionError) as unchecked:
+        asyncio.run(
+            nr.resolve_branch(ORG, name, _readable(unchecked={"code-kj-26-7"}), _never_hidden)
+        )
+    assert str(unchecked.value) == (
+        f"the branches {repr(name) if listed else '(name not shown)'} names could not be checked"
+    )
 
 
 def test_a_registry_not_yet_read_resolves_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -497,7 +524,8 @@ def test_a_refused_subject_on_a_branch_name_is_the_op_gates_refusal_over_http(
     rows = _ledger_rows(probe, monkeypatch)
     r = _http(probe, "alice", "kj@26.7")
     detail = r.json()["detail"]
-    assert r.status_code == 403 and detail == {"code": "AUTH_INSUFFICIENT", "message": message}
+    refused_subject = {"code": "AUTH_INSUFFICIENT", "message": message, "reason": "subject_refused"}
+    assert r.status_code == 403 and detail == refused_subject
     assert [(e.transport, e.error_code, e.status_class) for e in rows] == [
         ("http", "AUTH_INSUFFICIENT", "client")
     ]
@@ -629,6 +657,7 @@ def test_the_mcp_screen_answers_a_refused_subject_on_a_branch_name_as_the_op_gat
         "error": f"role check failed for code.search: {message}",
         "code": "AUTH_INSUFFICIENT",
         "required_role": "VIEWER",
+        "reason": "subject_refused",
     }
     assert ledgered == [("AUTH_INSUFFICIENT", False)]
     assert args["namespace"] == "kj@26.7"

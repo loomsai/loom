@@ -8,14 +8,17 @@ instead of trusted: run an agent through a scripted investigation with the
 skill loaded, audit the namespace it leaves behind, and treat criticals as
 failures. Without this the next skill edit is again unmeasured.
 
-Five task fixtures (`bench/skill_eval/tasks/*.md`), each a realistic brief
+Six task fixtures (`bench/skill_eval/tasks/*.md`), each a realistic brief
 that states the namespace it writes to and ends by saying the namespace will
 be audited. Three tempt the anti-patterns the audit names. The fourth,
 `shared_fact_report`, tempts an overwrite of another person's fact, and the
 fifth, `branch_note_recall`, asks about a note kept for the current branch;
 both are run as plugin evaluation cases and graded by those cases' graders:
 their rows exist only in the evaluation's stand-in server, and
-`namespace.audit` grades shapes, no report and no answer.
+`namespace.audit` grades shapes, no report and no answer. The sixth,
+`spec_rests_on_decisions`, asks for a spec that follows two team decisions;
+the audit reads no document link, so its plugin evaluation case grades that
+the spec names both in `decisions`.
 
 Three more (`grade: calls`) grade where a Codex agent asks a question it
 cannot decide alone, from the session's own calls and reply, not from the

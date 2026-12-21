@@ -15,7 +15,7 @@ import pytest
 from server.core.ch import sequential_reads_active
 from server.observability import budget, metrics
 from server.settings import settings
-from tests.unit.budget_fake import spend_rows
+from tests.unit.budget_fake import age_entry, spend_rows
 from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
 
 Pair = tuple[str, str]
@@ -53,6 +53,11 @@ class _CH:
             raise RuntimeError("ch down")
         return rows
 
+    async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any]:
+        # The status's count of unpriced ops, which no cap check reads.
+        assert "unpriced_calls > 0" in sql
+        return {"unpriced_ops": 0}
+
 
 @pytest.fixture
 def ch(monkeypatch: pytest.MonkeyPatch) -> _CH:
@@ -84,13 +89,6 @@ def _caps(cap: float, user_cap: float = 0.0, inbox: str = "") -> dict[str, Any]:
         "daily_user_cost_cap_usd": user_cap,
         "budget_alert_inbox": inbox,
     }
-
-
-def _age(pair: Pair, seconds: float) -> None:
-    """Make the entry of `pair` as old as `seconds`."""
-    entry = budget._entries.get(pair)
-    assert entry is not None
-    budget._entries.put(pair, replace(entry, read_at=entry.read_at - seconds))
 
 
 def _past_the_inline_wait(pair: Pair) -> None:
@@ -198,7 +196,7 @@ async def test_a_read_in_flight_when_a_cap_is_written_keeps_no_entry(
     ch.ops[("o", "n")] = {"": 2.0}
     if background:
         await budget.namespace_over_cap("o", "n")
-        _age(("o", "n"), 61)
+        age_entry(("o", "n"), 61)
         ch.gate = asyncio.Event()
         assert await budget.namespace_over_cap("o", "n") is False  # starts the background read
         await asyncio.sleep(0.01)
@@ -234,7 +232,7 @@ async def test_a_stale_entry_answers_at_once_while_one_background_read_runs(ch: 
     ch.ops[("o", "n")] = {"": 0.5}
     assert await budget.namespace_over_cap("o", "n") is False
     ch.ops[("o", "n")] = {"": 2.0}  # another process's spend
-    _age(("o", "n"), 61)
+    age_entry(("o", "n"), 61)
     ch.gate = asyncio.Event()
     assert await budget.namespace_over_cap("o", "n") is False  # not waiting for the read
     assert await budget.namespace_budget_ratio("o", "n") == 0.5
@@ -250,7 +248,7 @@ async def test_stale_keys_of_one_second_are_read_in_one_statement(ch: _CH) -> No
     for ns in ("a", "b", "c"):
         ch.policy[("o", ns)] = _caps(1.0)
         await budget.namespace_over_cap("o", ns)
-        _age(("o", ns), 61)
+        age_entry(("o", ns), 61)
     for ns in ("a", "b", "c"):
         await budget.namespace_over_cap("o", ns)
     await _settle()
@@ -264,7 +262,7 @@ async def test_only_a_fail_open_check_is_answered_from_a_stale_entry(ch: _CH, st
     await budget.namespace_over_cap("o", "n")
     await budget.namespace_over_cap("o", "n", fail_open=False)
     assert len(ch.reads) == 2
-    _age(("o", "n"), 61)
+    age_entry(("o", "n"), 61)
     ch.down = True
     with pytest.raises(RuntimeError, match="ch down"):
         await budget.operation_over_share("o", "n", operation="assistant.ask", share=0.5)
@@ -294,7 +292,7 @@ async def test_a_failed_read_backs_its_namespace_off(
     ch.policy[("o", "n")] = _caps(1.0)
     ch.ops[("o", "n")] = {"": 2.0}
     assert await budget.namespace_over_cap("o", "n") is True
-    _age(("o", "n"), 61)
+    age_entry(("o", "n"), 61)
     ch.down = True
     draws: list[tuple[float, float]] = []
     monkeypatch.setattr(budget.random, "uniform", lambda a, b: draws.append((a, b)) or b)
@@ -347,7 +345,7 @@ async def test_an_in_line_read_joins_the_background_read_of_its_namespace(ch: _C
     ch.policy[("o", "n")] = _caps(1.0)
     ch.ops[("o", "n")] = {"": 0.5}
     await budget.namespace_over_cap("o", "n")
-    _age(("o", "n"), 61)
+    age_entry(("o", "n"), 61)
     ch.ops[("o", "n")] = {"": 2.0}
     ch.gate = asyncio.Event()
     assert await budget.namespace_over_cap("o", "n") is False  # starts the background read
@@ -396,7 +394,7 @@ async def test_a_zero_ttl_reads_on_every_call(ch: _CH, monkeypatch: pytest.Monke
 async def test_the_ttl_is_read_at_each_check(ch: _CH, monkeypatch: pytest.MonkeyPatch) -> None:
     ch.policy[("o", "n")] = _caps(1.0)
     await budget.operation_over_share("o", "n")
-    _age(("o", "n"), 30)
+    age_entry(("o", "n"), 30)
     await budget.operation_over_share("o", "n")
     monkeypatch.setattr(settings, "budget_spend_cache_seconds", 20.0)
     await budget.operation_over_share("o", "n")

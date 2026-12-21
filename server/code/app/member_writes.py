@@ -23,6 +23,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from server.auth.fail_closed import marks_unverified
+from server.core.listed_names import quoted_scope
 from server.memory.domain.decision_schema import SCHEMA_NAME, is_decision
 
 if TYPE_CHECKING:
@@ -77,10 +78,12 @@ async def authorize_op(
 ) -> None:
     """The transports' authorization: the ordinary gate at the op's role. When it
     refuses, the agent that owns the namespace is admitted to an owner's op
-    (`agents.owns`), or the member rule admits the call and the request is marked so
-    its handler refuses another principal's row. A member whose token's claim leaves the
-    repository out gets `_claim_refusal`, whatever their grant: the claim is what refuses
-    them, where the ordinary refusal offers a grant or a token minted at the op's role."""
+    (`agents.owns`), the owner a first write named to a read of the row it may
+    complete (`namespace.owner_reads`: `namespace.get`), or the member rule admits the
+    call and the request is marked so its handler refuses another principal's row. A
+    member whose token's claim leaves the repository out gets `_claim_refusal`, whatever
+    their grant: the claim is what refuses them, where the ordinary refusal offers a grant
+    or a token minted at the op's role."""
     from server.auth import agents
     from server.auth.authz import check_authorized
     from server.auth.delegation import write_ceiling
@@ -97,14 +100,18 @@ async def authorize_op(
             **flags,
         )
     except PermissionError:
+        from server.identity.app.namespace import owner_reads
+
         if await agents.owns(auth, name, org, namespace):
+            return
+        if await owner_reads(auth, name, org, namespace):
             return
         if auth is None or not org or not namespace or name not in CODE_MEMBER_WRITE_OPS:
             raise
         if not await is_member(auth, org, namespace):
             raise
         if write_ceiling(auth, org, namespace) is None:
-            raise PermissionError(_claim_refusal(name, f"{org}/{namespace}")) from None
+            raise PermissionError(_claim_refusal(name, quoted_scope(org, namespace))) from None
         _member_write.set(True)
 
 

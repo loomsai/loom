@@ -3,7 +3,10 @@
 A session row ends once its session lineage has had no run open for
 `memory_session_scope_idle_seconds`: every run of the lineage's sessions that wrote one of
 its rows is closed, and the last one ended that long ago. A run opened again in the
-lineage serves its rows again. A row written with no session (`-`) and no `lineage:` tag
+lineage serves its rows again. The runs that count are the ones inside the request's
+read scope: for a request narrowed to one user that user's runs in the lineage, under
+`own_session` that user's runs in the request's session alone, and a lineage with no run
+inside the scope has not ended. A row written with no session (`-`) and no `lineage:` tag
 names no lineage and never ends. A branch row ends when a pull request from its branch
 merged at or after the row was written, as the code namespace's PR history records it
 (only a PR whose head branch is in the repository itself), and only a code namespace the
@@ -32,7 +35,7 @@ from server.core.datetimes import naive_utc_now, parse_iso_dt
 from server.core.naming import ANONYMOUS_IDS
 from server.core.ttl_cache import MISS, TtlCache
 from server.identity.app.request_scope import request_scope
-from server.identity.domain.read_scope import row_in_read_scope
+from server.identity.domain.read_scope import ReadFilters, row_in_read_scope
 from server.memory.api.models_context import ScopedEnded
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.app.code_link_reads import code_namespace_for, readable_namespaces
@@ -47,8 +50,10 @@ from server.observability import degradations
 from server.settings import settings
 
 # The runs of a session and the merge of a branch, as last read: an ended label may lag a
-# new run or a merge by this long.
-_runs: TtlCache[tuple[str, str, str], SessionRuns | None] = TtlCache(
+# new run or a merge by this long. The runs are kept by (org, namespace, the user and the
+# session the read scope binds, session): a request is handed only what its own scope
+# read, and requests that read the whole namespace share one entry.
+_runs: TtlCache[tuple[str, str, str, str, str], SessionRuns | None] = TtlCache(
     60, name="memory.scope_ended_runs", maxsize=4096
 )
 _merged: TtlCache[tuple[str, str, str], datetime | None] = TtlCache(
@@ -62,17 +67,21 @@ _KEYS_SHOWN = 5
 
 
 async def _session_runs(
-    org: str, ns: str, sessions: Mapping[str, set[str]]
+    org: str, ns: str, scope: ReadFilters, sessions: Mapping[str, set[str]]
 ) -> dict[str, SessionRuns]:
-    """The runs of each session of `sessions` (lowercased id -> the ids rows store it
-    under) that has any, by its lowercased id, read once a minute per session."""
-    held = {sid: _runs.get((org, ns, sid), MISS) for sid in sessions}
+    """The runs inside `scope` of each session of `sessions` (lowercased id -> the ids
+    rows store it under) that has any, by its lowercased id, read once a minute per
+    session and scope."""
+    # What `scope_where` binds: a scope that reads the whole namespace binds neither.
+    user = (scope.user_id or "") if scope.narrowed else ""
+    session = (scope.session_id or "") if scope.scope == "own_session" else ""
+    held = {sid: _runs.get((org, ns, user, session, sid), MISS) for sid in sessions}
     unread = {sid: sessions[sid] for sid, runs in held.items() if runs is MISS}
     if unread:
-        read = await store.session_runs(org, ns, unread)
+        read = await store.session_runs(org, ns, unread, scope)
         for sid in unread:
             held[sid] = read.get(sid)
-            _runs.put((org, ns, sid), held[sid])
+            _runs.put((org, ns, user, session, sid), held[sid])
     return {sid: runs for sid, runs in held.items() if runs is not None}
 
 
@@ -151,10 +160,11 @@ def _branch(branch_tag: str) -> str:
 async def _lineage_runs(
     org: str, ns: str, sessions_by_lineage: Mapping[str, Iterable[str]]
 ) -> dict[str, list[tuple[str, SessionRuns]]]:
-    """Each lineage's runs, by lowercased session: those of the lineage's own id and of
-    every session in it that wrote a row read (as the row stores it). One read for all.
-    `-` and "" name no session: the runs with none (every SDK call's) are never a
-    lineage's."""
+    """Each lineage's runs inside the request's read scope, by lowercased session: those
+    of the lineage's own id and of every session in it that wrote a row read (as the row
+    stores it). One read for all. `-` and "" name no session: the runs with none (every
+    SDK call's) are never a lineage's."""
+    scope = request_scope()  # first: a scope that does not resolve reads no run
     members: dict[str, set[str]] = {}
     stored: dict[str, set[str]] = {}  # lowercased session -> as rows store it
     for lineage, sessions in sessions_by_lineage.items():
@@ -163,7 +173,7 @@ async def _lineage_runs(
             sid = fact_scope.ascii_lower(session)
             held.add(sid)
             stored.setdefault(sid, set()).add(session)
-    runs = await _session_runs(org, ns, stored)
+    runs = await _session_runs(org, ns, scope, stored)
     return {
         lineage: [(sid, runs[sid]) for sid in sorted(sids) if sid in runs]
         for lineage, sids in members.items()

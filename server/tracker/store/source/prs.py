@@ -5,10 +5,10 @@ activity.
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
 from typing import Any
 
+from server.tracker.domain.contract import REL_FIXES
 from server.tracker.store.source.base import SourceBase
 from server.tracker.store.source.rows import doc_row, split_source, str_list, upstream_dt
 from server.tracker.store.source.sql import ORIGINAL_PR_PRED, all_tokens, text_tokens
@@ -45,13 +45,11 @@ class PrReads(SourceBase):
             f"""
             SELECT pr_number, arraySlice(affected_file_paths, 1, {{cap:UInt32}}) AS paths
             FROM {self.db}.github_prs FINAL
-            WHERE {self._privacy()}pr_number IN {{nums:Array(Int64)}}
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
+            WHERE {self._item_scope()}pr_number IN {{nums:Array(Int64)}}
             LIMIT {{lim:UInt32}}
             """,
             {
                 "nums": nums,
-                "repos": repos,
                 "cap": max(1, min(int(max_paths), 200)),
                 "lim": len(nums),
             },
@@ -83,7 +81,7 @@ class PrReads(SourceBase):
                    closed_at, merged_at,
                    arrayDistinct(extractAll(diff, {{hunk_re:String}})) AS hunk_contexts
             FROM {self.db}.github_prs FINAL
-            WHERE {self._privacy()}source_id IN {{refs:Array(String)}}
+            WHERE {self._item_scope()}source_id IN {{refs:Array(String)}}
             LIMIT 1
         """
         # a keyed row, but the hunk extraction runs over a diff of up to 512 KB
@@ -145,7 +143,7 @@ class PrReads(SourceBase):
                        )
                    ) AS sections
             FROM {self.db}.github_prs FINAL
-            WHERE {self._privacy()}source_id IN {{refs:Array(String)}}
+            WHERE {self._item_scope()}source_id IN {{refs:Array(String)}}
             LIMIT 1
         """
         rows = await self._rows(
@@ -181,7 +179,7 @@ class PrReads(SourceBase):
                    arrayFilter(s -> position(diff, s) > 0, {{names:Array(String)}})
                        AS matched_symbols
             FROM {self.db}.github_prs FINAL
-            WHERE {self._privacy()}source_id IN {{refs:Array(String)}}
+            WHERE {self._item_scope()}source_id IN {{refs:Array(String)}}
         """
         # with names the read touches `diff` (6.7 GB uncompressed): 64 keyed rows
         # pulled 894 MB through the granules in 136 ms warm (live) and
@@ -236,13 +234,12 @@ class PrReads(SourceBase):
                    arrayFilter(x -> has({{nums:Array(UInt32)}}, x) AND x != pr_number,
                                arrayDistinct({refs})) AS names
             FROM {self.db}.github_prs
-            WHERE {self._privacy()}is_merged = 1 AND merged_at >= {{since:String}}
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
+            WHERE {self._item_scope()}is_merged = 1 AND merged_at >= {{since:String}}
               AND multiSearchAny(body, {{needles:Array(String)}})
               AND hasAny({refs}, {{nums:Array(UInt32)}})
             LIMIT 50
             """,
-            {"re": CAUSE_RE, "since": since, "repos": repos, "needles": needles, "nums": wanted},
+            {"re": CAUSE_RE, "since": since, "needles": needles, "nums": wanted},
             cache_key=["cause_statements", wanted, repos, since],
             budget_ms=self._text_budget(),
         )
@@ -259,11 +256,10 @@ class PrReads(SourceBase):
             f"""
             SELECT arrayMap(x -> toUInt32OrZero(x), extractAll(body, {{re:String}})) AS names
             FROM {self.db}.github_prs
-            WHERE {self._privacy()}pr_number = {{n:UInt32}}
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
+            WHERE {self._item_scope()}pr_number = {{n:UInt32}}
             LIMIT 1
             """,
-            {"re": CAUSE_RE, "n": int(number), "repos": repos},
+            {"re": CAUSE_RE, "n": int(number)},
             cache_key=["causes_named_by", int(number), repos],
             budget_ms=self._text_budget(),
         )
@@ -272,36 +268,42 @@ class PrReads(SourceBase):
 
     async def fix_prs_of_issue(self, org: str, ns: str, number: int) -> list[dict[str, Any]]:
         """The PRs whose `fixes` edge points at issue `number`,
-        with the flags that tell the trunk fix from its derivatives. One
-        statement: the edge range (`rel_type` leads the sort key, our end is
-        derived) feeds a keyed-by-id read of the PR rows; a
-        PR's id is not in its sort key, so the read is a scan of two narrow
-        columns and gets the text budget, not the 300 ms point-read budget."""
-        from server.tracker.domain.namespaces import doc_id, item_kinds, ref_of
+        with the flags that tell the trunk fix from its derivatives. The issue's
+        row is read by key under the scope, with every id an edge may name it by;
+        then one statement: the edge range (`rel_type` leads the sort key) feeds a
+        read of the PR rows by every form an edge end names each by; a PR's id is not
+        in its sort key, so the read is a scan of two narrow columns and gets the text
+        budget, not the 300 ms point-read budget."""
+        from server.tracker.domain.namespaces import ref_of
 
         repos = self.repos()
         n = int(number)
         if n <= 0 or not repos:
             return []
-        assert self.cfg is not None
-        issue_kind = item_kinds(bool(self.cfg.is_private))[0]
-        ids = sorted(doc_id(issue_kind, ref_of(repo, n)) for repo in repos)
+        fixes = await self._spellings(REL_FIXES)
+        if not fixes:
+            return []
+        refs = [ref_of(repo, n) for repo in repos]
+        ids = sorted(await self._our_items(refs, tables=("github_issues",)))
+        if not ids:
+            return []
+        fixing = (
+            f"SELECT from_id FROM {self.db}.edges"
+            " WHERE rel_type IN {fixes:Array(String)} AND to_id IN {ids:Array(UUID)}"
+        )
         sql = f"""
             SELECT source_id, pr_number, title, url, base_branch, minor_version, is_merged,
                    is_backport_pr, is_cherrypick_pr, closed_at
             FROM {self.db}.github_prs FINAL
-            WHERE {self._privacy()}id IN (
-                SELECT from_id FROM {self.db}.edges
-                WHERE rel_type = 'fixes' AND to_id IN {{ids:Array(UUID)}}
-            )
+            WHERE {self._item_scope()}{self._end_in("github_prs", fixing)}
             ORDER BY is_merged DESC, is_backport_pr, pr_number DESC
             LIMIT 32
         """
         rows = await self._rows(
             "issue_fixes",
             sql,
-            {"ids": ids},
-            cache_key=ids,
+            {"ids": ids, "fixes": fixes},
+            cache_key=[ids, fixes],
             budget_ms=self._text_budget(),
         )
         out: list[dict[str, Any]] = []
@@ -329,47 +331,57 @@ class PrReads(SourceBase):
         """`fix_prs_of_issue` for every issue an answer shows,
         in one statement. `issues` are (repo, number); a repo the namespace
         does not index is dropped. The edge's issue end (`to_id`) comes back
-        with each PR row so the rows map to their issue: the ids are derived
-        locally, never looked up."""
-        from server.tracker.domain.namespaces import doc_id, item_kinds, ref_of
+        with each PR row so the rows map to their issue: the issue rows are read
+        by key under the scope first, with every id an edge may name each by, and a
+        PR row joins its edge under every form an edge end names it by."""
+        from server.tracker.domain.namespaces import ref_of
 
         repos = set(self.repos())
-        if not repos or self.cfg is None:
+        if not repos:
             return {}
-        issue_kind = item_kinds(bool(self.cfg.is_private))[0]
-        by_id: dict[str, tuple[str, int]] = {}
-        for repo, n in issues:
-            if repo in repos and int(n) > 0:
-                by_id[doc_id(issue_kind, ref_of(repo, int(n)))] = (repo, int(n))
+        wanted = {
+            ref_of(repo, int(n)): (repo, int(n))
+            for repo, n in issues
+            if repo in repos and int(n) > 0
+        }
+        if not wanted:
+            return {}
+        ours = await self._our_items(sorted(wanted), tables=("github_issues",))
+        by_id = {form: wanted[sid] for form, sid in ours.items()}
         if not by_id:
             return {}
+        fixes = await self._spellings(REL_FIXES)
+        if not fixes:
+            return {}
         ids = sorted(by_id)
+        # the join's issue side, and the keys of the PR read: one row per
+        # (issue, PR) edge whatever spellings and copies the view holds, so the
+        # limit counts changes once
+        fix_edges = (
+            f"SELECT DISTINCT from_id, to_id FROM {self.db}.edges"
+            " WHERE rel_type IN {fixes:Array(String)} AND to_id IN {ids:Array(UUID)}"
+        )
         sql = f"""
             SELECT toString(e.to_id) AS issue_id, p.pr_number AS pr_number, p.title AS title,
                    p.state AS state, p.base_branch AS base_branch,
                    p.minor_version AS minor_version, p.is_merged AS is_merged,
                    p.is_backport_pr AS is_backport_pr, p.closed_at AS merged_at
-            FROM (
-                SELECT from_id, to_id FROM {self.db}.edges
-                WHERE rel_type = 'fixes' AND to_id IN {{ids:Array(UUID)}}
-            ) AS e
+            FROM ({fix_edges}) AS e
             INNER JOIN (
-                SELECT id, pr_number, title, state, base_branch, minor_version, is_merged,
-                       is_backport_pr, closed_at
+                SELECT f AS end_id, pr_number, title, state, base_branch, minor_version,
+                       is_merged, is_backport_pr, closed_at
                 FROM {self.db}.github_prs FINAL
-                WHERE {self._privacy()}id IN (
-                    SELECT from_id FROM {self.db}.edges
-                    WHERE rel_type = 'fixes' AND to_id IN {{ids:Array(UUID)}}
-                )
-            ) AS p ON p.id = e.from_id
+                ARRAY JOIN {self._end_forms("github_prs")} AS f
+                WHERE {self._item_scope()}f IN (SELECT from_id FROM ({fix_edges}))
+            ) AS p ON p.end_id = e.from_id
             ORDER BY p.is_merged DESC, p.is_backport_pr, p.pr_number DESC
             LIMIT 256
         """
         rows = await self._rows(
             "issues_fixes",
             sql,
-            {"ids": ids},
-            cache_key=ids,
+            {"ids": ids, "fixes": fixes},
+            cache_key=[ids, fixes],
             budget_ms=self._text_budget(),
         )
         out: dict[tuple[str, int], list[dict[str, Any]]] = {}
@@ -407,9 +419,8 @@ class PrReads(SourceBase):
             SELECT source_id, pr_number, title, url, base_branch, minor_version, is_merged,
                    state, closed_at, merged_at
             FROM {self.db}.github_prs FINAL
-            WHERE {self._privacy()}is_backport_pr = 1
+            WHERE {self._item_scope()}is_backport_pr = 1
               AND (upstream_pr_number = {{n:UInt32}} OR startsWith(title, {{prefix:String}}))
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
             ORDER BY base_branch, pr_number
             LIMIT 64
         """
@@ -419,7 +430,7 @@ class PrReads(SourceBase):
         rows = await self._rows(
             "backports_of",
             sql,
-            {"n": n, "prefix": f"Backport #{n} ", "repos": repos},
+            {"n": n, "prefix": f"Backport #{n} "},
             cache_key=[n, repos],
             budget_ms=self._text_budget(),
         )
@@ -460,17 +471,16 @@ class PrReads(SourceBase):
         sql = f"""
             SELECT pr_number
             FROM {self.db}.github_prs FINAL
-            WHERE {self._privacy()}is_merged = 1 AND backport_required = 1
+            WHERE {self._item_scope()}is_merged = 1 AND backport_required = 1
               AND is_backport_pr = 0 AND is_cherrypick_pr = 0
               AND merged_at >= {{since:DateTime64(3)}}
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
             ORDER BY pr_number DESC
             LIMIT 5000
         """
         rows = await self._rows(
             "backport_wanted",
             sql,
-            {"since": since, "repos": repos},
+            {"since": since},
             cache_key=[repos, since],
             budget_ms=self._text_budget(),
         )
@@ -486,7 +496,7 @@ class PrReads(SourceBase):
             return []
         toks = text_tokens(term)
         lim = max(1, min(int(limit), 100))
-        params: dict[str, Any] = {"v": version, "repos": repos, "limit": lim}
+        params: dict[str, Any] = {"v": version, "limit": lim}
         term_cond = (
             f"AND ({all_tokens('changelog_entry', toks, params)}"
             f" OR {all_tokens('title', toks, params)})"
@@ -497,9 +507,9 @@ class PrReads(SourceBase):
             SELECT source_id, pr_number, url, title, author, changelog_category,
                    substring(changelog_entry, 1, 400) AS changelog_entry, has_test, closed_at
             FROM {self.db}.github_prs FINAL
-            WHERE {self._privacy()}is_merged = 1 AND minor_version = {{v:String}}
+            WHERE {self._item_scope()}is_merged = 1 AND minor_version = {{v:String}}
               AND changelog_category NOT IN ('', 'not_for_changelog', 'ci', 'build')
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}} {term_cond}
+              {term_cond}
             ORDER BY changelog_category, closed_at DESC
             LIMIT {{limit:UInt32}}
         """
@@ -531,56 +541,77 @@ class PrReads(SourceBase):
     ) -> dict[str, Any]:
         """What one GitHub login merged, was asked to review, and opened in
         the window; escalations they authored when the namespace is
-        restricted."""
+        restricted. Each is a part of the answer: one whose column the source
+        lacks or defaults, or whose table the audience does not reach, is left out
+        and named under `not_provided`."""
         repos = self.repos()
         if not repos or not login:
             return {}
+        assert self.cfg is not None
         lim = max(1, min(int(limit), 100))
-        params = {"login": login, "days": self._window(days), "repos": repos, "limit": lim}
-        merged, reviewing, opened = await asyncio.gather(
-            self._rows(
+        params = {"login": login, "days": self._window(days), "limit": lim}
+        lacking = await self._parts_lacking("person_activity")
+        if not self.cfg.restricted:
+            lacking.pop("escalated", None)  # not a part of a standard namespace's answer
+        reads = {
+            "merged": lambda: self._rows(
                 "person_merged",
                 f"""
                 SELECT source_id, pr_number, url, title, has_test, minor_version, closed_at
                 FROM {self.db}.github_prs FINAL
-                WHERE {self._privacy()}is_merged = 1 AND author = {{login:String}}
+                WHERE {self._item_scope()}is_merged = 1 AND author = {{login:String}}
                   AND {ORIGINAL_PR_PRED}
                   AND closed_at >= now64(3) - INTERVAL {{days:UInt32}} DAY
-                  AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
                 ORDER BY closed_at DESC LIMIT {{limit:UInt32}}""",
                 params,
                 cache_key=["m", params],
             ),
-            self._rows(
+            "reviewing": lambda: self._rows(
                 "person_reviews",
                 f"""
                 SELECT source_id, pr_number, url, title, author, state, closed_at, updated_at
                 FROM {self.db}.github_prs FINAL
-                WHERE {self._privacy()}has(reviewers, {{login:String}}) AND {ORIGINAL_PR_PRED}
+                WHERE {self._item_scope()}has(reviewers, {{login:String}}) AND {ORIGINAL_PR_PRED}
                   AND updated_at >= now64(3) - INTERVAL {{days:UInt32}} DAY
-                  AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
                 ORDER BY updated_at DESC LIMIT {{limit:UInt32}}""",
                 params,
                 cache_key=["r", params],
             ),
-            self._rows(
+            "opened_issues": lambda: self._rows(
                 "person_issues",
                 f"""
                 SELECT source_id, url, title, severity_level, primary_component, created_at,
                        closed_at
                 FROM {self.db}.github_issues FINAL
-                WHERE {self._privacy()}author = {{login:String}}
+                WHERE {self._item_scope()}author = {{login:String}}
                   AND created_at >= now64(3) - INTERVAL {{days:UInt32}} DAY
-                  AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
                 ORDER BY created_at DESC LIMIT {{limit:UInt32}}""",
                 params,
                 cache_key=["i", params],
             ),
-        )
-        out: dict[str, Any] = {
-            "login": login,
-            "days": self._window(days),
-            "merged": [
+        }
+        refused: dict[str, list[str]] = {}
+        if self.cfg.restricted:
+            scope = await self._restricted_scope_or_none("support_cases")
+            if scope is None:
+                refused["escalated"] = ["audience:support_cases"]
+            else:
+                reads["escalated"] = lambda: self._rows(
+                    "person_escalations",
+                    f"""
+                    SELECT source_id, url, title, severity_level, org_name, created_at, closed_at
+                    FROM {self.db}.support_cases FINAL
+                    WHERE {scope} AND author = {{login:String}}
+                      AND created_at >= now64(3) - INTERVAL {{days:UInt32}} DAY
+                    ORDER BY created_at DESC LIMIT {{limit:UInt32}}""",
+                    params,
+                    cache_key=["e", params],
+                )
+        left_out = {**refused, **lacking}
+        got = await self._read_parts(reads, left_out)
+        out: dict[str, Any] = {"login": login, "days": self._window(days)}
+        if "merged" in got:
+            out["merged"] = [
                 {
                     "pr_number": int(r.get("pr_number") or 0),
                     "title": str(r.get("title") or "")[:120],
@@ -589,9 +620,10 @@ class PrReads(SourceBase):
                     "has_test": None if r.get("has_test") is None else bool(int(r["has_test"])),
                     "merged_at": upstream_dt(r.get("closed_at")),
                 }
-                for r in merged
-            ],
-            "reviewing": [
+                for r in got["merged"]
+            ]
+        if "reviewing" in got:
+            out["reviewing"] = [
                 {
                     "pr_number": int(r.get("pr_number") or 0),
                     "title": str(r.get("title") or "")[:120],
@@ -599,22 +631,12 @@ class PrReads(SourceBase):
                     "state": str(r.get("state") or ""),
                     "url": str(r.get("url") or ""),
                 }
-                for r in reviewing
-            ],
-            "opened_issues": [doc_row(r, "github_issue") for r in opened],
-        }
-        assert self.cfg is not None
-        if self.cfg.restricted:
-            esc = await self._rows(
-                "person_escalations",
-                f"""
-                SELECT source_id, url, title, severity_level, org_name, created_at, closed_at
-                FROM {self.db}.support_cases FINAL
-                WHERE author = {{login:String}}
-                  AND created_at >= now64(3) - INTERVAL {{days:UInt32}} DAY
-                ORDER BY created_at DESC LIMIT {{limit:UInt32}}""",
-                params,
-                cache_key=["e", params],
-            )
-            out["escalated"] = [doc_row(r, "support_case") for r in esc]
+                for r in got["reviewing"]
+            ]
+        if "opened_issues" in got:
+            out["opened_issues"] = [doc_row(r, "github_issue") for r in got["opened_issues"]]
+        if "escalated" in got:
+            out["escalated"] = [doc_row(r, "support_case") for r in got["escalated"]]
+        if left_out:
+            out["not_provided"] = left_out
         return out

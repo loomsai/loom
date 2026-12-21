@@ -135,7 +135,7 @@ async def test_a_search_whose_links_cannot_be_read_still_labels_a_hit_unlinked(
 ) -> None:
     """The label needs no link: page one of a search says what its later pages say."""
 
-    async def unreadable(input: Any, hits: list[Any]) -> Any:
+    async def unreadable(input: Any, hits: list[Any], scope: Any) -> Any:
         raise RuntimeError("no link store")
 
     monkeypatch.setattr(code_link_reads, "_annotation_reads", unreadable)

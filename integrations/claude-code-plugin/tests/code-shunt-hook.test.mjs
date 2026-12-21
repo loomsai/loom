@@ -120,8 +120,8 @@ function runHook(payload, { tmp, url = "http://127.0.0.1:9", env = {}, client = 
     child.on("close", () => {
       // The events this run judged.
       const events = spooled(tmp).filter((e) => !before.has(e.event_id));
-      const hso = out ? JSON.parse(out).hookSpecificOutput : {};
-      resolve({ deny: hso.permissionDecisionReason ?? null, updatedInput: hso.updatedInput ?? null, events });
+      const hso = (out ? JSON.parse(out).hookSpecificOutput : null) ?? {};
+      resolve({ deny: hso.permissionDecisionReason ?? null, updatedInput: hso.updatedInput ?? null, events, out });
     });
     child.stdin.end(JSON.stringify(payload));
   });
@@ -285,6 +285,47 @@ test("a checkout behind the index is answered for a file no commit since the bas
     assert.equal(r.deny, null);
     assertEvents(r, [{ decision: "ran_locally", reason: "index_base_unknown", tool: "Read", path: "src/a.cpp" }]);
     assert.deepEqual(lookups(seen), ["/v1/code.changed_paths"]);
+  });
+});
+
+test("a refusal is printed with what is not drawn in a path or a declaration escaped, in each client's shape", async () => {
+  const rel = "src/a\u200b.cpp";
+  const { dir, head } = checkout({ [rel]: BIG });
+  const entries = [{ ...BIG_ENTRIES[0], qualified_name: "f\u202e0" }, ...BIG_ENTRIES.slice(1)];
+  const shown = (text) => {
+    assert.ok(text.includes("instead of running Read on src/a\\u200b.cpp; this is the result"), text);
+    assert.ok(text.includes("\n1-1 f\\u202e0 int f0()\n451-451 f450 int f450()\n"), text);
+    assert.doesNotMatch(text, /[\u200b\u202e]/);
+  };
+  await withServer(outlineAt(head, entries), async (url) => {
+    const claude = await runHook(readOf(dir, rel), { tmp: seed(dir), url });
+    shown(claude.deny);
+    // What is sent and spooled is the path as it is.
+    assertEvents(claude, [{ decision: "answered", tool: "Read", path: rel }]);
+    // A client that reads another shape: a decision and its reason.
+    const gemini = await runHook(
+      { tool_name: "read_file", tool_input: { file_path: path.join(dir, rel) }, cwd: dir, session_id: "e2e-gemini" },
+      { tmp: seed(dir), url, client: ["gemini"] },
+    );
+    const answer = JSON.parse(gemini.out);
+    assert.deepEqual(Object.keys(answer), ["decision", "reason"]);
+    assert.equal(answer.decision, "deny");
+    shown(answer.reason.replace("running read_file on", "running Read on"));
+    // A client that reads the refusal in two fields.
+    const cursor = await runHook(
+      {
+        tool_name: "Shell",
+        tool_input: { command: `cat ${rel}`, cwd: dir },
+        workspace_roots: [dir],
+        conversation_id: "e2e-cursor",
+      },
+      { tmp: seed(dir), url, client: ["cursor"] },
+    );
+    const messages = JSON.parse(cursor.out);
+    assert.deepEqual(Object.keys(messages), ["permission", "user_message", "agent_message"]);
+    assert.equal(messages.permission, "deny");
+    shown(messages.user_message.replace("running cat on", "running Read on"));
+    assert.equal(messages.agent_message, messages.user_message);
   });
 });
 

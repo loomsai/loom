@@ -277,3 +277,20 @@ def test_the_name_or_media_type_says_which_form_a_file_is() -> None:
     assert json_form.text.endswith("Ana Ruiz: We ship on Friday.")
     with pytest.raises(tu.TranscriptInvalid, match=r"^file: UTF-8 text is required"):
         tu.convert(b"\xff", name="call.vtt", media_type="", threshold=0.6)
+
+
+def test_a_diarized_transcript_ties_no_label_to_a_participant_of_that_name() -> None:
+    upload = tu.parse_transcript_json(
+        _file(_turn(speaker="Ben"), participants=[{"name": "Ben", "email": "ben@example.com"}])
+    )
+    assert [t.speaker_ref for t in tu.upload_turn_map(upload, threshold=0.6).turn_map.turns] == [0]
+    diarized = tu.upload_turn_map(upload, threshold=0.6, diarized=True)
+    assert [t.speaker_ref for t in diarized.turn_map.turns] == [-1]
+    assert [p.email for p in diarized.turn_map.participants] == ["ben@example.com"]
+
+
+def test_a_decoded_transcript_reads_as_its_file_does() -> None:
+    doc = {"turns": [_turn()], "title": "Weekly", "started_at": "2026-11-03T14:00:00Z"}
+    assert tu.transcript_of(doc) == tu.parse_transcript_json(json.dumps(doc).encode())
+    with pytest.raises(tu.TranscriptInvalid, match=r"^turns: "):
+        tu.transcript_of({"turns": []})

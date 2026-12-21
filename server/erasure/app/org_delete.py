@@ -4,11 +4,16 @@ it on each cell, and with no router on the deployment; a record per org (`org_de
 keeps its place. A pass takes the steps in order:
 
 1. Find work: a record for each org newly deleting in the deployment's own record of it.
-2. Stop wait: nothing is erased before `stop_from + S + D` (tests/unit/test_org_stop_model.py).
+2. Stop wait: nothing is erased before `stop_from + S + D` (tests/unit/test_org_stop_model.py);
+   at its end the deletion's governance record is written (`governance_journal`).
 3. Postgres, a cell only: each worker account's token deleted at its source worker, the
    batch tables in key order, then the org's audit outbox.
-4. ClickHouse: what no `org` column reaches, then one delete a table for every org due.
-5. Count what is left; rows found, or a failed step, send the org round again, ROUNDS times.
+4. Under the Postgres authority the rewrite of the org's content key partition; ClickHouse:
+   what no `org` column reaches, then one delete a table for every org due. While a
+   `loom authority migrate` pre-copy exists, the org's rows are then deleted from its
+   Postgres too.
+5. Count what is left, in the pre-copy too; rows found, or a failed step, send the org round
+   again, ROUNDS times.
 6. Close: the router, or the deployment's directory, moves the org to `deleted`.
 """
 
@@ -16,12 +21,24 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
 from server.auth import local_orgs, tenancy
-from server.core import election_fence, org_admins, org_registry, pg
-from server.core.errors import caller_text
+from server.core import (
+    authority_copy,
+    election_fence,
+    governance_journal,
+    key_rewrite,
+    object_store,
+    org_admins,
+    org_registry,
+    pg,
+)
+from server.core.ch import decision_reads
+from server.core.errors import GovernanceOutboxUnavailable, caller_text
+from server.core.listed_names import quoted_name
 from server.erasure.app import backends
 from server.erasure.store import org_deletions as store
 from server.erasure.store import org_scope
@@ -142,9 +159,35 @@ async def _wait(work: _Pass) -> None:
         d_s = await stop_bound_s()
         if d_s > record.d_s:
             record.d_s = d_s  # a deadline raised during the wait extends it
-        else:
+        elif await _recorded(record):
             record.step = ERASE if org_admins.local() else PG_BATCHES
+        else:
+            continue
         await store.save(record)
+
+
+async def _recorded(record: Deletion) -> bool:
+    """Whether the deletion's governance record is written, before its first erase step,
+    so a restore to a point after it erases the org again. A refused write leaves the org
+    waiting for the next pass. Every pass writes the same record id, from the deletion's
+    start, so a pass that wrote it and then failed before the step moved on adds none."""
+    org = record.org
+    change = governance_journal.removal_change(
+        "org.delete",
+        org=org,
+        namespace="",
+        body={"org": org},
+        actor=f"worker:{WORKER}",
+        filed_on="org",
+        record_id=governance_journal.stable_record_id(
+            "org.delete", f"{org}:{record.stop_from.isoformat()}"
+        ),
+    )
+    try:
+        await governance_journal.record(change)
+    except GovernanceOutboxUnavailable:
+        return False
+    return True
 
 
 async def _pg_batches(work: _Pass) -> None:
@@ -240,6 +283,10 @@ async def _erase_one(record: Deletion) -> bool:
         return False
     if record.final_sums is None:
         record.final_sums = await store.meter_totals(org)
+    if pg.enabled():
+        # The org's content keys went in its batches: a rewrite of their partition that
+        # starts now holds none of them.
+        await key_rewrite.rewrite(org)
     await drop_instance_transfers(org, org)
     await org_scope.delete_objects(org)
     names = await store.org_namespaces(org)
@@ -251,8 +298,12 @@ async def _erase_one(record: Deletion) -> bool:
 
 
 async def _delete(work: _Pass) -> int:
-    """One delete per table naming every org due, up to ORGS_PER_DELETE; the orgs left for
-    the next pass."""
+    """One delete per table naming every org due, up to ORGS_PER_DELETE, then, while a
+    pre-copy exists, each org's removal from it in its share of the pass's time. An org
+    stays at this step with no round counted when that share runs out or every long Postgres
+    session of this process is in use, and with one when the removal fails or the marker
+    cannot be read. Returns the number of orgs due past ORGS_PER_DELETE, which wait for the
+    next pass."""
     due = work.due(DELETE)
     batch, waiting = due[:ORGS_PER_DELETE], len(due) - min(len(due), ORGS_PER_DELETE)
     if not batch:
@@ -280,11 +331,21 @@ async def _delete(work: _Pass) -> int:
             log.error("org_delete: the delete on %s failed: %s", table, e)
             finished, failed = False, f"the delete on {table} failed"
     if finished:
-        now = await store.clock()
-        for record in batch:
-            record.step = COUNT
-            record.quiet_at = now + timedelta(seconds=float(settings.ch_timeout_write_s))
-            await store.save(record)
+        try:
+            copy = await authority_copy.marker()
+        except Exception as e:  # noqa: BLE001 — an unread marker holds the batch, not the pass
+            await _marker_failed(batch, e)
+            return waiting
+        now = await store.clock()  # the insert bound runs from the ClickHouse deletes
+        later = 1 if work.due(COUNT) else 0
+        for i, record in enumerate(batch):
+            # An even share of the time left for each org from it on, and one for the orgs
+            # at the count step: one large org holds no other for its passes.
+            share = _share(work, len(batch) - i + later)
+            if copy is None or await _forget_copy(share, copy, record):
+                record.step = COUNT
+                record.quiet_at = now + timedelta(seconds=float(settings.ch_timeout_write_s))
+                await store.save(record)
     elif failed:
         for record in batch:
             _another_round(record, {"failed": failed}, failed, then=_CLEAR_FIRST)
@@ -292,24 +353,128 @@ async def _delete(work: _Pass) -> int:
     return waiting
 
 
+# The warnings before the stuck line name the failure.
+_COPY_FIRST = (
+    "fix what keeps this worker from the `loom authority migrate` pre-copy first (most "
+    "often LOOM_PG_DSN unset or naming another Postgres), then `loom org erase` runs it again"
+)
+
+# A ClickHouse-only deployment reads the marker whether or not a pre-copy ever ran.
+_MARKER_FIRST = (
+    "fix the failing read of loom.authority_copy first (the warning before this line gives "
+    "its error), then `loom org erase` runs it again"
+)
+
+
+def _share(work: _Pass, parts: int) -> Callable[[], float]:
+    """The time left of one of `parts` even shares of the pass's time left, and of no less
+    than a Postgres statement's bound (`pg_statement_timeout_ms`) while the pass has that
+    much: a share shorter than one batch of the removal would cancel the same batch on every
+    pass, and the org would never leave the copy. An org after one that took the floor gets
+    what is left, or waits for the next pass."""
+    left = work.left_s()
+    floor = settings.pg_statement_timeout_ms / 1000
+    ends = time.monotonic() + min(left, max(left / parts, floor))
+    return lambda: ends - time.monotonic()
+
+
+async def _forget_copy(
+    left_s: Callable[[], float], copy: authority_copy.Marker, record: Deletion
+) -> bool:
+    """Delete `record`'s org from the `loom authority migrate` pre-copy, now that ClickHouse
+    holds none of its rows for a pass to copy back: a pass copies a deleted scope again only
+    once it reads it, and never deletes a refusal. False when the org is not removed yet: a
+    failure counts a round and saves it; the time `left_s` gives it running out, or every
+    long Postgres session of this process in use, counts none and leaves it as it was."""
+    try:
+        await authority_copy.forget_org(copy, record.org, left_s)
+    except (authority_copy.OutOfTime, pg.PgSessionBusyError) as e:
+        _later(record, "removal", e)
+        return False
+    except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
+        log.warning("org_delete: removing org %r from the pre-copy failed: %s", record.org, e)
+        await _copy_failed(record, e)
+        return False
+    return True
+
+
+async def _copy_residue(
+    left_s: Callable[[], float], copy: authority_copy.Marker, record: Deletion
+) -> dict[str, int] | None:
+    """The rows the pre-copy still holds of `record`'s org. None when they are not counted,
+    as for `_forget_copy`."""
+    try:
+        return await authority_copy.org_residue(copy, record.org, left_s)
+    except (authority_copy.OutOfTime, pg.PgSessionBusyError) as e:
+        _later(record, "count", e)
+        return None
+    except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
+        log.warning("org_delete: counting org %r in the pre-copy failed: %s", record.org, e)
+        await _copy_failed(record, e)
+        return None
+
+
+def _later(record: Deletion, step: str, e: Exception) -> None:
+    """Log the org's removal from the pre-copy, or its count there, left for a later pass:
+    it counts no round, and an org it keeps waiting is found by this line."""
+    why = (
+        "its time in this pass ran out"
+        if isinstance(e, authority_copy.OutOfTime)
+        else "every long Postgres session of this process is in use"
+    )
+    log.info(
+        "org_delete: the pre-copy %s of org %r waits for a later pass: %s", step, record.org, why
+    )
+
+
+async def _marker_failed(batch: list[Deletion], e: Exception) -> None:
+    """Count a round for each org of `batch`, and save it: its step could not read the
+    `loom authority migrate` marker."""
+    log.warning("org_delete: reading the `loom authority migrate` marker failed: %s", e)
+    for record in batch:
+        await _copy_failed(record, e, then=_MARKER_FIRST)
+
+
+async def _copy_failed(record: Deletion, e: Exception, then: str = _COPY_FIRST) -> None:
+    why = caller_text(e)  # the warning logged before has the whole text
+    _another_round(record, {"failed": why}, why, then=then)
+    await store.save(record)
+
+
 async def _count(work: _Pass) -> None:
-    """Step 5 for every org due: one count a table for all of them."""
+    """Step 5 for every org due: one count a table for all of them, then, while a pre-copy
+    exists, each org's rows there, counted in the time the pass has left. An org stays at
+    this step with no round counted when that time runs out or every long Postgres session
+    of this process is in use, and with one when the count fails or the marker cannot be
+    read."""
     batch = work.due(COUNT)[:ORGS_PER_DELETE]
     if not batch:
         return
     orgs = [r.org for r in batch]
     left: dict[str, dict[str, int]] = {org: {} for org in orgs}
-    tables = [*await org_scope.org_tables(), "loom.instance_transfer_orgs"]
-    for table in tables:
-        for org, n in (await org_scope.count_orgs(table, orgs)).items():
-            left[org][table] = n
-    for org in orgs:
-        if not org_admins.local():
-            left[org].update(await org_scope.pg_counts(org))
-        if objects := await org_scope.object_residue(org):
-            left[org][org_scope.bucket_prefix(org)] = objects
+    with decision_reads():  # a short count closes a deletion with rows live
+        tables = [*await org_scope.org_tables(), "loom.instance_transfer_orgs"]
+        for table in tables:
+            for org, n in (await org_scope.count_orgs(table, orgs)).items():
+                left[org][table] = n
+    # A pass reading a replica the delete had not reached may have copied some back.
+    try:
+        copy = await authority_copy.marker()
+    except Exception as e:  # noqa: BLE001 — an unread marker holds the batch, not the pass
+        await _marker_failed(batch, e)
+        return
     for record in batch:
         found = left[record.org]
+        if not org_admins.local():
+            found.update(await org_scope.pg_counts(record.org))
+        if copy is not None:
+            residue = await _copy_residue(work.left_s, copy, record)
+            if residue is None:
+                continue
+            found.update(residue)
+        found.update(await org_scope.object_residue(record.org))
+        if parts := await org_scope.part_residue(record.org):
+            found[object_store.scip_org_prefix(record.org)] = parts
         if not found:
             record.step, record.cursor = CLOSE, None
         else:
@@ -379,7 +544,9 @@ async def reopen(org: str) -> str:
     already passed; refused for an org neither deleting nor deleted. What was done."""
     state = await store.org_state(org)
     if state not in ("deleting", "deleted"):
-        raise ValueError(f"org {org!r} is {state or 'unknown here'}: only a deleted org is erased")
+        raise ValueError(
+            f"org {quoted_name(org)} is {state or 'unknown here'}: only a deleted org is erased"
+        )
     step = ERASE if org_admins.local() else PG_BATCHES
     if await store.reopen(org, step):
         return f"org {org!r}: its deletion runs again at the next org_delete pass"

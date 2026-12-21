@@ -463,15 +463,17 @@ def _store(
     citing: list[dict[str, Any]] | None = None,
     heads: dict[str, HeadState] | Exception | None = None,
     open_reports: tuple[int, int, int] | Exception = (0, 0, 0),
+    open_removals: int = 0,
     oldest: datetime | None = None,
     targets: list[ReportedTarget] | Exception | None = None,
     kept: list[Any] | Exception | None = None,
 ) -> list[str]:
     """Answer the handler's reads from lists: `open_reports` as the namespace's open
-    reports that are missing knowledge, incorrect and outdated, filed since `oldest`, or
-    the error the count read raises, and `targets` as the memory rows and documents the
-    open incorrect and outdated reports are about, most reports first (`_reported`), or
-    the error the target read raises. Returns the report reads made, in the order they
+    reports that are missing knowledge, incorrect and outdated, and `open_removals` as its
+    open removal requests, filed since `oldest`, or the error the count read raises, and
+    `targets` as the memory rows and documents the open incorrect and outdated reports
+    are about, most reports first (`_reported`), or the error the target read raises.
+    Returns the report reads made, in the order they
     started. `decided` as the proposals accepted and rejected in the last 7 days, then
     in the last 30; `passes` and `requests` as the pass rows and the request rows the
     lookback of the stored opinions reads, each newest first (`_opined`), and
@@ -643,7 +645,7 @@ def _store(
         report_reads.append("counts")
         if isinstance(open_reports, Exception):
             raise open_reports
-        return OpenReportCounts(*open_reports, oldest)
+        return OpenReportCounts(*open_reports, open_removals, oldest)
 
     async def reported_targets(org: str, ns: str, cap: int) -> ReportedTargets:
         assert (org, ns, cap) == (ORG, NS, store.SCAN_CAP)
@@ -886,6 +888,7 @@ async def test_an_empty_namespace_answers_zeros_and_empty_lists(
                 "missing": 0,
                 "incorrect": 0,
                 "outdated": 0,
+                "remove": 0,
                 "oldest_at": None,
                 "documents": [],
                 "not_listed": 0,
@@ -2381,6 +2384,7 @@ NO_REPORTS = {
     "missing": 0,
     "incorrect": 0,
     "outdated": 0,
+    "remove": 0,
     "oldest_at": None,
     "documents": [],
     "not_listed": 0,
@@ -2396,12 +2400,14 @@ async def test_a_memory_with_an_open_report_is_flagged_problem_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when the code, the title, the newest report's id, the count of open
-    reports or the guarded write is missing from the finding, or when the open reports
-    are not counted by kind with the time the oldest was filed."""
+    reports or the guarded write is missing from the finding, or when the open reports,
+    removal requests included, are not counted by kind with the time the oldest was
+    filed."""
     _store(
         monkeypatch,
         rows=[_row(1, "refund-window")],
         open_reports=(0, 1, 1),
+        open_removals=2,
         oldest=FILED,
         targets=[_reported("refund-window", 2, "r-9")],
     )
@@ -2425,6 +2431,7 @@ async def test_a_memory_with_an_open_report_is_flagged_problem_reported(
     assert flagged.reports.model_dump() == NO_REPORTS | {
         "incorrect": 1,
         "outdated": 1,
+        "remove": 2,
         "oldest_at": "2026-01-05T09:30:00.123Z",
     }
 
@@ -4826,6 +4833,30 @@ async def test_an_accept_of_does_not_fit_and_a_reject_of_fits_are_overridden(
     assert _against(queue) == (1, _iso(NOW - 3 * DAY), "")
 
 
+async def test_a_rejection_of_fits_that_was_undone_is_not_overridden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a rejection a reopen followed counts against the model, or when the
+    rejection made after that reopen, or an acceptance after one, does not."""
+    said = _opined(3 * DAY, (1, "fits"), (2, "fits"), (3, "does_not_fit"))
+    reopen = {**_decided("reject", 0, 0), "event_type": "memory.proposal_reopen"}
+    queue = await _queue(
+        monkeypatch,
+        passes=[said],
+        decisions=[
+            _decided("reject", 2 * DAY, 1),
+            {**reopen, "decided_ms": (NOW - DAY) * 1000, "id": _id(1)},
+            _decided("reject", 2 * DAY, 2),
+            {**reopen, "decided_ms": (NOW - DAY) * 1000, "id": _id(2)},
+            _decided("reject", DAY // 2, 2),
+            _decided("reject", 2 * DAY, 3),
+            {**reopen, "decided_ms": (NOW - DAY) * 1000, "id": _id(3)},
+            _decided("accept", DAY // 2, 3),
+        ],
+    )
+    assert _against(queue) == (2, _iso(NOW - 3 * DAY), "")
+
+
 async def test_unclear_and_an_opinion_on_other_content_are_never_overridden(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5146,6 +5177,54 @@ async def test_the_new_counts_follow_the_scope_rule_of_decided_7d(
     out = await _status(sections=["proposals"])
     assert out.proposals is not None
     assert out.proposals.decided_7d == 5 == counts["accepted_7d"] + counts["rejected_7d"]
+
+
+@needs_clickhouse
+async def test_a_rejection_its_undo_reopened_is_no_decision() -> None:
+    """Over the statement: fails when a rejection that a reopen (the rejection's Undo)
+    followed on the same proposal is counted, or when a decision made after the reopen,
+    or a rejection no reopen followed, is not. Proposal 4's rejection is older than the
+    window: its reopen inside it is no decision either."""
+    ch = LocalCH(
+        ddl("audit_log"),
+        # Rejected, then undone: waits again.
+        _decision("memory.proposal_reject", 3, n=1),
+        _decision("memory.proposal_reopen", 2, n=1),
+        # Rejected, undone, then rejected again: one rejection stands.
+        _decision("memory.proposal_reject", 5, n=2),
+        _decision("memory.proposal_reopen", 4, n=2),
+        _decision("memory.proposal_reject", 1, n=2),
+        # Rejected, undone, then accepted: one acceptance stands.
+        _decision("memory.proposal_reject", 6, n=3),
+        _decision("memory.proposal_reopen", 5, n=3),
+        _decision("memory.proposal_accept", 2, n=3),
+        _decision("memory.proposal_reopen", 5, n=4),
+        # Rejected 20 days ago and never undone, while another proposal's Undo came after.
+        _decision("memory.proposal_reject", 20, n=5),
+    )
+    assert await store.proposal_decisions(ORG, NS, ch=ch) == {
+        "accepted_7d": 1,
+        "rejected_7d": 1,
+        "accepted_30d": 1,
+        "rejected_30d": 2,
+    }
+
+
+@needs_clickhouse
+async def test_the_decision_rows_of_people_carry_every_reopen() -> None:
+    """Over the statement: fails when a reopen is left out because its actor is not a
+    person, or when an acceptance or a rejection by one that is not a person is read."""
+    ch = LocalCH(
+        ddl("audit_log"),
+        _decision("memory.proposal_reject", 3, actor="human:dana", n=1),
+        _decision("memory.proposal_reopen", 2, actor="process:sa:admin-bot", n=1),
+        _decision("memory.proposal_reject", 1, actor="process:proposal_policy", n=1),
+    )
+    rows = await store.decisions_by_people(ORG, NS, [_id(1)], since_s=0, limit=50, ch=ch)
+    assert sorted((r["event_type"], r["id"]) for r in rows) == [
+        ("memory.proposal_reject", _id(1)),
+        ("memory.proposal_reopen", _id(1)),
+    ]
 
 
 # ---------------------------------------------------------------- the drafts decided

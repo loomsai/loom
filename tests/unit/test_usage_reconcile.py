@@ -319,10 +319,10 @@ async def test_a_shut_gate_keeps_the_cursor(monkeypatch: pytest.MonkeyPatch) -> 
 async def test_a_cursor_past_max_cursor_is_kept_in_process(
     monkeypatch: pytest.MonkeyPatch, counters: Counters
 ) -> None:
-    """An org of 600 bytes: the status row keeps the last text that fitted, and the process
-    goes on from its own position."""
+    """An org as long as the status row's cursor: the row keeps the last text that fitted,
+    and the process goes on from its own position."""
     monkeypatch.setattr(settings, "memory_usage_fold_pass_time_budget_s", 0.0)
-    long = "o" * 600
+    long = "o" * pass_context.MAX_CURSOR
     totals = _install(monkeypatch, Totals({long: [[_row(MID, ns="a")], [_row(MID2, ns="b")]]}))
     cursor, _, _ = await _tick("")
     assert cursor == ""  # nothing that fits was left

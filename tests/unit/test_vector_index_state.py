@@ -6,11 +6,11 @@ A defect these fail on: a second writer of a slot, a state write outside the sto
 module, a state write that leaves a column of the table to its default, a method that
 an older row turns back on, a second reset that ClickHouse drops as a duplicate of the
 first, a reset or a method that loses to an older one written by a clock that is ahead,
-a cache check that counts the asking namespace's own graph or one turned off, an erasure
+a budget that counts the graph of an index never ready, held or turned off, an erasure
 that drops a partition while a fill statement can still commit, and a fleet gate that
 names another migration. Under the Postgres authority (`pg_state`): a reset that locks
-its rows in the database's collation order, a computed state, stamp, wait or graph size
-that differs from what ClickHouse's statement gives on the same rows, a detail value
+its rows in the database's collation order, a computed state, stamp or wait that
+differs from what ClickHouse's statement gives on the same rows, a detail value
 Postgres refuses, a statement sent for a name Postgres cannot store, a Postgres
 statement that writes a slot it does not name, and a caller of the document index's
 org state that reads more than its namespace, slot and value columns.
@@ -26,46 +26,55 @@ from typing import Any
 import pytest
 
 from server.core import pg
+from server.core.vectors.index import budget, pg_state
 from server.core.vectors.index import domain as vi
-from server.core.vectors.index import pg_state
 from server.core.vectors.index import state as index_state
 from server.knowledge.domain import vector_index as docs
 from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.knowledge.store import vector_index as repo
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
-from tests.unit.schema_ddl import column_names
+from tests.unit.schema_ddl import column_names, columns
 
 ROOT = Path(__file__).resolve().parents[2]
 S = index_state.sql(DOCUMENT_INDEX)
 
 # Each slot's writer, and the only modules under server/ that may call it. The purge slots'
-# Postgres writers, `write_purge` and `write_purge_due`, have names of their own, and
-# nothing calls them yet.
+# Postgres statements, `write_purge` and `write_purge_due`, have names of their own: core's
+# state module sends the document index's purge requests to them under its authority.
 SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
-    # the op that sets a namespace's document method, and the memory index's selection
+    # the op that sets a namespace's document method; core's state module sends the
+    # document index's to Postgres under its authority
     vi.METHOD: {
         "write_method": {
+            "server/core/vectors/index/state.py",
             "server/knowledge/app/vector_search_option.py",
-            "server/memory/app/vector_index_build.py",
         }
     },
     vi.RESET: {
-        # the two statements, called by the app module that owns the slot
+        # the statements, called by the app module that owns the slot
         "write_reset": {"server/core/vectors/index/state.py"},
         "write_reset_every_index": {"server/core/vectors/index/state.py"},
+        "write_restore_reset": {"server/core/vectors/index/state.py"},
         # an erasure's step, a write, a move or a restore that raced an erasure, and
         # the op that sets the method, before its `hnsw` row
         "request_reset": {
             "server/erasure/app/saga_steps.py",
             "server/knowledge/app/chunk_writes.py",
             "server/knowledge/app/vector_search_option.py",
-            "server/memory/app/vector_index_build.py",
         },
         # the embedding rebuild's publication
         "request_reset_every_index": {"server/insights/app/provider_rebuild_backend.py"},
+        # `loom reconcile` after a restore
+        "request_restore_reset": {"server/knowledge/app/restore_reconcile.py"},
     },
-    # the index build, which alone says what an index is
-    vi.BUILD: {"write_build": {"server/core/vectors/index/build.py"}},
+    # the index build, which alone says what an index is; core's state module sends the
+    # document index's to Postgres under its authority
+    vi.BUILD: {
+        "write_build": {
+            "server/core/vectors/index/build.py",
+            "server/core/vectors/index/state.py",
+        }
+    },
     # a redaction and a refusal cleanup that deleted search documents, and the purges of
     # documents and decisions asked to finish now
     vi.PURGE: {
@@ -75,7 +84,7 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
             "server/knowledge/store/document_purge.py",
             "server/memory/store/decision_purge.py",
         },
-        "write_purge": set(),
+        "write_purge": {"server/core/vectors/index/state.py"},
     },
     # the automatic purges of documents and decisions, which share a window's rebuild
     vi.PURGE_DUE: {
@@ -83,10 +92,8 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
             "server/knowledge/store/document_purge.py",
             "server/memory/store/decision_purge.py",
         },
-        "write_purge_due": set(),
+        "write_purge_due": {"server/core/vectors/index/state.py"},
     },
-    # the memory index's selection
-    vi.SIZE: {"write_size": {"server/memory/app/vector_index_build.py"}},
 }
 # The module that renders every statement on a state table, and the one that renders the
 # document index's statements on its Postgres table.
@@ -134,7 +141,6 @@ def test_each_slot_has_its_writers() -> None:
         S.write_build: vi.BUILD,
         S.write_purge: vi.PURGE,
         S.write_purge_due: vi.PURGE_DUE,
-        S.write_size: vi.SIZE,
     }
     assert all(s.startswith("INSERT INTO loom.chunk_vector_state ") for s in inserts)
     assert len(inserts) == (ROOT / STORE).read_text().count('f"INSERT INTO {t} ')
@@ -145,10 +151,12 @@ def test_each_slot_has_its_writers() -> None:
         assert not any(f"'{other}'" in written for other in vi.SLOTS if other != slot)
     # Postgres: one statement per slot, and the postings' two (tests/unit/
     # test_chunk_terms_worker.py pins their slots); none takes the slot as a parameter.
+    # Beside them, the boot's copy inserts the rows ClickHouse held.
     pg_inserts = {
         pg_state.WRITE_METHOD: vi.METHOD,
         pg_state.WRITE_RESET: vi.RESET,
         pg_state.WRITE_RESET_EVERY_INDEX: vi.RESET,
+        pg_state.WRITE_RESTORE_RESET: vi.RESET,
         pg_state.WRITE_BUILD: vi.BUILD,
         pg_state.WRITE_PURGE: vi.PURGE,
         pg_state.WRITE_PURGE_DUE: vi.PURGE_DUE,
@@ -158,7 +166,8 @@ def test_each_slot_has_its_writers() -> None:
         for name, v in vars(pg_state).items()
         if not name.startswith("_") and isinstance(v, str) and v.startswith("INSERT INTO ")
     }
-    assert statements == set(pg_inserts) | {pg_state.WRITE_TERMS, pg_state.WRITE_TERMS_RESET}
+    layered = {pg_state.WRITE_TERMS, pg_state.WRITE_TERMS_RESET}
+    assert statements == set(pg_inserts) | layered | {pg_state.COPY_ROWS}
     for statement, slot in pg_inserts.items():
         written = statement.split(" FROM ")[0]
         assert f", '{slot}', " in written and "clock_timestamp()" in statement
@@ -319,9 +328,15 @@ def test_a_reset_replaces_one_written_by_a_clock_that_is_ahead(tmp_path: Path) -
 
 def test_a_state_write_names_every_column_of_the_table() -> None:
     """Under `FINAL` the newest row of a slot is served whole, so a write that left a
-    column out would land that column's default over the value the slot held."""
+    column out would land that column's default over the value the slot held. The one
+    column left to its default is the document table's `vector_class`: every slot these
+    statements write is a bare name, the documents class's, which is that default, and
+    the memory table has no such column."""
     named = re.findall(r"\w+", index_state._STATE_COLUMNS)
-    assert named == column_names("chunk_vector_state")
+    assert named == column_names("memory_vector_state")
+    assert named == [c for c in column_names("chunk_vector_state") if c != "vector_class"]
+    declared = columns("chunk_vector_state")["vector_class"]
+    assert declared == "LowCardinality(String) DEFAULT 'documents'"
     for statement in (S.write_method, S.write_reset, S.write_reset_every_index):
         assert statement.startswith(
             f"INSERT INTO loom.chunk_vector_state {index_state._STATE_COLUMNS} "
@@ -429,10 +444,10 @@ _GRAPH_ROW = (
 
 
 @needs_clickhouse
-def test_the_other_graphs_are_the_ready_indexes_of_every_other_namespace(tmp_path: Path) -> None:
-    """The room in the index cache that is taken: the graphs of the namespaces whose
+def test_the_ready_graphs_are_the_ready_indexes_of_every_namespace(tmp_path: Path) -> None:
+    """The room in the memory budget that is taken: the graphs of the namespaces whose
     method is `hnsw` and whose index is ready, or has been and is catching up, in every
-    org. The asking namespace's own graph, an index that was never ready and one whose
+    org, each under its own key. An index that was never ready, a held one and one whose
     method was turned off take none."""
     ch = _Local(tmp_path)
     ready_at = ch.run(_FILL_STARTED, ago=60)[0]["t"]
@@ -444,23 +459,25 @@ def test_the_other_graphs_are_the_ready_indexes_of_every_other_namespace(tmp_pat
         ch.run(_METHOD_ROW, org=org, ns=ns, value="hnsw", at=0)
         ch.run(_GRAPH_ROW, org=org, ns=ns, value=value, detail=json.dumps(detail))
 
-    def others(org: str, ns: str) -> int:
-        (row,) = ch.run(S.other_graph_bytes, org=org, ns=ns)
-        return int(row["bytes"] or 0)
+    def graphs() -> dict[tuple[str, str, str], int]:
+        states = [vi.index_state(r) for r in ch.run(S.build_states)]
+        return budget.ready_graphs(DOCUMENT_INDEX, states)
 
-    assert others("o", "mine") == 0  # an empty table sums to nothing
+    assert graphs() == {}  # an empty table holds no graph
     index("o", "mine", "ready", 1)
-    index("o", "ready", "ready", 10, was_ready=True)
-    index("p", "ready", "ready", 100)  # another org's index shares the cache
+    index("p", "mine", "ready", 100)  # another org's index shares the cache
     index("o", "catching-up", "building", 1000, was_ready=True)
     index("o", "building", "building", 10_000)
+    index("o", "held", "held", 50_000)
     index("o", "failed", "failed", 100_000)
     index("o", "off", "ready", 1_000_000)
     ch.run(_METHOD_ROW, org="o", ns="off", value="brute_force", at=1)
-
-    assert others("o", "mine") == 1110
-    assert others("o", "ready") == 1101
-    assert others("p", "mine") == 1111  # the same name in another org is another namespace
+    table = DOCUMENT_INDEX.index_table
+    assert graphs() == {
+        (table, "o", "mine"): 1,
+        (table, "p", "mine"): 100,
+        (table, "o", "catching-up"): 1000,
+    }
 
 
 @needs_clickhouse
@@ -485,15 +502,18 @@ def test_a_postgres_reset_locks_its_rows_in_the_byte_order_of_the_key() -> None:
     """Two resets that share rows take their row locks in one order whatever the
     database's collation, so they queue instead of deadlocking; a held reset is kept
     by containment, which is never NULL (tests/integration/test_chunk_vector_state_pg.py
-    runs both)."""
+    runs both). The restore reset alone is written over a pending drop."""
     assert 'ORDER BY ns COLLATE "C"' in pg_state.WRITE_RESET
     every = pg_state.WRITE_RESET_EVERY_INDEX
-    assert 'ORDER BY m.org COLLATE "C", m.namespace COLLATE "C"' in every
+    unless_pending = (
+        " WHERE EXCLUDED.detail ? 'drop' OR NOT t.detail @> "
+        '\'{"drop": "pending", "reason": "erasure"}\'::jsonb'
+    )
+    for sql in (every, pg_state.WRITE_RESTORE_RESET):
+        assert 'ORDER BY m.org COLLATE "C", m.namespace COLLATE "C"' in sql
     for sql in (pg_state.WRITE_RESET, every):
-        assert sql.endswith(
-            "WHERE EXCLUDED.detail ? 'drop' OR NOT t.detail @> "
-            '\'{"drop": "pending", "reason": "erasure"}\'::jsonb'
-        )
+        assert sql.endswith(unless_pending)
+    assert every == pg_state.WRITE_RESTORE_RESET + unless_pending
 
 
 @needs_clickhouse

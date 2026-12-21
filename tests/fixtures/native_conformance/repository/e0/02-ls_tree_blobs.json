@@ -1,0 +1,19 @@
+{
+  "name": "ls_tree_blobs",
+  "arguments": {
+    "commit": "985b71e017d30cc4395cb3df52154284ca1750a6"
+  },
+  "result": {
+    "content": [],
+    "structuredContent": {
+      ".loomignore": "5f0114342ec49272d6545fa3e00cc7e093622513",
+      "README.md": "de9b522792f07c5fa97eb2336a57c947e09bf1f2",
+      "docs/drafts/ideas.md": "17abce8eaa3520467704b306ce89f2ac1388ed89",
+      "docs/expenses.md": "5eb864b629563c04ac399def39e37844c278de9f",
+      "docs/onboarding.md": "ed263324439cb4742f28bfaacd0707c03057a00b",
+      "docs/travel.md": "8a9c9ee02cf465e4d18bf50931658997607065dd",
+      "src/build.py": "3de553842f8f87d9c2c7d69af3ae6d5de0b7f879"
+    },
+    "isError": false
+  }
+}

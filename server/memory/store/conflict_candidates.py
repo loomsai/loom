@@ -1,12 +1,13 @@
 """The statements a conflict check reads its peer candidates with: the two-stage
 nearest-vectors / rows-by-sort-key pair, and the pinned-rows statement a narrowed
-writer adds."""
+writer adds, and any writer whose candidates ran out inside the reach."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
 
+from server.core.vectors.index.classes import Method
 from server.memory.domain import fact_scope, memory_stage
 
 # The most peers a conflict check weighs per fact.
@@ -24,10 +25,27 @@ def not_renamed_key(params: Mapping[str, Any], alias: str = "") -> str:
     return f" AND {column} != {{renamed_key:String}}"
 
 
-def _peer_candidates_sql(limit: int, in_scope: str = "") -> str:
+async def peer_candidates(
+    ch: Any, params: Mapping[str, Any], in_scope: str, k: int, *, method: Method
+) -> list[dict[str, Any]]:
+    """At most `k` nearest private vectors of the write's namespace and read scope
+    (`in_scope`), nearest first: agent, user_id, session_id, memory_key and dist, in one
+    statement. `method` is the scope's serving vector method: `exact` reads full precision, and
+    `codes_first` reads the codes first where they apply; `hnsw` and `ivf` read as
+    `codes_first`."""
+    sql = _peer_candidates_sql(k, in_scope, quantized=False if method == "exact" else None)
+    rows: list[dict[str, Any]] = await ch.query_all(sql, params={**params, "k": k})
+    return rows
+
+
+def _peer_candidates_sql(limit: int, in_scope: str = "", *, quantized: bool | None = None) -> str:
     """Stage A: the namespace's nearest vectors, nothing else read; `in_scope`
-    is the read-scope clause (`scope_and`), with a move's `not_renamed_key`. No type
-    filter: the memory row's type is the one that counts, and stage B applies it."""
+    is the read-scope clause (`scope_and`), with a move's `not_renamed_key`. Only private
+    vectors: a promoted copy's (`scope = 'shared'`) has no `loom.memory` row, so stage B
+    never keeps it and it would only take a place. No type filter: the memory row's type
+    is the one that counts, and stage B applies it.
+    `quantized` False reads full precision whatever the deployment says; None reads the
+    codes first where they apply (`vector_search_settings`)."""
     from server.core.vectors.search_settings import vector_search_settings
 
     return (
@@ -39,6 +57,7 @@ def _peer_candidates_sql(limit: int, in_scope: str = "") -> str:
         FROM loom.memory_embeddings FINAL
         WHERE org = {org:String}
           AND namespace = {ns:String}
+          AND scope = 'private'
           AND memory_key != {self_key:String}
           AND tombstoned_at IS NULL
           AND embedding_dim = {dim:UInt16}
@@ -48,7 +67,7 @@ def _peer_candidates_sql(limit: int, in_scope: str = "") -> str:
         ORDER BY dist ASC
         LIMIT {k:UInt32}
         """
-        + vector_search_settings(limit=limit, table="loom.memory_embeddings")
+        + vector_search_settings(limit=limit, quantized=quantized, table="loom.memory_embeddings")
     )
 
 
@@ -85,6 +104,9 @@ _PEER_ROWS_SQL = (
 # are read. Every pinned row is weighed by distance, not only the nearest few vectors.
 # Only the write's scope key (`fact_scope.peer_sql`, bound by `peer_params`) takes one
 # of the `PEER_LIMIT` places: a pinned rule never refuses an override it cannot change.
+# `pinned_skip` prunes the granules that hold no pinned row under FINAL; the exact mode
+# keeps every granule that holds a newer version of a kept row, so an unpinned head
+# still hides its older pinned version.
 _PINNED_ROW_FILTER = """m.org = {org:String}
           AND m.namespace = {ns:String}
           AND m.memory_type = {mt:String}
@@ -95,10 +117,11 @@ _PINNED_ROW_FILTER = """m.org = {org:String}
           AND """ + fact_scope.peer_sql("m.")
 
 
-def pinned_peers_sql(not_renamed: str = "") -> str:
-    """The pinned peers within reach, nearest first; `not_renamed` is a move's
-    `not_renamed_key` clause on the memory row (alias `m`)."""
-    row_filter = _PINNED_ROW_FILTER + not_renamed
+def pinned_peers_sql(row_clause: str = "") -> str:
+    """The pinned peers within reach, nearest first; `row_clause` is appended to the
+    memory row's filter (alias `m`): a move's `not_renamed_key`, and the read scope's
+    `scope_and` when only the writer's own pinned rows are read."""
+    row_filter = _PINNED_ROW_FILTER + row_clause
     return f"""
         SELECT
             m.memory_id, m.memory_key, m.value, m.pinned,
@@ -126,4 +149,5 @@ def pinned_peers_sql(not_renamed: str = "") -> str:
           AND e.dist <= {{max_dist:Float32}}
         ORDER BY dist ASC
         LIMIT {PEER_LIMIT}
+        SETTINGS use_skip_indexes_if_final = 1, use_skip_indexes_if_final_exact_mode = 1
         """

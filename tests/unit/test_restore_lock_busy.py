@@ -98,7 +98,11 @@ async def test_a_deleted_key_whose_text_was_redacted_is_not_restored(monkeypatch
 
     async def tombstone(*_a, **_k):
         return SimpleNamespace(
-            memory_id="m1", version=3, tombstoned_at=datetime.now(UTC), redacted_at=datetime.now()
+            memory_id="m1",
+            version=3,
+            status="active",
+            tombstoned_at=datetime.now(UTC),
+            redacted_at=datetime.now(),
         )
 
     async def never(*_a, **_k):

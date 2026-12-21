@@ -15,9 +15,12 @@ import server.identity.app.namespace_classification as ncls
 import server.tracker.app.contract as ct
 import server.tracker.store.source as src
 from server.tracker.domain import contract as rc
+from server.tracker.domain.columns import COLUMNS_READ
 from server.tracker.store.source import contract_reports as reports
 from tests.unit.clickhouse_local import CLICKHOUSE, run
 from tests.unit.test_tracker_sources import _full_schema
+
+pytestmark = pytest.mark.usefixtures("seed_relations")
 
 DB = "qa_intelligence"
 
@@ -151,9 +154,14 @@ def test_family_json_covers_the_json_column_types() -> None:
 
 
 def test_every_alias_names_only_columns_the_contract_lacks_and_reads_families_it_knows():
-    families = {"String", "UInt", "Int", "Float", "DateTime", "UUID", "JSON"}
+    families = {"String", "UInt", "Int", "Float", "DateTime", "UUID", "JSON", "Array(String)"}
     for table, cols in rc.ALIASES.items():
-        contract_cols = {**rc.REQUIRED.get(table, {}), **rc.OPTIONAL.get(table, {})}
+        # an optional table's statements read past its minimum, and each such column
+        # may default
+        contract_cols = {
+            **rc.REQUIRED.get(table, {}),
+            **(COLUMNS_READ[table] if table in rc.OPTIONAL else {}),
+        }
         for feature in rc.FEATURES.values():
             contract_cols.update(feature.get(table, {}))
         for col, aliases in cols.items():
@@ -195,11 +203,10 @@ def test_rewrite_projects_the_aliases_onto_every_reference_and_keeps_final() -> 
         prs_inner.count(" has_test") == 1
         and prs_inner.split(",")[0].strip() in rep.columns["github_prs"]
     )
-    # the view is read without FINAL and stays that way
-    assert (
-        f", severity AS severity_level, toUInt8(metadata.has_test.:Bool) AS has_test FROM {DB}.qa_bugs) WHERE"
-        in out
-    )
+    # the view is read without FINAL and stays that way; as an optional table, a column
+    # the statements read that it lacks reads a typed default
+    assert ", severity AS severity_level, toUInt8(metadata.has_test.:Bool) AS has_test, " in out
+    assert f", '' AS audience FROM {DB}.qa_bugs) WHERE" in out
     # untouched: the edge table, a table of another database, a longer name
     other = f"SELECT 1 FROM {DB}.edges JOIN other.github_prs FINAL USING x, {DB}.github_prs_stats"
     assert rep.rewrite(other, DB) == other
@@ -243,6 +250,8 @@ async def test_rows_rewrites_after_the_gate_cached_the_report(monkeypatch) -> No
                 for t, cols in _live_described().items()
                 for c, ty in cols.items()
             ]
+        if "AS sampled" in sql:  # the check's feature sample
+            return []
         seen.append(sql)
         return [{"n": 1}]
 
@@ -339,19 +348,60 @@ def test_a_tracker_without_the_bisect_columns_serves_them_empty() -> None:
     assert "defaulted github_prs.{diff, affected_file_paths}" in rep.summary()
 
 
+def minimum(table: str) -> dict[str, str]:
+    """Optional `table` as a view with only its minimum columns (`OPTIONAL`)."""
+    return {c: t for c, t in _full_schema()[table].items() if c in rc.OPTIONAL[table]}
+
+
+def test_an_optional_tables_other_read_columns_default_when_the_source_lacks_them() -> None:
+    """A `core_incidents` or `support_cases` view with only its minimum columns is
+    present, and every other column a statement reads on it reads its alias or a typed
+    default: listed under `defaulted`, projected onto the table, never taken for data."""
+    described = _full_schema(
+        core_incidents=minimum("core_incidents"), support_cases=minimum("support_cases")
+    )
+    rep = rc.diff("qa", DB, described)
+    assert rep.ok and {"core_incidents", "support_cases"} <= set(rep.optional_present)
+    incidents = rep.defaulted["core_incidents"]
+    assert set(incidents) == set(COLUMNS_READ["core_incidents"]) - set(described["core_incidents"])
+    assert incidents["rca_caused_by_prs"] == "CAST([] AS Array(String))"
+    assert incidents["url"] == "''" and incidents["closed_at"] == "toDateTime64(0, 3)"
+    # a case's linked test is unknown, never "no test"
+    assert rep.defaulted["support_cases"]["has_test"] == "CAST(NULL AS Nullable(UInt8))"
+    assert rep.has_column("core_incidents", "title")
+    assert not rep.has_column("core_incidents", "rca_confidence")
+    assert "defaulted " in rep.summary() and "core_incidents.{" in rep.summary()
+    sql = rep.rewrite(
+        f"SELECT url, rca_caused_by_prs FROM {DB}.core_incidents FINAL WHERE source_id = 'x'", DB
+    )
+    assert "CAST([] AS Array(String)) AS rca_caused_by_prs" in sql and "'' AS url" in sql
+    assert sql.endswith(f"FROM {DB}.core_incidents FINAL) WHERE source_id = 'x'")
+    # a case's JSON `metadata` serves its `has_test`, as on the incidents table
+    described["support_cases"]["metadata"] = "JSON"
+    rep = rc.diff("qa", DB, described)
+    assert rep.aliased["support_cases"] == {"has_test": "toUInt8(metadata.has_test.:Bool)"}
+    # the minimum stays required: without it the table is incomplete and reads nothing
+    del described["core_incidents"]["title"]
+    rep = rc.diff("qa", DB, described)
+    assert rep.optional_incomplete["core_incidents"] == ["title missing"]
+    assert "core_incidents" not in rep.defaulted and not rep.provides("core_incidents")
+
+
 def _source_on_clickhouse(
     monkeypatch,
     described: rc.Described,
     rows: list[str],
     tables: tuple[str, ...] = ("github_issues", "github_prs"),
     ns: str | None = None,
+    audience: dict[str, list[str]] | None = None,
 ):
     """A tracker source whose `tables` are tables on clickhouse-local with the columns
     `described` names, holding `rows`; every read goes through the contract check and
-    `_rows`' rewrite. `ns` is the tracker namespace, the public one by default."""
+    `_rows`' rewrite. `ns` is the tracker namespace, the public one by default, and
+    `audience` what the restricted one declares."""
     from tests.unit.test_tracker_sources import ORG, PUB, _with_sources
 
-    _with_sources(monkeypatch)
+    _with_sources(monkeypatch, audience)
     monkeypatch.setattr(
         "server.tracker.store.source.base.settings.tracker_live_serve", True, raising=False
     )
@@ -526,6 +576,7 @@ async def test_the_incidents_read_runs_on_a_tracker_without_has_test(monkeypatch
         ],
         tables=("github_issues", "github_prs", "core_incidents"),
         ns=PRIV,
+        audience={"containers": ["i"]},
     )
 
     async def restricted(org: str, ns: str) -> bool:
@@ -535,3 +586,57 @@ async def test_the_incidents_read_runs_on_a_tracker_without_has_test(monkeypatch
     rows = await s.incidents_in_area(ORG, PRIV, component="MergeTree")
     has_test = {r["source_id"]: r["has_test"] for r in rows}
     assert has_test["i#1"] is True and has_test["i#2"] is None and len(has_test) == 2
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_the_context_reads_run_on_incident_and_case_views_with_only_their_minimum(
+    monkeypatch,
+) -> None:
+    """The incident and escalation head reads name the detail and RCA columns: run on
+    ClickHouse against a `core_incidents` and a `support_cases` with only their minimum
+    columns, on a source without the lifecycle or instance-mention tables, each answers
+    its record, and the incident names the instances it has no table for and carries no
+    root cause."""
+    from server.settings import settings
+    from tests.unit.test_tracker_sources import ORG, PRIV
+
+    described = _full_schema(
+        core_incidents=minimum("core_incidents"), support_cases=minimum("support_cases")
+    )
+    del described["slack_incidents"]
+    del described["rel_instance_mentions"]
+    monkeypatch.setattr(
+        settings,
+        "tracker_restricted_repos_json",
+        '{"incident": "acme/incidents", "escalation": "acme/cases"}',
+    )
+    s = _source_on_clickhouse(
+        monkeypatch,
+        described,
+        [
+            f"CREATE TABLE {DB}.edges (from_id UUID, from_type String, to_id UUID,"
+            " to_type String, rel_type String, created_at DateTime64(3))"
+            " ENGINE = MergeTree ORDER BY from_id",
+            f"INSERT INTO {DB}.core_incidents (source_id, title, primary_component, created_at)"
+            " VALUES ('acme/incidents#7', 'a crash in Storage', 'Storage', now64(3))",
+            f"INSERT INTO {DB}.support_cases (source_id, title)"
+            " VALUES ('acme/cases#3', 'Storage reads are slow')",
+        ],
+        tables=("github_issues", "github_prs", "core_incidents", "support_cases"),
+        ns=PRIV,
+        audience={"containers": ["acme/incidents", "acme/cases"]},
+    )
+
+    async def restricted(org: str, ns: str) -> bool:
+        return ns == PRIV
+
+    monkeypatch.setattr(ncls, "is_restricted", restricted)
+    ctx = await s.incident_context(ORG, PRIV, number=7)
+    assert ctx["doc"]["title"] == "a crash in Storage" and ctx["doc"]["url"] == ""
+    assert ctx["doc"]["closed_at"] is None and ctx["links"] == []
+    # no instance-mention table: the instances are left out and named
+    assert "instances" not in ctx and "instances" in ctx["not_provided"]
+    assert "rca" not in ctx and "lifecycle" not in ctx
+    ctx = await s.escalation_context(ORG, PRIV, number=3)
+    assert ctx["doc"]["title"] == "Storage reads are slow" and ctx["doc"]["severity"] == ""

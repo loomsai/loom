@@ -1,7 +1,7 @@
 """A user erasure's identity steps in the store: the groups that list the user,
-the grant rows naming them, the collections they created and their personal
+the grant rows naming them, the collections they created, their personal
 collection's directory row (their live grants are revoked first, through
-`server.identity.app.grants.revoke_subject`).
+`server.identity.app.grants.revoke_subject`) and their email aliases.
 
 The user is the principal `user:<user_id>` (server/auth/gateway.py). The group,
 tree and directory steps rewrite the rows they change with a newer version,
@@ -10,17 +10,28 @@ not change is carried, and the saga holds the claim an online writer of the same
 rows holds; it moves the groups watermark after a group change. The grant rows,
 already revoked under each grant's claim, are deleted
 (server/erasure/app/saga_steps.py).
+
+Under the Postgres authority the grants, the groups, the directory, the tree and the
+aliases are heads, which the steps of `server.erasure.store.steps_pg` erase: these steps
+change only the rows the heads' copies left frozen in ClickHouse, which a copy run again
+after a Postgres restore reads.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
+from server.core import pg, pg_registry
+from server.core.ch import query_tag
 from server.core.repo_base import _CHClient, _default_client
 
 # Newer than the row it replaces whatever the server's clock says: the writers
 # version from the app's clock, which may run ahead.
 NEW_VERSION = "greatest(version + 1, toUInt64(toUnixTimestamp64Nano(now64(9))))"
+# The tag of the alias step's statements: under the Postgres authority the only statements
+# on the ClickHouse `loom.person_aliases` besides its copy's and org deletion's.
+ALIASES_TAG = "erasure.person_aliases.delete"
 
 
 async def rewrite_live_rows(
@@ -47,6 +58,39 @@ async def rewrite_live_rows(
     if left:
         raise RuntimeError(f"{table}: {left} of {n} rows still match after their rewrite")
     return n
+
+
+async def opt_out_lists(org: str, *, ch: _CHClient | None = None) -> dict[str, str]:
+    """{namespace: its stored attribution opt-out list} of the org's namespaces that hold
+    one, read from the registry under either authority."""
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("namespace", "attribution_opt_out"),
+            "org = $1 AND attribution_opt_out <> ALL($2::text[])",
+            org,
+            ["", "[]"],
+        )
+    else:
+        rows = await (ch or _default_client()).query_all(
+            "SELECT namespace, attribution_opt_out FROM loom.namespaces FINAL "
+            "WHERE org = {org:String} AND attribution_opt_out NOT IN ('', '[]')",
+            params={"org": org},
+        )
+    return {str(r["namespace"]): str(r["attribution_opt_out"] or "") for r in rows}
+
+
+async def namespace_row(
+    org: str, namespace: str, *, ch: _CHClient | None = None
+) -> dict[str, Any] | None:
+    """The registry row of (org, namespace), every column; None for no row."""
+    if pg.enabled():
+        return await pg_registry.row(org, namespace)
+    row = await (ch or _default_client()).query_one(
+        "SELECT * FROM loom.namespaces FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} LIMIT 1",
+        params={"org": org, "ns": namespace},
+    )
+    return dict(row) if row else None
 
 
 async def groups_of_user(org: str, user_id: str, *, ch: _CHClient | None = None) -> list[str]:
@@ -137,18 +181,85 @@ async def forget_collection_owner_by_user(
     return tree + directory
 
 
+async def remove_from_frozen_groups(org: str, user_id: str, *, ch: _CHClient | None = None) -> int:
+    """Under Postgres, take the user out of the ClickHouse groups the head's copy left
+    frozen; how many rows."""
+    return await _mutate(
+        "loom.principal_groups",
+        "UPDATE members = arrayFilter(m -> m != {p:String}, members)",
+        "has(members, {p:String})",
+        org,
+        user_id,
+        ch,
+    )
+
+
+async def forget_frozen_owner(org: str, user_id: str, *, ch: _CHClient | None = None) -> int:
+    """Under Postgres, blank the user as a creator in the ClickHouse tree the head's copy
+    left frozen; how many rows."""
+    return await _mutate(
+        "loom.collections", "UPDATE owner = ''", "owner = {p:String}", org, user_id, ch
+    )
+
+
 async def delete_grant_rows_of_user(org: str, user_id: str, *, ch: _CHClient | None = None) -> int:
     """Every row naming the user (`user:<user_id>`) as a grant's subject, once
     those grants are revoked: a revoked row caps an older token's namespace
     claim, and no end-user token carries one, so it holds nothing but the
-    user's id."""
+    user's id. Under Postgres, the rows the head's copy left frozen that name
+    the user as subject or issuer: a copy run again after a Postgres restore
+    leaves out the grants the user gave."""
+    match = "subject = {p:String}"
+    if pg.enabled():
+        match = "(subject = {p:String} OR granted_by = {p:String})"
+    return await _mutate("loom.namespace_grants", "DELETE", match, org, user_id, ch)
+
+
+async def delete_person_aliases_by_user(
+    org: str, spellings: Sequence[str], addresses: Sequence[str], *, ch: _CHClient | None = None
+) -> int:
+    """Every alias row, in any state, whose person is one of the user's lower-cased
+    `spellings`, or whose address is one of the user's `addresses`: those the claim check
+    counts as theirs (`alias_rows.addresses_of`), so another person's alias at an email the
+    user typed and no provider vouched for stays. Then the user's name off every version of
+    the other rows they entered as an org admin. Under the Postgres authority, the rows the
+    head's copy left in ClickHouse. Returns the rows deleted and rewritten."""
     from server.erasure.store.mutations import count_then_mutate
 
-    where = "org = {org:String} AND subject = {p:String}"
+    names = "{spellings:Array(String)}"
+    changes = (
+        ("DELETE", f"has({names}, person) OR has({{addresses:Array(String)}}, address)"),
+        ("UPDATE entered_by = ''", f"has({names}, lowerUTF8(entered_by))"),
+    )
+    params = {"org": org, "spellings": list(spellings), "addresses": list(addresses)}
+    changed = 0
+    with query_tag(ALIASES_TAG):
+        for mutation, naming in changes:
+            where = f"org = {{org:String}} AND ({naming})"
+            changed += await count_then_mutate(
+                "loom.person_aliases",
+                count_where=where,
+                mutation=mutation,
+                mutation_where=where,
+                params=params,
+                final=False,
+                ch=ch,
+            )
+    return changed
+
+
+async def _mutate(
+    table: str, mutation: str, match: str, org: str, user_id: str, ch: _CHClient | None
+) -> int:
+    """`mutation` on the rows of `table` in `org` that `match`, with the user bound as `p`,
+    after their count; how many."""
+    from server.erasure.store.mutations import count_then_mutate
+
+    where = "org = {org:String} AND " + match
     return await count_then_mutate(
-        "loom.namespace_grants",
+        table,
         count_where=where,
-        mutation="DELETE",
+        mutation=mutation,
         mutation_where=where,
         params={"org": org, "p": "user:" + user_id},
         final=False,

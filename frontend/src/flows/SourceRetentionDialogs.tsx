@@ -1,15 +1,16 @@
 /**
- * A source row's Cancel on a pending retention change, for a namespace admin: stop the
- * deletion. Loaded on first use, behind `lazy()`.
+ * A source row's Cancel on a pending change, for a namespace admin: stop the deletion.
+ * Loaded on first use, behind `lazy()`.
  */
 import { useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
-import { setSourceRetention } from "../api/knowledgeSources";
+import { setSourceRetention, setSourceRules } from "../api/knowledgeSources";
 import { toast } from "../components/Toast";
 import { ApiError } from "../lib/errors";
 import { humanizeError } from "../lib/errorWords";
 import { momentAhead } from "../lib/format";
 import {
+  isRuleChange,
   KEEP_PENDING,
   STOP_DELETION,
   STOP_DELETION_TITLE,
@@ -20,7 +21,8 @@ import {
 import { CancelButton, DialogFrame, ErrorNote } from "./TaskDialogFrame";
 
 /** Stops one pending change: nothing it would delete is deleted, and the values in force
- *  before it stay. The toast is the server's own sentence of what it kept. */
+ *  before it stay; an exclusion rule's change is stopped by removing its rule. The toast is
+ *  the server's own sentence of what it kept. */
 export function StopDeletionDialog({
   org,
   namespace,
@@ -43,8 +45,12 @@ export function StopDeletionDialog({
     setBusy(true);
     setError(null);
     try {
-      const out = await setSourceRetention({ org, namespace }, name, { cancel_pending: change.id });
-      toast(out.restored || `Stopped the pending deletion of ${name}.`, "ok");
+      const id = { org, namespace };
+      const body = { cancel_pending: change.id };
+      const said = isRuleChange(change)
+        ? (await setSourceRules(id, name, body)).removed
+        : (await setSourceRetention(id, name, body)).restored;
+      toast(said || `Stopped the pending deletion of ${name}.`, "ok");
       onDone();
       onClose();
     } catch (e) {

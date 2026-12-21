@@ -1,7 +1,7 @@
 // A Library row's More menu's download fetches the document under the viewer's scope with the
 // original filename (or the Markdown name for a text-only document), and a failed call —
 // download or delete — raises an error toast that carries the request id.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "../test/rtl";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useStore } from "../lib/state";
@@ -38,6 +38,7 @@ const ROWS = [
     original_filename: "",
     description: "",
     tags: [],
+    ingested_at: "2026-09-28T12:00:00Z",
     has_blob: false,
   },
 ];
@@ -138,7 +139,7 @@ describe("Library download", () => {
     await settle();
     await pick("Handbook", "Delete");
     await waitFor(() => expect(screen.queryByText("Handbook")).toBeNull());
-    expect(screen.getByLabelText("Search library")).toHaveFocus();
+    expect(screen.getByLabelText("Search documents")).toHaveFocus();
   });
 });
 
@@ -173,6 +174,8 @@ describe("Library preview", () => {
     const pre = d.querySelector("pre");
     expect(pre?.textContent).toBe("<b>bold</b>");
     expect(pre?.querySelector("b")).toBeNull();
+    // A file's text is what Loom extracted from it.
+    expect(within(d).getByRole("button", { name: "Extracted text (what your agents search)" })).toBeInTheDocument();
   });
 
   it("says when the text shown is only the start of the file", async () => {
@@ -187,6 +190,86 @@ describe("Library preview", () => {
     const d = await open({ kind: "image", url: "blob:i", contentType: "image/png", size: 4 });
     expect(d.querySelector("iframe")).toBeNull();
     expect(d.querySelector("img")?.getAttribute("src")).toBe("blob:i");
+  });
+
+  it("opens a document with no original file on its text, with nothing in the file's place", async () => {
+    api.getKnowledge.mockResolvedValue({
+      found: true,
+      content: "Pasted words.",
+      source_uri: "notes/text-only",
+      text_owner: { kind: "loom" },
+    });
+    render(<Documents />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Preview Text only" }));
+    await settle();
+    const d = screen.getByRole("dialog");
+    expect(d).toHaveTextContent("Pasted words.");
+    // Written as text, not uploaded: no file, so nothing was extracted.
+    expect(d).toHaveTextContent(/Added as text/);
+    expect(d).not.toHaveTextContent(/Uploaded/);
+    expect(screen.getByRole("button", { name: "Text (what your agents search)" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(d).not.toHaveTextContent("No original file preserved");
+    expect(api.fetchKnowledgePreview).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ kind: "source", source_name: "Wiki" }, "Synced from Wiki"],
+    [{ kind: "repository", repo_name: "acme/shop" }, "Mirrored from acme/shop"],
+    [{ kind: "file" }, "Uploaded"],
+  ])("labels a document by where its text comes from (%o)", async (owner, label) => {
+    api.getKnowledge.mockResolvedValue({
+      found: true,
+      content: "Words.",
+      source_uri: "notes/text-only",
+      text_owner: owner,
+    });
+    render(<Documents />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Preview Text only" }));
+    await settle();
+    expect(screen.getByRole("dialog")).toHaveTextContent(label);
+  });
+
+  // The listed row names the owner: the label holds while the read is in flight, and on a
+  // read at a record time or of one revision, which names none.
+  it.each([
+    ["while the read is in flight", () => new Promise<never>(() => {})],
+    [
+      "when the read names no owner",
+      async () => ({ found: true, content: "Words.", source_uri: "notes/text-only", text_owner: null }),
+    ],
+  ])("labels a document by its listed owner %s", async (_, read) => {
+    const synced = { ...ROWS[1], text_owner: { kind: "source", source_name: "Wiki" } };
+    api.listKnowledge.mockResolvedValue({ rows: [ROWS[0], synced], total: 2, next_cursor: null });
+    api.getKnowledge.mockImplementation(read);
+    render(<Documents />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Preview Text only" }));
+    await settle();
+    expect(screen.getByRole("dialog")).toHaveTextContent("Synced from Wiki");
+  });
+
+  it("says a document with no file and no text has no text", async () => {
+    api.getKnowledge.mockResolvedValue({ found: true, content: "", source_uri: "notes/text-only" });
+    render(<Documents />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Preview Text only" }));
+    await settle();
+    expect(screen.getByRole("dialog")).toHaveTextContent("(no text)");
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("(no extracted text)");
+  });
+
+  it("says a text it could not read, where the text would be", async () => {
+    api.getKnowledge.mockRejectedValue(new Error("unavailable"));
+    render(<Documents />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Preview Text only" }));
+    await settle();
+    expect(screen.getByRole("dialog")).toHaveTextContent("The text could not be read; open the document again.");
   });
 
   it("frames nothing for a type that only downloads", async () => {

@@ -57,3 +57,19 @@ groups:
           summary: "The SLI rollup missed more request rows in the last 30 minutes"
           description: "Their ledger insert committed after loom_telemetry.sli_minute's mark had passed them, so ops.incidents and the SLO dashboards undercount those minutes."
           runbook_url: __RUNBOOK_URL__#loomslirollupmissedrows
+      # A read's audit record falling behind: the read batch lost receipt rows (past its
+      # queue bound, or in an insert that failed), or a row has waited over a minute in
+      # a batch that sends every half second. Each process counts its own losses, so they
+      # add up; the age is the oldest of any process.
+      - alert: LoomReadAuditBehind
+        expr: |
+          sum by (table) (increase(loom_read_batch_dropped_rows_total{job="__JOB__",table=~"loom.read_receipts.*"}[10m])) > 0
+          or
+          max by (table) (loom_read_batch_queue_age_s_seconds{job="__JOB__",table=~"loom.read_receipts.*"}) > 60
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "Read receipts of {{ $labels.table }} are lost or late"
+          description: "The read batch dropped receipt rows in the last 10 minutes, or one has waited over a minute: reads were answered and some are not on the record."
+          runbook_url: __RUNBOOK_URL__#loomreadauditbehind

@@ -130,6 +130,7 @@ async def test_code_records_keep_the_verified_email(session):
         upstream_refresh="unit-upstream",
         state="unit-state",
         since=int(time.time()),
+        iss="https://loom.example.test",
         verified_email=EMAIL,
     )
     records = list(session["store"].records("code").values())

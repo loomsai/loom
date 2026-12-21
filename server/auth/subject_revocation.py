@@ -7,7 +7,7 @@ descends from one of its tokens (their `creator` and `parent_subjects`), and
 every refresh of its sign-in sessions. Up to an instant, a cutoff does the same
 for what was issued before it, so a later sign-in works; it is written beside
 the subject's own row (`revocation.cut_off`), so whatever that row says stays
-in force. Every mint and refresh reads revocations from ClickHouse, so neither
+in force. Every mint and refresh reads revocations from their store, so neither
 makes the subject a token it refuses. The tokens it ends are then marked
 revoked in their token lists, freeing their names, as a SCIM deactivation does
 (`service_accounts.revoke_created_by`).
@@ -127,7 +127,8 @@ async def finish(subject: str, row: dict[str, Any], kept: bool, *, by: str, org:
     subject = subject.strip()
     outright, in_force, sessions, tokens = False, None, 0, 0
     try:
-        revoked = await revocation.cutoffs([subject])  # its own row, the cutoff's, SCIM's
+        # Its own row, the cutoff's and SCIM's: an operator's revocation names no one org.
+        revoked = await revocation.cutoffs([subject], org="")
         await stop_connections([subject], respect_cutoff=True)
         if subject in revoked:
             at = revoked[subject]

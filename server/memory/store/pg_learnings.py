@@ -16,6 +16,7 @@ the aggregate of the candidate's supporter rows and no read aggregates them."""
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -278,6 +279,21 @@ async def scrub_private_candidate(org: str, namespace: str, candidate_id: str) -
         )
 
 
+async def copied(org: str, namespace: str, candidate_id: str) -> bool:
+    """Whether the private candidate is one the boot copied from ClickHouse, whose rows
+    are still there."""
+    return bool(
+        await pg.fetchval(
+            "SELECT copied_at IS NOT NULL FROM loom.learning_candidates "
+            "WHERE org = $1 AND namespace = $2 AND candidate_id = $3 "
+            f"AND source_kind IN ({PRIVATE_KINDS_SQL})",
+            org,
+            namespace,
+            candidate_id,
+        )
+    )
+
+
 async def delete_candidate_through(org: str, namespace: str, cid: str, version: int) -> None:
     async with locked(org) as conn:
         await conn.execute(
@@ -425,6 +441,39 @@ async def open_curator_draft_rows(org: str, namespace: str, *, limit: int) -> li
         "ORDER BY proposed_at, candidate_id LIMIT $3",
         org,
         namespace,
+        int(limit),
+    )
+
+
+# `learnings._OPEN_LEARNING_SQL`: a pending candidate of a seeder `$3` does not name.
+_OPEN_LEARNING = (
+    "org = $1 AND namespace = $2 AND source_kind <> ALL($3::text[]) AND status = 'pending'"
+)
+
+
+async def open_learnings(org: str, namespace: str, *, excluded: Sequence[str], limit: int) -> int:
+    n = await pg.fetchval(
+        f"SELECT count(*) FROM (SELECT 1 FROM loom.learning_candidates WHERE {_OPEN_LEARNING} "
+        "LIMIT $4) d",
+        org,
+        namespace,
+        list(excluded),
+        int(limit),
+    )
+    return int(n or 0)
+
+
+async def open_learning_rows(
+    org: str, namespace: str, *, excluded: Sequence[str], limit: int
+) -> list[dict[str, Any]]:
+    return await _fetch(
+        None,
+        "SELECT candidate_id::text AS candidate_id, memory_key, agent, source_kind, proposed_at "
+        f"FROM loom.learning_candidates WHERE {_OPEN_LEARNING} "
+        "ORDER BY proposed_at DESC, candidate_id DESC LIMIT $4",
+        org,
+        namespace,
+        list(excluded),
         int(limit),
     )
 
@@ -659,3 +708,112 @@ async def quality_counts(
         sql += f" AND proposed_value <> '' AND source_kind IN ({PRIVATE_KINDS_SQL})"
     sql += " GROUP BY namespace, private"
     return [dict(r) for r in await pg.fetch(sql, *args)]
+
+
+# --- the boot's copy of the rows a ClickHouse-only build left ---------------------------
+#
+# The one-time step `learnings_copied` (`server/memory/app/learnings_boot.py`).
+
+
+@asynccontextmanager
+async def copy_page(org: str) -> AsyncIterator[Any]:
+    """One page of the copy: a transaction that holds the org's definition lock shared,
+    so an erasure's batch runs before or after it, and that may sit idle across its one
+    ClickHouse read."""
+    async with pg.transaction() as conn:
+        idle_ms = pg.idle_across_ch_read_ms()
+        await conn.execute(f"SET LOCAL idle_in_transaction_session_timeout = {idle_ms}")
+        await conn.execute(f"SELECT pg_advisory_xact_lock_shared({pg.DEFINITION_LOCK_KEY})", org)
+        yield conn
+
+
+def _blanked(table: str, row: Mapping[str, Any], dropped: Counter[str]) -> dict[str, Any]:
+    """`row` with each column that holds text Postgres cannot store blank, counted by table
+    and column."""
+    out = dict(row)
+    for column, value in row.items():
+        if pg.unstorable(value):
+            out[column] = [] if isinstance(value, list) else ""
+            dropped[f"{table}.{column} blanked"] += 1
+    return out
+
+
+async def copy_supporters(
+    conn: Any, org: str, namespace: str, rows: Sequence[Mapping[str, Any]], dropped: Counter[str]
+) -> int:
+    """A page of the namespace's ClickHouse supporter rows, each inserted unless Postgres
+    holds its key: the rows sent, one Postgres held already counted too. A row whose
+    `user_id` or `session_id` is None, a key Postgres cannot store
+    (`learnings_copies.key_text`), is left out."""
+    values = []
+    for row in rows:
+        unstorable_key = next((c for c in ("user_id", "session_id") if row[c] is None), None)
+        if unstorable_key:
+            dropped[f"learning_supporters.{unstorable_key} skipped"] += 1
+            continue
+        kept = _blanked("learning_supporters", row, dropped)
+        kept |= {
+            "org": org,
+            "namespace": namespace,
+            "candidate_id": str(kept["candidate_id"]),
+            "confidence": float(kept["confidence"]),
+            "created_at": as_aware_utc(kept["created_at"]),
+        }
+        values.append([kept[c] for c in _SUPPORTER_COLUMNS])
+    if values:
+        await conn.executemany(_INSERT_SUPPORTER, values)
+    return len(values)
+
+
+# The page's copied candidates marked copied, with each one's support counters set from
+# all its supporter rows, the filing's aggregate: the namespace's supporters are copied
+# before its candidates, so a copy run again sets the same counts. A candidate of another
+# kind has no supporter row, and its counters stay 0.
+_COPIED = """
+UPDATE loom.learning_candidates c SET copied_at = now(),
+    (support_users, support_sessions, support_writers, support_confidence) = (
+        SELECT count(DISTINCT s.user_id), count(*), count(DISTINCT s.actor),
+            coalesce(sum(s.confidence), 0)
+        FROM loom.learning_supporters s
+        WHERE s.org = c.org AND s.namespace = c.namespace AND s.candidate_id = c.candidate_id)
+WHERE c.org = $1 AND c.namespace = $2 AND c.candidate_id = ANY($3::uuid[])
+"""
+
+
+async def copy_candidates(
+    conn: Any, org: str, namespace: str, rows: Sequence[Mapping[str, Any]], dropped: Counter[str]
+) -> int:
+    """A page of the namespace's ClickHouse candidates, each upserted under the version
+    guard and marked copied whatever the versions: the rows sent, one whose Postgres row
+    holds the same or a later version counted too. An assistant rule that holds its text but
+    has no supporter row in Postgres is what a user erasure leaves of it: not copied while
+    pending, and copied blank at the next version once decided."""
+    kept = [_blanked("learning_candidates", row, dropped) for row in rows]
+    rules = {
+        str(r["candidate_id"])
+        for r in kept
+        if r["source_kind"] == ASSISTANT_RULE_KIND and r["proposed_value"] != ""
+    }
+    backed: set[str] = set()
+    if rules:
+        found = await conn.fetch(
+            "SELECT c::text AS cid FROM unnest($3::uuid[]) AS c WHERE EXISTS ("
+            "SELECT 1 FROM loom.learning_supporters s "
+            "WHERE s.org = $1 AND s.namespace = $2 AND s.candidate_id = c)",
+            org,
+            namespace,
+            sorted(rules),
+        )
+        backed = {r["cid"] for r in found}
+    out = []
+    for row in kept:
+        cid = str(row["candidate_id"])
+        if cid in rules and cid not in backed:
+            if row["status"] == "pending":
+                continue
+            row = {**row, "proposed_value": "", "version": int(row["version"]) + 1}
+        out.append({**row, "org": org, "namespace": namespace})
+    if out:
+        await conn.executemany(UPSERT, [_values(r) for r in out])
+        await conn.execute(_COPIED, org, namespace, [str(r["candidate_id"]) for r in out])
+    return len(out)

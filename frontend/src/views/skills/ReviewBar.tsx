@@ -9,13 +9,16 @@ import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
 import {
   ApiError,
   decideSkill,
+  getNamespace,
   getSkill,
   heldRevisions,
+  type NamespaceInfo,
   SKILL_NOTE_MAX,
   type SkillDetail,
   type SkillOperation,
   type WhoAmI,
 } from "../../api";
+import { confirmAction } from "../../components/ConfirmDialog";
 import { toast } from "../../components/Toast";
 import { Alert, SectionHeading, Unavailable } from "../../components/ui";
 import { BusyButton } from "../../components/ui/BusyButton";
@@ -31,8 +34,11 @@ import { isAvailable } from "./EvidencePanel";
 import { ReachPanel } from "./ReachPanel";
 import { lineageLine, noPublisherLine, signInOff, singleUser, sourceLine, STAYS_DRAFT } from "./revision";
 
-// The members dialog pulls in the grants forms; its chunk loads on the first open.
+// The members and settings dialogs pull in their forms; each chunk loads on its first open.
 const MembersDialog = lazy(() => import("../../flows/MembersDialog").then((m) => ({ default: m.MembersDialog })));
+const NamespaceSettingsDialog = lazy(() =>
+  import("../../flows/NamespaceSettingsDialog").then((m) => ({ default: m.NamespaceSettingsDialog })),
+);
 
 /** The id of the section's heading, which the page focuses after a decision. */
 export const DECISION_HEADING_ID = "skill-decision";
@@ -59,18 +65,50 @@ function personReason(whoami: WhoAmI | null, signInOffLine: string): string | nu
   return null;
 }
 
-/** Why the caller's own part in the revision keeps them from publishing it, or null. The
- *  server also compares the caller's other names in the org's directory. The single user
- *  has no other administrator, so their part keeps them from nothing. */
-function contributorReason(whoami: WhoAmI | null, detail: SkillDetail): string | null {
-  if (singleUser(whoami)) return null;
+/** The caller's own part in the revision: "author", "contributor" or null. Only the
+ *  subject is compared here; the server also compares the caller's other names in the
+ *  org's directory, and its answer says when a publish was the caller's own. */
+function ownPart(whoami: WhoAmI | null, detail: SkillDetail): "author" | "contributor" | null {
   const me = whoami?.subject?.toLowerCase();
   if (!me) return null;
   const author = (detail.author ?? "").replace(/^(human|process):/, "").toLowerCase();
-  if (author === me) return "You wrote this revision. Another administrator publishes it.";
-  if ((detail.contributors ?? []).some((name) => name.toLowerCase() === me))
-    return "Written by a token you created, or on top of a draft you saved. Another administrator publishes it.";
-  return null;
+  if (author === me) return "author";
+  return (detail.contributors ?? []).some((name) => name.toLowerCase() === me) ? "contributor" : null;
+}
+
+/** A namespace's review rule as the page read it: on, off, or null while unread, after a
+ *  failed read, and from a server that answers no rule. */
+type Rule = "on" | "off" | null;
+
+/** The rule of a namespace.get answer: a namespace with no record holds none, and every
+ *  stored word but `off` turns it on (server/memory/domain/review_policy.py). */
+function ruleOf(info: NamespaceInfo | null): Rule {
+  if (info === null) return "off";
+  const word = info.review_policy;
+  if (word === undefined || word === null) return null;
+  return word === "" || word === "off" ? "off" : "on";
+}
+
+/** Why the caller's own part in the revision (`part`) keeps them from publishing it, or
+ *  null. An administrator signed in as a person (`adminPerson`) publishes their own where
+ *  the review rule is off: the server answers it for a draft (`self_publish`), and the
+ *  page reads the rule for the rest, such as an archived skill's latest revision. Where
+ *  the rule is on the reason names it. Where it is unknown, and for anyone else, who
+ *  publishes nothing of their own whatever the rule, it says only that another
+ *  administrator publishes it. */
+function contributorReason(
+  part: "author" | "contributor" | null,
+  detail: SkillDetail,
+  namespace: string,
+  adminPerson: boolean,
+  rule: Rule,
+): string | null {
+  if (part === null || detail.self_publish || (adminPerson && rule === "off")) return null;
+  const who =
+    part === "author" ? "You wrote this revision" : "Written by a token you created, or on top of a draft you saved";
+  return adminPerson && rule === "on"
+    ? `${who}, and ${namespace} requires independent review: another administrator publishes it.`
+    : `${who}. Another administrator publishes it.`;
 }
 
 /** The operations and tools of a report that the server does not serve, in the order answered. */
@@ -89,8 +127,8 @@ type Served = { key: string } & ({ source: string } | { error: unknown });
  * skill's latest revision; `onReview` asks for it. `onDecided` and `onRefused` make the
  * page read again, the second with the server's refusal. The page hands that refusal back
  * as `refused`, shown under the heading: the focus goes there, and the page scrolls with it.
- * `onMembersClosed` makes the page read again once the members dialog closes: a grant made
- * there may give the draft someone to publish it. `evidenceGone` says the usage report
+ * `onDialogClosed` makes the page read again once the members or the settings dialog
+ * closes: a grant or a review rule changed there may change who publishes the draft. `evidenceGone` says the usage report
  * marks the skill's open draft as naming evidence that no longer exists.
  */
 export function ReviewBar({
@@ -102,7 +140,7 @@ export function ReviewBar({
   onReview,
   onDecided,
   onRefused,
-  onMembersClosed,
+  onDialogClosed,
 }: {
   namespace: string;
   detail: SkillDetail;
@@ -112,7 +150,7 @@ export function ReviewBar({
   onReview: (revision: number) => void;
   onDecided: () => void;
   onRefused: (error: unknown) => void;
-  onMembersClosed: () => void;
+  onDialogClosed: () => void;
 }) {
   const { org } = useIdentity();
   const whoami = useStore((s) => s.whoami);
@@ -124,6 +162,9 @@ export function ReviewBar({
   const [notSent, setNotSent] = useState<unknown>(null);
   const [served, setServed] = useState<Served | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // The namespace's review rule, with the namespace it was read for.
+  const [ruleRead, setRuleRead] = useState<{ key: string; rule: Rule } | null>(null);
   const mounted = useMounted();
 
   const name = detail.name;
@@ -153,19 +194,59 @@ export function ReviewBar({
     [org, namespace, name, compares],
   );
 
-  const stale =
-    draft && !waiting ? `Revision ${latest} was saved after this one, so this draft no longer waits for review.` : null;
-  const contributed = contributorReason(whoami, detail);
-  const servedNow = served?.key === servedKey ? served : null;
   // Why the draft may have nobody to publish it, as the server read it from the grants. It
   // is a hint: Publish and Send back are offered as without it.
   const noPublisher = noPublisherLine(detail.no_publisher, namespace);
   const noOtherAdmin = detail.no_publisher === "no_other_admin" ? noPublisher : "";
+  const notAPerson = personReason(whoami, detail.no_publisher === "sign_in_off" ? noPublisher : "");
+  const adminPerson = notAPerson === null && roleReason === null;
+  // The rule decides only for an administrator, signed in as a person, who saved part of
+  // the latest revision: the one a publish serves. It is read where the server did not
+  // already answer that they may publish it themselves.
+  const part = singleUser(whoami) ? null : ownPart(whoami, detail);
+  const ownsPart = part !== null;
+  const readsRule = ownsPart && adminPerson && revision === latest;
+  const fetchesRule = readsRule && !detail.self_publish;
+  const ruleKey = `${org}/${namespace}`;
+  useAbortableEffect(
+    async (signal, live) => {
+      if (!fetchesRule) return;
+      try {
+        const info = await getNamespace({ org, namespace }, { signal });
+        if (live()) setRuleRead({ key: ruleKey, rule: ruleOf(info) });
+      } catch {
+        // Unknown: the reasons say only that another administrator publishes it.
+        if (live()) setRuleRead({ key: ruleKey, rule: null });
+      }
+    },
+    [org, namespace, fetchesRule],
+  );
+  const rule = ruleRead?.key === ruleKey ? ruleRead.rule : null;
+
+  const stale =
+    draft && !waiting ? `Revision ${latest} was saved after this one, so this draft no longer waits for review.` : null;
+  const contributed = contributorReason(part, detail, namespace, adminPerson, rule);
+  // The review rule keeps this administrator from publishing their own revision: said in
+  // view, with the settings that hold it, as a disabled button's reason holds no control.
+  // The reason names the rule; where it is Publish's description, the rule has a line of
+  // its own, and where it is a line, the settings stand beside it.
+  const ruleOn = readsRule && !detail.self_publish && rule === "on";
+  const ruleLine = ruleOn && waiting;
+  const settings = ruleOn && (
+    <Button type="secondary" htmlType="button" onClick={() => setSettingsOpen(true)}>
+      Settings…
+    </Button>
+  );
+  // An administrator who publishes a revision they saved part of, where the rule is off.
+  const ownPublish = readsRule && (!!detail.self_publish || rule === "off");
+  const servedNow = served?.key === servedKey ? served : null;
+  // A draft a newer revision replaced waits for nothing, whoever saved it: that comes
+  // before who may publish it.
   const publishReason =
-    personReason(whoami, detail.no_publisher === "sign_in_off" ? noPublisher : "") ??
+    notAPerson ??
+    stale ??
     contributed ??
     roleReason ??
-    stale ??
     (compares && servedNow === null ? "Still reading the published revision." : null);
   // Only the draft that waits is sent back, and a service account may send it back.
   const sendBackReason = roleReason ?? stale;
@@ -179,6 +260,18 @@ export function ReviewBar({
 
   const publish = async () => {
     if (busy || publishReason) return;
+    // A publish serves the revision to every session at once and is not undone, so a
+    // stray click asks first.
+    const yes = await confirmAction({
+      title: `Publish revision ${revision} of ${name}?`,
+      message: `Sessions are served this revision from now on. A publish is not undone: a later revision replaces it.${
+        ownPublish
+          ? ` You contributed to this revision, and ${namespace} does not require independent review: no other administrator reviews it, and the audit log marks the publish as self-published.`
+          : ""
+      }`,
+      confirmLabel: "Publish",
+    });
+    if (!yes || !mounted.current) return;
     setBusy(true);
     try {
       // The hash of the answer drawn: never one read at the press, or taken from a refusal.
@@ -190,7 +283,10 @@ export function ReviewBar({
       // The publish answer's own report: the build that published judged the names.
       const missing = unserved(answer.operations).length;
       const names = missing ? `. It names ${counted(missing)} this server does not serve.` : "";
-      toast(`Published revision ${revision} of ${name}${names}`, "ok");
+      // The server's word on whether the publish was the caller's own, also where only an
+      // alias in the org's directory names them among the contributors.
+      const own = answer.self_published ? " as your own, with no other administrator's review" : "";
+      toast(`Published revision ${revision} of ${name}${own}${names}`, "ok");
       onDecided();
     } catch (e) {
       onRefused(e);
@@ -244,6 +340,15 @@ export function ReviewBar({
           </Unavailable>
         </div>
       )}
+      {ruleLine && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <p className="m-0 text-sm text-text-muted">
+            {namespace} requires independent review: an administrator who saved no part of a revision publishes it.
+            Independent review is in the namespace's settings.
+          </p>
+          {settings}
+        </div>
+      )}
       {archived && (
         <p className="m-0 text-sm">
           This skill is archived: no revision of it is served.
@@ -254,24 +359,30 @@ export function ReviewBar({
         // An archived skill is served again by a review of its latest revision, never by a
         // control that restores it unread.
         revision === latest && contributed ? (
-          <p className="m-0 text-sm text-text-muted">{contributed}</p>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <p className="m-0 text-sm text-text-muted">{contributed}</p>
+            {settings}
+          </div>
         ) : (
           <Button type="secondary" htmlType="button" onClick={() => onReview(latest)}>
             Review revision {latest} to publish
           </Button>
         )
       ) : publishReason && (!waiting || sendBackReason) ? (
-        <p className="m-0 text-sm text-text-muted">
-          {publishReason}
-          {stale === publishReason && (
-            <>
-              {" "}
-              <Link component="button" type="button" onClick={() => onReview(latest)}>
-                Open revision {latest}
-              </Link>
-            </>
-          )}
-        </p>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <p className="m-0 text-sm text-text-muted">
+            {publishReason}
+            {stale === publishReason && (
+              <>
+                {" "}
+                <Link component="button" type="button" onClick={() => onReview(latest)}>
+                  Open revision {latest}
+                </Link>
+              </>
+            )}
+          </p>
+          {settings}
+        </div>
       ) : (
         <>
           <ReachPanel namespace={namespace} />
@@ -355,7 +466,22 @@ export function ReviewBar({
             onOpenChange={(open) => {
               setMembersOpen(open);
               // A grant made there may give the draft someone to publish it.
-              if (!open) onMembersClosed();
+              if (!open) onDialogClosed();
+            }}
+            org={org}
+            namespace={namespace}
+          />
+        </Suspense>
+      )}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <NamespaceSettingsDialog
+            open
+            onOpenChange={(open) => {
+              setSettingsOpen(open);
+              // A review rule changed there changes who publishes the draft. The page reads
+              // the skill again and draws a new bar, which reads the rule again.
+              if (!open) onDialogClosed();
             }}
             org={org}
             namespace={namespace}

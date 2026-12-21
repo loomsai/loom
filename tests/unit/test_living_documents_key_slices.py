@@ -53,7 +53,7 @@ READS: list[tuple[str, Read, str, dict[str, Any]]] = [
         "currency",
         lambda ch: document_parses.currency(ORG, DOCS, ch=ch),
         "keys",
-        {"tombstoned_at": None},
+        {"tombstoned_at": None, "names_decisions": 0},
     ),
     (
         "sections",

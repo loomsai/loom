@@ -52,6 +52,7 @@ from loom.cli_docs import (
     REPO_HELP,
     Stop,
     add_command,
+    in_repository_org,
     line,
     repository,
     resolve_document,
@@ -194,6 +195,7 @@ class _Report:
 async def _check_stored(args: argparse.Namespace, agent: Agent, codes: Sequence[str]) -> int:
     row = await repository(agent, args.repo, cmd="check") if args.repo and not args.target else None
     if row is not None:
+        in_repository_org(agent, row)
         namespace, source_uri = row["namespace"], ""
     elif args.target:
         namespace, source_uri = await resolve_document(
@@ -460,7 +462,9 @@ async def _check_checkout(args: argparse.Namespace, agent: Agent, codes: Sequenc
     if not ref:
         warn("cli.repo_needed", cmd="check")
         return EXIT_FAILED
-    repo = (await repository(agent, ref, cmd="check"))["namespace"]
+    row = await repository(agent, ref, cmd="check")
+    in_repository_org(agent, row)
+    repo = row["namespace"]
     texts, error = _texts(checkout, files)
     answers = [await _check_batch(agent, repo, batch) for batch in _batches(texts)]
     results = [r for a in answers for r in a["check_results"]]

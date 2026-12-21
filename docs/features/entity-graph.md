@@ -26,7 +26,7 @@ Entity communities are off by default (`LOOM_ENTITY_COMMUNITIES_ENABLED`).
 | `loom.entity_communities`                                                | Community id per entity, per level.                                                                                                     |
 | `loom.entity_vectors`, `loom.entity_summaries`                           | Embeddings read by the entity legs of search.                                                                                           |
 | `loom.derived_facts`                                                     | Numeric facts with unit and date, for computed answers in search.                                                                       |
-| `memory.link` edges                                                      | Edges an agent or person asserts (`supports`, `refutes`, `depends_on`, `caused`, …); read by graph-mode search.                         |
+| `memory.link` edges                                                      | Edges an agent or person asserts (`supports`, `refutes`, `depends_on`, `caused`, …), one row per author; read by graph-mode search.     |
 
 Edges and triples carry `valid_from` / `valid_to` (from the source memory's `valid_at` / `valid_to`) and an
 `invalid_at` stamp that retires them. A read with `as_of` sums only observations valid at that instant.
@@ -80,6 +80,8 @@ edges of the entities its writer declared, never its text.
 3. **Triples.** An extracted fact's relations become triples, at most 8 per memory. Verbs are normalised to
    `lower_snake`. `namespace.register_ontology` (admin) registers preferred entity types, verbs and attributes with a
    cardinality. An entity type or verb outside the set produces an `ontology_warnings` entry; nothing is rejected.
+   A verb entry can also carry the fields links read (an inverse, a direction, an authority class, endpoint types,
+   attributes and aliases: [relation registry](../architecture/links.md#relation-registry)); triples ignore them.
    Accepted entity types reach the extraction prompt ([entity types](#entity-types)). A bulk entry's `files`,
    `concepts` and `topics` become facet triples about the writing agent (`provenance` `facet`). A facet is the
    agent's, shared by the rows that name it: no revision or retirement of a row closes it.
@@ -118,6 +120,16 @@ A point write (`memory.set`, `memory.update`, `memory.update_by_id`) writes the 
 Automatic extraction runs on the bulk path: `memory.set_from_messages`, or a bulk writer that supplies relations.
 With the stock fake providers, only the entities you pass form edges.
 
+**Asserted links.** `memory.link` writes an edge an agent or a person asserts, under its author, the calling
+token's subject. A key never links to itself: equal ends, and a re-point whose `successor_key` is the edge's
+`from_key`, answer 422 `SELF_LINK` with nothing written, and the refusal is counted in `loom.links.refused`. Each
+author holds its own row of an edge, so a second author's link of the same two keys and relation stands beside the
+first, and every read takes the rows as one edge, live while any author's row is. `tombstone: true` retracts the
+caller's row alone: its answer's `other_authors` counts the authors whose rows still hold the edge, and while that
+is above 0 the edge is still served. A re-point moves the dependency and removes every author's row of the old
+edge, and a changed `experiment.record` outcome removes every author's row of the outcome it replaces. A self link
+stored before the refusal can still be retracted with a tombstone.
+
 ### Entities on a revision
 
 `memory.update` and `memory.update_by_id` take `entities`, in the same form as `memory.set`. The new version stores
@@ -153,8 +165,10 @@ the list, and its pairs are linked to the new value.
 ### Entity types
 
 `namespace.register_ontology` with `kind: "entity_type"` and `status: "accepted"` registers a type and its description.
-Each replica caches a namespace's accepted entries for `LOOM_NAMESPACE_ONTOLOGY_CARDINALITY_TTL_S` (60 seconds by
-default), so an accepted type reaches another replica's extraction and reads within that time. While a namespace has
+A type can also carry usage notes, code refs and aliases, other names of the type; extraction
+reads none of them ([team vocabulary](team-vocabulary.md)).
+Each server process caches a namespace's accepted entries for `LOOM_NAMESPACE_ONTOLOGY_CARDINALITY_TTL_S` (60 seconds
+by default), so an accepted type reaches another process's extraction and reads within that time. While a namespace has
 accepted types, `memory.set_from_messages` offers the first 20 by name, each with the first 160 characters of its
 description, in its extraction prompt (not in a session capture's), beside the first 20 of the namespace's accepted
 verbs as preferred relation words for a relation the text states, read subject first. A relation the text denies, or
@@ -243,7 +257,8 @@ longer states the triple, is not listed.
 
 **Facts with no row.** A triple stored only as facet edges and a link an agent or a person asserted (`memory.link`)
 have no row link. A facet triple is served on its interval, its sources are the keys that name it, and `stale` marks
-it when none of those memories is live. A `memory.link` edge is followed as its writer left it.
+it when none of those memories is live. A `memory.link` edge is followed as its writers left it, once while any
+author's row of it is live.
 
 **Under the Postgres memory authority** the test reads ClickHouse's copy of the row, so a change to a row, a delete
 among them, shows in a graph read once it is published: `loom.pg.projection_lag_ms` is that lag
@@ -418,20 +433,25 @@ strongest parent, so the result draws as a tree.
 One recursive query that expands everything and trims afterwards would materialise the whole neighbourhood; on a large
 namespace a three-hop walk can exceed the ClickHouse memory limit. Trimming per hop bounds the cost by the answer size.
 
-| Field                   | Default                                  | Effect                                                                                                         |
-| ----------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `max_hops`              | 2 (1–4)                                  | Walk depth.                                                                                                    |
-| `top_k_per_hop`         | 20 (up to 100)                           | Children kept per parent per hop.                                                                              |
-| `min_co_occur`          | 1                                        | Minimum observations per pair.                                                                                 |
-| `max_nodes`             | 400 (up to 5,000)                        | Hard bound; `truncated=true` when hit.                                                                         |
-| `as_of`                 | unset                                    | Keep observations valid at that instant.                                                                       |
-| `labeled` / `relations` | false / unset                            | Walk typed triples (all, or only these verbs); nodes carry `via_relation`, `via_direction`, `via_provenance`.  |
-| `hub_degree`            | 0 (off)                                  | A node with total degree at least this is a hub.                                                               |
-| `hub_share`             | `LOOM_FACTS_TRAVERSE_HUB_SHARE` (0.01)   | A node is a hub when the edge that reached it is at most this share of its degree.                             |
-| `rank_by`               | `LOOM_FACTS_TRAVERSE_RANK_BY` (`cosine`) | Per-hop trim: `co_occur`, `specificity` (`via_co_occur / degree`) or `cosine` (`via_co_occur / sqrt(degree)`). |
+| Field                   | Default                                  | Effect                                                                                                                                                                                 |
+| ----------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `max_hops`              | 2 (1–4)                                  | Walk depth.                                                                                                                                                                            |
+| `top_k_per_hop`         | 20 (up to 100)                           | Children kept per parent per hop.                                                                                                                                                      |
+| `min_co_occur`          | 1                                        | Minimum observations per pair.                                                                                                                                                         |
+| `max_nodes`             | 400 (up to 5,000)                        | Hard bound; `truncated=true` when hit.                                                                                                                                                 |
+| `as_of`                 | unset                                    | Keep observations valid at that instant.                                                                                                                                               |
+| `labeled` / `relations` | false / unset                            | Walk typed triples (all, or only these verbs); a blank verb is ignored, so a list of only blanks walks as no list does. Nodes carry `via_relation`, `via_direction`, `via_provenance`. |
+| `hub_degree`            | 0 (off)                                  | A node with total degree at least this is a hub.                                                                                                                                       |
+| `hub_share`             | `LOOM_FACTS_TRAVERSE_HUB_SHARE` (0.01)   | A node is a hub when the edge that reached it is at most this share of its degree.                                                                                                     |
+| `rank_by`               | `LOOM_FACTS_TRAVERSE_RANK_BY` (`cosine`) | Per-hop trim: `co_occur`, `specificity` (`via_co_occur / degree`) or `cosine` (`via_co_occur / sqrt(degree)`).                                                                         |
+| `closure`               | unset                                    | `out` or `in`: follow the one relation `relations` names, marked transitive, in one direction ([below](#following-one-transitive-relation)).                                           |
 
 Each node reports `hop`, `cumulative_weight`, `via_co_occur`, `path` (the stored chain to the node), `valid_from` /
-`valid_to`, `degree`, and `community_id` when communities exist. Nodes are ordered by hop, then weight.
+`valid_to`, `degree`, and `community_id` when communities exist. Nodes are ordered by hop, then weight. `valid_from` /
+`valid_to` span the intervals of the observations behind the edge that reached the node, and a bound is empty when any
+of those observations leaves it open. Like `via_co_occur`, the span counts every observation of the edge while a live
+row keeps it, including those of a deleted row and of a value a row has replaced: a deleted row's observation with no
+start still leaves `valid_from` empty, and after a revision narrows a row's interval the node reports the wider one.
 
 **What a walk over pairs follows.** A walk without `labeled` or `relations` follows a pair under
 [the rule above](#what-a-graph-read-serves): only while a live row names both of its entities in its current value.
@@ -460,21 +480,46 @@ a memory write that changes what a row holds: a delete or any other retirement, 
 of the value or of a row that held no pair (an expired one made live again), a touch that extends an expired row, a
 restore, a rollback, a demotion by the expiry sweep and an accepted proposal. A memory write over a live row that
 retires nothing and changes no value records none, so the remembered walks stay. A row that expires or whose
-validity ends does so with no write: a remembered walk can serve its pairs until the walk's own lifetime ends.
+validity ends does so with no write: a remembered walk can serve its pairs until the walk's own lifetime ends. A walk
+from a seed too long to be an entity name (more than 256 characters as written or once normalised) is not remembered:
+no node is stored under such a name.
 
 **Hubs.** Generic entities ("user", "pr") co-occur with everything. A hub is reported (`hub: true`, listed in `hubs`)
 but not expanded. The seed always expands, so seed from a hub to see its neighbourhood. `hub_share` is the default
 rule because it does not depend on the namespace's degree scale. `hub_degree` is namespace-specific; read the degree
 tail before setting it.
 
+#### Following one transitive relation
+
+`closure` asks what one relation reaches from the seed, in one direction: `out` lists what the seed reaches (everything
+it depends on, for `depends_on`), and `in` what reaches the seed (everything that depends on it). It follows facts
+recorded in memories, not code imports: for code dependencies use `code.impact` or `code.callers`.
+
+`relations` must name exactly one relation, with `labeled` false, or the call is refused 422 with reason
+`closure_needs_one_relation`. The relation must be an accepted relation of the namespace marked transitive
+([team vocabulary](team-vocabulary.md#terms-and-fields)); otherwise the call is refused 422 with reason
+`relation_not_transitive` and `detail.relation`, and the message says why (not marked, retired, or no such relation)
+and gives the `loom ontology` command that changes it, with `--namespace`.
+
+A closure reads one direction of the typed triples per hop, with no `top_k_per_hop` trim and no hub stop. It walks 4
+hops unless `max_hops` is sent, and stops at `max_nodes`, with `truncated: true` when more nodes were left. Each entity
+is listed once, at the first hop that reaches it, through its strongest fact, so a cycle ends the chain it closes. Each
+node carries `chain`, the stored facts from the seed to it in order: `entity_a` is the end nearer the seed, and
+`direction` is `out` when `entity_a` is the subject. `via_relation`, `via_direction`, `via_co_occur` and the validity
+fields are those of the chain's last fact. Identity clusters and hidden names apply as in a walk: a cluster is one
+node and takes one place under `max_nodes`, and a hidden name is neither listed nor walked through and takes none.
+
+On the dashboard's Graph, **Follow one relation** draws the closure from the walked seed; `loom ontology closure`
+prints it from a shell ([team vocabulary](team-vocabulary.md#following-a-transitive-relation)).
+
 ### `facts.path`
 
 A bounded bidirectional breadth-first search over the same edges, meeting in the middle. `max_hops` (1–4, default 3)
-bounds the total length. The answer is `found`, `path` and `edges` with each pair's `co_occur` and validity. A path
-over pairs crosses a pair under the test a walk follows it by, now and with `as_of`. Every path reads with
-sequential consistency inside the replication window after the namespace's last graph write, as a walk does.
-`truncated=true` means the answer may be incomplete. `found=false` with `truncated=false` means no connection within
-`max_hops`.
+bounds the total length. The answer is `found`, `path` and `edges` with each pair's `co_occur` and validity, spanned as
+a walk's node spans it (`null` for an open bound). A path over pairs crosses a pair under the test a walk follows it by,
+now and with `as_of`. Every path reads with sequential consistency inside the replication window after the namespace's
+last graph write, as a walk does. `truncated=true` means the answer may be incomplete. `found=false` with
+`truncated=false` means no connection within `max_hops`.
 
 ### One rule for every other reader
 

@@ -20,6 +20,7 @@ on:
       - tests/unit/claims_fake.py
       - tests/unit/clock_fake.py
       - tests/unit/switch_state.py
+      - tests/unit/upstream_budget_fake.py
       - pyproject.toml
       - hatch_build.py
       - uv.lock
@@ -42,6 +43,7 @@ on:
       - tests/unit/claims_fake.py
       - tests/unit/clock_fake.py
       - tests/unit/switch_state.py
+      - tests/unit/upstream_budget_fake.py
       - pyproject.toml
       - hatch_build.py
       - uv.lock
@@ -100,6 +102,7 @@ jobs:
             /tests/unit/claims_fake.py
             /tests/unit/clock_fake.py
             /tests/unit/switch_state.py
+            /tests/unit/upstream_budget_fake.py
             /tests/contracts/
             /.github/workflows/http-contract.yml
       - name: Install the pinned dependency manager

@@ -16,7 +16,7 @@ import pytest
 from loom_source_worker.mapping import load
 from loom_source_worker.readers.mcp_mapped import MappedReader
 from loom_source_worker.sync_types import ReaderError, ToolDefinition, ToolResult
-from record_mapped import CALLS, NEUTRAL, Replay, record, upstream_ids
+from record_mapped import CALLS, NEUTRAL, Neutral, Replay, record, upstream_ids
 
 _EXAMPLE = Path(__file__).parent / "fixtures" / "mapped" / "example"
 _WORKSPACE, _PERSON = "Northwind Field Notes", "Robin Vale"
@@ -162,6 +162,38 @@ async def test_the_recorder_writes_a_recording_without_upstream_ids_or_names(
             await reader.fetch(missing, deadline=deadline)
         assert refused.value.code == code
     assert all(NEUTRAL.fullmatch(key) for key in ids)
+
+
+async def test_one_document_keeps_its_value_in_every_epoch_of_a_run(tmp_path: Path) -> None:
+    """Fails when a document deleted before the second epoch shifts the neutral value of
+    every document listed after it, so the epochs name one document differently."""
+    mapping = load((_EXAMPLE / "mapping.json").read_bytes())
+    before, after = _Workspace(), _Workspace()
+    after.pages = before.pages[1:]
+    neutral = Neutral()
+    for epoch, upstream in (("e0", before), ("e1", after)):
+        await record(
+            upstream,
+            mapping,
+            tmp_path / epoch,
+            scope=upstream.scope,
+            empty_scope=upstream.empty,
+            document=before.pages[1],
+            missing=upstream.missing,
+            truncated=upstream.pages[2],
+            denied=upstream.denied,
+            neutral=neutral,
+        )
+    deadline = asyncio.get_running_loop().time() + 30
+    listed = {}
+    for epoch in ("e0", "e1"):
+        reader = MappedReader(mapping, Replay(tmp_path / epoch), items=[], scope="scope-0001")
+        pages = reader.list_since(None, full=True, deadline=deadline)
+        listed[epoch] = [item.id async for page in pages for item in page.items]
+    assert listed == {
+        "e0": ["doc-0001", "doc-0002", "doc-0003", "doc-0004"],
+        "e1": ["doc-0002", "doc-0003", "doc-0004"],
+    }
 
 
 async def test_the_recorder_replaces_an_id_as_a_link_spells_it(tmp_path: Path) -> None:

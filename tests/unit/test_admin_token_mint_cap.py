@@ -16,10 +16,12 @@ from fastapi.testclient import TestClient
 import server.auth.authz as authz
 import server.identity.app.namespace_classification as nc
 from server.auth.jwt import mint_token
+from server.core.naming import MINT_NAMESPACES_MAX, NO_NAMESPACE_NAMED
 from server.identity.app import me_callers, token_grants
 from server.memory.domain.trust import actor_for
 from server.operations.base import Role
 from server.settings import settings
+from tests.unit.claims_fake import MemoryClaims
 
 ORG, PRIV = "clickhouse", "code-example-private"
 
@@ -311,6 +313,386 @@ def test_namespaces_beside_ns_roles_are_asked_for_as_viewer(client) -> None:
     )
     assert r.status_code == 200, r.text
     assert r.json()["ns_roles"] == {PRIV: "viewer", "clickgap-public": "admin"}
+
+
+def _rank_reads(monkeypatch: pytest.MonkeyPatch) -> list:
+    """Each role the mint ranks, recorded by a stand-in that answers the real function."""
+    real, ranked = authz.grant_rank, []
+    monkeypatch.setattr(authz, "grant_rank", lambda role: ranked.append(role) or real(role))
+    return ranked
+
+
+def _claims(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """The claims the mint hands to `mint_token`."""
+    from server.auth import jwt as jwt_mod
+
+    seen: dict = {}
+    monkeypatch.setattr(jwt_mod, "mint_token", lambda **kw: seen.update(kw) or "jwt")
+    return seen
+
+
+def _name_claims(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each name the mint claims, recorded by the stand-in the claim is taken through."""
+    from server.auth import grant_claims
+
+    claims = MemoryClaims()
+    monkeypatch.setattr(grant_claims, "take", claims.take)
+    return claims.taken
+
+
+def test_the_role_work_of_a_mint_does_not_grow_with_its_namespaces(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client.grants[(ORG, "team-b", "ops@x")] = Role.ADMIN
+    ranked = _rank_reads(monkeypatch)
+    roles = ["viewer", "writer", "viewer"]
+    r = _mint(client, _bearer(["org_admin"]), ["clickgap-public"], roles=roles)
+    assert r.status_code == 200, r.text
+    one_namespace = len(ranked)
+    ranked.clear()
+    named = [*["clickgap-public", "team-b"] * 20, "clickgap-public"]
+    r = _mint(client, _bearer(["org_admin"]), named, roles=roles)
+    assert r.status_code == 200, r.text
+    # At most two rankings a role. Above zero: the stand-in is the function the request
+    # ranks its roles with.
+    assert 0 < one_namespace <= 2 * len(roles)
+    assert len(ranked) == one_namespace
+
+
+def _identities(monkeypatch: pytest.MonkeyPatch) -> list:
+    """Each identity a mint builds from its claims, recorded by a stand-in that answers
+    the real method."""
+    from server.auth.delegation import Delegated
+
+    real, built = Delegated.as_auth, []
+    monkeypatch.setattr(
+        Delegated, "as_auth", lambda self, subject: built.append(subject) or real(self, subject)
+    )
+    return built
+
+
+@pytest.mark.parametrize("role", ["writer", "viewer"])
+@pytest.mark.parametrize("scoped", [False, True], ids=["flat", "ns_roles"])
+def test_the_saves_to_work_of_a_mint_does_not_grow_with_its_namespaces(
+    client, monkeypatch: pytest.MonkeyPatch, scoped: bool, role: str
+) -> None:
+    from server.identity.app import namespace_kinds
+
+    namespace_kinds.reset_cache()
+    named = [f"team-{i:02d}" for i in range(20)]
+    client.grants.update({(ORG, ns, "ops@x"): Role.ADMIN for ns in named})
+    built = _identities(monkeypatch)
+
+    def identities_of_a_mint(namespaces: list[str]) -> int:
+        built.clear()
+        body: dict = {"name": f"t-{len(namespaces)}", "org": ORG}
+        if scoped:
+            body["ns_roles"] = dict.fromkeys(namespaces, role)
+        else:
+            body.update(namespaces=namespaces, roles=[role])
+        r = client.post("/v1/admin/token.mint", json=body, headers=_bearer(["org_admin"]))
+        assert r.status_code == 200, r.text
+        assert r.json()["namespaces"] == namespaces
+        # The first namespace the token may write; none for one that only reads.
+        assert r.json()["saves_to"] == (named[0] if role == "writer" else "")
+        return len(built)
+
+    one_namespace = identities_of_a_mint(named[:1])
+    # The check's identity and the answer's. Above zero: the stand-in is the method the
+    # request builds its identities with.
+    assert 0 < one_namespace <= 2
+    assert identities_of_a_mint(named) == one_namespace
+
+
+def test_a_scoped_mint_reads_each_namespaces_own_role_and_ranks_no_flat_role(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client.grants[(ORG, "team-b", "ops@x")] = Role.ADMIN
+    client.grants[(ORG, "team-c", "ops@x")] = Role.ADMIN
+    ranked = _rank_reads(monkeypatch)
+    claims = _claims(monkeypatch)
+    r = client.post(
+        "/v1/admin/token.mint",
+        headers=_bearer(["org_admin"]),
+        json={
+            "name": "scoped",
+            "org": ORG,
+            "namespaces": ["team-b", "clickgap-public", "team-b", "team-c"],
+            "ns_roles": {"team-c": "admin"},
+            "roles": ["viewer", "writer", "admin"],
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert ranked == []
+    # A namespace the map leaves out is asked for as viewer. One that `namespaces`
+    # repeats, or that the map names too, is listed once, at its first mention.
+    minted = {"team-b": "viewer", "clickgap-public": "viewer", "team-c": "admin"}
+    for held in (claims, r.json()):
+        assert held["ns_roles"] == minted
+        assert list(held["ns_roles"]) == held["namespaces"] == list(minted)
+
+
+def test_a_namespace_named_more_than_once_is_minted_once(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client.grants[(ORG, "team-b", "ops@x")] = Role.ADMIN
+    claims = _claims(monkeypatch)
+    named = ["team-b", "clickgap-public", "team-b"]
+    r = _mint(client, _bearer(["org_admin"]), named, roles=["viewer", "writer", "viewer"])
+    assert r.status_code == 200, r.text
+    ((_evt, kw),) = client.audit_rows
+    # Listed once, at its first mention, and a flat token carries one role.
+    for held in (claims, r.json(), client.saved[-1], kw["subject"]):
+        assert held["namespaces"] == ["team-b", "clickgap-public"]
+        assert held["roles"] == ["writer"]
+    assert claims["ns_roles"] is None
+
+
+def test_a_flat_request_with_no_roles_asks_for_viewer(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claims = _claims(monkeypatch)
+    r = _mint(client, _bearer(["org_admin"]), ["clickgap-public"], roles=[])
+    assert r.status_code == 200, r.text
+    assert r.json()["roles"] == claims["roles"] == ["viewer"]
+
+
+def _grant_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each namespace whose grant the mint reads, recorded by a stand-in that answers
+    the fixture's grants."""
+    real, reads = authz.grant_role_for, []
+
+    async def _read(org, ns, subject):
+        reads.append(ns)
+        return await real(org, ns, subject)
+
+    monkeypatch.setattr(authz, "grant_role_for", _read)
+    return reads
+
+
+def _refused_body(client, body: dict) -> list[dict]:
+    """The failed checks of a mint body that is refused."""
+    r = client.post(
+        "/v1/admin/token.mint",
+        headers=_bearer(["org_admin"]),
+        json={"name": "ci-bot", "org": ORG, **body},
+    )
+    assert r.status_code == 422, r.text
+    return r.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        {"namespaces": ["clickgap-public", ""]},
+        {"namespaces": [" clickgap-public "]},
+        {"namespaces": ["clickgap-public", "-"]},
+        {"ns_roles": {"": "admin"}},
+    ],
+    ids=["empty", "padded", "sentinel", "empty-key"],
+)
+def test_an_entry_that_names_no_namespace_is_refused_before_any_grant_read(
+    client, monkeypatch: pytest.MonkeyPatch, named: dict
+) -> None:
+    """Fails when `token.mint` reads a grant for an entry of `namespaces` or a key of
+    `ns_roles` that is empty, padded with white space or `-`, or repeats the entry in
+    its refusal: the body is refused with the list of failed checks."""
+    reads = _grant_reads(monkeypatch)
+    [error] = _refused_body(client, named)
+    assert (error["type"], error["loc"]) == ("value_error", ["body"])
+    assert error["msg"] == f"Value error, {NO_NAMESPACE_NAMED}"
+    assert reads == [] and client.saved == [] and client.audit_rows == []
+    # The name is not taken: the namespace as written mints under it, on one grant read.
+    r = _mint(client, _bearer(["org_admin"]), ["clickgap-public"], name="ci-bot")
+    assert r.status_code == 200, r.text
+    assert reads == ["clickgap-public"]
+
+
+_TEAMS = [f"team-{index:03d}" for index in range(MINT_NAMESPACES_MAX + 100)]
+_OVER = MINT_NAMESPACES_MAX + 1
+
+
+@pytest.mark.parametrize(
+    ("body", "place"),
+    [
+        ({"namespaces": _TEAMS[:_OVER]}, ["body", "namespaces"]),
+        ({"ns_roles": dict.fromkeys(_TEAMS[:_OVER], "viewer")}, ["body", "ns_roles"]),
+        # Each within its own maximum, and no name in both.
+        (
+            {"namespaces": _TEAMS[:300], "ns_roles": dict.fromkeys(_TEAMS[300:], "viewer")},
+            ["body"],
+        ),
+        (
+            {"namespaces": _TEAMS[:1], "roles": ["viewer", "writer", "admin", "viewer"]},
+            ["body", "roles"],
+        ),
+    ],
+    ids=["namespaces", "ns_roles", "both-together", "roles"],
+)
+def test_a_mint_past_a_maximum_is_refused_before_any_grant_read(
+    client, monkeypatch: pytest.MonkeyPatch, body: dict, place: list
+) -> None:
+    """Fails when `token.mint` reads a grant, signs or saves for more names than
+    `MINT_NAMESPACES_MAX` in `namespaces`, in `ns_roles` or in the two together, or for
+    more `roles` entries than there are grant roles: each answers one `too_long`."""
+    client.grants.update({(ORG, ns, "ops@x"): Role.ADMIN for ns in _TEAMS})
+    reads = _grant_reads(monkeypatch)
+    [error] = _refused_body(client, body)
+    assert (error["type"], error["loc"]) == ("too_long", place)
+    if place == ["body"]:
+        assert error["msg"] == (
+            f"namespaces and ns_roles should name at most {MINT_NAMESPACES_MAX} namespaces "
+            f"together, not {len(_TEAMS)}"
+        )
+    assert reads == [] and client.saved == [] and client.audit_rows == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"namespaces": _TEAMS[:MINT_NAMESPACES_MAX]},
+        {"ns_roles": dict.fromkeys(_TEAMS[:MINT_NAMESPACES_MAX], "viewer")},
+        # 200 names of the list are keys of the map as well: 500 names together.
+        {"namespaces": _TEAMS[:300], "ns_roles": dict.fromkeys(_TEAMS[100:500], "viewer")},
+    ],
+    ids=["namespaces", "ns_roles", "both-together"],
+)
+def test_a_mint_at_the_maximum_reads_one_grant_a_name(
+    client, monkeypatch: pytest.MonkeyPatch, body: dict
+) -> None:
+    """Fails when `token.mint` refuses `MINT_NAMESPACES_MAX` names, or counts a name
+    that `namespaces` and `ns_roles` both hold twice toward the maximum."""
+    client.grants.update({(ORG, ns, "ops@x"): Role.ADMIN for ns in _TEAMS})
+    reads = _grant_reads(monkeypatch)
+    r = client.post(
+        "/v1/admin/token.mint",
+        headers=_bearer(["org_admin"]),
+        json={"name": "ci-bot", "org": ORG, **body},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["namespaces"] == _TEAMS[:MINT_NAMESPACES_MAX]
+    assert sorted(reads) == _TEAMS[:MINT_NAMESPACES_MAX]
+
+
+# Each `roles` list with the entry that is a grant role only after trimming or case folding.
+OTHER_SPELLINGS = [
+    (["Writer"], "Writer"),
+    (["WRITER"], "WRITER"),
+    ([" writer "], " writer "),
+    (["writer\t"], "writer\t"),
+    (["ADMIN"], "ADMIN"),
+    ([" viewer "], " viewer "),
+    (["admin", " Writer "], " Writer "),
+    (["viewer", "WRITER"], "WRITER"),
+    # The first refused entry decides the answer of a list.
+    (["WRITER", "org_admin"], "WRITER"),
+    # U+0131 upper-cases to I and lower-cases to itself.
+    (["wr\u0131ter"], "wr\u0131ter"),
+]
+
+
+@pytest.mark.parametrize(("roles", "refused"), OTHER_SPELLINGS)
+def test_a_flat_role_in_another_spelling_is_refused_and_nothing_is_saved(
+    client, monkeypatch: pytest.MonkeyPatch, roles: list[str], refused: str
+) -> None:
+    """A role is `viewer`, `writer` or `admin` as written: one entry in another case or
+    with white space around it refuses the request, whatever else the list holds."""
+    claims, claimed = _claims(monkeypatch), _name_claims(monkeypatch)
+    headers = _bearer(["org_admin"])
+    r = _mint(client, headers, ["clickgap-public"], roles=roles, name="ci-bot")
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"] == {
+        "code": "VALIDATION_FAILED",
+        "message": f"unknown role {refused!r}: a role must be viewer | writer | admin",
+    }
+    # Refused before the name is claimed.
+    assert claimed == []
+    assert claims == {} and client.saved == [] and client.audit_rows == []
+    # The name is not taken: the role as written mints under it, and claims it once.
+    r = _mint(client, headers, ["clickgap-public"], roles=["writer"], name="ci-bot")
+    assert r.status_code == 200, r.text
+    assert claims["roles"] == r.json()["roles"] == ["writer"]
+    assert len(claimed) == 1
+
+
+@pytest.mark.parametrize(
+    ("entry", "named"),
+    [
+        # An entry past 64 characters is named by its first 63 and the cut mark.
+        pytest.param("w" * 5000, "w" * 63 + "…", id="long"),
+        # A line break and a text direction mark are named by their escapes.
+        pytest.param("admin\r\n\u202e", "admin\\r\\n\\u202e", id="control-characters"),
+        pytest.param("\n" * 5000, "\\n" * 63 + "…", id="long-control-characters"),
+    ],
+)
+def test_the_refusal_names_a_role_in_at_most_64_characters_and_no_raw_control_character(
+    client, monkeypatch: pytest.MonkeyPatch, entry: str, named: str
+) -> None:
+    claims = _claims(monkeypatch)
+    r = _mint(client, _bearer(["org_admin"]), ["clickgap-public"], roles=[entry])
+    assert r.status_code == 422, r.text
+    message = r.json()["detail"]["message"]
+    assert message == f"unknown role '{named}': a role must be viewer | writer | admin"
+    assert message.isprintable()
+    assert claims == {} and client.saved == [] and client.audit_rows == []
+
+
+def test_a_refused_role_leaves_no_grant_on_a_restricted_namespace(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal comes before the grant a token gets on a restricted namespace."""
+    client.grants[(ORG, PRIV, "ops@x")] = Role.WRITER
+    claims = _claims(monkeypatch)
+    headers = _bearer(["org_admin"])
+    r = _mint(client, headers, [PRIV], roles=["WRITER"], name="ci-bot")
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["code"] == "VALIDATION_FAILED"
+    assert client.restricted == {}
+    assert claims == {} and client.saved == [] and client.audit_rows == []
+    # The role as written mints under the name, and the grant is the one it names.
+    r = _mint(client, headers, [PRIV], roles=["writer"], name="ci-bot")
+    assert r.status_code == 200, r.text
+    assert client.restricted == {PRIV: "writer"}
+
+
+@pytest.mark.parametrize("roles", [["WRITER"], [" writer "]])
+def test_a_role_in_another_spelling_beside_ns_roles_is_refused(
+    client, monkeypatch: pytest.MonkeyPatch, roles: list[str]
+) -> None:
+    """Every entry of `roles` is read, also in a body whose `ns_roles` names the roles."""
+    claims = _claims(monkeypatch)
+    headers = _bearer(["org_admin"])
+    body = {"name": "scoped", "org": ORG, "ns_roles": {"clickgap-public": "admin"}}
+    r = client.post("/v1/admin/token.mint", headers=headers, json={**body, "roles": roles})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["code"] == "VALIDATION_FAILED"
+    assert claims == {} and client.saved == [] and client.audit_rows == []
+    r = client.post("/v1/admin/token.mint", headers=headers, json=body)
+    assert r.status_code == 200, r.text
+    assert claims["ns_roles"] == {"clickgap-public": "admin"} and claims["roles"] == []
+
+
+@pytest.mark.parametrize(
+    ("roles", "role"),
+    [
+        ([" org_admin "], "org_admin"),
+        (["PLATFORM_ADMIN"], "platform_admin"),
+        (["viewer", "Org_Admin"], "org_admin"),
+        (["org_admin", "WRITER"], "org_admin"),
+        # U+0131 upper-cases to I and lower-cases to itself.
+        (["org_adm\u0131n"], "org_admin"),
+    ],
+)
+def test_an_org_wide_role_in_any_spelling_is_never_minted(
+    client, monkeypatch: pytest.MonkeyPatch, roles: list[str], role: str
+) -> None:
+    """The refusal names the role, whatever the spelling of the entry."""
+    claims = _claims(monkeypatch)
+    r = _mint(client, _bearer(["org_admin"]), ["clickgap-public"], roles=roles)
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["code"] == "AUTH_INSUFFICIENT"
+    assert r.json()["detail"]["message"] == f"{role} is never delegated"
+    assert claims == {} and client.saved == [] and client.audit_rows == []
 
 
 def test_the_audit_row_records_what_was_granted_and_the_jti(client) -> None:

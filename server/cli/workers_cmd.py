@@ -14,6 +14,7 @@ from typing import Any
 
 from server.cli._client import (
     add_client_options,
+    answered_detail,
     connect,
     detail_line,
     get_json,
@@ -77,9 +78,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             phrase = HTTPStatus(status).phrase
         except ValueError:
             phrase = ""
-        detail = out.get("detail")
-        # A string detail here is another server's page (a proxy's), never printed.
-        line = detail_line(status, phrase, None if isinstance(detail, str) else detail)
+        line = detail_line(status, phrase, answered_detail(out))
         print(f"workers.status → {line}", file=sys.stderr)
         if status == HTTPStatus.UNAUTHORIZED and not token:
             print(not_signed_in(args), file=sys.stderr)

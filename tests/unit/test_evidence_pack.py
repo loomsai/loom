@@ -335,3 +335,30 @@ def test_an_after_line_is_budgeted_and_leaves_with_its_item() -> None:
     fitted = cut_to_fit([replace(item, text="Ben: " + "word " * 300)], [""], char_budget=800)
     out = pack_evidence(fitted, char_budget=800).rendered
     assert "] Ben: word" in out and out.endswith(f"\n  {_UNSURE}") and len(out) <= 800
+
+
+_CHECKS = (
+    "Check the number 18% at 12:34 into the recording",
+    "Check the name Russia at 12:34 into the recording, it may be Rusk",
+)
+
+
+def test_a_flagged_item_whose_check_lines_pass_its_share_is_dropped_whole() -> None:
+    """Fails when a cut keeps a meeting decision's line and loses the `Check …` lines that
+    say which of its words to check against the recording."""
+    flagged = replace(_meeting("Ben: roll out in Russia at 18%"), after=_CHECKS)
+    plain = EvidenceItem("memory:ns/b", "other fact " * 20, score=-1.0)
+    checks = "\n  " + "\n  ".join(_CHECKS)
+    whole = pack_evidence([flagged, plain], char_budget=4000).rendered
+    assert f"Ben: roll out in Russia at 18%{checks}\n- [memory:ns/b]" in whole
+    dropped = 0
+    for budget in range(200, len(whole), 10):
+        fitted = cut_to_fit([flagged, plain], ["", ""], char_budget=budget)
+        out = pack_evidence(fitted, char_budget=budget).rendered
+        assert len(out) <= budget
+        if "] Ben: " in out:
+            assert checks in out, budget
+        else:
+            assert not any(check in out for check in _CHECKS), budget
+            dropped += "other fact" in out
+    assert dropped

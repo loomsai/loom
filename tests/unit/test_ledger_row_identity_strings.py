@@ -39,7 +39,7 @@ from server.transport._common import (
     ledger_identity,
 )
 from server.transport.mcp_ledger import one_refusal_row_each
-from tests.unit.nesting_transports import IDENT, probe, wire
+from tests.unit.nesting_transports import IDENT, probe, tool, wire
 
 _NOT_A_STRING: dict[str, Any] = {
     "list": ["text-canary"],
@@ -352,16 +352,24 @@ def test_the_row_of_a_refusal_over_http_holds_no_string_past_the_field_bound(
     """Fails when the row of a validation refusal stores an identity field or a
     `memory_key` of 100,000 characters: that column is unset, `args` has no `memory_key`
     entry, and the answer is the 422 that names the field the call left out. A row that
-    does not take an identity field holds nothing else of the call."""
+    does not take an identity field holds nothing else of the call. A `namespace` of that
+    length is refused for the length before the model reads the call: its row is filed
+    under the token's org and holds no other identity field."""
     op, wired, rows = env["needs"], env["wired"], env["rows"]
     body = {**IDENT, "memory_key": "k", "note": "n", field: _LONG}
     refused = wired.post(op, body)
     assert refused.status_code == 422
     detail = refused.json()["detail"]
     assert detail["code"] == "VALIDATION_FAILED"
-    assert [error["loc"] for error in detail["errors"]] == [["text"]]
     (row,) = rows
     assert (row.success, row.error_code) == (False, "VALIDATION_FAILED")
+    if field == "namespace":
+        assert detail["field"] == "namespace" and "errors" not in detail
+        assert _columns(row) == {**_UNSET, "org": "o", "memory_key": ""}
+        assert _of_the_call(row, body) == []
+        assert env["ran"] == []
+        return
+    assert [error["loc"] for error in detail["errors"]] == [["text"]]
     if field == "memory_key":
         assert _columns(row) == {**_FILED, "memory_key": ""}
         assert _of_the_call(row, body) == ["_sha256"]
@@ -401,20 +409,20 @@ def test_the_row_of_a_refusal_over_mcp_holds_no_string_past_the_field_bound(
     assert env["ran"] == []
 
 
-@pytest.mark.parametrize(
-    ("field", "code"), [("org", "ORG_MISMATCH"), ("namespace", "NAMESPACE_NOT_ACCESSIBLE")]
-)
+@pytest.mark.parametrize("field", ["org", "namespace"])
 def test_a_tenant_field_past_its_bound_is_refused_before_validation_over_mcp(
-    env: dict[str, Any], field: str, code: str
+    env: dict[str, Any], field: str
 ) -> None:
-    """Fails when an `org` or a `namespace` of 100,000 characters passes the MCP screen,
-    or when its row holds it: the row is filed under the token's org with no namespace."""
+    """Fails when an `org` or a `namespace` of 100,000 characters reaches the MCP screen,
+    or when its row holds it: the call is refused for the length, by the field's name, and
+    the row is filed under the token's org with no namespace."""
     op, wired, rows = env["needs"], env["wired"], env["rows"]
     response = wired.frames(op, {**IDENT, field: _LONG}, batch=False)
     assert response.status_code == 200, response.text
-    assert response.json()["result"]["isError"] is True
+    result = response.json()["result"]
+    assert result["isError"] is True and result["structuredContent"]["field"] == field
     (row,) = rows
-    assert (row.success, row.error_code) == (False, code)
+    assert (row.success, row.error_code) == (False, "VALIDATION_FAILED")
     assert (row.org, row.namespace) == ("o", "-")
     assert _LONG not in _columns(row).values()
     assert env["ran"] == []
@@ -424,12 +432,14 @@ def test_an_org_past_its_bound_is_filed_under_the_token_org_over_http(
     env: dict[str, Any],
 ) -> None:
     """Fails when the row of a validation refusal that names an `org` of 100,000
-    characters holds it: the row is filed under the token's org with no namespace."""
+    characters holds it: the call is refused for the length before its identity is read,
+    so the row is filed under the token's org with no namespace and no agent."""
     op, wired, rows = env["needs"], env["wired"], env["rows"]
-    assert wired.post(op, {**IDENT, "org": _LONG}).status_code == 422
+    refused = wired.post(op, {**IDENT, "org": _LONG})
+    assert refused.status_code == 422 and refused.json()["detail"]["field"] == "org"
     (row,) = rows
     assert (row.success, row.error_code) == (False, "VALIDATION_FAILED")
-    assert _columns(row) == {**_FILED, "namespace": "-", "memory_key": ""}
+    assert _columns(row) == {**_UNSET, "org": "o", "memory_key": ""}
     assert env["ran"] == []
 
 
@@ -575,17 +585,22 @@ def test_an_admitted_call_that_fails_is_filed_under_the_namespace_it_was_admitte
     env: dict[str, Any],
 ) -> None:
     """Fails when the row of a call the gate admitted, which then failed, is filed
-    outside the namespace it was admitted in: a namespace one character past the bound
-    is unset as the call sent it and filled from the scope the gate admitted."""
+    outside the namespace it was admitted in: the longest namespace a call may send, 128
+    characters, is the row's namespace as the call sent it, on both transports. The tool
+    call starts past the MCP screen, which admits a token to the namespaces it lists."""
     op, wired, rows = env["fails"], env["wired"], env["rows"]
-    admitted = "n" * (NAMESPACE_MAX_LEN + 1)
+    admitted = "n" * NAMESPACE_MAX_LEN
     body = {**IDENT, "namespace": admitted, "memory_key": "k"}
-    assert ledger_identity(op.name, body, failed=True)["namespace"] == "-"
+    assert ledger_identity(op.name, body, failed=True)["namespace"] == admitted
     assert wired.post(op, body).status_code == 500
-    (row,) = rows
-    assert (row.success, row.error_code) == (False, "INTERNAL_ERROR")
-    assert _columns(row) == {**_FILED, "namespace": admitted, "memory_key": ""}
-    assert _of_the_call(row, body) == []
+    params = {"name": tool(op), "arguments": body}
+    answer = asyncio.run(mcp_call._call_tool(1, params, auth=wired.auth))
+    assert "result" not in answer  # the handler's failure is the protocol's error
+    assert len(rows) == 2
+    # MCP files no `memory_key` column.
+    for row, key in zip(rows, ("k", ""), strict=True):
+        assert (row.success, row.error_code) == (False, "INTERNAL_ERROR")
+        assert _columns(row) == {**_FILED, "namespace": admitted, "memory_key": key}
 
 
 @pytest.mark.parametrize("transport", ["http", "mcp"])

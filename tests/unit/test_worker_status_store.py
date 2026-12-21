@@ -443,7 +443,7 @@ def test_build_row_has_every_column_and_bounds_its_text() -> None:
     assert (
         len(row["error"]) == 1000
         and len(row["detail"]) == 2000
-        and len(row["resume_cursor"]) == 512
+        and len(row["resume_cursor"]) == 4096
     )
     assert row["trigger"] == "" and row["consecutive_failures"] == 0
     assert row["statements"] == 7 and row["read_bytes"] == 1024 and row["spent_usd"] == 0.5
@@ -756,24 +756,26 @@ def test_merge_carries_namespace_and_trigger_from_the_store_row() -> None:
 
 
 def test_pass_context_namespace_hook_is_bounded_and_quiet_outside_a_pass() -> None:
-    pass_context.clear()
     pass_context.set_namespace("ignored")  # no pass bound: a debug line, never an error
     ctx = pass_context.begin("w")
-    assert ctx.namespace == ""
-    pass_context.set_namespace("n" * 1000)
-    assert len(ctx.namespace) == pass_context.MAX_NAMESPACE
-    pass_context.clear()
+    try:
+        assert ctx.namespace == ""
+        pass_context.set_namespace("n" * 1000)
+        assert len(ctx.namespace) == pass_context.MAX_NAMESPACE
+    finally:
+        pass_context.clear()
 
 
 def test_pass_context_cursor_hook_is_bounded_and_quiet_outside_a_pass() -> None:
-    pass_context.clear()
     assert pass_context.resume_cursor() == ""
     pass_context.set_cursor("ignored")  # no pass bound: a debug line, never an error
-    ctx = pass_context.begin("w", resume_cursor="x" * 1000)
-    assert len(ctx.resume_cursor) == pass_context.MAX_CURSOR
-    pass_context.set_cursor("y" * 1000)
-    assert len(ctx.cursor) == pass_context.MAX_CURSOR
-    pass_context.clear()
+    ctx = pass_context.begin("w", resume_cursor="x" * 5000)
+    try:
+        assert len(ctx.resume_cursor) == pass_context.MAX_CURSOR
+        pass_context.set_cursor("y" * 5000)
+        assert len(ctx.cursor) == pass_context.MAX_CURSOR
+    finally:
+        pass_context.clear()
 
 
 async def test_pass_summaries_read_one_plane_by_name_prefix(ch: _FakeCH) -> None:

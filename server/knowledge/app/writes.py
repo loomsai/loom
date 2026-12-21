@@ -16,11 +16,12 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal
+from itertools import islice
+from typing import TYPE_CHECKING, Any, Final, Literal
 
-from server.core import org_quota, pg
+from server.core import governance_journal, org_quota, pg
 from server.core.ch import own_write_reads
 from server.core.datetimes import naive_utc_now_ms
 from server.core.error_summary import error_summary
@@ -30,12 +31,15 @@ from server.core.errors import (
     ChecksRequiredError,
     DocumentLockedError,
     DraftLimitError,
+    HoldsUnreadableError,
+    LegalHoldError,
     OverloadedError,
     PreconditionFailedError,
     ValidationError,
 )
 from server.core.hashing import sha256_document_text as _content_sha256
 from server.core.pg_lease import PublicationPending
+from server.core.token_counter import TokenCounter
 from server.core.vectors import codes_state
 from server.embedding import get_embedder
 from server.knowledge.api.models_anchors import ConfirmResultOut, DecisionWarningOut, MarkRef
@@ -77,11 +81,16 @@ from server.knowledge.app import (
     link_targets,
     marks_confirm,
     protection,
+    screening,
     source_claims,
+    vector_reuse,
+    window_settings,
 )
 from server.knowledge.app.anchoring import AnchorOutcome
 from server.knowledge.app.document_effects import WriteContext
 from server.knowledge.app.link_targets import LinkPlan
+from server.knowledge.app.removal_audit import address_sha256
+from server.knowledge.app.vector_reuse import ReusePath
 from server.knowledge.domain import (
     access_list,
     document_review,
@@ -90,7 +99,14 @@ from server.knowledge.domain import (
     source_fields,
     write_outcome,
 )
-from server.knowledge.domain.chunking import Chunk, chunk_context, chunk_document, embedding_text
+from server.knowledge.domain.chunking import (
+    Chunk,
+    TextShape,
+    chunk_document,
+    embedding_text,
+    turn_spans,
+)
+from server.knowledge.domain.discussion import discussion_kind
 from server.knowledge.domain.document_gate import NO_NEW_TEXT, DocumentAdmission
 from server.knowledge.domain.frontmatter import Refused, merge_decisions
 from server.knowledge.domain.sources import (
@@ -104,9 +120,11 @@ from server.knowledge.domain.text_owner import owned_outside_loom
 from server.knowledge.store import chunks as knowledge_repo
 from server.knowledge.store import datasets as datasets_repo
 from server.knowledge.store import documents as documents_repo
+from server.knowledge.store import held_items
 from server.knowledge.store.pg_documents import DocumentErased, HeadMoved
 from server.memory.app.provenance import acting_actor, writer_actor
-from server.observability import audit
+from server.memory.domain.lineage import source_name_of
+from server.observability import audit, metrics
 from server.observability.otel import traced
 from server.settings import settings
 
@@ -216,14 +234,16 @@ async def _drop_own_chunks(
     its index again, and one with no index loses its partitions of the index table."""
     if isinstance(refusal, DocumentErased):  # first, and whatever the retirement does
         try:
-            await knowledge_repo.delete_versions(org, namespace, own)
+            with governance_journal.not_journalled("erasure.fence"):
+                await knowledge_repo.delete_versions(org, namespace, own)
         except Exception as e:  # noqa: BLE001 — the write's own error is the answer, not this
             log.warning("knowledge write: its erased chunks stay: %s", error_summary(e))
         await chunk_writes.reset_after_erasure(org, namespace)
     try:
-        await knowledge_repo.retire_versions(
-            org, namespace, own, embedding_models=[embedding_model], when=now
-        )
+        with governance_journal.not_journalled("knowledge.reingest"):
+            await knowledge_repo.retire_versions(
+                org, namespace, own, embedding_models=[embedding_model], when=now
+            )
     except Exception as e:  # noqa: BLE001 — the write's own error is the answer, not this one
         log.warning(
             "knowledge write: its unpublished chunks of %d sources stay: %s",
@@ -255,7 +275,9 @@ async def _retire_orphans(
     cut = time.time_ns() - int(age_s * 1_000_000_000)
     old = await knowledge_repo.count_active_by_uri(org, namespace, source_uris, before_version=cut)
     if old:
-        await knowledge_repo.mark_docs_superseded(org, namespace, dict.fromkeys(old, cut), when=now)
+        with governance_journal.not_journalled("knowledge.reingest"):
+            superseded = dict.fromkeys(old, cut)
+            await knowledge_repo.mark_docs_superseded(org, namespace, superseded, when=now)
     return old
 
 
@@ -382,6 +404,23 @@ def _original_of(prior: DocumentRow | None, author: dict[str, str]) -> DocumentR
     return prior
 
 
+def _original_names(
+    body: KnowledgeAddInput | _KnowledgeBulkEntry, carried: DocumentRow | None
+) -> tuple[str, str]:
+    """The media type and file name a version of `body` stores for its original: the sent
+    ones, and with no fresh bytes each one left empty taken from the original it carries
+    from `carried` (`_original_of`), when that one is served. A bulk entry sends none."""
+    if not isinstance(body, KnowledgeAddInput):
+        media, name = "", ""
+    else:
+        media, name = (body.blob_content_type or "").strip(), body.original_filename or ""
+        if body.original_bytes_b64:
+            return media, name
+    if carried is None or not documents_repo.serves_original(carried):
+        return media, name
+    return media or carried.blob_content_type or "", name or carried.original_filename or ""
+
+
 async def _resolve_blob(
     input: KnowledgeAddInput, prior: DocumentRow | None, *, uploader: str
 ) -> tuple[str, int, str, str]:
@@ -393,13 +432,9 @@ async def _resolve_blob(
     and an erased one's is gone (carrying it would answer 410 or be residue).
     `uploader` is the writing user's id (`authorship`), recorded with fresh
     bytes. Returns (blob_path, blob_size, blob_content_type, original_filename)."""
-    from server.knowledge.store.documents import serves_original
-
     blob_path = ""
     blob_size = 0
-    blob_content_type = (input.blob_content_type or "").strip()
-    original_filename = input.original_filename or ""
-
+    blob_content_type, original_filename = _original_names(input, prior)
     if input.original_bytes_b64:
         try:
             raw = base64.b64decode(input.original_bytes_b64, validate=True)
@@ -409,52 +444,104 @@ async def _resolve_blob(
 
         blob_path = await blobs.put(input.org, input.namespace, raw, uploader=uploader)
         blob_size = len(raw)
-    elif prior is not None and serves_original(prior):
+    elif prior is not None and documents_repo.serves_original(prior):
         blob_path = prior.blob_path
         blob_size = prior.blob_size or 0
-        blob_content_type = blob_content_type or (prior.blob_content_type or "")
-        original_filename = original_filename or (prior.original_filename or "")
     return blob_path, blob_size, blob_content_type, original_filename
 
 
-async def _embed_inline_batch(embedder: Embedder, contents: list[str]) -> list[list[float]]:
-    """One upstream call for all of a document's chunks."""
-    return await embedder.embed_many(contents) if contents else []
+def embedding_texts(chunks: Sequence[Chunk]) -> list[str]:
+    """Each chunk's embedding input: its context (stored on its row, the one its window was
+    counted with), then its text, which stays unchanged so search snippets read
+    naturally."""
+    return [embedding_text(c.context, c.text) for c in chunks]
 
 
-def chunk_contexts(chunks: list[Chunk], title: str, description: str) -> list[str]:
-    """Each chunk's context (`chunk_context`): stored on its row and embedded before its
-    text, which stays unchanged so search snippets read naturally."""
-    return [chunk_context(title, description, c.breadcrumb) for c in chunks]
+_NO_SHAPE: TextShape = TextShape()
 
 
-def embedding_texts(chunks: list[Chunk], contexts: list[str]) -> list[str]:
-    return [embedding_text(ctx, c.text) for c, ctx in zip(chunks, contexts, strict=True)]
+def shape_of(
+    body: KnowledgeAddInput | _KnowledgeBulkEntry,
+    carried: DocumentRow | None,
+    turn_map: TurnMap | None = None,
+) -> TextShape:
+    """The shape a write of `body` windows by, as `window_settings.stored_shape` reads the
+    version it stores: its title and description, the media type and file name it stores
+    for its original (`_original_names`, `carried` the row whose original it carries),
+    else its source_uri for a name, the discussion kind of its metadata, and the turns of
+    `turn_map`, the map of its text, which its windows snap to."""
+    media, name = _original_names(body, carried)
+    return TextShape(
+        title=body.title,
+        description=body.description,
+        mime_type=media,
+        name=name or body.source_uri,
+        kind=discussion_kind(body.metadata),
+        turns=turn_spans(turn_map),
+    )
 
 
 def chunk_text(
-    content: str, *, what: str = "the content", marks: hidden_text.HiddenMarks | None = None
+    content: str,
+    *,
+    what: str = "the content",
+    marks: hidden_text.HiddenMarks | None = None,
+    shape: TextShape = _NO_SHAPE,
+    counter: TokenCounter | None = None,
 ) -> list[Chunk]:
-    """Chunk a document at the configured size and stride, each passage of `marks` (the
-    text's hidden passages) apart. Empty content is one empty chunk.
+    """Chunk a document into the windows of its content class (`content_class`) in the
+    tokens of `counter`, the serving embedder by default, with `shape`'s title and
+    description in each chunk's context, each passage of `marks` (the text's hidden
+    passages) apart, and the windows snapped to whole turns of `shape.turns` (a chat's or
+    a transcript's turn spans). Empty content is one empty chunk. Counting is CPU work: an
+    async caller uses `plan_text`.
     More chunks than `knowledge_ingest_max_chunks` refuse the write (422, reason
     `too_large`, the message naming `what`) before anything is embedded or stored, as the
-    ingest job refuses them."""
-    size = settings.knowledge_chunk_size
-    # The two are set one at a time: a step past the window would skip text unindexed.
-    stride = min(settings.knowledge_chunk_stride, size)
+    ingest job refuses them; planning stops at the first chunk past the cap."""
+    spec = window_settings.window_spec(content, shape, counter or get_embedder())
     apart = marks.ranges() if marks is not None else ()
-    chunks = chunk_document(content, size=size, stride=stride, apart=apart)
     cap = settings.knowledge_ingest_max_chunks
+    chunks = chunk_document(content, spec=spec, apart=apart, turns=shape.turns, max_chunks=cap)
     if len(chunks) > cap:
         raise ValidationError(
-            f"{what} makes {len(chunks)} chunks, more than the {cap} one source may "
-            "hold (knowledge_ingest_max_chunks); split it into several sources",
+            f"{what} makes more than the {cap} chunks one source may hold "
+            "(knowledge_ingest_max_chunks); split it into several sources",
             reason="too_large",
-            chunks=len(chunks),
             limit=cap,
         )
     return chunks
+
+
+async def plan_text(
+    content: str,
+    *,
+    what: str = "the content",
+    marks: hidden_text.HiddenMarks | None = None,
+    shape: TextShape = _NO_SHAPE,
+    counter: TokenCounter | None = None,
+) -> list[Chunk]:
+    """`chunk_text` in a worker thread: counting a large text's tokens must not hold the
+    event loop. A caller that embeds the chunks passes its embedder as `counter`, so they
+    are counted by the one that embeds them."""
+    return await asyncio.to_thread(
+        chunk_text, content, what=what, marks=marks, shape=shape, counter=counter
+    )
+
+
+def rewrite_plan(
+    body: KnowledgeAddInput, head: DocumentRow, turn_map: TurnMap | None, counter: TokenCounter
+) -> list[Chunk]:
+    """The windows a write of `body`, `head`'s own text sent again (`loom rechunk`), cuts,
+    as `prepare_text` plans them: with the media type and file name of `head`'s original,
+    the hidden passages the same text keeps (`_marks`), and `turn_map`, the map
+    `discussion_writes.carried_maps` carries. A plan equal to the live chunks' embedding
+    inputs means the write would change nothing. CPU work, as `chunk_text`."""
+    return chunk_text(
+        body.content,
+        marks=_marks(None, head, body.content),
+        shape=shape_of(body, head, turn_map),
+        counter=counter,
+    )
 
 
 async def _storable_and_admitted(
@@ -488,12 +575,72 @@ async def _duplicate_of(input: KnowledgeUpsertInput) -> str:
 
 
 def _marks(
-    hidden: hidden_text.HiddenMarks | None, head: DocumentRow | None, content: str
+    hidden: hidden_text.HiddenMarks | None,
+    head: DocumentRow | None,
+    content: str,
+    screened: screening.Screened | None = None,
 ) -> hidden_text.HiddenMarks | None:
     """The hidden passages a write of `content` over `head` stores: those its extraction
     marked (`hidden`, the source sync's), else the head's when the text is the same, so
-    a reindex, a rechunk or a sync that sends the text again keeps them hidden."""
-    return hidden if hidden is not None else hidden_text.carried(head, content)
+    a reindex, a rechunk or a sync that sends the text again keeps them hidden; with the
+    screen's (`screened`: comments, hidden elements, held placeholders) in place of the
+    ones the screen made before."""
+    base = hidden if hidden is not None else hidden_text.carried(head, content)
+    return screening.combined(base, screened.spans, content) if screened is not None else base
+
+
+def _held_chunks(chunk_marks: Sequence[hidden_text.ChunkMark] | None) -> frozenset[int]:
+    """The indexes of the chunks that hold a held value's placeholder: never embedded."""
+    return frozenset(i for i, m in enumerate(chunk_marks or ()) if m.reason == hidden_text.HELD)
+
+
+async def screened_body[B: (KnowledgeAddInput, KnowledgeUpsertInput)](
+    body: B, policy: screening.ScreenPolicy | None = None
+) -> tuple[B, screening.Screened]:
+    """`body` with its text, title and description as the screen stores them
+    (`screening.screen_text`, under `policy`, else the deployment default). A body whose
+    text was masked, held or lost a link's signature sends no original: its bytes still
+    hold what the text no longer does. SecretRefusedError (422) when the policy refuses."""
+    s = await screening.screen_text(
+        org=body.org,
+        namespace=body.namespace,
+        source_uri=body.source_uri,
+        content=body.content,
+        title=body.title,
+        description=body.description,
+        policy=policy,
+    )
+    update: dict[str, Any] = {"content": s.content, "title": s.title, "description": s.description}
+    if s.drop_original:
+        update |= {"original_bytes_b64": None, "original_filename": "", "blob_content_type": ""}
+    return body.model_copy(update=update), s
+
+
+async def _held_rows(
+    s: screening.Screened | None,
+    *,
+    org: str,
+    namespace: str,
+    source_uri: str,
+    revision: int,
+    chunks: Sequence[Chunk],
+    author: Mapping[str, str],
+    actor: str,
+    at: datetime,
+) -> list[dict[str, Any]]:
+    """The held rows a write's text describes (`screening.held_rows`), placed in its
+    windows. Inserted before the document row lands."""
+    return await screening.held_rows(
+        s,
+        org=org,
+        namespace=namespace,
+        source_uri=source_uri,
+        revision=revision,
+        chunk_of=held_items.chunk_in(chunks),
+        author=author,
+        actor=actor,
+        at=at,
+    )
 
 
 def _chunk_marks(
@@ -581,7 +728,8 @@ def settle_text(
     """`write_outcome.settle` for writing `body` over `head` as `stamp`: `unchanged` only
     for a guarded write or one that sends `derived_from` or `replaces` (its list still
     applies), since an unguarded one that sends the text the document holds means to store
-    it again (a reindex, a rechunk, a new embedding)."""
+    it again (a reindex, a rechunk): a window whose embedding input is unchanged keeps its
+    stored vector, so only a new embedding model embeds it again."""
     # `replaces: []` counts: it ends the links the document's field declares.
     sends_link_fields = body.derived_from is not None or body.replaces is not None
     decides = body.expected_revision is not None or sends_link_fields
@@ -606,20 +754,54 @@ async def _settled_after_head_moved(
 
 @dataclass(frozen=True)
 class _Embedded:
-    """A text's chunks, each one's context and their vectors."""
+    """A text's chunks and their vectors."""
 
     chunks: list[Chunk]
-    contexts: list[str]
     vectors: list[list[float]]
 
 
 async def _embedded(
-    embedder: Embedder, chunks: list[Chunk], title: str, description: str
+    embedder: Embedder,
+    chunks: list[Chunk],
+    *,
+    org: str,
+    namespace: str,
+    source_uris: Sequence[str],
+    copies_of: Sequence[str],
+    path: ReusePath,
+    reuse: bool = True,
+    held: frozenset[int] = frozenset(),
 ) -> _Embedded:
-    contexts = chunk_contexts(chunks, title, description)
-    with traced("embed.chunks", model=embedder.model_name, chunk_count=len(chunks)):
-        vectors = await _embed_inline_batch(embedder, embedding_texts(chunks, contexts))
-    return _Embedded(chunks, contexts, vectors)
+    """A document's chunks and their vectors, in one upstream call for the windows whose
+    stored vector is not reused (`vector_reuse.embed_reusing`, which reads `source_uris`
+    and, in a mirror, the other sources' copies of `copies_of` first). Each window fits
+    the embedder's limit by its own count, so none is cut; one past it is refused (422).
+    The chunks of `held` (indexes) hold a held value's placeholder: none is embedded, and
+    each takes an empty vector."""
+    sent = [c for i, c in enumerate(chunks) if i not in held]
+    with traced("embed.chunks", model=embedder.model_name, chunk_count=len(sent)):
+        got = await vector_reuse.embed_reusing(
+            org,
+            namespace,
+            embedder,
+            embedding_texts(sent),
+            source_uris=source_uris,
+            copies_of=copies_of,
+            path=path,
+            reuse=reuse,
+        )
+    return _Embedded(chunks, with_held(got.vectors, len(chunks), held))
+
+
+def with_held(
+    vectors: Sequence[list[float]], count: int, held: frozenset[int] | set[int]
+) -> list[list[float]]:
+    """The vectors of the chunks not `held`, in order, with an empty one at each held
+    index, `count` in all."""
+    if not held:
+        return list(vectors)
+    got = iter(vectors)
+    return [[] if i in held else next(got) for i in range(count)]
 
 
 def _version_rows(
@@ -637,11 +819,15 @@ def _version_rows(
     access_json: str = "",
     marks: hidden_text.HiddenMarks | None = None,
     published_by: str = "",
+    sticky: Mapping[str, Any] | None = None,
+    tag_runs: int = 0,
 ) -> tuple[DocumentInsertRow, list[ChunkInsertRow]]:
     """One document version's row over `prior` (None for a new address) and its chunk
     rows, which all record the version, the plan's revision and its author, and the
     text's hidden passages (`marks`); the row keeps the write's change note and the
-    person who published it from a draft."""
+    person who published it from a draft. `sticky`: the sticky columns the row stores
+    in place of `prior`'s (`_moved_settings`). `tag_runs`: the tag-character runs the
+    screen removed, which each chunk counts among its document's hidden spans."""
     metadata = json.dumps(body.metadata, sort_keys=True)
     blob_path, blob_size, blob_content_type, original_filename = original
     # The builder sets every loom.documents column, content_sha256 included so
@@ -670,6 +856,7 @@ def _version_rows(
         hidden_json=marks.json() if marks is not None else "",
         change_note=body.change_note,
         published_by=published_by,
+        **(sticky or {}),
     )
     chunk_rows = knowledge_repo.build_chunk_rows(
         org=org,
@@ -677,7 +864,7 @@ def _version_rows(
         source_uri=body.source_uri,
         title=body.title,
         chunks=text.chunks,
-        contexts=text.contexts,
+        contexts=[c.context for c in text.chunks],
         embeddings=text.vectors,
         tags=body.tags,
         metadata=metadata,
@@ -689,8 +876,15 @@ def _version_rows(
         now=now,
         author=plan.author,
         hidden=_chunk_marks(marks, text.chunks, prior),
+        hidden_spans=_hidden_count(marks, prior) + tag_runs,
     )
     return doc_row, chunk_rows
+
+
+def _hidden_count(marks: hidden_text.HiddenMarks | None, prior: DocumentRow | None) -> int:
+    """The passages of `marks` default reads leave out of the text over `prior`."""
+    visible = prior.hidden_visible if prior is not None else ()
+    return sum(hidden_text.excluded(sp, visible) for sp in marks.spans) if marks else 0
 
 
 @dataclass(frozen=True)
@@ -740,6 +934,15 @@ class PreparedText:
     links: LinkPlan | None = None
     # A person's publish of an agent's draft; None for any other write.
     publish: DraftPublish | None = None
+    # False for a speaker erasure's rewrite: the head's original bytes, which hold the
+    # removed turns, do not carry to the new version.
+    carry_original: bool = True
+    # The turn map the windows snap to: the caller's, or the prior's carried over its own
+    # text (`discussion_writes.carried_map`); None for none.
+    turn_map: TurnMap | None = None
+    # What the screen made of the write's text (`screened_body`); None for a write that
+    # is not screened here.
+    screened: screening.Screened | None = None
 
 
 @dataclass(frozen=True)
@@ -766,6 +969,11 @@ async def prepare_text(
     hidden: hidden_text.HiddenMarks | None = None,
     links: LinkPlan | None = None,
     publish: DraftPublish | None = None,
+    carry_original: bool = True,
+    turn_map: TurnMap | None = None,
+    embed_path: ReusePath = "upsert",
+    reuse_vectors: bool = True,
+    screened: screening.Screened | None = None,
 ) -> PreparedText | write_outcome.Settled:
     """What a text write does before its source's claim, and takes none for: it reads the
     source (the read under the claim decides; this one refuses early), judges the write
@@ -777,8 +985,13 @@ async def prepare_text(
     (`write_outcome.Settled`, nothing embedded), refuses a row the store cannot hold,
     text a required regression suite holds (409 `CHECKS_REQUIRED`) and a source past the
     org's documents limit, then stores the original's new bytes (inside `commit_guard`)
-    and chunks and embeds the text. A write judged a draft is checked as storable and
-    goes no further. A refusal stores nothing."""
+    and chunks and embeds the text, its windows snapped to the turns of `turn_map`, or of
+    the prior's map when the write stores the prior's own discussion text again, as the
+    write path `embed_path` and reusing stored vectors unless `reuse_vectors` is false
+    (`vector_reuse.embed_reusing`). A write judged a draft is checked as storable and goes
+    no further. A refusal stores nothing. `screened`: what the screen made of `body`, whose
+    text it is (`screened_body`): its hidden spans join the marks, and a chunk that holds a
+    held value's placeholder is not embedded."""
     # not served: a write's prior row; the write serves no text
     embedder = get_embedder()
     await codes_state.refuse_width("chunks", embedder.dim)
@@ -799,21 +1012,45 @@ async def prepare_text(
     if settled := settle_text(body, prior, stamp, fresh_sha):
         return settled
     if verdict == "draft":
-        return _prepared_draft(body, route, review_route, stamp, prior, plan, embedder, links)
+        return _prepared_draft(
+            body, route, review_route, stamp, prior, plan, embedder, links, screened
+        )
     # Refused or held before anything is written, the original's bytes included.
     admission = await _storable_and_admitted(body, plan.author)
     await org_quota.refuse(body.org, org_quota.DOCUMENTS, documents_repo.new_source(prior))
+    carried = _original_of(prior, plan.author) if carry_original else None
+    if turn_map is None:  # the prior's own text again keeps its turns, and so its windows
+        turn_map = await discussion_writes.carried_map(prior, body.content, body.metadata)
+    marks = _marks(hidden, prior, body.content, screened)
     with traced("chunk.text", content_len=len(body.content)):
-        chunks = chunk_text(body.content, marks=_marks(hidden, prior, body.content))
+        chunks = await plan_text(
+            body.content,
+            marks=marks,
+            shape=shape_of(body, carried, turn_map),
+            counter=embedder,
+        )
     # New bytes are stored now, content-addressed; without them the prior's original
     # carries forward, so a metadata-only edit keeps the user's download.
     async with commit_guard() if commit_guard is not None else nullcontext():
         original = await _resolve_blob(
             body,
-            _original_of(prior, plan.author),
+            carried,
             uploader=stamp["user_id"],  # the writer's, even when the document keeps its author
         )
-    text = await _embedded(embedder, chunks, body.title, body.description)
+    # Only a live document's address holds chunks to reuse; a new one would cost a read.
+    # In a mirror, the other sources' copies of the item are read whether or not this
+    # address holds a live document.
+    text = await _embedded(
+        embedder,
+        chunks,
+        org=body.org,
+        namespace=body.namespace,
+        source_uris=[body.source_uri] if _live_id(prior) else [],
+        copies_of=[body.source_uri],
+        path=embed_path,
+        reuse=reuse_vectors,
+        held=_held_chunks(_chunk_marks(marks, chunks, prior)),
+    )
     return PreparedText(
         route=route,
         review_route=review_route,
@@ -831,6 +1068,9 @@ async def prepare_text(
         hidden=hidden,
         links=links,
         publish=publish,
+        carry_original=carry_original,
+        turn_map=turn_map,
+        screened=screened,
     )
 
 
@@ -878,6 +1118,7 @@ def _prepared_draft(
     plan: _Plan,
     embedder: Embedder,
     links: LinkPlan | None,
+    screened: screening.Screened | None,
 ) -> PreparedText:
     """A write judged a draft before its claim: storable, and neither admitted, chunked
     nor embedded; its `links` judged again under the claim."""
@@ -906,16 +1147,20 @@ def _prepared_draft(
         access_json="",
         now=datetime.now(UTC).replace(tzinfo=None),
         links=links,
+        screened=screened,
     )
 
 
-def proposal_of(body: KnowledgeAddInput | _KnowledgeBulkEntry) -> drafts.Proposal:
-    """What a write held as a draft proposes, its link fields as sent."""
+def proposal_of(
+    body: KnowledgeAddInput | _KnowledgeBulkEntry, screened: screening.Screened | None = None
+) -> drafts.Proposal:
+    """What a write held as a draft proposes, its link fields as sent; with `screened`, the
+    screen of its text, each value held there masked (`screening.draft_text`)."""
     sources = body.derived_from
     return drafts.Proposal(
         title=body.title,
         description=body.description,
-        content=body.content,
+        content=screening.draft_text(screened) if screened is not None else body.content,
         tags=tuple(body.tags),
         metadata=json.dumps(body.metadata, sort_keys=True),
         change_note=body.change_note,
@@ -968,6 +1213,30 @@ async def _building_on_draft[B: KnowledgeAddInput](body: B, stamp: Mapping[str, 
     return body.model_copy(update=kept.get(body.source_uri, {}))
 
 
+def _moved_settings(moved_from: DocumentRow | None, head: DocumentRow | None) -> dict[str, Any]:
+    """The sticky columns a write over `head`, which is not live, takes from
+    `moved_from`, the live document it replaces under another address: every one of
+    them as stored, with the protection a deleted document keeps at the address when
+    `moved_from` holds none (`protection.kept`). Empty for a write that replaces no
+    document."""
+    if moved_from is None:
+        return {}
+    carried = {c: getattr(moved_from, c) for c in documents_repo.STICKY_COLUMNS}
+    return {**carried, **protection.kept(moved_from, head)}
+
+
+async def _replaced_now(org: str, ns: str, moved_from: DocumentRow | None) -> DocumentRow | None:
+    """`moved_from`, the live document a write replaces under another address, as the
+    store holds it once the write has its claim: its address read again in the write's
+    org and namespace, as an own write. None when the address holds no live document
+    by then, or one of another writer than the row the caller read."""
+    if moved_from is None:
+        return None
+    # not served: the settings of the document a write replaces
+    now = await documents_repo.get_one(org, ns, moved_from.source_uri, own_write=True)
+    return now if now is not None and now.actor == moved_from.actor else None
+
+
 def _rules_changed(namespace: str) -> OverloadedError:
     """503 `rules_changed`: a write judged a draft before it embedded and publish under
     its claim has no embedding to store; a retry embeds."""
@@ -984,13 +1253,15 @@ async def commit_text(
     read_version: int | None = None,
     commit_guard: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     turn_map: TurnMap | None = None,
+    moved_from: DocumentRow | None = None,
 ) -> CommitResult | write_outcome.Settled | drafts.DraftStored:
-    """What a text write does inside its source's claim, which its caller holds (this
-    takes none): it reads the source's head again, refuses a head that is not
-    `read_version` (HeadMoved, 409), judges the write again over that head and the
-    documents its `replaces` names (`_verdict`, first, as `prepare_text` does), plans and
-    settles it again over a head that moved since `prepare_text` read it (a guarded write
-    stores nothing when it is `unchanged` or a `conflict` there). A write judged a `draft`
+    """What a text write does inside its source's claim, which its caller holds beside
+    the claim of `moved_from`'s address (this takes none): it reads the source's head
+    again, refuses a head that is not `read_version` (HeadMoved, 409), judges the write
+    again over that head and the documents its `replaces` names (`_verdict`, first, as
+    `prepare_text` does), plans and settles it again over a head that moved since
+    `prepare_text` read it (a guarded write stores nothing when it is `unchanged` or a
+    `conflict` there). A write judged a `draft`
     is held for a person (`drafts.store_draft`, `unchanged` when the head holds it), and a
     publish without the embedding of an earlier draft verdict is 503 `rules_changed`;
     any other stores the chunks and the document row over that head, so the write lands
@@ -998,8 +1269,14 @@ async def commit_text(
     refused (HeadMoved) is a `conflict`. A draft's publish (`p.publish`) records the
     person as its publisher and anchors and closes as the draft's dry run did. Once the
     row is in, `turn_map` is written at the revision it landed as; without one, a write
-    of a discussion head's own text carries the head's map
-    (`discussion_writes.carried_maps`)."""
+    of a discussion head's own text carries the head's map: the one `prepare_text` read
+    for the prior when the head is the prior, else the head's, read again here
+    (`discussion_writes.carried_map`). `moved_from`, the live document the write
+    replaces under another address, is read again here for a row stored over a head
+    that is not live (`_replaced_now`): the row takes the sticky columns that document
+    holds now (`_moved_settings`) and names it as the document it is built from, and
+    takes none when it is no longer a live document of the same writer. A live head
+    keeps its own, and nothing is read."""
     body = p.body
     org, ns, uri = body.org, body.namespace, body.source_uri
     heads = await source_claims.heads_under_claim(org, ns, {uri: p.prior})
@@ -1016,7 +1293,9 @@ async def commit_text(
             return settled
         if not body.original_bytes_b64:  # the columns carried from the head, no I/O
             original = await _resolve_blob(
-                body, _original_of(head, plan.author), uploader=p.stamp["user_id"]
+                body,
+                _original_of(head, plan.author) if p.carry_original else None,
+                uploader=p.stamp["user_id"],
             )
     if verdict == "draft":
         return await drafts.store_draft(
@@ -1025,11 +1304,12 @@ async def commit_text(
             source_uri=uri,
             prior=head,
             stamp=p.stamp,
-            proposal=proposal_of(body),
+            proposal=proposal_of(body, p.screened),
             at=naive_utc_now_ms(),
         )
     if p.text is None or p.admission is None:
         raise _rules_changed(ns)
+    replaced = None if _live_id(head) else await _replaced_now(org, ns, moved_from)
     doc_row, chunk_rows = _version_rows(
         org,
         ns,
@@ -1044,21 +1324,53 @@ async def commit_text(
         embedder=p.embedder,
         now=p.now,
         access_json=p.access_json,
-        marks=_marks(p.hidden, head, body.content),
+        marks=_marks(p.hidden, head, body.content, p.screened),
         published_by=p.publish.published_by if p.publish is not None else "",
+        sticky=_moved_settings(replaced, head),
+        tag_runs=p.screened.tag_runs if p.screened is not None else 0,
     )
     if turn_map is None:  # the same text at the next revision keeps the head's turns
-        turn_map = (await discussion_writes.carried_maps([(head, doc_row)])).get(uri)
+        turn_map = (
+            await discussion_writes.carried_map(head, body.content, body.metadata)
+            if uri in heads.moved
+            else p.turn_map
+        )
+    held = await screening.held_write(
+        await _held_rows(
+            p.screened,
+            org=org,
+            namespace=ns,
+            source_uri=uri,
+            revision=plan.revision,
+            chunks=p.text.chunks,
+            author=plan.author,
+            actor=p.stamp["actor"],
+            at=p.now,
+        )
+    )
     try:
-        await _store_text(p, p.admission, doc_row, chunk_rows, head, commit_guard)
+        await _store_text(
+            p,
+            p.admission,
+            doc_row,
+            chunk_rows,
+            head,
+            commit_guard,
+            built_from=_live_id(replaced or head),
+            held=held,
+        )
     except HeadMoved:  # `_store_text` dropped its chunks
         if body.expected_revision is None:
             raise
         return await _settled_after_head_moved(org, ns, uri)
     except (PublicationPending, documents_repo.OlderNotRetired):  # the row is in
+        metrics.record_knowledge_windows(p.text.chunks[0].content_class, len(p.text.chunks))
         await discussion_writes.record_turn_map(doc_row, turn_map)
+        await screening.after_stored(org, ns, {uri: (p.screened, head)})
         raise
+    metrics.record_knowledge_windows(p.text.chunks[0].content_class, len(p.text.chunks))
     await discussion_writes.record_turn_map(doc_row, turn_map)
+    await screening.after_stored(org, ns, {uri: (p.screened, head)})
     if p.hidden is not None:  # an extraction's or a bundle's, not the head's kept again
         hidden_reads.count_marked(p.hidden.spans, head.hidden_visible if head else ())
     anchors = await document_effects.after_publish(_stored_context(p, doc_row, head))
@@ -1122,17 +1434,24 @@ async def _store_text(
     chunk_rows: list[ChunkInsertRow],
     head: DocumentRow | None,
     commit_guard: Callable[[], AbstractAsyncContextManager[None]] | None,
+    *,
+    built_from: str,
+    held: screening.HeldWrite = screening.NO_HELD,
 ) -> None:
-    """The new version's chunks first, then its document row over `head`, and only then
-    the older versions' chunks retired: a store that fails or is busy leaves the current
-    version searchable, not its chunks retired with no new version. The chunks of a row
-    that did not land go before the error answers."""
+    """The new version's chunks and `held` rows first, then its document row over `head`,
+    and only then the older versions' chunks retired: a store that fails or is busy leaves
+    the current version searchable, not its chunks retired with no new version. The
+    chunks of a row that did not land go before the error answers, and its held rows are
+    taken back (`HeldWrite.undo`). `built_from`: the `doc_id` of the live document the row
+    carries columns from, '' for none."""
     body = p.body
     try:
         async with commit_guard() if commit_guard is not None else nullcontext():
             # Inside the cleanup: a chunk insert that timed out may land later.
             with traced("ch.insert.chunks", table="loom.chunks", chunk_count=len(chunk_rows)):
                 await chunk_writes.insert_chunks(chunk_rows)
+            # Before the document row: a person's list of held values joins on its revision.
+            await held.insert()
             with traced("ch.insert.documents", table="loom.documents"):
                 await documents_repo.insert_one(
                     doc_row,
@@ -1143,7 +1462,7 @@ async def _store_text(
                     # An address serves one document: an add replaces the one it
                     # holds, as an upsert does.
                     retire_older=True,
-                    built_from=_live_id(head),
+                    built_from=built_from,
                     chunked=True,
                 )
     except BaseException as e:  # re-raised: the chunks of a write that did not land go first
@@ -1159,6 +1478,7 @@ async def _store_text(
                     p.embedder.model_name,
                 )
             )
+            await asyncio.shield(held.undo())
         raise
 
 
@@ -1216,6 +1536,19 @@ async def _rebuild(
     return _Rebuilt(settled, await document_effects.after_publish(ctx))
 
 
+def _claim_of(
+    body: KnowledgeAddInput, moved_from: DocumentRow | None
+) -> AbstractAsyncContextManager[None]:
+    """The claim a text write of `body` holds: its source's, and with it the address of
+    `moved_from`, the live document it replaces under another address. 503 `source_busy`
+    when another write holds either past the wait; nothing is written then."""
+    if moved_from is None:
+        return source_claims.holding_source(body.org, body.namespace, body.source_uri)
+    return source_claims.holding_sources(
+        body.org, body.namespace, [body.source_uri, moved_from.source_uri]
+    )
+
+
 async def _commit_or_rebuild(
     p: PreparedText | write_outcome.Settled,
     body: KnowledgeAddInput,
@@ -1227,18 +1560,25 @@ async def _commit_or_rebuild(
     read_version: int | None = None,
     commit_guard: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     turn_map: TurnMap | None = None,
+    moved_from: DocumentRow | None = None,
 ) -> CommitResult | write_outcome.Settled | _Rebuilt | drafts.DraftStored:
     """`commit_text` under the source's claim, and a write that settles `unchanged` with
     links rebuilt there, judged as `review_route` ('': `route`); any other settled write
-    takes no claim."""
+    takes no claim. A write that names `moved_from` holds that document's address with
+    its own as one claim: it reads the document there and stores its sticky columns, so
+    a user erasure that rewrote a name at that address waits for this write too."""
     if isinstance(p, write_outcome.Settled) and not _rebuilds(p, links):
         return p
-    async with source_claims.holding_source(body.org, body.namespace, body.source_uri):
+    async with _claim_of(body, moved_from):
         r = (
             p
             if isinstance(p, write_outcome.Settled)
             else await commit_text(
-                p, read_version=read_version, commit_guard=commit_guard, turn_map=turn_map
+                p,
+                read_version=read_version,
+                commit_guard=commit_guard,
+                turn_map=turn_map,
+                moved_from=moved_from,
             )
         )
         if links is not None and _rebuilds(r, links):
@@ -1364,6 +1704,22 @@ async def _drafted[A: (KnowledgeAddOutput, KnowledgeUpsertOutput)](
     )
 
 
+def _upsert_stamp(
+    input: KnowledgeUpsertInput, stamp: dict[str, str] | None, *, author: str, drafted_by: str
+) -> tuple[KnowledgeUpsertInput, dict[str, str]]:
+    """The authorship an upsert stores: `stamp`, else the caller's, with the drafter's agent,
+    and for a source worker's turn the sync worker's actor and the subject in its metadata."""
+    stamp = dict(stamp) if stamp is not None else authorship(input)
+    if drafted_by:
+        stamp["agent"] = drafted_by
+    if author:
+        stamp["actor"] = SYNC_WORKER_ACTOR
+        input = input.model_copy(
+            update={"metadata": {**input.metadata, "source_worker_subject": author}}
+        )
+    return input, stamp
+
+
 async def handle_knowledge_upsert(
     input: KnowledgeUpsertInput,
     *,
@@ -1376,6 +1732,14 @@ async def handle_knowledge_upsert(
     hidden: hidden_text.HiddenMarks | None = None,
     turn_map: TurnMap | None = None,
     drafted_by: str = "",
+    stamp: dict[str, str] | None = None,
+    carry_original: bool = True,
+    moved_from: DocumentRow | None = None,
+    embed_path: ReusePath = "upsert",
+    reuse_vectors: bool = True,
+    screen_policy: screening.ScreenPolicy | None = None,
+    screened: screening.Screened | None = None,
+    rewrite: bool = False,
 ) -> KnowledgeUpsertOutput:
     """Insert new chunks for `source_uri`; soft-supersede prior chunks.
 
@@ -1421,24 +1785,64 @@ async def handle_knowledge_upsert(
     the text is the same. Never a field of the op.
 
     `turn_map`: the turn map of a meeting or chat item the source sync writes
-    (`discussion_writes.write_item`), stored after the row at the revision it lands as;
-    None carries the head's when the text is the same. Never a field of the op.
+    (`discussion_writes.write_item`), which its windows snap to, stored after the row at
+    the revision it lands as; None carries the head's when the text is the same. Never a
+    field of the op.
 
     `drafted_by`: the agent an in-process drafter stamps on what it writes
     (`drafts.CODE_DRAFT_AGENT` for `code_drafts.write_code_draft`), whatever the token's
     agent; the actor stays the caller's. Never a field of the op, so no request sets it.
+
+    `stamp`: the authorship an in-process rewrite stores (a speaker erasure's rewrite keeps
+    the head's identity and writes as `process:erasure`); None stamps the caller's
+    (`authorship`). Never a field of the op, and refused beside `author`.
+
+    `carry_original`: false for a speaker erasure's rewrite, whose new version serves no
+    original download (the head's bytes hold the removed turns). Never a field of the op.
+
+    `moved_from`: the live document of the same org and namespace this write replaces
+    under another address, for the repository documents leg to pass: the write holds
+    that address with its own as one claim (503 `source_busy` when another write holds
+    either), and a write at an address that holds no live document reads it again under
+    the claim and stores the sticky columns (`STICKY_COLUMNS`) it then holds, none when
+    it is no longer a live document of the same writer, and a live document at the
+    address keeps its own. The
+    caller leaves out a document that was under legal hold, or that an erasure waited
+    on, when it read the namespace's holds, and sends no `hidden`. Never a field of the
+    op, so no request copies another document's settings.
+
+    `embed_path`: the write path an in-process writer embeds as (`vector_reuse.ReusePath`,
+    a metric label). `reuse_vectors`: false for a writer that must embed its text again
+    whatever its chunks hold; by default a window whose embedding input the namespace's
+    live chunks hold under the same model keeps that vector. Neither is a field of the op.
+
+    `screen_policy`: the secret policy of the source a sync or a source worker writes
+    for (`screening.policy_for`); None applies the deployment default. The text, title
+    and description are screened before anything else reads them (`screened_body`), and
+    `hidden` and `turn_map` are carried onto the screened text. `screened`: the screen a
+    caller already ran, whose text, title and description `input` sends (a source
+    worker's put hashes what the write stores). `rewrite`: an internal rewrite of a
+    stored document (a speaker erasure's, a rechunk's, a reindex's, an instance
+    import's), screened with no `screen_policy` under that of the source its tags name,
+    where a refuse policy masks (`screening.owner_policy`). None is a field of the op.
     """
+    if stamp is not None and author:
+        raise ValueError("stamp and author are exclusive")
+    if moved_from is not None and (
+        not _live_id(moved_from)
+        or (moved_from.org, moved_from.namespace) != (input.org, input.namespace)
+    ):
+        raise ValueError("moved_from names a live document of the write's org and namespace")
     input = input.model_copy(update={"metadata": folded_metadata(input)})
     input, refused = _with_decisions(input)
-    stamp = authorship(input)
-    if drafted_by:
-        stamp["agent"] = drafted_by
-    if author:
-        stamp["actor"] = SYNC_WORKER_ACTOR
-        input = input.model_copy(
-            update={"metadata": {**input.metadata, "source_worker_subject": author}}
-        )
+    input, stamp = _upsert_stamp(input, stamp, author=author, drafted_by=drafted_by)
     input = await _building_on_draft(input, stamp)
+    if screened is None:
+        if screen_policy is None and rewrite:
+            screen_policy = await screening.owner_policy(input.org, input.namespace, input.tags)
+        input, screened = await screened_body(input, screen_policy)
+    hidden, turn_map = screened.remapped(hidden), screened.turn_map(turn_map)
+    carry_original = carry_original and not screened.drop_original
     org, ns, uri = input.org, input.namespace, input.source_uri
     links = await link_targets.resolve(
         org, ns, uri, derived_from=input.derived_from, replaces=input.replaces, tags=input.tags
@@ -1452,6 +1856,11 @@ async def handle_knowledge_upsert(
         review_route=review_route,
         hidden=hidden,
         links=links,
+        carry_original=carry_original,
+        turn_map=turn_map,
+        embed_path=embed_path,
+        reuse_vectors=reuse_vectors,
+        screened=screened,
     )
     duplicate_of_uri, superseded_count = "", 0
     if isinstance(p, PreparedText) and p.text is not None:  # a draft publishes nothing
@@ -1467,6 +1876,7 @@ async def handle_knowledge_upsert(
         read_version=read_version,
         commit_guard=commit_guard,
         turn_map=turn_map,
+        moved_from=moved_from,
     )
     if isinstance(r, drafts.DraftStored):
         return await _drafted(KnowledgeUpsertOutput, input, r, refused=refused, chunks_superseded=0)
@@ -1520,11 +1930,19 @@ async def handle_knowledge_add(input: KnowledgeAddInput) -> KnowledgeAddOutput:
     input, refused = _with_decisions(input)
     stamp = authorship(input)
     input = await _building_on_draft(input, stamp)
+    input, screened = await screened_body(input)
     org, ns, uri = input.org, input.namespace, input.source_uri
     links = await link_targets.resolve(
         org, ns, uri, derived_from=input.derived_from, replaces=input.replaces, tags=input.tags
     )
-    p = await prepare_text(input, route="knowledge.add", stamp=stamp, links=links)
+    p = await prepare_text(
+        input,
+        route="knowledge.add",
+        stamp=stamp,
+        links=links,
+        carry_original=not screened.drop_original,
+        screened=screened,
+    )
     r = await _commit_or_rebuild(p, input, links, route="knowledge.add", stamp=stamp)
     if isinstance(r, drafts.DraftStored):
         return await _drafted(KnowledgeAddOutput, input, r, refused=refused)
@@ -1585,6 +2003,28 @@ async def handle_knowledge_delete(
             return await _delete(input, review_route)
 
 
+# What the document store raises when it refuses a tombstone before it writes anything: a
+# head that moved since its read, an erasure of the document, a legal hold placed since the
+# call's check, or holds it could not read. Such a removal removed nothing, so under the
+# Postgres authority its governance record is dropped (`removed_nothing`).
+STORE_REFUSALS: Final = (HeadMoved, DocumentErased, LegalHoldError, HoldsUnreadableError)
+
+
+def _removal(path: str, org: str, namespace: str, uris: list[str]) -> Any:
+    """The governance removal of the sources at `uris`, named by their address hashes (a
+    record per page of them); a Postgres-held head writes its records in the tombstone's
+    commit, and a removal that writes before that commit, or makes none, writes them first
+    (`governance_journal.record_pending`)."""
+    return governance_journal.removal(
+        path,
+        org=org,
+        namespace=namespace,
+        body=governance_journal.paged("addresses", [address_sha256(u) for u in uris]),
+        actor=writer_actor(),
+        in_pg_commit=pg.enabled(),
+    )
+
+
 def _delete_answer(
     doc: DocumentRow | None, *, deleted: bool, chunks: int, cleared: list[MarkRef] | None = None
 ) -> KnowledgeDeleteOutput:
@@ -1627,7 +2067,7 @@ async def _delete(input: KnowledgeDeleteInput, review_route: str) -> KnowledgeDe
     )
 
     # The doc row regardless of chunk count: a doc whose chunks were never embedded still
-    # needs its tombstone, or it lingers in the Library list.
+    # needs its tombstone, or it lingers in the Documents list.
     doc = await documents_repo.get_one(
         input.org,
         input.namespace,
@@ -1638,9 +2078,33 @@ async def _delete(input: KnowledgeDeleteInput, review_route: str) -> KnowledgeDe
     live = write_outcome.live_of(doc)
     if live.exists and (current := write_outcome.guard(input.expected_revision, live)):
         return _delete_conflict(current)
+    if doc is None and active == 0:
+        return _delete_answer(doc, deleted=False, chunks=0)
+    if doc is not None and doc.superseded_at is None:
+        await document_rules.judge(
+            review_route,
+            org=input.org,
+            namespace=input.namespace,
+            uri=input.source_uri,
+            actor=document_rules.review_actor(),
+            prior=doc,
+        )
+    # Recorded once the source holds something to delete and the delete is allowed: a
+    # conflict, a missing source or a refusal writes no record.
+    async with _removal("knowledge.delete", input.org, input.namespace, [input.source_uri]):
+        return await _delete_found(input, doc, active, now)
+
+
+async def _delete_found(
+    input: KnowledgeDeleteInput, doc: DocumentRow | None, active: int, now: datetime
+) -> KnowledgeDeleteOutput:
+    """`_delete` of a source with a document row or `active` chunks, once judged, inside
+    its removal."""
+    # not served: a write's prior row; the write serves no text
+    if doc is None or doc.superseded_at is not None:
+        # No tombstone to commit, whose transaction would carry the record: it goes first.
+        await governance_journal.record_pending()
     if doc is None:
-        if active == 0:
-            return _delete_answer(doc, deleted=False, chunks=0)
         # No document, chunks left (a failed write's cleanup that failed too, a crash, a
         # TTL that took the row): those old enough to belong to no write still to commit go.
         old = await _retire_orphans(input.org, input.namespace, [input.source_uri], now)
@@ -1659,14 +2123,6 @@ async def _delete(input: KnowledgeDeleteInput, review_route: str) -> KnowledgeDe
 
     cleared: list[MarkRef] = []
     if doc.superseded_at is None:
-        await document_rules.judge(
-            review_route,
-            org=input.org,
-            namespace=input.namespace,
-            uri=input.source_uri,
-            actor=document_rules.review_actor(),
-            prior=doc,
-        )
         # The tombstone retires the chunks once it is the source's head, so a delete
         # that loses the head to another write leaves that write's chunks alone.
         tombstone = documents_repo.version_past(doc.version)
@@ -1682,8 +2138,10 @@ async def _delete(input: KnowledgeDeleteInput, review_route: str) -> KnowledgeDe
                 input.org, input.namespace, {input.source_uri: doc.version}
             )
             raise
-        except HeadMoved:
-            if input.expected_revision is None:
+        except STORE_REFUSALS as refused:
+            # The tombstone was refused before it wrote anything: no record.
+            governance_journal.removed_nothing()
+            if not isinstance(refused, HeadMoved) or input.expected_revision is None:
                 raise
             moved = await _settled_after_head_moved(input.org, input.namespace, input.source_uri)
             return _delete_conflict(moved.live.current())
@@ -1760,16 +2218,30 @@ def _not_found(input: KnowledgeUpdateMetadataInput) -> Exception:
     )
 
 
+async def _masked_heads(input: KnowledgeUpdateMetadataInput, row: DocumentRow) -> dict[str, str]:
+    """The new title and description the edit sends, screened as a write's are: each
+    value masked, never held, but one an allow pattern of the source `row` is of
+    (`screening.owner_policy`) matches whole; off the event loop, and nothing read when
+    the edit sends neither."""
+    edited = {"title": input.title, "description": input.description}
+    sent = {k: v for k, v in edited.items() if v is not None}
+    if not sent:
+        return {}
+    allow = (await screening.owner_policy(row.org, row.namespace, row.tags)).allow
+    return dict(zip(sent, await screening.masked_all(list(sent.values()), allow), strict=True))
+
+
 def _edits(
     input: KnowledgeUpdateMetadataInput,
     row: DocumentRow,
+    heads: Mapping[str, str],
     shield: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """The title, description, tags, automatic-anchor switch, content-check switch and
-    protection the edit leaves on `row` (None keeps the stored one; `shield`, the
-    protection columns `protection.protection_fields` answered), and whether any changed.
-    A change of a sync-written document's `source:*` tags is refused
-    (`_require_source_tags_kept`)."""
+    protection the edit leaves on `row` (None keeps the stored one; `heads`, the new title
+    and description masked by `_masked_heads`; `shield`, the protection columns
+    `protection.protection_fields` answered), and whether any changed. A change of a
+    sync-written document's `source:*` tags is refused (`_require_source_tags_kept`)."""
     off = row.auto_anchors_off if input.auto_anchors is None else int(not input.auto_anchors)
     check_off = row.check_off if input.check is None else int(not input.check)
     stored = {
@@ -1782,8 +2254,7 @@ def _edits(
     }
     edited: dict[str, Any] = {
         **stored,
-        "title": row.title if input.title is None else input.title,
-        "description": row.description if input.description is None else input.description,
+        **heads,
         "tags": list(row.tags if input.tags is None else input.tags),
         "auto_anchors_off": off,
         "check_off": check_off,
@@ -1903,6 +2374,57 @@ async def _store_edit(
         raise
 
 
+async def store_edits(
+    lives: Sequence[DocumentRow],
+    rows: Sequence[DocumentInsertRow],
+    admission: DocumentAdmission,
+    *,
+    route: str,
+    actor: str,
+) -> None:
+    """One namespace's tag rewrites of sync and repository copies, each row over its head
+    in `lives` (the same order), under the sources' claims: every revision's chunks copied
+    to its row's version with the row's tags first, in one statement, then the rows in one
+    insert that retires the older chunk versions, then their effects as `route` by `actor`.
+    No text is embedded. No head is an ingested document, whose edit carries its datasets
+    (`_carry_and_edit`): the caller leaves one out. The copies of a write that did not
+    land go again; a write left to the publication worker (`PublicationPending`) runs no
+    effects here."""
+    if not rows:
+        return
+    org, ns = lives[0].org, lives[0].namespace
+    moves = [
+        knowledge_repo.RevisionMove(
+            live.source_uri, live.revision, live.version, int(row["version"]), list(row["tags"])
+        )
+        for live, row in zip(lives, rows, strict=True)
+    ]
+    try:
+        if not await chunk_writes.copy_revisions(org, ns, moves):
+            raise BackendUnavailableError("the retagged chunks did not all land", operation=route)
+        await documents_repo.insert_many(
+            list(rows),
+            admission=admission,
+            over={live.source_uri: live.version for live in lives},
+            retire_older={live.source_uri for live in lives},
+            chunked=True,
+        )
+    except BaseException as e:
+        if not published_anyway(e):
+            own = [(m.source_uri, m.to_version) for m in moves]
+            # Shielded: a cancelled pass's cleanup still runs.
+            await asyncio.shield(
+                _drop_own_chunks(org, ns, own, e, naive_utc_now_ms(), get_embedder().model_name)
+            )
+        raise
+    await document_effects.after_publish_many(
+        [
+            WriteContext.stored(row, route=route, actor=actor, prior=live)
+            for live, row in zip(lives, rows, strict=True)
+        ]
+    )
+
+
 async def _confirm_plan(
     input: KnowledgeUpdateMetadataInput, live: DocumentRow
 ) -> marks_confirm.ConfirmPlan:
@@ -1926,6 +2448,7 @@ async def _confirm_plan(
 async def _edit_under_claim(
     input: KnowledgeUpdateMetadataInput,
     existing: DocumentRow,
+    masked_heads: Mapping[str, str],
     admission: DocumentAdmission | None,
     links: LinkPlan | None,
 ) -> _Edit:
@@ -1935,9 +2458,11 @@ async def _edit_under_claim(
     nothing to change, reindex or link, then a `conflict` with `expected_revision`), the
     `confirm` planned, and its row stored over it when anything changed, then the
     confirm: a refused or conflicting confirm, or a row the head refuses, writes nothing
-    of the call. `admission`: the suites' answer for the edit of `existing`, read again
-    when the document moved since. `links`: the resolved `replaces`, applied to the live
-    row when nothing else changed."""
+    of the call. `masked_heads`: the new title and description `_masked_heads` gave for
+    `existing`, masked again only when the live row names another source. `admission`:
+    the suites' answer for the edit of `existing`, read again when the document moved
+    since. `links`: the resolved `replaces`, applied to the live row when nothing else
+    changed."""
     org, ns, uri = input.org, input.namespace, input.source_uri
     heads = await source_claims.heads_under_claim(org, ns, {uri: existing})
     live = heads.rows[uri]
@@ -1949,7 +2474,9 @@ async def _edit_under_claim(
     shield = await protection.protection_fields(
         input, live, actor=actor, channel=channel, at=naive_utc_now_ms()
     )
-    edited, changed = _edits(input, live, shield)
+    if source_name_of(live.tags) != source_name_of(existing.tags):  # other allow patterns
+        masked_heads = await _masked_heads(input, live)
+    edited, changed = _edits(input, live, masked_heads, shield)
     shown = await _shown_plan(input, live)
     if shown is not None:
         edited |= shown.fields
@@ -2079,10 +2606,11 @@ async def _reindex(input: KnowledgeUpdateMetadataInput, edit: _Edit) -> Knowledg
         tags=edit.edited["tags"],
         metadata=(json.loads(edit.live.metadata) if edit.live.metadata else {}),
     )
-    # The same text: `knowledge.upsert` keeps its author (`_author_for`).
+    # The same text: `knowledge.upsert` keeps its author (`_author_for`), and screens it
+    # as the stored text it is (`rewrite`), under its source's policy and allow patterns.
     try:
         return await handle_knowledge_upsert(
-            upsert_in, read_version=edit.version, review_route="internal:reindex"
+            upsert_in, read_version=edit.version, review_route="internal:reindex", rewrite=True
         )
     except HeadMoved:
         if not edit.changed:  # this call wrote nothing
@@ -2186,7 +2714,8 @@ async def handle_knowledge_update_metadata(
     if existing is None:
         raise _not_found(input)
     _refuse_ingested_reindex(input, existing)
-    edited, changed = _edits(input, existing)
+    masked_heads = await _masked_heads(input, existing)
+    edited, changed = _edits(input, existing, masked_heads)
     await legal_holds.assert_tags_kept(
         input.org, input.namespace, {input.source_uri: (existing, edited["tags"])}
     )
@@ -2202,7 +2731,7 @@ async def handle_knowledge_update_metadata(
     admission = await _title_admission(edited, existing) if changed else None
     with own_write_reads():
         async with source_claims.holding_source(input.org, input.namespace, input.source_uri):
-            edit = await _edit_under_claim(input, existing, admission, links)
+            edit = await _edit_under_claim(input, existing, masked_heads, admission, links)
     shown = _visible_answer(input, edit)
     if edit.settled is not None:
         return _metadata_settled(edit.live, edit.settled, shown)
@@ -2365,13 +2894,14 @@ async def _retire_overtaken(
             chunked = await knowledge_repo.live_versions_by_uri(
                 org, namespace, list(decides), embedding_model=embedding_model
             )
-        await knowledge_repo.retire_versions(
-            org,
-            namespace,
-            [(uri, own[uri]) for uri, v in decides.items() if v in chunked.get(uri, ())],
-            embedding_models=[embedding_model],
-            when=now,
-        )
+        with governance_journal.not_journalled("knowledge.reingest"):
+            await knowledge_repo.retire_versions(
+                org,
+                namespace,
+                [(uri, own[uri]) for uri, v in decides.items() if v in chunked.get(uri, ())],
+                embedding_models=[embedding_model],
+                when=now,
+            )
     except Exception as e:  # any failure: the rows are in, and the caller must know
         raise documents_repo.OlderNotRetired(e) from e
 
@@ -2395,6 +2925,11 @@ class _Bulk:
     # Each entry's resolved `derived_from` and `replaces` (`link_targets.resolve_many`);
     # None: neither sent.
     links: dict[str, LinkPlan | None]
+    # The turn map of each entry that stores its prior's own discussion text again, read
+    # before the claims (`discussion_writes.carried_maps`): its windows snap to it.
+    carried: dict[str, TurnMap]
+    # What the screen made of each entry's text, by source_uri (`_screened_entries`).
+    screens: dict[str, screening.Screened] = field(default_factory=dict)
 
 
 def _applied_links(b: _Bulk) -> list[LinkPlan]:
@@ -2416,6 +2951,7 @@ class _BulkStored:
     # The version of the head it is written over; 0 for none.
     over: int
     built_from: str
+    chunks: list[Chunk]  # the windows `chunk_rows` were built from
 
 
 def _entry_outcome(
@@ -2646,7 +3182,7 @@ async def _hold_drafts(
     for e in entries:
         uri, head = e.source_uri, heads.get(e.source_uri)
         try:
-            d = await batch.store(uri, head, proposal_of(e))
+            d = await batch.store(uri, head, proposal_of(e, b.screens.get(uri)))
         except DraftLimitError as no:
             why = _KnowledgeEntryRefusal(code=no.code, reason=str(no.extra.get("reason") or ""))
             b.outcomes[uri] = _entry_outcome(
@@ -2661,22 +3197,70 @@ async def _hold_drafts(
 
 
 async def _embed_entries(
-    entries: list[_KnowledgeBulkEntry], embedder: Embedder, priors: Mapping[str, DocumentRow]
+    org: str,
+    namespace: str,
+    entries: list[_KnowledgeBulkEntry],
+    embedder: Embedder,
+    priors: Mapping[str, DocumentRow],
+    plans: Mapping[str, _Plan],
+    carried: Mapping[str, TurnMap],
+    screens: Mapping[str, screening.Screened],
 ) -> list[tuple[_KnowledgeBulkEntry, _Embedded]]:
     """Every entry chunked before any is embedded, so one past the chunk cap refuses the
-    batch, then embedded, before any version is stamped. An entry that sends its head's
-    text keeps its hidden passages apart (`_marks`)."""
-    cut = [
-        chunk_text(
+    batch, then every entry's windows embedded in one call before any version is stamped,
+    a window whose stored vector is reused left out (`vector_reuse.embed_reusing`). Only
+    the addresses that hold a live document are read for stored vectors: a new address
+    holds none, and reading it would still cost a granule. In a mirror, the copies the
+    other sources keep of every entry's item are read too. An entry that sends its head's
+    text keeps its hidden passages apart (`_marks`) and its windows snap to the head's
+    turns (`carried`, by source_uri), and it is windowed by the original it carries
+    (`_bulk_version`). The screen's hidden spans join each entry's marks (`screens`, by
+    source_uri), and a chunk that holds a held value's placeholder is not embedded."""
+    cut: list[list[Chunk]] = []
+    held: list[frozenset[int]] = []
+    for i, entry in enumerate(entries):
+        prior = priors.get(entry.source_uri)
+        marks = _marks(None, prior, entry.content, screens.get(entry.source_uri))
+        chunks = await plan_text(
             entry.content,
             what=f"entries[{i}] ({entry.source_uri})",
-            marks=_marks(None, priors.get(entry.source_uri), entry.content),
+            marks=marks,
+            shape=shape_of(
+                entry,
+                _original_of(prior, plans[entry.source_uri].author),
+                carried.get(entry.source_uri),
+            ),
+            counter=embedder,
         )
-        for i, entry in enumerate(entries)
+        cut.append(chunks)
+        held.append(_held_chunks(_chunk_marks(marks, chunks, prior)))
+    live = [e.source_uri for e in entries if _live_id(priors.get(e.source_uri))]
+    sent = [
+        text
+        for chunks, skip in zip(cut, held, strict=True)
+        for i, text in enumerate(embedding_texts(chunks))
+        if i not in skip
     ]
+    with traced("embed.chunks", model=embedder.model_name, chunk_count=len(sent)):
+        got = await vector_reuse.embed_reusing(
+            org,
+            namespace,
+            embedder,
+            sent,
+            source_uris=live,
+            copies_of=[e.source_uri for e in entries],
+            path="bulk_add",
+        )
+    vectors = iter(got.vectors)
     return [
-        (entry, await _embedded(embedder, chunks, entry.title, entry.description))
-        for entry, chunks in zip(entries, cut, strict=True)
+        (
+            entry,
+            _Embedded(
+                chunks,
+                with_held(list(islice(vectors, len(chunks) - len(skip))), len(chunks), skip),
+            ),
+        )
+        for entry, chunks, skip in zip(entries, cut, held, strict=True)
     ]
 
 
@@ -2686,7 +3270,10 @@ def _bulk_version(
     """The entry's new version over `head`. Like knowledge.add without fresh bytes: a
     re-added URI keeps the head's download (blob columns carry forward)."""
     plan = b.plans[entry.source_uri]
-    carried = _original_of(head, plan.author)
+    screened = b.screens.get(entry.source_uri)
+    # A text the screen changed serves no original: the head's bytes may hold the value.
+    dropped = screened is not None and screened.drop_original
+    carried = None if dropped else _original_of(head, plan.author)
     original: _Original = (
         (carried.blob_path, carried.blob_size, carried.blob_content_type, carried.original_filename)
         if carried is not None and documents_repo.serves_original(carried)
@@ -2705,9 +3292,10 @@ def _bulk_version(
         original=original,
         embedder=b.embedder,
         now=b.now,
-        marks=_marks(None, head, entry.content),
+        marks=_marks(None, head, entry.content, screened),
+        tag_runs=screened.tag_runs if screened is not None else 0,
     )
-    return _BulkStored(entry, doc_row, chunk_rows, over, _live_id(head))
+    return _BulkStored(entry, doc_row, chunk_rows, over, _live_id(head), text.chunks)
 
 
 def _rebuilds_entry(b: _Bulk, uri: str) -> bool:
@@ -2791,11 +3379,34 @@ async def _store_bulk_under_claim(
         for entry, text in writing
         if entry.source_uri not in b.outcomes
     ]
-    # the heads whose own text an entry stores again keep their turns
-    carried = await discussion_writes.carried_maps(
-        [(heads.rows[s.entry.source_uri], s.doc_row) for s in stored]
+    # The heads whose own text an entry stores again keep their turns: a head that did not
+    # move keeps the map read before the claims, and one read covers the heads that did.
+    carried = {u: m for u, m in b.carried.items() if u not in heads.moved}
+    carried |= await discussion_writes.carried_maps(
+        [
+            (heads.rows[s.entry.source_uri], s.entry.content, s.entry.metadata)
+            for s in stored
+            if s.entry.source_uri in heads.moved
+        ]
     )
-    committed = await _insert_bulk(b, stored, carried)
+    values = await screening.held_write(
+        [
+            row
+            for st in stored
+            for row in await _held_rows(
+                b.screens.get(st.entry.source_uri),
+                org=org,
+                namespace=ns,
+                source_uri=st.entry.source_uri,
+                revision=b.plans[st.entry.source_uri].revision,
+                chunks=st.chunks,
+                author=b.plans[st.entry.source_uri].author,
+                actor=b.stamp["actor"],
+                at=b.now,
+            )
+        ]
+    )
+    committed = await _insert_bulk(b, stored, carried, heads.rows, values)
     published = [
         WriteContext.stored(
             s.doc_row,
@@ -2820,24 +3431,32 @@ async def _store_bulk_under_claim(
 
 
 async def _insert_bulk(
-    b: _Bulk, stored: list[_BulkStored], carried: Mapping[str, TurnMap]
+    b: _Bulk,
+    stored: list[_BulkStored],
+    carried: Mapping[str, TurnMap],
+    heads: Mapping[str, DocumentRow | None],
+    held: screening.HeldWrite = screening.NO_HELD,
 ) -> list[_BulkStored]:
-    """The chunks first, then the document rows in one commit (`_commit_bulk_rows`), then
-    the turn maps `carried` (by source_uri) of the rows that are in; the entries
-    committed. A commit that answers PUBLICATION_PENDING is published by the delivery
-    worker, which publishes the document rows alone. The chunks of rows that did not land
-    go before the error answers, but for an entry the commit left out, whose chunks went
-    already."""
+    """The chunks and `held` rows first, then the document rows in one commit
+    (`_commit_bulk_rows`), each over its head in `heads` (by source_uri), then for the
+    rows that are in their turn maps `carried` and what follows their screens
+    (`screening.after_stored`); the entries committed. A commit that answers
+    PUBLICATION_PENDING is published by the delivery worker, which publishes the document
+    rows alone. The chunks of rows that did not land go before the error answers, and
+    their held rows are taken back (`HeldWrite.undo`), but for an entry the commit left
+    out, whose chunks and held rows went already."""
     if not stored:
         return []
     pending = list(stored)  # `_commit_bulk_rows` takes out each entry it leaves out
     try:
         # Inside the cleanup: a chunk insert that timed out may land later.
         await chunk_writes.insert_chunks([r for s in pending for r in s.chunk_rows])
-        await _commit_bulk_rows(b, pending)
+        # Before the document rows: a person's list of held values joins on their revisions.
+        await held.insert()
+        await _commit_bulk_rows(b, pending, held)
     except BaseException as e:  # re-raised: the chunks of a write that did not land go first
         if isinstance(e, PublicationPending | documents_repo.OlderNotRetired):  # rows in
-            await discussion_writes.record_turn_maps(_carried_pairs(pending, carried))
+            await _rows_in(b, pending, carried, heads)
         if not published_anyway(e):
             own = [(s.entry.source_uri, int(s.doc_row["version"])) for s in pending]
             await asyncio.shield(
@@ -2845,10 +3464,33 @@ async def _insert_bulk(
                     b.input.org, b.input.namespace, own, e, b.now, b.embedder.model_name
                 )
             )
+            await asyncio.shield(held.undo({uri for uri, _ in own}))
         raise
     # After the try: the rows are in, so nothing past here takes their chunks back.
-    await discussion_writes.record_turn_maps(_carried_pairs(pending, carried))
+    await _rows_in(b, pending, carried, heads)
     return pending
+
+
+async def _rows_in(
+    b: _Bulk,
+    pending: list[_BulkStored],
+    carried: Mapping[str, TurnMap],
+    heads: Mapping[str, DocumentRow | None],
+) -> None:
+    """What follows the document rows of `pending` once they are in: their windows
+    counted, their turn maps `carried`, and what follows their screens over the heads they
+    replaced (`screening.after_stored`). Never raises."""
+    for s in pending:
+        metrics.record_knowledge_windows(s.chunks[0].content_class, len(s.chunks))
+    await discussion_writes.record_turn_maps(_carried_pairs(pending, carried))
+    await screening.after_stored(
+        b.input.org,
+        b.input.namespace,
+        {
+            s.entry.source_uri: (b.screens.get(s.entry.source_uri), heads[s.entry.source_uri])
+            for s in pending
+        },
+    )
 
 
 def _carried_pairs(
@@ -2859,12 +3501,14 @@ def _carried_pairs(
     ]
 
 
-async def _commit_bulk_rows(b: _Bulk, pending: list[_BulkStored]) -> None:
+async def _commit_bulk_rows(
+    b: _Bulk, pending: list[_BulkStored], held: screening.HeldWrite = screening.NO_HELD
+) -> None:
     """The document rows of `pending` in one commit, each over its head. Under the
     Postgres authority the commit is refused whole when a writer that takes no claim (an
     older build's) moved one of the heads (`HeadMoved`): a guarded entry there answers
-    `conflict` and is taken out of `pending`, its chunks dropped, and the rest are
-    committed again; an unguarded one refuses the call."""
+    `conflict` and is taken out of `pending`, its chunks dropped and its `held` rows taken
+    back, and the rest are committed again; an unguarded one refuses the call."""
     org, ns = b.input.org, b.input.namespace
     while pending:
         uris = {s.entry.source_uri for s in pending}
@@ -2888,8 +3532,39 @@ async def _commit_bulk_rows(b: _Bulk, pending: list[_BulkStored]) -> None:
             await asyncio.shield(
                 _drop_own_chunks(org, ns, own, moved, b.now, b.embedder.model_name)
             )
+            await asyncio.shield(held.undo({moved.source_uri}))
             settled = await _settled_after_head_moved(org, ns, moved.source_uri)
             b.outcomes[moved.source_uri] = _entry_settled(moved.source_uri, settled)
+
+
+def _refuse_access_lists(entries: Sequence[Any]) -> None:
+    """Refuse the whole call, before any read, for an entry that carries an access list:
+    only a mirrored source's upload stores one, and a bulk write names no source."""
+    for i, entry in enumerate(entries):
+        if entry.access is not None:
+            raise ValidationError(
+                f"entries[{i}].access: a bulk write names no source, and only an upload "
+                "to a mirrored source stores an access list",
+                field="source",
+                reason="access_needs_source",
+            )
+
+
+async def _screened_entries(
+    org: str, namespace: str, entries: Sequence[_KnowledgeBulkEntry]
+) -> tuple[list[_KnowledgeBulkEntry], dict[str, screening.Screened]]:
+    """Each entry with its text, title and description as the screen stores them, and
+    what the screen made of each, by source_uri, screened together under the deployment
+    default (`screening.screen_texts`). An entry the policy refuses refuses the whole
+    call (SecretRefusedError naming the entry), as one past the chunk cap does."""
+    screened = await screening.screen_texts(
+        org, namespace, [(e.source_uri, e.content, e.title, e.description) for e in entries]
+    )
+    out = [
+        e.model_copy(update={"content": s.content, "title": s.title, "description": s.description})
+        for e, s in zip(entries, screened, strict=True)
+    ]
+    return out, {e.source_uri: s for e, s in zip(entries, screened, strict=True)}
 
 
 async def handle_knowledge_bulk_add(
@@ -2902,8 +3577,10 @@ async def handle_knowledge_bulk_add(
     entry with `expected_revision` the document already holds or whose revision is not
     live. An entry of new text on a repository's document is refused (`_judged`), the
     others proceed. The entries written are stored under their sources' claims, held
-    together (`_store_bulk_under_claim`); every entry answers its outcome."""
+    together (`_store_bulk_under_claim`); every entry answers its outcome. Each entry is
+    screened first (`_screened_entries`)."""
     # not served: a write's prior row; the write serves no text
+    _refuse_access_lists(input.entries)
     stamp = authorship(input)
     uris = [e.source_uri for e in input.entries]
     _refuse_repeated(uris)
@@ -2913,6 +3590,7 @@ async def handle_knowledge_bulk_add(
         e.model_copy(update={"metadata": folded_metadata(e), **drafted.get(e.source_uri, {})})
         for e in input.entries
     ]
+    folded, screens = await _screened_entries(org, ns, folded)
     input = input.model_copy(update={"entries": folded})
     sent = [
         link_targets.LinkEntry(e.source_uri, e.derived_from, e.replaces, e.tags)
@@ -2945,9 +3623,14 @@ async def handle_knowledge_bulk_add(
     ]
     new_sources = sum(documents_repo.new_source(priors.get(e.source_uri)) for e in writing)
     await org_quota.refuse(org, org_quota.DOCUMENTS, new_sources)
-    embedded = await _embed_entries(writing, embedder, priors)
+    carried = await discussion_writes.carried_maps(
+        [(priors.get(e.source_uri), e.content, e.metadata) for e in writing]
+    )
+    embedded = await _embed_entries(org, ns, writing, embedder, priors, plans, carried, screens)
     now = datetime.now(UTC).replace(tzinfo=None)
-    b = _Bulk(input, stamp, embedder, now, priors, plans, admission, outcomes, links)
+    b = _Bulk(
+        input, stamp, embedder, now, priors, plans, admission, outcomes, links, carried, screens
+    )
     rebuilding = [e for e in input.entries if _rebuilds_entry(b, e.source_uri)]
     stored: list[_BulkStored] = []
     if writing or rebuilding or held:
@@ -2998,19 +3681,17 @@ async def handle_knowledge_bulk_delete(
     `knowledge.delete`'s. A document under legal hold refuses the whole call first, and
     an agent's call naming a protected document is refused whole before anything goes
     (423, naming up to ten refused sources); `review_route` as `knowledge.delete`'s."""
-    uris = list(dict.fromkeys(input.source_uris))
+    uris = list(dict.fromkeys(input.source_uris))  # a source named twice is deleted once
     await legal_holds.assert_not_held(input.org, input.namespace, uris, verb="delete")
     with own_write_reads():
         async with source_claims.holding_sources(input.org, input.namespace, uris):
-            return await _bulk_delete(input, review_route)
+            return await _bulk_delete(input, uris, review_route)
 
 
 async def _bulk_delete(
-    input: KnowledgeBulkDeleteInput, review_route: str
+    input: KnowledgeBulkDeleteInput, uris: list[str], review_route: str
 ) -> KnowledgeBulkDeleteOutput:
     # not served: a write's prior row; the write serves no text
-    now = datetime.now(UTC).replace(tzinfo=None)
-    uris = list(dict.fromkeys(input.source_uris))  # a source named twice is deleted once
     # Each source's latest row before this delete, superseded or not: the datasets
     # of the versions up to it go, so a source deleted before (by this build or an
     # older one, or as an approval landed) loses what is left. An ingest running
@@ -3018,7 +3699,6 @@ async def _bulk_delete(
     latest = await documents_repo.get_many_by_uris(
         input.org, input.namespace, uris, include_superseded=True
     )
-    retired = {d.source_uri: d.version for d in latest}
     existing_docs = [d for d in latest if d.superseded_at is None]
     await document_rules.judge_all(
         review_route,
@@ -3027,7 +3707,23 @@ async def _bulk_delete(
         targets=[(d.source_uri, d) for d in existing_docs],
         actor=document_rules.review_actor(),
     )
+    # Recorded once the call is allowed, every named source found or not: a refused
+    # call writes no record.
+    async with _removal("knowledge.bulk_delete", input.org, input.namespace, uris):
+        return await _bulk_delete_judged(input, uris, latest, existing_docs)
 
+
+async def _bulk_delete_judged(
+    input: KnowledgeBulkDeleteInput,
+    uris: list[str],
+    latest: list[DocumentRow],
+    existing_docs: list[DocumentRow],
+) -> KnowledgeBulkDeleteOutput:
+    """`_bulk_delete` of the sources `uris`, whose latest rows are `latest` (the live
+    ones `existing_docs`), once judged, inside its removal."""
+    # not served: a write's prior row; the write serves no text
+    now = datetime.now(UTC).replace(tzinfo=None)
+    retired = {d.source_uri: d.version for d in latest}
     counts = await knowledge_repo.count_active_by_uri(
         input.org,
         input.namespace,
@@ -3035,12 +3731,16 @@ async def _bulk_delete(
     )
     live_uris = {d.source_uri for d in existing_docs}
     orphans = [u for u in uris if counts.get(u, 0) and u not in retired]
+    # Each deleted source's leftovers, as `knowledge.delete`'s.
+    leftovers = [u for u in uris if u not in live_uris and u in retired and counts.get(u, 0)]
+    if orphans or leftovers or not existing_docs:
+        # Written before the tombstones' commit, or with none to carry the record: it goes
+        # first.
+        await governance_journal.record_pending()
     old = await _retire_orphans(input.org, input.namespace, orphans, now)  # as the delete's
     for u in orphans:  # counted by what went: a first write's young chunks stay
         counts[u] = old.get(u, 0)
-    for u in uris:  # each deleted source's leftovers, as `knowledge.delete`'s
-        if u in live_uris or u not in retired or not counts.get(u, 0):
-            continue
+    for u in leftovers:
         left = await _retire_leftovers(input.org, input.namespace, u)
         if left is None:  # written again meanwhile: nothing of it is deleted
             counts.pop(u)
@@ -3066,6 +3766,11 @@ async def _bulk_delete(
             )
         except PublicationPending:  # committed: their datasets go now, as on success
             await datasets_repo.forget_published(input.org, input.namespace, retired)
+            raise
+        except STORE_REFUSALS:
+            # Refused before they wrote anything: no record, unless one went first for the
+            # retirements above.
+            governance_journal.removed_nothing()
             raise
         actor = writer_actor()
         await document_effects.after_delete_many(

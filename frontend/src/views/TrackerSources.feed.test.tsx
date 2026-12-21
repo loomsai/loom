@@ -86,3 +86,35 @@ describe("a tracker's Settings: what fills it", () => {
     expect(valueOf(group, "database")).toHaveTextContent("qa_intelligence");
   });
 });
+
+describe("a tracker's Settings: the answer templates it provides", () => {
+  afterEach(cleanup);
+
+  it("counts them and opens to each one not provided with the inputs it needs", async () => {
+    const group = mount({
+      contract: {
+        ok: true,
+        summary: "ok",
+        checked_at: "",
+        optional_present: [],
+        features: {},
+        readiness: { ready: 18, not_provided: [{ template: "escalation_context", missing: ["support_cases"] }] },
+      },
+    });
+    const cell = valueOf(group, "templates");
+    expect(cell).toHaveTextContent("18 ready · 1 not provided");
+    const list = within(cell).getByRole("list", { name: "Templates not provided", hidden: true });
+    expect(list).toHaveTextContent("escalation_context needs support_cases");
+    expect(await axeViolations(group)).toEqual([]);
+  });
+
+  it("adds no row while unchecked, or from a server that does not send it", () => {
+    for (const readiness of [null, undefined]) {
+      const group = mount({
+        contract: { ok: null, summary: "unchecked", checked_at: "", optional_present: [], features: {}, readiness },
+      });
+      expect(within(group).queryByText("templates")).toBeNull();
+      cleanup();
+    }
+  });
+});

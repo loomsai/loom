@@ -34,7 +34,7 @@ from typing import Any
 
 from server.core.hosts import vet_host
 from server.settings import settings
-from server.tracker.domain.contract import OPTIONAL, REQUIRED
+from server.tracker.domain.contract import OPTIONAL, REQUIRED, ContractReport, diff, diff_mapped
 from server.tracker.store.source import qa_intel
 
 log = logging.getLogger("loom.tracker.onboarding")
@@ -113,9 +113,15 @@ class GrantReview:
 
 
 def review_grants(
-    lines: list[str], enabled: list[dict[str, Any]], *, allow_remote: bool = False
+    lines: list[str],
+    enabled: list[dict[str, Any]],
+    *,
+    allow_remote: bool = False,
+    read_access: frozenset[str] = _READ_ACCESS,
 ) -> GrantReview:
-    """Review `SHOW GRANTS` output and the `system.enabled_roles` rows.
+    """Review `SHOW GRANTS` output and the `system.enabled_roles` rows. `read_access`:
+    the access types a read-only user may hold, upper-case (a live source's user may hold
+    fewer than a tracker's).
 
     `GRANT <types> ON <scope> TO <user>` lines name access types; `GRANT
     <role>[, …] TO <user>` lines name roles; `REVOKE` lines only narrow a
@@ -124,6 +130,7 @@ def review_grants(
     chain cannot be checked) and an admin option on any role in the chain,
     nested ones included."""
     rev = GrantReview()
+    admitted = read_access | {"REMOTE"} if allow_remote else read_access
     for raw in lines:
         # whitespace collapses outside quoted names only, which keep theirs
         line = _QUOTED_OR_SPACE.sub(lambda m: " " if m[0].isspace() else m[0], str(raw)).strip()
@@ -150,9 +157,7 @@ def review_grants(
             rev.refused.append("WITH GRANT OPTION")
         for t in names:
             name = _ACCESS_TYPE.fullmatch(_QUOTED.sub("_", t))
-            if name is None or name.group(1).strip().upper() not in (
-                _READ_ACCESS | ({"REMOTE"} if allow_remote else set())
-            ):
+            if name is None or name.group(1).strip().upper() not in admitted:
                 rev.refused.append(t)
     enabled_names = {str(r.get("role_name")) for r in enabled}
     rev.not_enabled.extend(r for r in rev.roles if r not in enabled_names)
@@ -220,6 +225,22 @@ class ProbeResult:
     unreadable: dict[str, str] = field(default_factory=dict)
     # With `inspect`, the database's tables and their columns
     tables: list[dict[str, Any]] = field(default_factory=list)
+    # the optional tables a DESCRIBE was refused, and those a failed one left
+    # unknown (`contract.describe`)
+    refused: list[str] = field(default_factory=list)
+    undescribed: list[str] = field(default_factory=list)
+    # Feature → table → what a sample of its rows held (`ContractReport.feature_samples`),
+    # read while connected; the caller's report advertises a feature from it
+    feature_samples: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def report(self, name: str, database: str, mapping: Any | None = None) -> ContractReport:
+        """The contract report of what the probe described: through `mapping` when
+        given, else the contract's tables with those refused and left unknown."""
+        if mapping is not None:
+            return diff_mapped(name, database, mapping, self.described)
+        return diff(
+            name, database, self.described, refused=self.refused, undescribed=self.undescribed
+        )
 
 
 async def probe_credential(
@@ -236,8 +257,9 @@ async def probe_credential(
 ) -> ProbeResult:
     """Connect once with the credential, review its grants and describe the
     contract's tables — or, with a `mapping`, the team's
-    tables it names, reading one row through each rendered projection; with
-    `inspect`, every table of the database too. Raises `ProbeError` when the
+    tables it names, reading one row through each rendered projection — and sample
+    the feature columns it has; with `inspect`, every table of the database instead
+    of the sample. Raises `ProbeError` when the
     service does not answer, `HostRefused` when the host does not pass
     `host_refusal` at connect time.
 
@@ -294,6 +316,8 @@ async def probe_credential(
         tables: list[dict[str, Any]] = []
         if inspect:
             tables = await _inspect_tables(query, database, timeout_s)
+        refused: list[str] = []
+        undescribed: list[str] = []
         if mapping is not None:
             described = await contract.describe_mapped(
                 f"probe:{user}", database, mapping, budget_s=timeout_s, query=query
@@ -302,16 +326,28 @@ async def probe_credential(
                 query, database, mapping, described, timeout_s
             )
         else:
-            described = await contract.describe(
+            described, refused, undescribed = await contract.describe(
                 f"probe:{user}", database, budget_s=timeout_s, query=query
             )
             unreadable = await _read_one_row_each(query, database, described, timeout_s)
+        result = ProbeResult(
+            grants=grants,
+            described=described,
+            unreadable=unreadable,
+            tables=tables,
+            refused=refused,
+            undescribed=undescribed,
+        )
+        if not inspect:
+            report = result.report(f"probe:{user}", database, mapping)
+            await contract.sample_features(report, query, budget_s=contract.sample_budget_s())
+            result.feature_samples = report.feature_samples
     finally:
         try:
             await client.close()
         except Exception:  # noqa: BLE001 — a failed close must not mask the probe's result
             pass
-    return ProbeResult(grants=grants, described=described, unreadable=unreadable, tables=tables)
+    return result
 
 
 _INSPECT_MAX_TABLES = 200

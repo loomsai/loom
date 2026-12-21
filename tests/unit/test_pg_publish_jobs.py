@@ -15,12 +15,14 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from clickhouse_connect.driver.exceptions import DataError
 
 from server.core import ch, ch_errors, jobs, org_registry, pg, pg_lease
 from server.memory.workers import pg_delivery
 from server.settings import settings
 from server.workers import pass_context
 from server.workers import pg_publish_jobs as loop
+from tests.unit.ch_fake import server_error
 from tests.unit.clock_fake import ManualClock
 
 FAR = 10**9.0  # a budget no test reaches
@@ -75,9 +77,9 @@ def ended(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
     """The batches completed and released, with each release's error and delays."""
     seen: dict[str, list[Any]] = {"completed": [], "retried": []}
 
-    async def complete_many(batch: Sequence[jobs.Job]) -> int:
+    async def complete_many(batch: Sequence[jobs.Job], *, conn: Any = None) -> list[jobs.Job]:
         seen["completed"].append(list(batch))
-        return len(batch)
+        return list(batch)
 
     async def fail_many(batch: Sequence[jobs.Job], error: str, delays: Sequence[float]) -> int:
         seen["retried"].append((list(batch), error, list(delays)))
@@ -103,10 +105,10 @@ def _publisher(kind: str, *, fail: BaseException | None = None) -> loop.Publishe
 def inserts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[dict[str, Any]]]]:
     sent: list[tuple[str, list[dict[str, Any]]]] = []
 
-    async def insert(publisher: loop.Publisher, rows: list[dict[str, Any]]) -> None:
-        sent.append((publisher.table, rows))
+    async def insert(table: str, rows: list[dict[str, Any]]) -> None:
+        sent.append((table, rows))
 
-    monkeypatch.setattr(loop, "_insert", insert)
+    monkeypatch.setattr(loop, "insert", insert)
     return sent
 
 
@@ -130,7 +132,11 @@ def _taken(org: str | None, last: str) -> dict[str, Any]:
         "org": org,
         "id": uuid4() if org else None,
         "namespace": "ns" if org else None,
+        "agent": "-" if org else None,
+        "user_id": "-" if org else None,
+        "session_id": "-" if org else None,
         "payload": {"ids": [1]} if org else None,
+        "summary": {} if org else None,
         "attempts": 1,
         "token": 2,
         "created_at": ENQUEUED if org else None,
@@ -197,6 +203,19 @@ async def test_a_round_takes_every_publisher_and_rounds_repeat_until_none_claims
     ]
 
 
+async def test_a_batch_is_inserted_in_pages_of_the_insert_rows_setting(
+    monkeypatch: pytest.MonkeyPatch, ended: dict[str, list[Any]], inserts: list[Any]
+) -> None:
+    """Fails when a batch's rows are not sent `pg_publish_insert_rows` at a time."""
+    monkeypatch.setattr(settings, "pg_delivery_batch_rows", 10)
+    monkeypatch.setattr(settings, "pg_publish_insert_rows", 2)
+    queue = _Queue({"a": [_job(ids=[1, 2, 3]), _job(ids=[4, 5])]})
+    monkeypatch.setattr(jobs, "claim_spread", queue.claim_spread)
+    await loop.run([_publisher("a")], until=FAR)
+    assert [[r["id"] for r in rows] for _, rows in inserts] == [[1, 2], [3, 4], [5]]
+    assert [len(batch) for batch in ended["completed"]] == [2]
+
+
 async def test_a_claim_takes_again_while_its_batch_has_room(
     monkeypatch: pytest.MonkeyPatch, ended: dict[str, list[Any]], inserts: list[Any]
 ) -> None:
@@ -234,10 +253,10 @@ async def test_the_next_pass_claims_from_past_the_last_org_walked(
     clock = ManualClock(t=0.0)
     monkeypatch.setattr(loop, "_clock", clock)
 
-    async def insert(publisher: loop.Publisher, rows: list[dict[str, Any]]) -> None:
+    async def insert(table: str, rows: list[dict[str, Any]]) -> None:
         clock.advance(10)  # the first round spends the pass's budget
 
-    monkeypatch.setattr(loop, "_insert", insert)
+    monkeypatch.setattr(loop, "insert", insert)
     await loop.run([_publisher("a")], until=5.0)
     await loop.run([_publisher("a")], until=FAR)
     assert walked[:2] == [None, "b"]
@@ -308,9 +327,24 @@ async def test_no_publisher_reads_nothing(monkeypatch: pytest.MonkeyPatch) -> No
 # -- a failed round ------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("error", "summary"),
+    [
+        (ValueError("bad row"), "ValueError"),  # the class alone, never a row
+        # A refusal every insert meets: a missing grant, a column dropped.
+        (server_error("Not enough privileges", code=497), "DatabaseError code 497"),
+        (server_error("No such column valid_at", code=16), "DatabaseError code 16"),
+    ],
+)
 async def test_a_refused_round_retries_its_jobs_after_a_doubling_backoff_and_goes_on(
-    monkeypatch: pytest.MonkeyPatch, ended: dict[str, list[Any]], inserts: list[Any]
+    monkeypatch: pytest.MonkeyPatch,
+    ended: dict[str, list[Any]],
+    inserts: list[Any],
+    error: BaseException,
+    summary: str,
 ) -> None:
+    """A refusal that is not of a value of the rows is not sent again in halves: the
+    round's jobs are released together, each after its backoff."""
     monkeypatch.setattr(settings, "pg_delivery_interval_seconds", 5)
     monkeypatch.setattr(settings, "pg_delivery_max_attempts", 2)
 
@@ -323,13 +357,74 @@ async def test_a_refused_round_retries_its_jobs_after_a_doubling_backoff_and_goe
     failing = [_job(attempts=1), _job(attempts=3), _job(attempts=40)]
     queue = _Queue({"a": failing, "b": [_job(ids=[7])]})
     monkeypatch.setattr(jobs, "claim_spread", queue.claim_spread)
-    publishers = [_publisher("a", fail=ValueError("bad row")), _publisher("b")]
+    publishers = [_publisher("a", fail=error), _publisher("b")]
     run = await loop.run(publishers, until=FAR)
-    ((batch, error, delays),) = ended["retried"]
-    assert batch == failing and error == "ValueError"  # the class alone, never a row
-    assert delays == [5.0, 20.0, 300.0]
+    assert ended["retried"] == [(failing, summary, [5.0, 20.0, 300.0])]
     assert (run.retried, run.completed) == (3, 1)
     assert inserts == [("loom.b", [{"org": "o", "id": 7}])]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DataError("Unable to create native array for column `valid_at`: value out of range"),
+        server_error("Cannot parse datetime", code=41),
+    ],
+)
+async def test_a_job_clickhouse_refuses_holds_back_only_itself(
+    monkeypatch: pytest.MonkeyPatch, ended: dict[str, list[Any]], error: BaseException
+) -> None:
+    """A round's insert refused for a value of one job's rows is sent again in halves until
+    that job is alone: the others land and complete, and only it waits out a backoff."""
+    monkeypatch.setattr(settings, "pg_delivery_interval_seconds", 5)
+
+    async def refused(_e: BaseException, *, probe: bool) -> bool:
+        return False
+
+    sent: list[list[int]] = []
+
+    async def insert(table: str, rows: list[dict[str, Any]]) -> None:
+        if any(r["id"] == 3 for r in rows):
+            raise error
+        sent.append([r["id"] for r in rows])
+
+    monkeypatch.setattr(ch_errors, "refused_nothing", refused)
+    monkeypatch.setattr(loop, "insert", insert)
+    batch = [_job(ids=[n]) for n in range(1, 6)]
+    monkeypatch.setattr(jobs, "claim_spread", _Queue({"a": list(batch)}).claim_spread)
+    run = await loop.run([_publisher("a")], until=FAR)
+    assert (run.claimed, run.completed, run.retried) == (5, 4, 1)
+    assert sent == [[1, 2], [4, 5]]
+    assert [b for b, _, _ in ended["retried"]] == [[batch[2]]]
+    assert sorted(j.payload["ids"][0] for b in ended["completed"] for j in b) == [1, 2, 4, 5]
+
+
+async def test_a_half_sent_once_clickhouse_refuses_nothing_releases_the_rest(
+    monkeypatch: pytest.MonkeyPatch, ended: dict[str, list[Any]]
+) -> None:
+    """A round refused for a value whose first half then finds ClickHouse down stops the
+    publishers: both halves are due again after the interval with the outage's error, and
+    nothing more is sent."""
+    monkeypatch.setattr(settings, "pg_delivery_interval_seconds", 5)
+    calls: list[int] = []
+
+    async def refused(e: BaseException, *, probe: bool) -> bool:
+        return isinstance(e, ConnectionError)
+
+    async def insert(table: str, rows: list[dict[str, Any]]) -> None:
+        calls.append(len(rows))
+        raise DataError("value out of range") if len(calls) == 1 else ConnectionError("down")
+
+    monkeypatch.setattr(ch_errors, "refused_nothing", refused)
+    monkeypatch.setattr(loop, "insert", insert)
+    batch = [_job(ids=[n], attempts=4) for n in range(1, 5)]
+    monkeypatch.setattr(jobs, "claim_spread", _Queue({"a": list(batch)}).claim_spread)
+    run = await loop.run([_publisher("a")], until=FAR)
+    assert calls == [4, 2] and (run.completed, run.retried) == (0, 4)
+    assert ended["retried"] == [
+        (batch[:2], "ConnectionError", [5.0, 5.0]),
+        (batch[2:], "ConnectionError", [5.0, 5.0]),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -407,10 +502,9 @@ async def test_an_insert_is_committed_and_split_by_the_live_partition_key(
     client = _Client(key)
     monkeypatch.setattr(ch, "get_client", lambda: client)
     monkeypatch.setattr(loop, "_partitions", {})
-    publisher = loop.Publisher("k", "loom.projection", _no_rows)
-    await loop._insert(publisher, _ROWS)
-    await loop._insert(publisher, _ROWS[:1])
-    await loop._insert(publisher, [])  # a page whose ids were all deleted sends nothing
+    await loop.insert("loom.projection", _ROWS)
+    await loop.insert("loom.projection", _ROWS[:1])
+    await loop.insert("loom.projection", [])  # a page whose ids were all deleted sends nothing
     assert [n for _, n, _ in client.inserts] == [*blocks, 1]
     assert {s["async_insert"] for _, _, s in client.inserts} == {0}
     assert client.reads == 1  # the key is read once per process
@@ -466,3 +560,106 @@ async def test_a_pass_that_claimed_nothing_is_idle(
     monkeypatch.setattr(loop, "run", run)
     assert (await pg_delivery.run_pass()).claimed_jobs == 0
     assert quiet_pass["idle"]
+
+
+# -- what each kind gets from its publisher ------------------------------------------------
+
+
+async def _send_nothing(batch: Sequence[jobs.Job]) -> None:
+    return None
+
+
+async def _sent(rows: list[dict[str, Any]]) -> list[Any]:
+    return []
+
+
+async def _completed(conn: Any, ended: list[jobs.Job], picked: list[Any]) -> None:
+    return None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"rows": _no_rows, "send": _send_nothing},
+        {"send": _send_nothing, "landed": loop.Landed(sent=_sent, completed=_completed)},
+    ],
+    ids=["neither", "both", "send_with_landed"],
+)
+def test_a_publisher_reads_its_rows_or_sends_them_itself_never_both(
+    fields: dict[str, Any],
+) -> None:
+    # Neither would complete jobs with nothing sent; a send of its own has no insert for
+    # `Landed.sent` to hear of.
+    with pytest.raises(ValueError, match="things.publish"):
+        loop.Publisher("things.publish", "loom.things", **fields)
+
+
+async def test_a_kind_s_backlog_counts_its_due_jobs_and_parks_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def backlog(kind: str, cap: int) -> tuple[int, float | None]:
+        assert (kind, cap) == ("things.publish", 5)
+        return 6, 9.0
+
+    monkeypatch.setattr(jobs, "backlog", backlog)
+    publisher = loop.Publisher("things.publish", "loom.things", _no_rows)
+    assert publisher.source == "things"
+    reading = await loop.backlog(publisher, 5)
+    assert (reading.pending, reading.parked, reading.oldest_age_s) == (5, 0, 9.0)
+    assert reading.capped
+
+
+async def test_a_kind_s_sweep_deletes_its_done_and_cancelled_jobs_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A failed job has not delivered, so its row stays.
+    calls: list[tuple[Any, ...]] = []
+
+    async def sweep(kind: str, keep_s: float, **kw: Any) -> tuple[int, None]:
+        calls.append(("sweep", kind, keep_s, kw))
+        return 3, None
+
+    async def finished_age(kind: str, keep_s: float, **kw: Any) -> float:
+        calls.append(("age", kind, keep_s, kw))
+        return 2.0
+
+    monkeypatch.setattr(jobs, "sweep", sweep)
+    monkeypatch.setattr(jobs, "finished_age", finished_age)
+    s = loop.sweep(loop.Publisher("things.publish", "loom.things", _no_rows))
+    assert (s.name, s.table) == ("swept_things_jobs", "jobs")
+    assert await s.delete(100, None) == (3, None)
+    assert await s.due_age(None) == 2.0
+    states = ("done", "cancelled")
+    assert calls == [
+        ("sweep", "things.publish", 0, {"limit": 100, "after": None, "states": states}),
+        ("age", "things.publish", 0, {"after": None, "states": states}),
+    ]
+
+
+async def test_the_delivery_and_retention_workers_cover_every_publish_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.store import pg_memory
+    from server.memory.workers import pg_retention_sweep
+    from server.observability import pg_pipeline
+
+    async def reading(cap: int) -> pg_pipeline.Backlog:
+        return pg_pipeline.Backlog(0, 0, None, False)
+
+    async def pending(kind: str, cap: int) -> tuple[int, float | None]:
+        return 4, 9.0
+
+    set_to: dict[str, Any] = {}
+    monkeypatch.setattr(pg_memory, "backlog", reading)
+    monkeypatch.setattr(pg_memory, "outbox_backlog", reading)
+    monkeypatch.setattr(jobs, "backlog", pending)
+    monkeypatch.setattr(pg_pipeline, "set_backlog", lambda name, b: set_to.update({name: b}))
+    await pg_delivery._read_backlog()
+    sources = [p.source for p in pg_delivery.PUBLISHERS]
+    assert sources and list(set_to) == ["memory", "audit_outbox", *sources]
+    assert all(set_to[source].pending == 4 for source in sources)
+    # The delete_version check sweeps share the table.
+    swept = {s.name for s in pg_retention_sweep.sweeps() if s.table == "jobs"}
+    assert {f"swept_{source}_jobs" for source in sources} <= swept
+    assert "jobs" in pg_retention_sweep.TABLES

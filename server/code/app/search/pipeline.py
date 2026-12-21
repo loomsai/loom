@@ -23,6 +23,7 @@ from server.code.domain.extract.tokenize import code_tokens
 from server.code.domain.index import query_trim
 from server.code.domain.search_scope import SearchScope
 from server.code.store.index import CodeRepo
+from server.llm import endpoint_posture
 from server.settings import settings
 
 
@@ -178,50 +179,53 @@ async def search(
         abstain_threshold=abstain_threshold,
         confident_similarity=confident_similarity,
     )
-    ranked = await _rank_units(
-        repo,
-        org,
-        ns,
-        st,
-        fused,
-        query=query,
-        rerank_query=asked,
-        top_k=top_k,
-        min_fan_in=min_fan_in,
-        sort_by=sort_by,
-        kind_prior=kind_prior,
-        risk_prefetch=risk_prefetch,
-        rerank_endpoint=rerank_endpoint,
-        user_recent_dirs=user_recent_dirs,
-    )
-    ranked = await _order_window(
-        repo,
-        org,
-        ns,
-        st,
-        ranked,
-        query=query,
-        top_k=top_k,
-        path_prefix=path_prefix,
-        sort_by=sort_by,
-        min_fan_in=min_fan_in,
-        exclude_unit_ids=exclude_unit_ids,
-    )
-    section_tokens = await _serve_page(
-        repo,
-        org,
-        ns,
-        st,
-        ranked,
-        top_k=top_k,
-        token_budget=token_budget,
-        bodies=bodies,
-        track_path=track_path,
-        embedder=embedder,
-    )
-    # after the page: the sentence is of the picks the reply carries, and only for a
-    # word the window kept
-    await _cause_stage(as_sent, ranked, st)
+    # The units are this namespace's code, judged by it: a search over several namespaces
+    # or for a bound index (memory.ask's code grounding) is made for another namespace.
+    with endpoint_posture.carrying([(org, ns)]):
+        ranked = await _rank_units(
+            repo,
+            org,
+            ns,
+            st,
+            fused,
+            query=query,
+            rerank_query=asked,
+            top_k=top_k,
+            min_fan_in=min_fan_in,
+            sort_by=sort_by,
+            kind_prior=kind_prior,
+            risk_prefetch=risk_prefetch,
+            rerank_endpoint=rerank_endpoint,
+            user_recent_dirs=user_recent_dirs,
+        )
+        ranked = await _order_window(
+            repo,
+            org,
+            ns,
+            st,
+            ranked,
+            query=query,
+            top_k=top_k,
+            path_prefix=path_prefix,
+            sort_by=sort_by,
+            min_fan_in=min_fan_in,
+            exclude_unit_ids=exclude_unit_ids,
+        )
+        section_tokens = await _serve_page(
+            repo,
+            org,
+            ns,
+            st,
+            ranked,
+            top_k=top_k,
+            token_budget=token_budget,
+            bodies=bodies,
+            track_path=track_path,
+            embedder=embedder,
+        )
+        # after the page: the sentence is of the picks the reply carries, and only for a
+        # word the window kept
+        await _cause_stage(as_sent, ranked, st)
     _explain_score(
         st,
         fusion_kind=fusion_kind,

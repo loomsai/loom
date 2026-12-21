@@ -88,6 +88,7 @@ def _held_entry(key: str, value: Any, *, revision: int = 1) -> dict[str, Any]:
         "passed": 0,
         "failed": 0,
         "unavailable": 0,
+        "drifted": 0,
         "content_sha256": sha256_value(value),
     }
 
@@ -393,14 +394,15 @@ async def test_bulk_set_of_500_entries_stays_inside_its_budget_with_a_required_s
     assert none_out.skipped_checks_required == []
     assert sum(1 for w in held_out.written if w.version) == entries - covered
     assert len(held_out.skipped_checks_required) == covered
-    # The skip read and the commit each read the suites once. Result sets are read only
-    # for a covered key: by the skip read here, and not by the commit, whose rows hold
-    # no covered key once the held entries are left out.
+    # The skip read and the commit each read the suites once, and the skip read once
+    # more for the covering revision's pins. Result sets are read only for a covered
+    # key: by the skip read here, and not by the commit, whose rows hold no covered key
+    # once the held entries are left out.
     assert (none_read["results"], held_read["results"]) == (0, 1)
     if pg.enabled():  # a pass that starts over reads again
-        assert none_read["suites"] >= 2 and held_read["suites"] >= 2
+        assert none_read["suites"] >= 2 and held_read["suites"] >= 3
     else:
-        assert (none_read["suites"], held_read["suites"]) == (2, 2)
+        assert (none_read["suites"], held_read["suites"]) == (2, 3)
     assert statistics.median(none_ms) < budget, (none_ms, budget)
     assert statistics.median(held_ms) < budget, (held_ms, budget)
 

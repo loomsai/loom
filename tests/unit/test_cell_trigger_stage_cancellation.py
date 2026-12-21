@@ -139,6 +139,7 @@ def stage_case(monkeypatch, tmp_path, run_driver):
                 targets=[7, 7],
                 rows=rows,
                 audits=block.audits,
+                due=0.0,
             )
 
         monkeypatch.setattr(conn, "fetchval", fetchval, raising=False)

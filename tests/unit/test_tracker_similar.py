@@ -25,7 +25,7 @@ from server.tracker.api.models import TrackerSimilarInput, TrackerSimilarOutput
 from server.tracker.app import similar as tsim
 from server.tracker.app import source as tsrc
 from server.tracker.domain import similar as sim
-from server.tracker.domain.errors import TrackerUnavailable
+from server.tracker.domain.errors import AudienceRequired, TrackerUnavailable
 from tests.unit._tracker_config import tracker_credentials_json, tracker_sources_json
 from tests.unit.clock_fake import ManualClock
 
@@ -37,11 +37,12 @@ PRIV, PREPO = "tracker-example-private", "ClickHouse/example-private"
 def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{NS}", "{PREPO}": "{PRIV}"}}', restricted=PRIV),
+        tracker_sources_json(
+            f'{{"{REPO}": "{NS}", "{PREPO}": "{PRIV}"}}', restricted=PRIV, org=ORG
+        ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_serve", True)
@@ -252,7 +253,10 @@ async def test_lexical_statement_carries_the_wall_the_predicate_and_bm25f(monkey
     )
     sql, params, cred = up.calls[-1]
     assert cred == "qa" and "FROM qa_intelligence.github_issues FINAL" in sql
-    assert "is_private = 0 AND (hasAnyTokens(title, {variants:Array(String)})" in sql
+    assert (
+        "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND (hasAnyTokens(title, {variants:Array(String)})"
+        in sql
+    )
     assert "created_at < {before:DateTime64(3)}" in sql and params["before"] == before
     assert "source_id != {exclude:String}" in sql and params["exclude"] == f"{REPO}#117352"
     # the index admits every spelling; the score uses the lower-cased terms exactly on the
@@ -271,7 +275,7 @@ async def test_lexical_statement_carries_the_wall_the_predicate_and_bm25f(monkey
         and "countSubstringsCaseInsensitive(substring(body, 1, 6000), t)" in sql
     )
     assert params["wt"] == 3.0 and params["k1"] == 1.2 and params["b"] == 0.75
-    assert "ORDER BY bm25 DESC" in sql and params["repos"] == [REPO] and params["limit"] == 50
+    assert "ORDER BY bm25 DESC" in sql and params["scope_repos"] == [REPO] and params["limit"] == 50
     assert "PREWHERE" not in sql
     # PR kind reads github_prs with the columns it lacks supplied
     await s.similar_lexical(
@@ -317,7 +321,10 @@ async def test_frames_item_vocab_and_vector_statements(monkeypatch) -> None:
         before=before,
     )
     sql, params, _ = up.calls[-1]
-    assert "is_private = 0 AND hasAnyTokens(body, {variants:Array(String)})" in sql
+    assert (
+        "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND hasAnyTokens(body, {variants:Array(String)})"
+        in sql
+    )
     assert (
         "multiSearchAllPositionsCaseInsensitive( substring(body, 1, 20000), {toks:Array(String)})"
         in sql
@@ -327,16 +334,24 @@ async def test_frames_item_vocab_and_vector_statements(monkeypatch) -> None:
     assert {"loadDataParts", "loaddataparts", "LOADDATAPARTS", "Loaddataparts"} <= set(
         params["variants"]
     )
-    # incidents only through a restricted namespace: refused before any read
+    # incidents only through a restricted namespace: refused before any read, by name
     n = len(up.calls)
-    with pytest.raises(TrackerUnavailable, match="restricted"):
+    with pytest.raises(TrackerUnavailable, match="^incidents is served only through a restricted"):
         await s.similar_frames(ORG, NS, kind="incident", frame_tokens=["x"], paths=[], before=None)
     assert len(up.calls) == n
     # the item read: issue first, PR beside it, both keyed and predicated
     await s.similar_item(ORG, NS, 117352)
     sqls = [c[0] for c in up.calls[-2:]]
-    assert any("github_issues FINAL WHERE is_private = 0 AND source_id IN" in q for q in sqls)
-    assert any("github_prs FINAL WHERE is_private = 0 AND source_id IN" in q for q in sqls)
+    assert any(
+        "github_issues FINAL WHERE is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND source_id IN"
+        in q
+        for q in sqls
+    )
+    assert any(
+        "github_prs FINAL WHERE is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND source_id IN"
+        in q
+        for q in sqls
+    )
     assert all("arraySum(arrayMap(x -> abs(x), embedding)) > 0 AS has_embedding" in q for q in sqls)
     assert await s.similar_item(ORG, NS, 0) is None
     # the items a report names: keyed, under the wall, the item itself left out
@@ -354,7 +369,11 @@ async def test_frames_item_vocab_and_vector_statements(monkeypatch) -> None:
     )
     assert "UNION ALL" in sql and params["refs"] == [f"{REPO}#70529", f"{REPO}#81631"]
     assert (
-        sql.count("is_private = 0 AND source_id IN") == 2 and params["exclude"] == f"{REPO}#117352"
+        sql.count(
+            "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND source_id IN"
+        )
+        == 2
+        and params["exclude"] == f"{REPO}#117352"
     )
     assert await s.similar_mentions(ORG, NS, numbers=[1], kinds=["incident"], before=None) == []
     # the vocabulary: one whole read, kept for the IDF TTL, not the row TTL
@@ -363,7 +382,7 @@ async def test_frames_item_vocab_and_vector_statements(monkeypatch) -> None:
     stats = await s.token_stats(ORG, NS)
     sql, params, _ = up.calls[-2]
     assert "arrayJoin(arrayDistinct(tokens(lower(" in sql and "HAVING df >= 3" in sql
-    assert "is_private = 0 AND splitByChar('#', source_id)[1] IN {repos:Array(String)}" in sql
+    assert "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)}" in sql
     assert stats["df"] == {"avgweighted": 14}
     # past the row TTL and inside the IDF TTL the vocabulary is not read again
     calls = len(up.calls)
@@ -688,6 +707,30 @@ async def test_similar_legs_can_be_armed_one_at_a_time_and_incidents_need_restri
         and vl["exclude"] == ("issue", 117352)
         and vl["before"] == datetime(2026, 8, 31, 14, 38, 18)
     )
+
+
+@pytest.mark.asyncio
+async def test_an_audience_that_does_not_reach_the_incidents_keeps_the_frame_issues(
+    monkeypatch,
+) -> None:
+    """The frames leg reads issues, then incidents: an audience that does not reach the
+    incidents names that part `not_provided` and keeps the issues it scored."""
+
+    class _Narrow(_Src):
+        async def similar_frames(self, org, ns, *, kind, **kw):
+            if kind == "incident":
+                raise AudienceRequired(["audience:core_incidents"], "not reached")
+            return await super().similar_frames(org, ns, kind=kind, **kw)
+
+    s = _Narrow(item=_item(), restricted=True)
+    monkeypatch.setattr(tsrc, "tracker_source", lambda org, ns: s)
+    out = await tsim.handle_tracker_similar(
+        TrackerSimilarInput(
+            org=ORG, namespace=NS, issue_number=117352, legs=["frames"], kinds=["issue", "incident"]
+        )
+    )
+    assert out.legs["frames"] == "served" and out.legs["frames_incident"] == "not_provided"
+    assert [i["number"] for i in out.items] == [80550]
 
 
 @pytest.mark.asyncio

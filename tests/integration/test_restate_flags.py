@@ -14,6 +14,7 @@ Postgres authority, a restater an erasure removed there is never flagged.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -76,11 +77,41 @@ async def _post(agent: Any, op: str, **body: Any) -> dict[str, Any]:
     return await agent.transport.post(f"/v1/{op}", payload)
 
 
+async def _published(namespace: str) -> None:
+    """Under the Postgres authority a write answers at its commit and its row reaches
+    loom.memory at the next publication, even after a search already finds it: wait
+    until the namespace owes loom.memory no delivery."""
+    from server.core import pg
+
+    if not pg.enabled():
+        return
+    import asyncpg
+
+    from server.memory.store.pg_memory import MEMORY_ROW
+
+    conn = await asyncpg.connect(os.environ["LOOM_PG_DSN"])
+    try:
+
+        async def none_owed() -> bool:
+            return await conn.fetchval(
+                "SELECT NOT EXISTS (SELECT 1 FROM loom.memory_deliveries WHERE org = $1"
+                " AND namespace = $2 AND NOT settled AND targets & $3 <> 0)",
+                ORG,
+                namespace,
+                MEMORY_ROW,
+            )
+
+        await eventually(none_owed, description=f"{namespace}'s rows in loom.memory")
+    finally:
+        await conn.close()
+
+
 async def _stored(namespace: str, *ids: str) -> dict[str, dict[str, Any]]:
-    """The head of each id as loom.memory holds it: every persisted column, ids and hashes
-    as strings, and whether it is tombstoned."""
+    """The head of each id as loom.memory holds it, once published: every persisted
+    column, ids and hashes as strings, and whether it is tombstoned."""
     from server.core.ch import get_client
 
+    await _published(namespace)
     rows = await get_client().query_all(
         "SELECT * EXCEPT (memory_id, content_sha256, conflict_with),"
         " toString(memory_id) AS memory_id, toString(content_sha256) AS content_sha256,"

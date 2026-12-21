@@ -3,7 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type KnowledgeEntry, listKnowledge, type MyNamespaceEntry } from "../api";
 import type { MarkOut } from "../api/knowledge";
 import { confirmSections } from "../api/livingDocs";
-import { COMMIT, FIRST, mark } from "../components/docs/fixtures";
+import {
+  CANNOT_CHECK_DECISIONS,
+  COMMIT,
+  D_KEY,
+  D_SCENARIO,
+  decisionMark,
+  decisionPart,
+  FIRST,
+  hiddenPart,
+  mark,
+} from "../components/docs/fixtures";
+import { forgetDecisionVersions } from "../lib/decisionParts";
 import { needsMaintainer } from "../lib/callReason";
 import { ApiError } from "../lib/errors";
 import { needsRole, resetNamespaceRoleCache } from "../lib/namespaceRole";
@@ -79,7 +90,7 @@ describe("RepoStaleByCommit", () => {
       { org: "acme", namespace: "code-acme-api" },
       expect.objectContaining({ stale: true, repo: "r-1", order: "stale_since", limit: 50 }),
     );
-    const groups = within(screen.getByRole("region", { name: "Possibly stale, by commit" }))
+    const groups = within(screen.getByRole("region", { name: "Possibly stale" }))
       .getAllByRole("listitem")
       .filter((li) => li.parentElement?.parentElement?.tagName === "SECTION");
     expect(groups.map((g) => g.querySelector("p")?.textContent?.split("by")[0].trim())).toEqual([
@@ -98,7 +109,7 @@ describe("RepoStaleByCommit", () => {
     render(<Stale />);
     await userEvent.click(await screen.findByRole("button", { name: ACTION }));
     const dialog = await screen.findByRole("dialog", { name: ACTION });
-    expect(within(dialog).getByText(`Left out: Runbook. ${needsRole("writer", "ops")}`)).toBeInTheDocument();
+    expect(within(dialog).getByText(`Left out: Runbook. ${needsRole("writer", "ops", null)}`)).toBeInTheDocument();
     expect(within(dialog).queryByText("Deploy")).toBeNull();
     await userEvent.type(within(dialog).getByLabelText("Why it still holds (required)"), "Renames only");
     await userEvent.click(within(dialog).getByRole("button", { name: ACTION }));
@@ -123,7 +134,7 @@ describe("RepoStaleByCommit", () => {
     render(<Stale />);
     await userEvent.click(await screen.findByRole("button", { name: "Confirm all back to anchored text (2)" }));
     const dialog = await screen.findByRole("dialog", { name: "Confirm all back to anchored text (2)" });
-    expect(within(dialog).getByText(`Left out: Runbook. ${needsRole("writer", "ops")}`)).toBeInTheDocument();
+    expect(within(dialog).getByText(`Left out: Runbook. ${needsRole("writer", "ops", null)}`)).toBeInTheDocument();
   });
 
   it("keeps the group action in view with the role it needs when the caller writes none of its documents", async () => {
@@ -134,7 +145,7 @@ describe("RepoStaleByCommit", () => {
     render(<Stale />);
     const action = await screen.findByRole("button", { name: ACTION });
     expect(action).toHaveAttribute("aria-disabled", "true");
-    expect(action).toHaveAccessibleDescription(needsRole("writer", "team"));
+    expect(action).toHaveAccessibleDescription(needsRole("writer", "team", null));
   });
 
   it("a reader's Still accurate on the card names the maintainer", async () => {
@@ -173,7 +184,7 @@ describe("RepoStaleByCommit", () => {
     await userEvent.click(await screen.findByRole("button", { name: ACTION }));
     const dialog = await screen.findByRole("dialog", { name: ACTION });
     expect(within(dialog).getByText(`Left out: Guide. ${needsMaintainer("acme/shop")}`)).toBeInTheDocument();
-    expect(within(dialog).getByText(`Left out: Runbook. ${needsRole("writer", "ops")}`)).toBeInTheDocument();
+    expect(within(dialog).getByText(`Left out: Runbook. ${needsRole("writer", "ops", null)}`)).toBeInTheDocument();
     expect(within(dialog).queryByText(/Needs writer on code-acme-api/)).toBeNull();
   });
 
@@ -224,6 +235,204 @@ describe("RepoStaleByCommit", () => {
   });
 });
 
+describe("RepoStaleByCommit's decision group", () => {
+  const SEEN = (version: number) => ({ section: "", seen_decision: { namespace: "code-shop", key: D_KEY, version } });
+  const LINE = `Not confirmed: decision ${D_KEY} changed again since version 4; it is at version 5. Read it, then confirm with that version.`;
+  const UPDATING = "Loom is still updating this mark to the decision's latest version; try again in a minute.";
+  const UNREAD = "Couldn't read the decisions this mark names; try again.";
+  const specWith = (m: MarkOut, namespace = "team") => ({
+    rows: [row(namespace, "Upload spec", [m])],
+    next_cursor: null,
+  });
+  const atVersion = (v: number) => specWith(decisionMark([decisionPart({ version_now: v })]));
+  const heading = () => screen.getByRole("heading", { name: "Possibly stale" });
+  const item = async () => (await screen.findByText("Upload spec")).closest("li") as HTMLElement;
+
+  beforeEach(() => {
+    resetNamespaceRoleCache();
+    useStore.setState({ identity: { org: "acme", namespace: "code-acme-api", agent: "loom-ui" } });
+    roles([["team", "writer"]]);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    forgetDecisionVersions();
+  });
+
+  it("decision group sits after commit groups and before sources", async () => {
+    vi.mocked(listKnowledge).mockResolvedValue({
+      rows: [...ROWS.slice(0, 4), row("team", "Upload spec", [decisionMark([decisionPart()])])],
+      next_cursor: null,
+    });
+    const { container } = render(<Stale />);
+    const region = await screen.findByRole("region", { name: "Possibly stale" });
+    await within(region).findByText("A decision it rests on changed");
+    const groups = within(region)
+      .getAllByRole("listitem")
+      .filter((li) => li.parentElement?.parentElement?.tagName === "SECTION");
+    expect(groups.map((g) => g.querySelector("p")?.textContent?.split("by")[0].trim())).toEqual([
+      `Commit ${COMMIT.slice(0, 12)}`,
+      `Commit ${FIRST.slice(0, 12)}`,
+      "A decision it rests on changed",
+      "Built from a source",
+    ]);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("a decision item lists its readable parts with Open decision links and its note", async () => {
+    const m = decisionMark([decisionPart()]);
+    vi.mocked(listKnowledge).mockResolvedValue(specWith(m));
+    render(<Stale />);
+    const it = await item();
+    expect(it).toHaveTextContent(m.note ?? "");
+    expect(it).toHaveTextContent(`${D_SCENARIO} · superseded by`);
+    const link = within(it).getByRole("link", { name: `Open decision: ${D_SCENARIO}` });
+    const params = new URL(link.getAttribute("href") ?? "", "http://x").searchParams;
+    expect([params.get("namespace"), params.get("memory")]).toEqual(["code-shop", D_KEY]);
+    expect(within(it).getByRole("button", { name: "Still accurate" })).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("an unreadable-only decision item has no link and no Still accurate", async () => {
+    vi.mocked(listKnowledge).mockResolvedValue(specWith(decisionMark([hiddenPart(1)])));
+    const { container } = render(<Stale />);
+    const it = await item();
+    expect(it).toHaveTextContent(`1 decision you can't read changed. ${CANNOT_CHECK_DECISIONS}`);
+    expect(within(it).getAllByText(new RegExp(CANNOT_CHECK_DECISIONS))).toHaveLength(1);
+    expect(within(it).queryByRole("link")).toBeNull();
+    expect(container.querySelector('a[href*="namespace=&"]')).toBeNull();
+    expect(within(it).queryByRole("button", { name: "Still accurate" })).toBeNull();
+  });
+
+  it("an unread decision item offers Retry and a disabled Still accurate", async () => {
+    vi.mocked(listKnowledge).mockResolvedValueOnce(specWith(decisionMark([hiddenPart(1, true)])));
+    let answer: (v: never) => void = () => {};
+    vi.mocked(listKnowledge).mockReturnValueOnce(
+      new Promise((_, reject) => {
+        answer = reject;
+      }),
+    );
+    render(<Stale />);
+    const it = await item();
+    expect(it).toHaveTextContent(UNREAD);
+    const still = within(it).getByRole("button", { name: "Still accurate" });
+    expect(still).toHaveAttribute("aria-disabled", "true");
+    expect(still).toHaveAccessibleDescription(UNREAD);
+    await userEvent.click(within(it).getByRole("button", { name: "Retry" }));
+    expect(document.activeElement).toBe(heading());
+    expect(listKnowledge).toHaveBeenCalledTimes(2);
+    answer(new ApiError({ status: 503, message: "ClickHouse is busy" }) as never);
+    expect(await screen.findByText(/ClickHouse is busy/)).toBeInTheDocument();
+    expect(document.activeElement).toBe(heading());
+  });
+
+  it("Still accurate on a decision item confirms and reads the list again", async () => {
+    vi.mocked(confirmSections).mockResolvedValue({ outcome: "updated", confirm_results: [] });
+    vi.mocked(listKnowledge).mockResolvedValueOnce(atVersion(4)).mockResolvedValueOnce({ rows: [], next_cursor: null });
+    render(<Stale />);
+    await userEvent.click(within(await item()).getByRole("button", { name: "Still accurate" }));
+    const dialog = await screen.findByRole("dialog", { name: "Still accurate" });
+    expect(dialog).toHaveTextContent("Records that this document still holds after these decision changes.");
+    expect(dialog).toHaveTextContent(`${D_SCENARIO} · superseded by`);
+    await userEvent.type(within(dialog).getByLabelText("Why it still holds (required)"), "Still holds");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Still accurate" }));
+    const target = { org: "acme", namespace: "team", sourceUri: "loom://team/Upload spec" };
+    // No expected_revision: the list read none.
+    expect(confirmSections).toHaveBeenCalledWith(target, target.sourceUri, {
+      confirm: [SEEN(4)],
+      note: "Still holds",
+    });
+    expect(await screen.findByText("No section that describes this repository is marked.")).toBeInTheDocument();
+    expect(listKnowledge).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await vi.waitFor(() => expect(document.activeElement).toBe(heading()));
+  });
+
+  it("Cancel on a decision item's dialog gives the focus back to its Still accurate", async () => {
+    vi.mocked(listKnowledge).mockResolvedValue(atVersion(4));
+    render(<Stale />);
+    const still = within(await item()).getByRole("button", { name: "Still accurate" });
+    await userEvent.click(still);
+    const dialog = await screen.findByRole("dialog", { name: "Still accurate" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await vi.waitFor(() => expect(document.activeElement).toBe(still));
+    expect(listKnowledge).toHaveBeenCalledTimes(1);
+  });
+
+  const refuse = () =>
+    vi.mocked(confirmSections).mockRejectedValueOnce(
+      new ApiError({
+        status: 409,
+        message: LINE,
+        detail: { reason: "decision_changed", namespace: "code-shop", key: D_KEY, version_now: 5 },
+      }),
+    );
+  const confirmOnce = async () => {
+    await userEvent.click(within(await item()).getByRole("button", { name: "Still accurate" }));
+    const dialog = await screen.findByRole("dialog", { name: "Still accurate" });
+    await userEvent.type(within(dialog).getByLabelText("Why it still holds (required)"), "Still holds");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Still accurate" }));
+    return dialog;
+  };
+
+  it("a 409 decision_changed: Reload reads the list and the next confirm sends the new version", async () => {
+    refuse();
+    vi.mocked(confirmSections).mockResolvedValue({ outcome: "updated", confirm_results: [] });
+    vi.mocked(listKnowledge).mockResolvedValueOnce(atVersion(4)).mockResolvedValue(atVersion(5));
+    render(<Stale />);
+    const dialog = await confirmOnce();
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(LINE);
+    expect(within(dialog).queryByRole("button", { name: "Still accurate" })).toBeNull();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Reload the document" }));
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(listKnowledge).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(document.activeElement).toBe(heading()));
+    await confirmOnce();
+    expect(vi.mocked(confirmSections).mock.calls[1][2].confirm).toEqual([SEEN(5)]);
+  });
+
+  it("a 409 decision_changed with the list still at the old version says Loom is still updating", async () => {
+    refuse();
+    vi.mocked(confirmSections).mockResolvedValue({ outcome: "updated", confirm_results: [] });
+    vi.mocked(listKnowledge)
+      .mockResolvedValueOnce(atVersion(4))
+      .mockResolvedValueOnce(atVersion(4))
+      .mockResolvedValue(atVersion(5));
+    render(<Stale />);
+    const dialog = await confirmOnce();
+    await within(dialog).findByRole("alert");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Reload the document" }));
+    const it = await item();
+    await vi.waitFor(() => expect(it).toHaveTextContent(UPDATING));
+    expect(within(it).queryByRole("button", { name: "Still accurate" })).toBeNull();
+    await userEvent.click(within(it).getByRole("button", { name: "Retry" }));
+    expect(document.activeElement).toBe(heading());
+    expect(listKnowledge).toHaveBeenCalledTimes(3);
+    await confirmOnce();
+    expect(vi.mocked(confirmSections).mock.calls[1][2].confirm).toEqual([SEEN(5)]);
+  });
+
+  it("Cancel after a 409 decision_changed reads the list again", async () => {
+    refuse();
+    vi.mocked(listKnowledge).mockResolvedValue(atVersion(4));
+    render(<Stale />);
+    const dialog = await confirmOnce();
+    await within(dialog).findByRole("alert");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(listKnowledge).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(document.activeElement).toBe(heading()));
+  });
+
+  it("a reader's decision item names the maintainer", async () => {
+    roles([["code-acme-api", "viewer"]]);
+    vi.mocked(listKnowledge).mockResolvedValue(specWith(decisionMark([decisionPart()]), "code-acme-api"));
+    render(<Stale />);
+    const still = within(await item()).getByRole("button", { name: "Still accurate" });
+    await vi.waitFor(() => expect(still).toHaveAttribute("aria-disabled", "true"));
+    expect(still).toHaveAccessibleDescription(needsMaintainer("acme/shop"));
+  });
+});
+
 describe("groupByCommit", () => {
   it("puts each code mark of the repository under its latest commit and every built-from mark in the last group", () => {
     const groups = groupByCommit("acme", "r-1", ROWS);
@@ -237,10 +446,15 @@ describe("groupByCommit", () => {
   it("never puts a code mark served with no commit in the built-from group", () => {
     const rows = [row("team", "Setup", [mark({ mark_id: "u-1", change_readable: false, latest_commit: "" })])];
     const groups = groupByCommit("acme", "r-1", [...rows, ROWS[3]]);
-    expect(groups.map((g) => [g.commit, g.source, g.items.map((it) => it.mark.mark_id)])).toEqual([
-      ["", false, ["u-1"]],
-      ["", true, ["m-5"]],
+    expect(groups.map((g) => [g.commit, g.kind, g.items.map((it) => it.mark.mark_id)])).toEqual([
+      ["", "commit", ["u-1"]],
+      ["", "source", ["m-5"]],
     ]);
+  });
+
+  it("puts a decision mark in the decision group whatever repositories it names", () => {
+    const rows = [row("team", "Spec", [decisionMark([decisionPart()], { repos: ["r-9"] })])];
+    expect(groupByCommit("acme", "r-1", [ROWS[3], ...rows]).map((g) => g.kind)).toEqual(["decision", "source"]);
   });
 
   it("groups another repository's code marks only on that repository's card", () => {

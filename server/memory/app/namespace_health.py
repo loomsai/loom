@@ -10,7 +10,9 @@ the two summary reads they need, reduced to counts, shares and remedies (no samp
 (org, namespace) for `settings.namespace_health_ttl_seconds` (past it the old answer serves,
 up to twice that age, while one background audit replaces it), and rendered
 as one compact block that `context.pack` places after the profile section
-when the namespace is unhealthy. A healthy namespace renders nothing.
+when the namespace is unhealthy. A healthy namespace renders nothing. A pack
+narrowed to one user or session has no block: the checks count every user's
+rows and calls.
 
 The audit's own SQL runs; nothing is duplicated here. A failed refresh keeps
 the answer it was to replace until that answer is twice the TTL old; a failure

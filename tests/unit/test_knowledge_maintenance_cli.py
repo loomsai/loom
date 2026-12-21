@@ -1,5 +1,5 @@
-"""loom rechunk / loom lexical-stats-rebuild: migrate existing corpora onto
-section chunking and keep BM25 document frequency honest."""
+"""loom rechunk / loom lexical-stats-rebuild: cut stored documents again from their
+stored rows and keep BM25 document frequency honest."""
 
 from __future__ import annotations
 
@@ -13,9 +13,41 @@ from typing import Any
 import pytest
 
 from server.core import bm25
+from server.knowledge.store.documents import DocumentRow
+from tests.unit.embedder_tokens import TokenEmbedder
+from tests.unit.rechunk_stubs import offline
 
 
-def test_rechunk_reupserts_every_live_document_from_stored_content(
+def _head(uri: str, *, version: int = 7) -> DocumentRow:
+    return DocumentRow(
+        org="o",
+        namespace="ns",
+        source_uri=uri,
+        doc_id="00000000-0000-0000-0000-000000000001",
+        content="# H\n\nbody",
+        title="A",
+        description="d",
+        tags=["t"],
+        metadata='{"k": 1}',
+        version=version,
+        ingested_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+
+
+def _stored(monkeypatch: pytest.MonkeyPatch, *rows: DocumentRow) -> None:
+    """The live rows a run reads, and no other store: no live chunk, no spend cap."""
+    from server.knowledge.store import documents as documents_repo
+
+    held = {r.source_uri: r for r in rows}
+
+    async def get_many(org: str, ns: str, uris: list[str], **kw: Any) -> list[DocumentRow]:
+        return [held[u] for u in uris if u in held]
+
+    monkeypatch.setattr(documents_repo, "get_many_by_uris", get_many)
+    offline(monkeypatch, TokenEmbedder())
+
+
+def test_rechunk_rewrites_a_document_from_its_stored_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from server.cli import ops
@@ -23,60 +55,34 @@ def test_rechunk_reupserts_every_live_document_from_stored_content(
 
     pages = [
         [
-            {
-                "source_uri": "kb://a",
-                "ingested_at": datetime(2026, 1, 2, tzinfo=UTC),
-                "chunk_count": 3,
-            },
-            {
-                "source_uri": "kb://b",
-                "ingested_at": datetime(2026, 1, 1, tzinfo=UTC),
-                "chunk_count": 2,
-            },
+            {"source_uri": "kb://a", "ingested_at": datetime(2026, 1, 2, tzinfo=UTC)},
+            {"source_uri": "kb://b", "ingested_at": datetime(2026, 1, 1, tzinfo=UTC)},
         ],
     ]
     seen_cursors: list[Any] = []
 
-    async def _list(
-        org: str,
-        namespaces: list[str],
-        *,
-        include_superseded: bool,
-        cursor: Any,
-        limit: int,
-        **kw: Any,
-    ) -> list[Any]:
+    async def _list(org: str, namespace: str, *, cursor: Any, **kw: Any) -> list[Any]:
         seen_cursors.append(cursor)
         return pages.pop(0) if pages else []
 
-    async def _get_one(org: str, ns: str, uri: str, **kw: Any) -> Any:
-        if uri == "kb://b":
-            return None  # vanished between list and read
-        return NS(
-            content="# H\n\nbody",
-            title="A",
-            description="d",
-            tags=["t"],
-            metadata='{"k": 1}',
-            version=7,
-        )
-
     upserts: list[Any] = []
 
-    async def _upsert(inp: Any, *, read_version: int | None = None, review_route: str = "") -> Any:
+    async def _upsert(
+        inp: Any, *, read_version: int | None = None, review_route: str = "", **kw: Any
+    ) -> Any:
         assert review_route == "internal:rechunk"  # a rewrite of the stored text: never refused
         upserts.append(inp)
         assert read_version == 7  # a write since the read is refused, never undone
         return NS(chunks_created=5, chunks_superseded=3)
 
-    monkeypatch.setattr(documents_repo, "list_with_chunk_counts", _list)
-    monkeypatch.setattr(documents_repo, "get_one", _get_one)
+    _stored(monkeypatch, _head("kb://a"))  # kb://b vanished between the list and the read
+    monkeypatch.setattr(documents_repo, "live_addresses", _list)
     monkeypatch.setattr("server.knowledge.app.writes.handle_knowledge_upsert", _upsert)
 
-    out = asyncio.run(ops.rechunk_namespace("o", "ns", page_size=100))
-    assert out["documents"] == 2 and out["rechunked"] == 1
-    assert out["chunks_before"] == 5 and out["chunks_after"] == 5
-    assert out["failed"] == ["kb://b: no live document row"]
+    out = asyncio.run(ops.rechunk_documents("o", "ns", dry_run=False, page_size=100))
+    # The vanished address is a listed document that failed.
+    assert (out.documents, out.rewritten) == (2, 1)
+    assert out.failed == ["kb://b: no live document row"]
     assert seen_cursors == [None]  # one short page -> no second fetch
     u = upserts[0]
     assert (u.source_uri, u.content, u.title, u.description, u.tags, u.metadata) == (
@@ -88,18 +94,10 @@ def test_rechunk_reupserts_every_live_document_from_stored_content(
         {"k": 1},
     )
 
-    # dry run lists without writing; source filter narrows
-    pages.append(
-        [
-            {
-                "source_uri": "kb://a",
-                "ingested_at": datetime(2026, 1, 2, tzinfo=UTC),
-                "chunk_count": 3,
-            }
-        ]
-    )
-    out = asyncio.run(ops.rechunk_namespace("o", "ns", dry_run=True, source_uri="kb://a"))
-    assert out["dry_run"] and out["documents"] == 1 and out["rechunked"] == 0 and len(upserts) == 1
+    # A dry run of one document reads it alone and writes nothing.
+    out = asyncio.run(ops.rechunk_documents("o", "ns", source_uri="kb://a"))
+    assert out.dry_run and (out.documents, out.rewritten) == (1, 0) and len(upserts) == 1
+    assert seen_cursors == [None]
 
 
 class _FakeCH:
@@ -293,27 +291,17 @@ def test_a_spelling_fold_cut_off_leaves_the_claim_to_expire(
 def test_rechunk_counts_a_committed_write_awaiting_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PUBLICATION_PENDING says the document committed: rechunked, not failed."""
+    """PUBLICATION_PENDING says the document committed: rewritten, not failed."""
     from server.cli import ops
     from server.core.pg_lease import PublicationPending
-    from server.knowledge.store import documents as documents_repo
-
-    pages = [[{"source_uri": "kb://a", "ingested_at": datetime(2026, 1, 2, tzinfo=UTC)}]]
-
-    async def _list(org: str, namespaces: list[str], **kw: Any) -> list[Any]:
-        return pages.pop(0) if pages else []
-
-    async def _get_one(org: str, ns: str, uri: str, **kw: Any) -> Any:
-        return NS(content="body", title="A", description="", tags=[], metadata="", version=1)
 
     async def _pending(inp: Any, **kw: Any) -> Any:
         raise PublicationPending()
 
-    monkeypatch.setattr(documents_repo, "list_with_chunk_counts", _list)
-    monkeypatch.setattr(documents_repo, "get_one", _get_one)
+    _stored(monkeypatch, _head("kb://a", version=1))
     monkeypatch.setattr("server.knowledge.app.writes.handle_knowledge_upsert", _pending)
-    out = asyncio.run(ops.rechunk_namespace("o", "ns", page_size=100))
-    assert (out["rechunked"], out["failed"]) == (1, [])
+    out = asyncio.run(ops.rechunk_documents("o", "ns", source_uri="kb://a", dry_run=False))
+    assert (out.rewritten, out.failed) == (1, [])
 
 
 def test_rechunk_walks_the_pages_with_the_namespace_in_its_position(
@@ -322,17 +310,18 @@ def test_rechunk_walks_the_pages_with_the_namespace_in_its_position(
     from server.cli import ops
     from server.knowledge.store import documents as documents_repo
 
-    at = datetime(2026, 1, 2, tzinfo=UTC)
+    at = datetime(2026, 1, 2)  # naive, as ClickHouse answers a DateTime
     pages = [[{"source_uri": "kb://a", "ingested_at": at}], []]
     seen: list[Any] = []
 
-    async def _list(org: str, namespaces: list[str], *, cursor: Any, **kw: Any) -> list[Any]:
-        seen.append((namespaces, cursor))
+    async def _list(org: str, namespace: str, *, cursor: Any, **kw: Any) -> list[Any]:
+        seen.append((namespace, cursor))
         return pages.pop(0)
 
-    monkeypatch.setattr(documents_repo, "list_with_chunk_counts", _list)
-    asyncio.run(ops.rechunk_namespace("o", "ns", page_size=1, dry_run=True))
-    assert seen == [(["ns"], None), (["ns"], (at, "ns", "kb://a"))]
+    _stored(monkeypatch)
+    monkeypatch.setattr(documents_repo, "live_addresses", _list)
+    asyncio.run(ops.rechunk_documents("o", "ns", page_size=1, dry_run=True))
+    assert seen == [("ns", None), ("ns", (at, "ns", "kb://a"))]
 
 
 def test_lexical_stats_rebuild_never_reads_or_writes_mirror_statistics() -> None:

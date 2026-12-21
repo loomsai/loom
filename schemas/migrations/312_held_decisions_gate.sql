@@ -1,0 +1,6 @@
+-- No statement: this file raises the build's schema version past the first build whose
+-- purge of a document's older versions keeps a held value's released or purged row in
+-- `loom.knowledge_held_items` (`HELD_DECISIONS_MIGRATION` in
+-- server/knowledge/domain/source_controls.py). An older build deletes every held row below
+-- the revision it purges, so knowledge.source.held stores a release or a purge only once
+-- every live process runs this version (`machines.fleet_at`).

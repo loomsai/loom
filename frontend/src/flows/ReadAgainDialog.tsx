@@ -8,15 +8,17 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { updateKnowledgeSource } from "../api/knowledgeSources";
+import { Alert } from "../components/ui/Alert";
 import { humanizeError } from "../lib/errorWords";
 import { ApiError } from "../lib/errors";
 import { useMounted } from "../lib/hooks";
 import {
   channelName,
-  READ_AGAIN_NOT_APPLIED,
   slackRefusalLines,
+  SOURCE_FIELD_LABELS,
   type KnowledgeSourceChannel,
 } from "../lib/knowledgeSources";
+import { NotAppliedError, notAppliedLine, requireApplied } from "../lib/notApplied";
 import { useStore } from "../lib/state";
 import { SlackAttestation, SlackRefusal } from "./SlackNotice";
 import { CancelButton, DialogFrame, ErrorNote } from "./TaskDialogFrame";
@@ -74,6 +76,8 @@ export function ReadAgainDialog({
   const [ticked, setTicked] = useState(false);
   const [refusal, setRefusal] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The line of a server that did not read the channel again: the dialog stays open.
+  const [unapplied, setUnapplied] = useState<string | null>(null);
   // Answered: the dialog's close leaves the focus to Source details, which moves it to the
   // channel's row once the reloaded list shows it.
   const done = useRef(false);
@@ -85,8 +89,14 @@ export function ReadAgainDialog({
   };
 
   const failed = (e: unknown) => {
+    // An older build ignores `read_again`: it refuses the update as one that changes
+    // nothing, or answers it naming the field it did not apply.
+    if (e instanceof NotAppliedError) {
+      setUnapplied(e.message);
+      return;
+    }
     if (olderBuildRefused(e)) {
-      setError(READ_AGAIN_NOT_APPLIED);
+      setUnapplied(notAppliedLine(["read_again"], { labels: SOURCE_FIELD_LABELS }));
       return;
     }
     const lines = slackRefusalLines(e);
@@ -99,6 +109,7 @@ export function ReadAgainDialog({
     setBusy("check");
     setRefusal(null);
     setError(null);
+    setUnapplied(null);
     setNotice(null);
     setTicked(false);
     const controller = new AbortController();
@@ -126,11 +137,11 @@ export function ReadAgainDialog({
     setBusy("save");
     setRefusal(null);
     setError(null);
+    setUnapplied(null);
     try {
-      await updateKnowledgeSource({ org, namespace }, source, {
-        read_again: [channel.id],
-        members_notified: true,
-      });
+      const body = { read_again: [channel.id], members_notified: true };
+      const out = await updateKnowledgeSource({ org, namespace }, source, body);
+      requireApplied("knowledge.source.update", out, Object.keys(body), { labels: SOURCE_FIELD_LABELS });
       if (mounted.current) finish();
     } catch (e) {
       if (mounted.current) failed(e);
@@ -176,7 +187,7 @@ export function ReadAgainDialog({
             disabled={busy !== null || expired}
             onClick={() => void check()}
           >
-            {busy === "check" ? `Checking ${label}` : refusal || error ? "Check again" : "Check"}
+            {busy === "check" ? `Checking ${label}` : refusal || error || unapplied ? "Check again" : "Check"}
           </Button>
         </div>
       )}
@@ -192,6 +203,7 @@ export function ReadAgainDialog({
         />
       )}
       {refusal && <SlackRefusal lines={refusal} />}
+      {unapplied && <Alert role="status" state="warning" text={unapplied} />}
       {error && <ErrorNote>{error}</ErrorNote>}
     </DialogFrame>
   );

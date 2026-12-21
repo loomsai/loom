@@ -10,8 +10,20 @@ from server.cli._ch import OrgFree, reads, revokes, run_connected, writes
 from server.core.errors import BackendUnavailableError
 
 
+def publish_later(pending: str) -> str:
+    """What `record-root` and `loom secrets reseal` print while the upgrade has not yet
+    copied `pending` into Postgres, in place of the copy's own advice to run `loom migrate`:
+    the publish hook of that upgrade runs them while the old build still serves."""
+    return (
+        f"{pending} are not yet copied into Postgres, and the upgrade that copies them "
+        "publishes nothing: keep LOOM_JWT_SECRET as it is (on Helm, mustMatchChange.publish "
+        "too) and publish a root change with a later upgrade, once this build serves"
+    )
+
+
 def _cmd_signing_key(args: argparse.Namespace) -> int:
     from server.auth import keyring
+    from server.core import mode_steps
     from server.settings import settings
 
     if args.signing_cmd in ("rotate", "record-root") and settings.jwt_secret_is_dev_default():
@@ -24,7 +36,13 @@ def _cmd_signing_key(args: argparse.Namespace) -> int:
 
     async def _go(ch: Any) -> int:
         try:
+            await keyring.require_copied()
             return await _signing_key_cmd(args, keyring, ch)
+        except mode_steps.StepOpen as e:
+            # record-root runs in the publish hook of the upgrade that copies.
+            problem = publish_later("the signing keys") if args.signing_cmd == "record-root" else e
+            print(f"✗ {problem}", file=sys.stderr)
+            return 1
         except (ValueError, BackendUnavailableError) as e:
             print(f"✗ {e}", file=sys.stderr)
             return 1
@@ -33,8 +51,9 @@ def _cmd_signing_key(args: argparse.Namespace) -> int:
 
 
 def _org_free(signing_cmd: str) -> OrgFree:
-    """What each subcommand does to the cell's stores: `retire` revokes, and runs through
-    a Postgres outage; `rotate` and `record-root` seal a key under this CLI's root secret."""
+    """What each subcommand does to the cell's stores: `retire` revokes, so the cell check
+    lets it through a Postgres outage, though its own write then fails, as Postgres holds
+    the keyring; `rotate` and `record-root` seal a key under this CLI's root secret."""
     if signing_cmd == "list":
         return reads("lists the cell's signing keys")
     if signing_cmd == "retire":
@@ -73,7 +92,8 @@ async def _signing_key_cmd(args: argparse.Namespace, keyring: Any, ch: Any) -> i
 def register_signing_key_cli(sub: Any) -> None:
     p_sk = sub.add_parser(
         "signing-key",
-        help="The token signing keys beside LOOM_JWT_SECRET, kept in ClickHouse.",
+        help="The token signing keys beside LOOM_JWT_SECRET, kept in ClickHouse (in "
+        "Postgres under the Postgres authority).",
     )
     sk = p_sk.add_subparsers(dest="signing_cmd", required=True)
     p_rot = sk.add_parser("rotate", help="Add a key; it signs once every process has loaded it.")

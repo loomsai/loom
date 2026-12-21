@@ -115,3 +115,36 @@ async def test_a_setting_read_at_startup_is_refused(control_plane_url: str) -> N
         r = await c.post("/v1/admin/settings.set", json={"name": "ch_host", "value": "x"})
     assert r.status_code == 422
     assert r.json()["detail"]["code"] == "VALIDATION_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_an_insecure_model_endpoint_allowance_is_recorded_with_its_reason(
+    control_plane_url: str,
+) -> None:
+    name = "model_endpoint_insecure_allowed"
+    allowed = '{"models.internal.example": "a lab model server on the private network"}'
+    async with _client(control_plane_url) as c:
+        r = await c.post(
+            "/v1/admin/settings.set",
+            json={"name": name, "value": '{"models.internal.example": ""}'},
+        )
+        assert r.status_code == 422, r.text
+        assert "needs a reason" in r.text
+        try:
+            r = await c.post("/v1/admin/settings.set", json={"name": name, "value": allowed})
+            assert r.status_code == 200, r.text
+            assert r.json()["setting"]["value"] == allowed
+        finally:
+            r = await c.post("/v1/admin/settings.set", json={"name": name, "clear": True})
+            assert r.status_code == 200, r.text
+
+        async def _two() -> list[dict[str, Any]] | None:
+            r = await c.post("/v1/admin/settings.history", json={"name": name, "limit": 2})
+            assert r.status_code == 200, r.text
+            changes = r.json()["changes"]
+            return changes if len(changes) == 2 and changes[0]["cleared"] else None
+
+        reset, made = await eventually(_two, max_wait=30, description="two recorded changes")
+    assert (made["previous"], made["value"], made["cleared"]) == ("{}", allowed, False)
+    assert (reset["previous"], reset["value"]) == (allowed, "{}")
+    assert made["actor"] == reset["actor"] != ""

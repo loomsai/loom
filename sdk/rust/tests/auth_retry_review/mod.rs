@@ -143,6 +143,34 @@ async fn ambiguous_write_can_renew_same_principal() {
     );
 }
 
+#[tokio::test]
+async fn ambiguous_no_replay_call_resends_under_changed_principal() {
+    // The server keeps no replay of this op, so the changed principal loses nothing.
+    let server = Server::new(vec!["hold-body".into(), response(401, "{}", ""), success()]);
+    let replacement = token("bob", 2);
+    let (client, _) = make_client(&server, replacement.clone());
+    let result = client
+        .call::<Value>(
+            "knowledge.source.push_status",
+            &json!({"name": "source"}),
+            CallOptions::default().timeout(Duration::from_millis(40)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.metadata.attempts, 3);
+    let first = server.request().await;
+    let retry = server.request().await;
+    let refreshed = server.request().await;
+    assert_eq!(
+        first.headers["authorization"],
+        retry.headers["authorization"]
+    );
+    assert_eq!(
+        refreshed.headers["authorization"],
+        format!("Bearer {replacement}")
+    );
+}
+
 struct FailingAfterFirst(AtomicUsize);
 impl CredentialProvider for FailingAfterFirst {
     fn token(&self) -> CredentialFuture<'_> {

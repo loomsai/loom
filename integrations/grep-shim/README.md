@@ -50,7 +50,8 @@ suffix gives back the native bytes exactly.
 **Bounds.** One `code.enclosing` call per 200 distinct hits, at most 5 in
 parallel (1,000 hits; the rest print unannotated), all within
 `LOOM_GREP_SHIM_TIMEOUT_MS` (default 2500). A timeout, an error status,
-unparseable JSON or any other failure prints the native output unannotated.
+a redirect, which the shim does not follow, unparseable JSON or any other
+failure prints the native output unannotated.
 Past `LOOM_GREP_SHIM_MAX_BYTES` of output (default 8 MB) the shim stops
 buffering and streams the rest as is, with backpressure.
 

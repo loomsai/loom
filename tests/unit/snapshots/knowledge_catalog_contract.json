@@ -1,0 +1,2086 @@
+{
+  "input": {
+    "cursor": {
+      "type": "null | string",
+      "required": false
+    },
+    "fields": {
+      "type": "array<string>",
+      "required": false
+    },
+    "fields[]": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "capabilities",
+        "card_lint",
+        "clocks",
+        "contract",
+        "cost_30d",
+        "data_sets",
+        "items",
+        "lifecycle",
+        "mode",
+        "mode_advice",
+        "pending_notice",
+        "probe",
+        "progress",
+        "rate"
+      ]
+    },
+    "include_items": {
+      "type": "boolean",
+      "required": false
+    },
+    "kinds": {
+      "type": "array<string>",
+      "required": false
+    },
+    "kinds[]": {
+      "type": "string",
+      "required": true
+    },
+    "lint": {
+      "type": "boolean",
+      "required": false
+    },
+    "namespace": {
+      "type": "string",
+      "required": true
+    },
+    "namespaces": {
+      "type": "array<string>",
+      "required": false
+    },
+    "namespaces[]": {
+      "type": "string",
+      "required": true
+    },
+    "org": {
+      "type": "string",
+      "required": true
+    },
+    "reply_chars": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[]": {
+      "type": "string",
+      "required": true
+    }
+  },
+  "output": {
+    "applied": {
+      "type": "array<Applied>",
+      "required": false
+    },
+    "applied[]": {
+      "type": "Applied",
+      "required": true
+    },
+    "applied[].field": {
+      "type": "string",
+      "required": true
+    },
+    "applied[].reason": {
+      "type": "null | string",
+      "required": false
+    },
+    "applied[].requested": {
+      "type": "any",
+      "required": true
+    },
+    "applied[].served": {
+      "type": "any",
+      "required": true
+    },
+    "applied[].setting": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage": {
+      "type": "Coverage | null",
+      "required": false
+    },
+    "coverage.as_of": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.clock": {
+      "type": "null | string",
+      "required": false,
+      "enum": [
+        "both",
+        "record",
+        "world"
+      ]
+    },
+    "coverage.complete": {
+      "type": "boolean",
+      "required": true
+    },
+    "coverage.connect_to_read": {
+      "type": "array<SourceNote>",
+      "required": false
+    },
+    "coverage.connect_to_read[]": {
+      "type": "SourceNote",
+      "required": true
+    },
+    "coverage.connect_to_read[].link": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.connect_to_read[].name": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.connect_to_read[].namespace": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.delegation": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.facet_counts_scope": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.gaps": {
+      "type": "array<Gap>",
+      "required": false
+    },
+    "coverage.gaps[]": {
+      "type": "Gap",
+      "required": true
+    },
+    "coverage.gaps[].count": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.gaps[].kind": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "code",
+        "conversations",
+        "documents",
+        "graph",
+        "guides",
+        "memory",
+        "receipts",
+        "shared",
+        "skills",
+        "tracker"
+      ]
+    },
+    "coverage.gaps[].reason": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "before_retained_history",
+        "below_precision",
+        "cut",
+        "date_not_stated",
+        "not_recorded",
+        "pending",
+        "retention_window",
+        "todays"
+      ]
+    },
+    "coverage.kinds": {
+      "type": "array<KindCoverage> | null",
+      "required": false
+    },
+    "coverage.kinds[]": {
+      "type": "KindCoverage",
+      "required": true
+    },
+    "coverage.kinds[].kind": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "code",
+        "conversations",
+        "documents",
+        "graph",
+        "guides",
+        "memory",
+        "receipts",
+        "shared",
+        "skills",
+        "tracker"
+      ]
+    },
+    "coverage.kinds[].level": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "exact",
+        "identified",
+        "none",
+        "today_only"
+      ]
+    },
+    "coverage.kinds[].reason": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.kinds[].retained_from": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.known_as_of": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.legs": {
+      "type": "array<LegCoverage>",
+      "required": false
+    },
+    "coverage.legs[]": {
+      "type": "LegCoverage",
+      "required": true
+    },
+    "coverage.legs[].held_back": {
+      "type": "HeldBack | null",
+      "required": false
+    },
+    "coverage.legs[].held_back.count": {
+      "type": "integer",
+      "required": true
+    },
+    "coverage.legs[].held_back.reason": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "below_precision_floor",
+        "home_fact_leads",
+        "loom_output",
+        "tracker_verdict_leads"
+      ]
+    },
+    "coverage.legs[].hits": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.legs[].leg": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.legs[].lexical": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.legs[].literal": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.legs[].ms": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.legs[].namespaces": {
+      "type": "array<string> | null",
+      "required": false
+    },
+    "coverage.legs[].namespaces[]": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.legs[].namespaces_more": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.legs[].reason": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.legs[].rerank": {
+      "type": "RerankLeg | null",
+      "required": false
+    },
+    "coverage.legs[].rerank.endpoint": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.legs[].rerank.reason": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.legs[].rerank.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "applied",
+        "skipped"
+      ]
+    },
+    "coverage.legs[].retry_after_s": {
+      "type": "null | number",
+      "required": false
+    },
+    "coverage.legs[].state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cut_off",
+        "not_found",
+        "partial",
+        "rate_limited",
+        "refused",
+        "searched",
+        "skipped",
+        "unavailable"
+      ]
+    },
+    "coverage.legs[].tier": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.legs[].vector": {
+      "type": "array<VectorLeg> | null",
+      "required": false
+    },
+    "coverage.legs[].vector[]": {
+      "type": "VectorLeg",
+      "required": true
+    },
+    "coverage.legs[].vector[].method": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.legs[].vector[].namespace": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.legs[].vector[].skipped": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.namespace": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.precision": {
+      "type": "Precision | null",
+      "required": false
+    },
+    "coverage.precision.documents_s": {
+      "type": "integer",
+      "required": false
+    },
+    "coverage.precision.record_clock": {
+      "type": "const",
+      "required": false,
+      "enum": [
+        "server_stamp_ns"
+      ]
+    },
+    "coverage.precision.settle_s": {
+      "type": "number",
+      "required": true
+    },
+    "coverage.precision.settled": {
+      "type": "boolean",
+      "required": true
+    },
+    "coverage.precision.tolerance_s": {
+      "type": "integer",
+      "required": false
+    },
+    "coverage.recheck_unavailable": {
+      "type": "array<string>",
+      "required": false
+    },
+    "coverage.recheck_unavailable[]": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.rechecked": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.record_defaulted": {
+      "type": "boolean | null",
+      "required": false
+    },
+    "coverage.retention_days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.source_notes_more": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.source_withheld": {
+      "type": "array<SourceNote>",
+      "required": false
+    },
+    "coverage.source_withheld[]": {
+      "type": "SourceNote",
+      "required": true
+    },
+    "coverage.source_withheld[].link": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.source_withheld[].name": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.source_withheld[].namespace": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.sources": {
+      "type": "array<SourceCoverage>",
+      "required": false
+    },
+    "coverage.sources[]": {
+      "type": "SourceCoverage",
+      "required": true
+    },
+    "coverage.sources[].kind": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.sources[].lag_bound_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.sources[].last_synced_at": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.sources[].mode": {
+      "type": "null | string",
+      "required": false
+    },
+    "coverage.sources[].name": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.sources[].state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_syncing",
+        "paused",
+        "unknown"
+      ]
+    },
+    "coverage.sources_current": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.sources_more": {
+      "type": "integer | null",
+      "required": false
+    },
+    "coverage.summary": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.todays": {
+      "type": "array<string> | null",
+      "required": false
+    },
+    "coverage.todays[]": {
+      "type": "string",
+      "required": true
+    },
+    "coverage.trimmed": {
+      "type": "map<integer>",
+      "required": false
+    },
+    "coverage.trimmed{}": {
+      "type": "integer",
+      "required": true
+    },
+    "coverage.valid_basis": {
+      "type": "ValidBasis | null",
+      "required": false
+    },
+    "coverage.valid_basis.anchor": {
+      "type": "integer",
+      "required": false
+    },
+    "coverage.valid_basis.first_write": {
+      "type": "integer",
+      "required": false
+    },
+    "coverage.valid_basis.stated": {
+      "type": "integer",
+      "required": false
+    },
+    "coverage.withheld": {
+      "type": "map<integer>",
+      "required": false
+    },
+    "coverage.withheld{}": {
+      "type": "integer",
+      "required": true
+    },
+    "cut": {
+      "type": "Cut | null",
+      "required": false
+    },
+    "cut.clipped": {
+      "type": "integer | null",
+      "required": false
+    },
+    "cut.dropped": {
+      "type": "integer | null",
+      "required": false
+    },
+    "cut.next": {
+      "type": "NextCall | null",
+      "required": false
+    },
+    "cut.next.arguments": {
+      "type": "object",
+      "required": false
+    },
+    "cut.next.op": {
+      "type": "string",
+      "required": true
+    },
+    "cut.next_live": {
+      "type": "NextCall | null",
+      "required": false
+    },
+    "cut.next_live.arguments": {
+      "type": "object",
+      "required": false
+    },
+    "cut.next_live.op": {
+      "type": "string",
+      "required": true
+    },
+    "cut.reason": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cap",
+        "deadline",
+        "hub",
+        "limit",
+        "nodes",
+        "reply_budget",
+        "transport_ceiling"
+      ]
+    },
+    "cut.remaining": {
+      "type": "integer | null",
+      "required": false
+    },
+    "ignored_args": {
+      "type": "array<string> | null",
+      "required": false
+    },
+    "ignored_args[]": {
+      "type": "string",
+      "required": true
+    },
+    "namespaces_unread_count": {
+      "type": "integer | null",
+      "required": false
+    },
+    "next": {
+      "type": "NextCall | null",
+      "required": false
+    },
+    "next.arguments": {
+      "type": "object",
+      "required": false
+    },
+    "next.op": {
+      "type": "string",
+      "required": true
+    },
+    "pushed_sets": {
+      "type": "array<PushedSet>",
+      "required": false
+    },
+    "pushed_sets[]": {
+      "type": "PushedSet",
+      "required": true
+    },
+    "pushed_sets[].documents": {
+      "type": "integer",
+      "required": true
+    },
+    "pushed_sets[].namespace": {
+      "type": "string",
+      "required": true
+    },
+    "pushed_sets[].newest_at": {
+      "type": "string",
+      "required": true
+    },
+    "pushed_sets[].tag": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets": {
+      "type": "array<CatalogCard>",
+      "required": false
+    },
+    "repository_sets[]": {
+      "type": "CatalogCard",
+      "required": true
+    },
+    "repository_sets[].authority": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "authoritative",
+        "corroborating",
+        "primary",
+        "unrated"
+      ]
+    },
+    "repository_sets[].capabilities": {
+      "type": "map<WordView>",
+      "required": false
+    },
+    "repository_sets[].capabilities{}": {
+      "type": "WordView",
+      "required": true
+    },
+    "repository_sets[].capabilities{}.declared": {
+      "type": "boolean",
+      "required": true
+    },
+    "repository_sets[].capabilities{}.proven": {
+      "type": "boolean",
+      "required": true
+    },
+    "repository_sets[].capabilities{}.proven_at": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].capabilities{}.reason": {
+      "type": "string",
+      "required": false
+    },
+    "repository_sets[].card_lint": {
+      "type": "array<CardLintFinding> | null",
+      "required": false
+    },
+    "repository_sets[].card_lint[]": {
+      "type": "CardLintFinding",
+      "required": true
+    },
+    "repository_sets[].card_lint[].action": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "advise",
+        "refuse"
+      ]
+    },
+    "repository_sets[].card_lint[].detail": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].card_lint[].field": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].card_lint[].rule": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].clocks": {
+      "type": "ClocksView | null",
+      "required": false
+    },
+    "repository_sets[].clocks.content": {
+      "type": "ClockView | null",
+      "required": false
+    },
+    "repository_sets[].clocks.content.at": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].clocks.content.bound_s": {
+      "type": "integer",
+      "required": true
+    },
+    "repository_sets[].clocks.content.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_applicable",
+        "withheld"
+      ]
+    },
+    "repository_sets[].clocks.deletion": {
+      "type": "ClockView | null",
+      "required": false
+    },
+    "repository_sets[].clocks.deletion.at": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].clocks.deletion.bound_s": {
+      "type": "integer",
+      "required": true
+    },
+    "repository_sets[].clocks.deletion.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_applicable",
+        "withheld"
+      ]
+    },
+    "repository_sets[].clocks.discoverability": {
+      "type": "ClockView | null",
+      "required": false
+    },
+    "repository_sets[].clocks.discoverability.at": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].clocks.discoverability.bound_s": {
+      "type": "integer",
+      "required": true
+    },
+    "repository_sets[].clocks.discoverability.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_applicable",
+        "withheld"
+      ]
+    },
+    "repository_sets[].clocks.permissions": {
+      "type": "ClockView | null",
+      "required": false
+    },
+    "repository_sets[].clocks.permissions.at": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].clocks.permissions.bound_s": {
+      "type": "integer",
+      "required": true
+    },
+    "repository_sets[].clocks.permissions.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_applicable",
+        "withheld"
+      ]
+    },
+    "repository_sets[].continued": {
+      "type": "boolean",
+      "required": false
+    },
+    "repository_sets[].data_sets": {
+      "type": "array<DataSetView>",
+      "required": false
+    },
+    "repository_sets[].data_sets[]": {
+      "type": "DataSetView",
+      "required": true
+    },
+    "repository_sets[].data_sets[].mode": {
+      "type": "ModeView",
+      "required": true
+    },
+    "repository_sets[].data_sets[].mode.admin_choice": {
+      "type": "RungView | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.admin_choice.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.admin_choice.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "repository_sets[].data_sets[].mode.admin_choice.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.capability_ceiling": {
+      "type": "RungView",
+      "required": true
+    },
+    "repository_sets[].data_sets[].mode.capability_ceiling.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.capability_ceiling.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "repository_sets[].data_sets[].mode.capability_ceiling.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.computed": {
+      "type": "RungView",
+      "required": true
+    },
+    "repository_sets[].data_sets[].mode.computed.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.computed.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "repository_sets[].data_sets[].mode.computed.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.missing": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.missing[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].data_sets[].mode.terms_ceiling": {
+      "type": "RungView",
+      "required": true
+    },
+    "repository_sets[].data_sets[].mode.terms_ceiling.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].mode.terms_ceiling.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "repository_sets[].data_sets[].mode.terms_ceiling.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].data_sets[].name": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].date_kind": {
+      "type": "string",
+      "required": false
+    },
+    "repository_sets[].description": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].documents": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].engine": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "native",
+        "worker"
+      ]
+    },
+    "repository_sets[].examples": {
+      "type": "array<CardExample>",
+      "required": false
+    },
+    "repository_sets[].examples[]": {
+      "type": "CardExample",
+      "required": true
+    },
+    "repository_sets[].examples[].fields": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].examples[].fields[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].examples[].query": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].examples[].tags": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].examples[].tags[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].facet_prefixes": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].facet_prefixes[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].items": {
+      "type": "array<CatalogItem>",
+      "required": false
+    },
+    "repository_sets[].items[]": {
+      "type": "CatalogItem",
+      "required": true
+    },
+    "repository_sets[].items[].confirmation": {
+      "type": "string",
+      "required": false
+    },
+    "repository_sets[].items[].content_state": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].items[].description": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].items[].documents": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].items[].follow_state": {
+      "type": "string",
+      "required": false
+    },
+    "repository_sets[].items[].key": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].items[].listing_state": {
+      "type": "string",
+      "required": false
+    },
+    "repository_sets[].items[].name": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].items[].newest_at": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].items[].oldest_at": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].items[].tags": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].items[].tags[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].items[].visibility": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "full",
+        "name_only"
+      ]
+    },
+    "repository_sets[].kind": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].lifecycle": {
+      "type": "CardLifecycle | null",
+      "required": false
+    },
+    "repository_sets[].lifecycle.archived_on": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].lifecycle.preferred": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].lifecycle.preferred[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].lifecycle.status": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "archived",
+        "current"
+      ]
+    },
+    "repository_sets[].missing_fields": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].missing_fields[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].mode": {
+      "type": "ModeView | null",
+      "required": false
+    },
+    "repository_sets[].mode.admin_choice": {
+      "type": "RungView | null",
+      "required": false
+    },
+    "repository_sets[].mode.admin_choice.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].mode.admin_choice.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "repository_sets[].mode.admin_choice.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].mode.capability_ceiling": {
+      "type": "RungView",
+      "required": true
+    },
+    "repository_sets[].mode.capability_ceiling.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].mode.capability_ceiling.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "repository_sets[].mode.capability_ceiling.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].mode.computed": {
+      "type": "RungView",
+      "required": true
+    },
+    "repository_sets[].mode.computed.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].mode.computed.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "repository_sets[].mode.computed.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].mode.missing": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].mode.missing[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].mode.terms_ceiling": {
+      "type": "RungView",
+      "required": true
+    },
+    "repository_sets[].mode.terms_ceiling.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].mode.terms_ceiling.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "repository_sets[].mode.terms_ceiling.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].name": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].namespace": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].owner": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "namespace",
+        "person",
+        "worker"
+      ]
+    },
+    "repository_sets[].pending_notice": {
+      "type": "array<PendingItem>",
+      "required": false
+    },
+    "repository_sets[].pending_notice[]": {
+      "type": "PendingItem",
+      "required": true
+    },
+    "repository_sets[].pending_notice[].age_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "repository_sets[].pending_notice[].item_key": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].pending_notice[].name": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].pending_notice[].namespace": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].pending_notice[].pending_since": {
+      "type": "null | string",
+      "required": false
+    },
+    "repository_sets[].pending_notice[].private": {
+      "type": "boolean",
+      "required": false
+    },
+    "repository_sets[].pending_notice[].source": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].probe": {
+      "type": "ProbeView | null",
+      "required": false
+    },
+    "repository_sets[].probe.examples": {
+      "type": "array<ExampleResult>",
+      "required": false
+    },
+    "repository_sets[].probe.examples[]": {
+      "type": "ExampleResult",
+      "required": true
+    },
+    "repository_sets[].probe.examples[].example": {
+      "type": "integer",
+      "required": true
+    },
+    "repository_sets[].probe.examples[].outcome": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "no_hit",
+        "ok",
+        "unknown"
+      ]
+    },
+    "repository_sets[].probe.examples[].reason": {
+      "type": "string",
+      "required": false
+    },
+    "repository_sets[].probe.failing": {
+      "type": "boolean",
+      "required": true
+    },
+    "repository_sets[].probe.ran_at": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].quality_tier": {
+      "type": "null | string",
+      "required": false,
+      "enum": [
+        "cached",
+        "fetch_only",
+        "indexed_mirrored",
+        "indexed_namespace",
+        "live",
+        "rolling"
+      ]
+    },
+    "repository_sets[].rate": {
+      "type": "KnowledgeSourceRate | null",
+      "required": false
+    },
+    "repository_sets[].rate.declared_rps": {
+      "type": "null | number",
+      "required": false
+    },
+    "repository_sets[].rate.learned_rps": {
+      "type": "null | number",
+      "required": false
+    },
+    "repository_sets[].rate.paused_until": {
+      "type": "string",
+      "required": false
+    },
+    "repository_sets[].rate.rate_limited_24h": {
+      "type": "integer",
+      "required": false
+    },
+    "repository_sets[].rate.rate_rps": {
+      "type": "null | number",
+      "required": false
+    },
+    "repository_sets[].rate.state": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "ok",
+        "paused",
+        "throttled",
+        "unknown"
+      ]
+    },
+    "repository_sets[].state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_syncing",
+        "paused",
+        "unknown"
+      ]
+    },
+    "repository_sets[].tags": {
+      "type": "array<string>",
+      "required": false
+    },
+    "repository_sets[].tags[]": {
+      "type": "string",
+      "required": true
+    },
+    "repository_sets[].tags_pending": {
+      "type": "boolean | null",
+      "required": false
+    },
+    "repository_sets[].type": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "registration",
+        "repository_set",
+        "source"
+      ]
+    },
+    "set_changed": {
+      "type": "boolean | null",
+      "required": false
+    },
+    "sources": {
+      "type": "array<CatalogCard>",
+      "required": false
+    },
+    "sources[]": {
+      "type": "CatalogCard",
+      "required": true
+    },
+    "sources[].authority": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "authoritative",
+        "corroborating",
+        "primary",
+        "unrated"
+      ]
+    },
+    "sources[].capabilities": {
+      "type": "map<WordView>",
+      "required": false
+    },
+    "sources[].capabilities{}": {
+      "type": "WordView",
+      "required": true
+    },
+    "sources[].capabilities{}.declared": {
+      "type": "boolean",
+      "required": true
+    },
+    "sources[].capabilities{}.proven": {
+      "type": "boolean",
+      "required": true
+    },
+    "sources[].capabilities{}.proven_at": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].capabilities{}.reason": {
+      "type": "string",
+      "required": false
+    },
+    "sources[].card_lint": {
+      "type": "array<CardLintFinding> | null",
+      "required": false
+    },
+    "sources[].card_lint[]": {
+      "type": "CardLintFinding",
+      "required": true
+    },
+    "sources[].card_lint[].action": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "advise",
+        "refuse"
+      ]
+    },
+    "sources[].card_lint[].detail": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].card_lint[].field": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].card_lint[].rule": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].clocks": {
+      "type": "ClocksView | null",
+      "required": false
+    },
+    "sources[].clocks.content": {
+      "type": "ClockView | null",
+      "required": false
+    },
+    "sources[].clocks.content.at": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].clocks.content.bound_s": {
+      "type": "integer",
+      "required": true
+    },
+    "sources[].clocks.content.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_applicable",
+        "withheld"
+      ]
+    },
+    "sources[].clocks.deletion": {
+      "type": "ClockView | null",
+      "required": false
+    },
+    "sources[].clocks.deletion.at": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].clocks.deletion.bound_s": {
+      "type": "integer",
+      "required": true
+    },
+    "sources[].clocks.deletion.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_applicable",
+        "withheld"
+      ]
+    },
+    "sources[].clocks.discoverability": {
+      "type": "ClockView | null",
+      "required": false
+    },
+    "sources[].clocks.discoverability.at": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].clocks.discoverability.bound_s": {
+      "type": "integer",
+      "required": true
+    },
+    "sources[].clocks.discoverability.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_applicable",
+        "withheld"
+      ]
+    },
+    "sources[].clocks.permissions": {
+      "type": "ClockView | null",
+      "required": false
+    },
+    "sources[].clocks.permissions.at": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].clocks.permissions.bound_s": {
+      "type": "integer",
+      "required": true
+    },
+    "sources[].clocks.permissions.state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_applicable",
+        "withheld"
+      ]
+    },
+    "sources[].continued": {
+      "type": "boolean",
+      "required": false
+    },
+    "sources[].data_sets": {
+      "type": "array<DataSetView>",
+      "required": false
+    },
+    "sources[].data_sets[]": {
+      "type": "DataSetView",
+      "required": true
+    },
+    "sources[].data_sets[].mode": {
+      "type": "ModeView",
+      "required": true
+    },
+    "sources[].data_sets[].mode.admin_choice": {
+      "type": "RungView | null",
+      "required": false
+    },
+    "sources[].data_sets[].mode.admin_choice.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].data_sets[].mode.admin_choice.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "sources[].data_sets[].mode.admin_choice.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].data_sets[].mode.capability_ceiling": {
+      "type": "RungView",
+      "required": true
+    },
+    "sources[].data_sets[].mode.capability_ceiling.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].data_sets[].mode.capability_ceiling.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "sources[].data_sets[].mode.capability_ceiling.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].data_sets[].mode.computed": {
+      "type": "RungView",
+      "required": true
+    },
+    "sources[].data_sets[].mode.computed.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].data_sets[].mode.computed.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "sources[].data_sets[].mode.computed.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].data_sets[].mode.missing": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].data_sets[].mode.missing[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].data_sets[].mode.terms_ceiling": {
+      "type": "RungView",
+      "required": true
+    },
+    "sources[].data_sets[].mode.terms_ceiling.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].data_sets[].mode.terms_ceiling.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "sources[].data_sets[].mode.terms_ceiling.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].data_sets[].name": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].date_kind": {
+      "type": "string",
+      "required": false
+    },
+    "sources[].description": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].documents": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].engine": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "native",
+        "worker"
+      ]
+    },
+    "sources[].examples": {
+      "type": "array<CardExample>",
+      "required": false
+    },
+    "sources[].examples[]": {
+      "type": "CardExample",
+      "required": true
+    },
+    "sources[].examples[].fields": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].examples[].fields[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].examples[].query": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].examples[].tags": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].examples[].tags[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].facet_prefixes": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].facet_prefixes[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].items": {
+      "type": "array<CatalogItem>",
+      "required": false
+    },
+    "sources[].items[]": {
+      "type": "CatalogItem",
+      "required": true
+    },
+    "sources[].items[].confirmation": {
+      "type": "string",
+      "required": false
+    },
+    "sources[].items[].content_state": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].items[].description": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].items[].documents": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].items[].follow_state": {
+      "type": "string",
+      "required": false
+    },
+    "sources[].items[].key": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].items[].listing_state": {
+      "type": "string",
+      "required": false
+    },
+    "sources[].items[].name": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].items[].newest_at": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].items[].oldest_at": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].items[].tags": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].items[].tags[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].items[].visibility": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "full",
+        "name_only"
+      ]
+    },
+    "sources[].kind": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].lifecycle": {
+      "type": "CardLifecycle | null",
+      "required": false
+    },
+    "sources[].lifecycle.archived_on": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].lifecycle.preferred": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].lifecycle.preferred[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].lifecycle.status": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "archived",
+        "current"
+      ]
+    },
+    "sources[].missing_fields": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].missing_fields[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].mode": {
+      "type": "ModeView | null",
+      "required": false
+    },
+    "sources[].mode.admin_choice": {
+      "type": "RungView | null",
+      "required": false
+    },
+    "sources[].mode.admin_choice.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].mode.admin_choice.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "sources[].mode.admin_choice.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].mode.capability_ceiling": {
+      "type": "RungView",
+      "required": true
+    },
+    "sources[].mode.capability_ceiling.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].mode.capability_ceiling.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "sources[].mode.capability_ceiling.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].mode.computed": {
+      "type": "RungView",
+      "required": true
+    },
+    "sources[].mode.computed.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].mode.computed.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "sources[].mode.computed.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].mode.missing": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].mode.missing[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].mode.terms_ceiling": {
+      "type": "RungView",
+      "required": true
+    },
+    "sources[].mode.terms_ceiling.days": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].mode.terms_ceiling.name": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "cache",
+        "delegated",
+        "index",
+        "live",
+        "none",
+        "rolling"
+      ]
+    },
+    "sources[].mode.terms_ceiling.ttl_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].name": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].namespace": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].owner": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "namespace",
+        "person",
+        "worker"
+      ]
+    },
+    "sources[].pending_notice": {
+      "type": "array<PendingItem>",
+      "required": false
+    },
+    "sources[].pending_notice[]": {
+      "type": "PendingItem",
+      "required": true
+    },
+    "sources[].pending_notice[].age_s": {
+      "type": "integer | null",
+      "required": false
+    },
+    "sources[].pending_notice[].item_key": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].pending_notice[].name": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].pending_notice[].namespace": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].pending_notice[].pending_since": {
+      "type": "null | string",
+      "required": false
+    },
+    "sources[].pending_notice[].private": {
+      "type": "boolean",
+      "required": false
+    },
+    "sources[].pending_notice[].source": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].probe": {
+      "type": "ProbeView | null",
+      "required": false
+    },
+    "sources[].probe.examples": {
+      "type": "array<ExampleResult>",
+      "required": false
+    },
+    "sources[].probe.examples[]": {
+      "type": "ExampleResult",
+      "required": true
+    },
+    "sources[].probe.examples[].example": {
+      "type": "integer",
+      "required": true
+    },
+    "sources[].probe.examples[].outcome": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "no_hit",
+        "ok",
+        "unknown"
+      ]
+    },
+    "sources[].probe.examples[].reason": {
+      "type": "string",
+      "required": false
+    },
+    "sources[].probe.failing": {
+      "type": "boolean",
+      "required": true
+    },
+    "sources[].probe.ran_at": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].quality_tier": {
+      "type": "null | string",
+      "required": false,
+      "enum": [
+        "cached",
+        "fetch_only",
+        "indexed_mirrored",
+        "indexed_namespace",
+        "live",
+        "rolling"
+      ]
+    },
+    "sources[].rate": {
+      "type": "KnowledgeSourceRate | null",
+      "required": false
+    },
+    "sources[].rate.declared_rps": {
+      "type": "null | number",
+      "required": false
+    },
+    "sources[].rate.learned_rps": {
+      "type": "null | number",
+      "required": false
+    },
+    "sources[].rate.paused_until": {
+      "type": "string",
+      "required": false
+    },
+    "sources[].rate.rate_limited_24h": {
+      "type": "integer",
+      "required": false
+    },
+    "sources[].rate.rate_rps": {
+      "type": "null | number",
+      "required": false
+    },
+    "sources[].rate.state": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "ok",
+        "paused",
+        "throttled",
+        "unknown"
+      ]
+    },
+    "sources[].state": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "behind",
+        "current",
+        "not_syncing",
+        "paused",
+        "unknown"
+      ]
+    },
+    "sources[].tags": {
+      "type": "array<string>",
+      "required": false
+    },
+    "sources[].tags[]": {
+      "type": "string",
+      "required": true
+    },
+    "sources[].tags_pending": {
+      "type": "boolean | null",
+      "required": false
+    },
+    "sources[].type": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "registration",
+        "repository_set",
+        "source"
+      ]
+    },
+    "summary": {
+      "type": "array<string>",
+      "required": false
+    },
+    "summary[]": {
+      "type": "string",
+      "required": true
+    },
+    "truncated": {
+      "type": "boolean",
+      "required": false
+    }
+  }
+}

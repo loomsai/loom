@@ -35,7 +35,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from server.code.domain.units import CodeUnit, unit_from_chunk
 from server.code.store.index import CodeRepo
@@ -147,6 +147,14 @@ def _item_row(n: int, it: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+class NumberedHistory(NamedTuple):
+    """The section for explicit number mentions, and the tracker namespace its items'
+    records were read from ("" when none was read)."""
+
+    section: dict[str, Any]
+    tracker: str
+
+
 async def history_for_numbers(
     repo: Any,
     org: str,
@@ -154,13 +162,13 @@ async def history_for_numbers(
     numbers: list[int],
     *,
     max_prs: int = 3,
-) -> dict[str, Any]:
+) -> NumberedHistory:
     """The section for explicit number mentions: item facts for every
     number, the PR row for a PR number, the merged PRs closing an issue
     number (newest first). Three small reads, run together."""
     nums = [int(n) for n in numbers if int(n) > 0][:_MAX_NUMBERS]
     if not nums:
-        return {}
+        return NumberedHistory({}, "")
     items, own, linking = await asyncio.gather(
         repo.items_by_number(org, ns, nums),
         repo.prs_by_number(org, ns, nums),
@@ -193,19 +201,26 @@ async def history_for_numbers(
     # test presence, the fixes / backports graph — from the tracker namespace bound to
     # this code namespace, as the current principal. Additive: unbound, unauthorized or
     # unknown adds nothing.
-    facts = await _tracker_facts(org, ns, nums)
+    tracker, facts = await _tracker_facts(org, ns, nums)
     for row in item_rows:
         fact = facts.get(int(row.get("number") or 0))
         if fact:
             row["tracker"] = fact
             if row.get("kind") == "unknown":
                 row["kind"] = fact.get("kind", "unknown")
-    return {
-        "intent": "number",
-        "numbers": nums,
-        "items": item_rows,
-        "prs": prs,
-    }
+    section = {"intent": "number", "numbers": nums, "items": item_rows, "prs": prs}
+    return NumberedHistory(section, tracker)
+
+
+def holds_tracker_records(section: dict[str, Any] | None) -> bool:
+    """Whether a history section, as built or as served, holds a tracker's record beside
+    one of its items: the tracker's text, read under the reading principal's grant
+    (`_tracker_facts`)."""
+    items = (section or {}).get("items") or []
+    return any(
+        isinstance(it, dict) and isinstance(it.get("tracker"), dict) and it["tracker"]
+        for it in items
+    )
 
 
 async def merged_prs_files(org: str, namespace: str, prs: Sequence[int]) -> dict[int, list[str]]:
@@ -215,19 +230,22 @@ async def merged_prs_files(org: str, namespace: str, prs: Sequence[int]) -> dict
     return {int(r["pr_number"]): [str(f) for f in r["files"]] for r in rows}
 
 
-async def _tracker_facts(org: str, ns: str, nums: list[int]) -> dict[int, dict[str, Any]]:
+async def _tracker_facts(
+    org: str, ns: str, nums: list[int]
+) -> tuple[str, dict[int, dict[str, Any]]]:
+    """(the tracker namespace read, its records of `nums`); ("", {}) when none was read."""
     try:
         from server.tracker.app.binding import authorized_tracker_namespace
         from server.tracker.app.facts import tracker_facts_for_numbers
 
         tracker_ns = await authorized_tracker_namespace(org, ns, hides_answer=False)
         if not tracker_ns:
-            return {}
-        return await tracker_facts_for_numbers(org, tracker_ns, nums)
+            return "", {}
+        return tracker_ns, await tracker_facts_for_numbers(org, tracker_ns, nums)
     except Exception as e:  # noqa: BLE001 — additive
         degradations.partial("tracker", "history_facts_dropped", e)
         logger.debug("qa history enrichment skipped: %s", e)
-        return {}
+        return "", {}
 
 
 async def history_for_phrase(

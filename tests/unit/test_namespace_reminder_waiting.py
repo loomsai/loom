@@ -113,7 +113,7 @@ class Counted:
     async def open_report_counts(self, org: str, namespace: str) -> OpenReportCounts:
         self._read("reports", org, namespace)
         missing, incorrect, outdated = self.reports.get(namespace, (0, 0, 0))
-        return OpenReportCounts(missing, incorrect, outdated, None)
+        return OpenReportCounts(missing, incorrect, outdated, 0, None)
 
     async def quality_by_namespace(
         self, where: str, params: dict[str, Any], private_namespaces: list[str] | None

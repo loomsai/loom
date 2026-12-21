@@ -39,10 +39,16 @@ from tests.unit.skill_cli_server import Server as _Server
 SKILL_MD = "---\nname: deploy-notes\ndescription: How this team deploys.\n---\n\n{body}\n"
 # The description writes out `team`, the namespace the folder is saved to: every save of
 # it answers this finding, and a save that wrote prints it first.
+# What a written save answers comes next: the namespace's one other administrator publishes.
+NEXT = (
+    "The draft is not served until it is published. second-admin@example.com can publish "
+    "it from the dashboard, the CLI or an SDK; an agent's tool connection does not publish."
+)
 NAMED = (
     "finding    literal_namespace        SKILL.md line 3: the checked namespace's own name; "
     "`{{loom.skill_namespace}}` in its place names the namespace that holds the skill, in a "
-    "copy saved elsewhere too"
+    "copy saved elsewhere too. Where the word on this line is not the namespace, nothing "
+    "needs to change"
 )
 
 
@@ -121,9 +127,7 @@ def test_apply_sends_zero_when_no_revision_is_given_and_prints_the_conflict(
     first = capsys.readouterr().out
     sha = server.store.rows[0]["content_sha256"]
     assert first == (
-        f"{NAMED}\n"
-        f"saved team/deploy-notes revision 1 as a draft (content_sha256 {sha})\n"
-        "Waits for an administrator other than its author, signed in as a person.\n"
+        f"{NAMED}\nsaved team/deploy-notes revision 1 as a draft (content_sha256 {sha})\n{NEXT}\n"
     )
     (folder / "SKILL.md").write_text(SKILL_MD.format(body="A second cut."))
     server.calls.clear()
@@ -147,37 +151,120 @@ def test_apply_sends_the_revision_the_note_and_the_source_given(
     server.calls.clear()
     capsys.readouterr()
     flags = ["--apply", "--expected-revision", "1", "--note", "second cut"]
-    flags += ["--source-repo", "https://example.test/team/skills", "--source-commit", "c0ffee"]
+    flags += ["--source-repo", "https://git.example/acme/api.git", "--source-commit", "c0ffee"]
     assert _save(folder, *flags, "--json") == 0
     answer = json.loads(capsys.readouterr().out)
     assert (answer["written"], answer["revision"], answer["revision_state"]) == (True, 2, "draft")
     ((_, sent),) = server.calls
     assert (sent["expected_revision"], sent["note"]) == (1, "second cut")
-    assert sent["source"] == {"repo": "https://example.test/team/skills", "commit": "c0ffee"}
+    assert sent["source"] == {"repo": "git.example/acme/api", "commit": "c0ffee"}
     assert [f["path"] for f in sent["files"]] == ["SKILL.md", "reference.md"]
     assert server.store.rows[-1]["note"] == "second cut"
 
 
-def test_a_source_repo_url_is_sent_stored_and_printed_without_its_user_info(
-    server: _Server, folder: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "https://ci:made-up@git.example/acme/api.git",
+        "ci:made-up@git.example/acme/api",
+        "ci@git.example:acme/api.git",
+    ],
+)
+def test_a_source_repo_is_sent_stored_and_printed_as_its_host_owner_and_name(
+    server: _Server, folder: Path, capsys: pytest.CaptureFixture[str], typed: str
 ) -> None:
     """Fails when the plan or the command it prints, the `source.repo` a save sends or
-    the `origin` the saved revision holds carries the user info of the URL
-    `--source-repo` was given. The printed command is read as a shell splits it, not
-    through the parser, whose reading of the option would hide a printed user info."""
-    typed = ("--source-repo", "https://ci:made-up@example.test/team/skills")
-    named = "https://example.test/team/skills"
-    assert _save(folder, *typed) == 0
-    plan = capsys.readouterr().out
-    words = shlex.split(plan.splitlines()[-1])
+    the `origin` the saved revision holds names the repository of a `--source-repo` with
+    a login otherwise than by its `host/owner/name`, or holds another part of the value.
+    The printed command is read as a shell splits it, not through the parser, whose
+    reading of the option would hide a printed user info."""
+    named = "git.example/acme/api"
+    assert _save(folder, "--source-repo", typed) == 0
+    plan = capsys.readouterr()
+    words = shlex.split(plan.out.splitlines()[-1])
     assert words[words.index("--source-repo") + 1] == named
     server.calls.clear()
-    assert _save(folder, "--apply", *typed) == 0
+    assert _save(folder, "--apply", "--source-repo", typed, "--json") == 0
     ((_, sent),) = server.calls
     assert sent["source"] == {"repo": named}
     assert json.loads(server.store.rows[-1]["origin"])["source"]["repo"] == named
-    said = (plan, capsys.readouterr().out, json.dumps(sent), server.store.rows[-1]["origin"])
+    saved = capsys.readouterr()
+    said = (plan.out, plan.err, saved.out, saved.err, json.dumps(sent))
     assert not any(mark in text for text in said for mark in ("ci:", "ci@", "made-up"))
+
+
+def test_a_source_repo_whose_path_has_more_than_two_parts_is_sent_by_every_part(
+    server: _Server, folder: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `source.repo` a save sends, or the command its plan prints, leaves
+    out a part of the path of a `--source-repo` whose path has more than two parts."""
+    typed = ("--source-repo", "https://ci:made-up@git.example/acme/platform/api.git")
+    assert _save(folder, *typed) == 0
+    words = shlex.split(capsys.readouterr().out.splitlines()[-1])
+    assert words[words.index("--source-repo") + 1] == "git.example/acme/platform/api"
+    server.calls.clear()
+    assert _save(folder, "--apply", *typed) == 0
+    ((_, sent),) = server.calls
+    assert sent["source"] == {"repo": "git.example/acme/platform/api"}
+
+
+# What `loom skill save` says of a `--source-repo` that names no repository: the forms
+# that name one, and none of the value.
+SOURCE_NOT_NAMED = (
+    "loom skill save: --source-repo names no repository: pass repo:<id>, a code namespace, "
+    "an owner/name or host/owner/name with no @, ? or #, or a URL of a host, an owner and "
+    "a name with no @, ? or # after the host; nothing was sent\n"
+)
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "https://made/up@git.example/acme/api.git",
+        "ci:made-up@git.example/api",
+        "ci:made/up/more@git.example/acme/api",
+        "https://git.example/api.git",
+        "https://git.example/acme/api.git?name=made-up",
+        "git.example/acme/api#made-up",
+        "git.example/acme/api@v2",
+        "/srv/git/acme/api.git",
+        "~/git/acme/api",
+    ],
+)
+@pytest.mark.parametrize("flags", [(), ("--apply",), ("--json",), ("--apply", "--json")])
+def test_a_source_repo_that_names_no_repository_is_not_sent_or_printed(
+    server: _Server,
+    folder: Path,
+    capsys: pytest.CaptureFixture[str],
+    typed: str,
+    flags: tuple[str, ...],
+) -> None:
+    """Fails when `loom skill save`, with or without `--apply` and `--json`, for a
+    `--source-repo` that names no `host/owner/name` and holds `://`, an `@`, a `?` or a
+    `#`, or is a path on the machine, sends a request, saves a revision, prints a part
+    of the value on standard output or on standard error, or ends otherwise than with
+    exit 2 and the line that names what `--source-repo` takes."""
+    assert _save(folder, "--source-repo", typed, *flags) == 2
+    said = capsys.readouterr()
+    assert (said.out, said.err) == ("", SOURCE_NOT_NAMED)
+    assert server.calls == [] and server.store.rows == []
+
+
+@pytest.mark.parametrize(
+    "named", ["repo:f838eeb29e", "code-api", "acme/api", "git.example/acme/api"]
+)
+def test_each_name_the_refusal_of_a_source_repo_offers_is_sent_as_given(
+    server: _Server, folder: Path, capsys: pytest.CaptureFixture[str], named: str
+) -> None:
+    """Fails when a `--source-repo` in a form the refusal offers is refused, or is sent
+    or printed as another text than the one given."""
+    assert _save(folder, "--source-repo", named) == 0
+    words = shlex.split(capsys.readouterr().out.splitlines()[-1])
+    assert words[words.index("--source-repo") + 1] == named
+    server.calls.clear()
+    assert _save(folder, "--apply", "--source-repo", named) == 0
+    ((_, sent),) = server.calls
+    assert sent["source"] == {"repo": named}
 
 
 def test_apply_of_the_latest_revisions_files_says_unchanged_and_exits_0(
@@ -914,7 +1001,7 @@ def test_save_prints_the_servers_notes_on_standard_error(
     saved = capsys.readouterr()
     sha = server.store.rows[0]["content_sha256"]
     assert saved.out == (
-        f"{NAMED}\nsaved team/deploy-notes revision 1 as a draft (content_sha256 {sha})\n{WAITS}\n"
+        f"{NAMED}\nsaved team/deploy-notes revision 1 as a draft (content_sha256 {sha})\n{NEXT}\n"
     )
     assert saved.err == "degraded: save: partial\n"
     assert _save(folder, "--apply", "--json") == 0
@@ -1055,14 +1142,15 @@ def _saved(**fields: Any) -> dict[str, Any]:
     return {**answer, "content_sha256": "a" * 64, **fields}
 
 
-WAITS = "Waits for an administrator other than its author, signed in as a person."
+# What a save prints next from a server one release behind, which answers no `next`.
+WAITS = "The draft is not served until an administrator of team publishes it."
 
 
 def test_saved_line_names_cause_and_remedy(
     server: _Server, folder: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Fails if the command prints the fixed waiting line when the answer carries a
-    code, "Nobody can publish" for a namespace whose only fault is a missing second
+    """Fails if the command prints the fixed waiting line in place of the server's
+    sentence, "Nobody can publish" for a namespace whose only fault is a missing second
     grant, or the sentence of one code for the other."""
     # The author is the namespace's only administrator.
     server.store.admins = ["Alice@Example.com"]
@@ -1071,15 +1159,17 @@ def test_saved_line_names_cause_and_remedy(
     assert named == NAMED
     assert saved.startswith("saved team/deploy-notes revision 1 as a draft")
     assert reason == (
-        "No other administrator of team holds a grant, so this draft may have nobody to "
-        "publish it. Grant the admin role to a second person; an administrator whose token "
-        "carries the role can publish it now."
+        "The draft is not served until it is published. No other administrator of team "
+        "holds a grant, so it may have nobody to publish it: grant the admin role to a "
+        "second person. Until then, an org administrator, or a person whose token carries "
+        "the admin role, can publish it if they saved no part of it or the namespace does "
+        "not require independent review."
     )
     assert "Nobody can publish" not in reason and WAITS not in reason
     off = cli_skill.render_saved(_saved(no_publisher="sign_in_off"), 0).splitlines()[1]
     assert off == (
-        "Nobody can publish this draft: the server runs without sign-in, so no caller is a "
-        "person. Turn sign-in on."
+        "Nobody can publish this draft without a token: the server runs without sign-in, so "
+        "a call without one is no person."
     )
 
 
@@ -1112,7 +1202,7 @@ def test_a_written_save_prints_its_findings(
         "SKILL.md line 6: `memory.update` takes no argument `pinned`"
     )
     assert saved.startswith("saved team/deploy-notes revision 1 as a draft")
-    assert waits == WAITS
+    assert waits == NEXT
 
     (folder / "reference.md").write_text("# Reference, second cut\n")
     assert _save(folder, "--apply", "--expected-revision", "1", "--json") == 0

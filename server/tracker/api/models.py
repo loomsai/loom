@@ -19,8 +19,12 @@ from pydantic import (
     model_serializer,
 )
 
-from server.core.past_time import Coverage
-from server.operations.base import MCP_HIDDEN
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import Coverage
+from server.operations.base import CREDENTIAL, MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
+from server.tracker.domain.current import CurrentRule
+from server.tracker.domain.scope import Audience
 
 # One frame, symbol, trace line or path: a deep template frame runs to a few thousand
 # characters, and each is parsed or compared on the request path.
@@ -35,29 +39,33 @@ def within_item_bound(lines: Iterable[str]) -> list[str]:
 
 
 class _TrackerIdentity(BaseModel):
-    """`org` defaults to the deployment's QA org the way a
-    code.* identity defaults to the code plane, so a caller never has to
-    spell it. `namespace` stays required: a tracker op has no single namespace
-    to fall back on — it is the tracker namespace itself (tracker-acme,
-    tracker-acme-private, …) or a code namespace bound to one."""
+    """`org` defaults to the org the call acts in, the caller's own, so a caller in one
+    org never has to spell it; a tracker namespace belongs to one org. `namespace` stays
+    required: a tracker op has no single namespace to fall back on — it is the tracker
+    namespace itself (tracker-acme, tracker-acme-private, …) or a code namespace bound
+    to one."""
 
     org: str = ""
     namespace: str
 
 
-class TrackerItemInput(_TrackerIdentity):
+# The numbers one `tracker.item` call reads.
+ITEM_NUMBERS_MAX = 10  # not a setting: the wire contract's bound
+
+
+class TrackerItemInput(_TrackerIdentity, ReplyChars):
     """The tracker record of up to ten issue / PR numbers: component, severity,
     bisect verdict and branches still affected, test presence, CI result,
     reviewers, backport lineage, and the fixes / backports / caused_by graph."""
 
     # Issue or PR numbers to read (1–10); duplicates fold and numbers <= 0 are dropped.
-    numbers: list[int] = Field(min_length=1, max_length=10)
+    numbers: list[int] = Field(min_length=1, max_length=ITEM_NUMBERS_MAX)
 
 
 class TrackerItemOutput(BaseModel):
     # One entry per known number: kind, state, title, author, dates, url, the tracker record
     # (`tracker`), a one-line summary (`line`) and the files each `fixed_by` PR touched.
-    items: list[dict[str, Any]]
+    items: Annotated[list[dict[str, Any]], CONTENT]
     # numbers the tracker source has no row for — unknown, not absent (the
     # upstream sync lags minutes)
     unknown: list[int] = Field(default_factory=list)
@@ -66,7 +74,7 @@ class TrackerItemOutput(BaseModel):
     tracker_unavailable: bool = False
 
 
-class TrackerReleaseInput(_TrackerIdentity):
+class TrackerReleaseInput(_TrackerIdentity, ReplyChars):
     """Release readiness for one version (`26.3`): the blocker rows with
     their status and the latest health snapshot."""
 
@@ -79,18 +87,19 @@ class TrackerReleaseOutput(BaseModel):
     version: str
     # The release's rows: `ref`, `status`, `issue_state`, `fix_version` and `active`
     # (an open `Blockers` row); active ones first.
-    blockers: list[dict[str, Any]]
+    blockers: Annotated[list[dict[str, Any]], CONTENT]
     # How many of `blockers` are active (status `Blockers` and the issue still open).
     active_blockers: int = 0
-    # Latest health snapshot: `open_blockers`, `critical_untested`, `total_items`,
-    # `snapshot_date`; `{}` when none.
+    # The current health snapshot (its latest in the window): `open_blockers`,
+    # `critical_untested`, `total_items`, `snapshot_date` and `counted`, what the read
+    # counted; `counted` alone when none is in the window, `{}` when the source has none.
     health: dict[str, Any] = Field(default_factory=dict)
     # True when the source could not be read; the lists above are then empty,
     # not a claim.
     tracker_unavailable: bool = False
 
 
-class TrackerComponentInput(_TrackerIdentity):
+class TrackerComponentInput(_TrackerIdentity, ReplyChars):
     """One component's risk snapshot and its open issues, most severe first."""
 
     # Component name, matched exactly as the tracker spells it.
@@ -102,11 +111,13 @@ class TrackerComponentInput(_TrackerIdentity):
 class TrackerComponentOutput(BaseModel):
     # Echo of the requested component.
     component: str
-    # The component's latest risk snapshot row (columns as the source holds them); `{}` when none.
-    risk: dict[str, Any] = Field(default_factory=dict)
+    # The component's current risk snapshot row (the source's columns, its `computed_at` as
+    # `snapshot_at`, with `snapshot_date` and `counted`, what the read counted); `counted`
+    # alone when none is in the window, `{}` when the source has none.
+    risk: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # Open issues in the component, most severe first: number, title, severity, labels,
     # versions, bisect outcome, flaky/crash flags, url.
-    open_issues: list[dict[str, Any]] = Field(default_factory=list)
+    open_issues: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # True when the tracker has a risk row or an open issue for the component.
     known: bool = False
     # True when the source could not be read; the fields above are then empty,
@@ -114,7 +125,7 @@ class TrackerComponentOutput(BaseModel):
     tracker_unavailable: bool = False
 
 
-class TrackerFlakyInput(_TrackerIdentity):
+class TrackerFlakyInput(_TrackerIdentity, ReplyChars):
     """Is this test a known flaky? The flaky-test issues that name it. With
     `include_signal`, the answer also carries the test's own CI history read
     (`tracker.test_signal`) beside the issue verdict — a read of
@@ -146,7 +157,7 @@ class TrackerFlakyOutput(BaseModel):
     # How many of `issues` are still open.
     open_issues: int = 0
     # Matching flaky-test issues, newest first: number, title, state, labels, dates, url.
-    issues: list[dict[str, Any]] = Field(default_factory=list)
+    issues: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # flaky_by_issue | no_flaky_signal | tracker_unavailable — the second is
     # silence, not "not flaky"; the third is "nobody looked"
     verdict: str = "no_flaky_signal"
@@ -154,10 +165,10 @@ class TrackerFlakyOutput(BaseModel):
     # `tracker_unavailable`.
     tracker_unavailable: bool = False
     # The tracker.test_signal answer, only when asked for
-    signal: dict[str, Any] | None = None
+    signal: Annotated[dict[str, Any] | None, CONTENT] = None
 
 
-class TrackerTestSignalInput(_TrackerIdentity):
+class TrackerTestSignalInput(_TrackerIdentity, ReplyChars):
     """Flaky, regression or infrastructure? One test's own CI history from
     the `checks` table: runs, fail rate, flip rate, outcome
     entropy, same-commit rerun flips, the last failure on a branch head, the
@@ -219,7 +230,7 @@ class TrackerTestSignalOutput(BaseModel):
     infra: dict[str, Any] = Field(default_factory=dict)
     # {available, days, home_paths, home_prs, home_recent, source_paths,
     #  source_prs, source_recent, code_namespace | reason}
-    churn: dict[str, Any] = Field(default_factory=dict)
+    churn: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # The deployment thresholds the verdict used (min runs, flip rate, co-failure knobs).
     thresholds: dict[str, Any] = Field(default_factory=dict)
     # where the history came from: the checks source clause without its credentials
@@ -246,14 +257,14 @@ class TrackerTestSignalOutput(BaseModel):
     # On `unknown_test`, the rolled tests whose names start with
     # (else contain) the asked one, most runs first — [{test_name, runs, fails}]
     # — and how many match in all; never summed into one test's features
-    candidates: list[dict[str, Any]] = Field(default_factory=list)
+    candidates: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # On `unknown_test`: how many rolled tests match the name in all.
     candidate_matches: int = 0
     # The asked name when the answer is for the only test it matched
-    resolved_from: str = ""
+    resolved_from: Annotated[str, CONTENT] = ""
 
 
-class TrackerAnswerInput(_TrackerIdentity):
+class TrackerAnswerInput(_TrackerIdentity, ReplyChars):
     """Answer a tracker question in prose — or from an artefact's
     anchors — by running the catalogue's templates: escalation / incident
     context, a customer across channels, incidents / escalations / customers in a
@@ -284,21 +295,23 @@ class TrackerAnswerOutput(BaseModel):
     # What the planner read the question as (e.g. `release_readiness`); "" when unclear.
     intent: str = ""
     # The anchors the plan used: the prose's merged with the ones passed in.
-    anchors: dict[str, Any] = Field(default_factory=dict)
-    # [{template, title, access, params, why, status served|empty|restricted_required|
-    #   tracker_unavailable|planned, cites, rows}]
-    sections: list[dict[str, Any]] = Field(default_factory=list)
+    anchors: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
+    # [{template, title, access, params, why,
+    #   status served|empty|restricted_required|not_provided|tracker_unavailable|planned,
+    #   cites, rows (served), lacking (not_provided: the inputs it needs), counted (empty:
+    #   what a snapshot read counted)}]
+    sections: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # one string per section: template(params) — what was searched
-    searched: list[str] = Field(default_factory=list)
+    searched: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Prose lines of the served sections with inline citations; empty with `explain_only`.
-    lines: list[str] = Field(default_factory=list)
+    lines: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # True when the answering tracker namespace is restricted.
     restricted: bool = False
     # planned | answered | empty | unknown (no anchor to plan on)
     verdict: str = "unknown"
 
 
-class TrackerBindingInput(_TrackerIdentity):
+class TrackerBindingInput(_TrackerIdentity, ReplyChars):
     """What this namespace may ask the tracker plane: a QA
     namespace answers itself; a code namespace answers the tracker namespace
     bound to it (`LOOM_TRACKER_CODE_NAMESPACE_BINDINGS_JSON`),
@@ -330,7 +343,7 @@ class TrackerBindingOutput(BaseModel):
     templates: list[str] = Field(default_factory=list)
 
 
-class TrackerSimilarInput(_TrackerIdentity):
+class TrackerSimilarInput(_TrackerIdentity, ReplyChars):
     """The reports that already say it: duplicate and
     related issues / PRs for a pasted report (`text`), an existing item
     (`issue_number` — its own title, body, component, versions and error
@@ -386,18 +399,18 @@ class TrackerSimilarInput(_TrackerIdentity):
 class TrackerSimilarOutput(BaseModel):
     # [{kind, number, title, state, state_reason, score, why: [lexical|frames|
     #   mentions|vector, component, version, error_code, duplicate_of|
-    #   related_to|fixed_by], relation: duplicate_of|related_to|fixed_by|none
+    #   references|fixed_by], relation: duplicate_of|references|fixed_by|none
     #   (what the tracker graph records between the query item and this one;
     #   the verdict is the caller's), distance (the vector
     #   leg's cosine distance when it saw the item, else null), url, created_at}]
-    items: list[dict[str, Any]] = Field(default_factory=list)
+    items: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # what was searched: the query item (number, kind, known), the selected
     # terms, the frames and where they came from (caller | body), the wall;
     # with the vector leg: `fresh_items` (items changed
     # upstream since the pass's cursor, embedded on this call), `fresh_left_to_pass`
     # (beyond the cap), `fresh_pending` (the catch-up overran its budget share
     # and finishes in the background), `timings_ms` per leg
-    query: dict[str, Any] = Field(default_factory=dict)
+    query: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # per leg: served | empty | skipped | restricted_required | zero_embedding
     # | not_computed | tracker_unavailable — a leg that did not run is named,
     # never silent (not_computed: the vector table holds no row for the
@@ -412,7 +425,7 @@ class TrackerSimilarOutput(BaseModel):
     namespaces: list[str] = Field(default_factory=list)
 
 
-class TrackerDuplicateCheckInput(_TrackerIdentity):
+class TrackerDuplicateCheckInput(_TrackerIdentity, ReplyChars):
     """Does this draft already exist? Give the draft as a
     reporter would file it — `title`, `body`, the crash's `frames`, the
     `component`, the `version` (`X.Y`), the issue numbers it `mentions` —
@@ -425,7 +438,7 @@ class TrackerDuplicateCheckInput(_TrackerIdentity):
     (then `related` with a null confidence). `issue_number` names the item
     already filed for this draft (triage): it is left out, the tracker graph's
     recorded relation to each candidate is read (`relation_recorded`), and
-    a candidate the record links as `related_to` is never `duplicate`.
+    a candidate the record links as `references` is never `duplicate`.
     `as_of` walls the candidates at a past moment (a replay). `none` means
     "no calibrated evidence of a duplicate", never clearance: the duplicate
     band is carried by citations (a draft that cites no issue numbers is
@@ -503,13 +516,13 @@ class TrackerDuplicateCheckOutput(BaseModel):
     verdict: str = "none"
     # [{kind, number, repo, url, title, state, state_reason, component, created_at,
     #   score, confidence (null when uncalibrated), relation: duplicate | related,
-    #   relation_recorded: duplicate_of | related_to | fixed_by | none (the QA
+    #   relation_recorded: duplicate_of | references | fixed_by | none (the QA
     #   graph's edge to the filed `issue_number`),
     #   why: [lexical|frames|mentions|vector, component, version, error_code, fix_path],
     #   evidence: [human-readable lines], features {legs, inv_rank, gap, bm25_share,
     #   lexical, frames, mentions, component, version, error_code, fix_path,
     #   log_age}}], duplicates first
-    items: list[dict[str, Any]] = Field(default_factory=list)
+    items: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # the top candidate sits in [related, duplicate) AND shares the component:
     # route the list to a human
     undecided: bool = False
@@ -529,7 +542,7 @@ class TrackerDuplicateCheckOutput(BaseModel):
     fit: dict[str, Any] = Field(default_factory=dict)
     # what was searched: terms, frames and their source, mentions, component,
     # versions, error_code, the wall, the legs' timings
-    query: dict[str, Any] = Field(default_factory=dict)
+    query: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # per leg: served | empty | skipped | not_computed | tracker_unavailable
     legs: dict[str, str] = Field(default_factory=dict)
     # Per leg of every namespace read: status ok | degraded | skipped, reason and message,
@@ -548,22 +561,22 @@ class TrackerDuplicateCheckOutput(BaseModel):
     # under the related line whose title is near-identical to the draft's —
     # [{namespace, kind, number, title, state, url, confidence,
     #   title_similarity, evidence}]; the verdict above stays the fit's
-    closest: list[dict[str, Any]] = Field(default_factory=list)
+    closest: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # the draft inputs the stored fit rewards and the draft left empty:
     # [{input: body | paths | frames | version | component, what, feature}]
     needs: list[dict[str, str]] = Field(default_factory=list)
     # one sentence: the same-titled record, why the fit did not call it, what to pass
-    closest_note: str = ""
+    closest_note: Annotated[str, CONTENT] = ""
     # On `none` / `related`, the fit's best scored-out issues
     # that share a distinctive term with the draft, up to three rows shown in
     # all (served items count) — [{namespace, number, title, state, url,
     # confidence, why}]. Below the related line: NOT duplicates, for the
     # reader to check by eye; the verdict above stays the fit's
-    nearest: list[dict[str, Any]] = Field(default_factory=list)
+    nearest: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # The rerank stage — ran, model, prompt, pool size, picks
     # [{number, label: same|related, confidence}], tokens, ms, and the HyDE
     # scan's own block; a pick leads `nearest` and never changes the verdict
-    rerank: dict[str, Any] = Field(default_factory=dict)
+    rerank: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # One sentence — already reported? fixed by which PR, in
     # which release? or a PR that may already address it. Issue rows carry
     # `links` [{number, title, state: merged|open|closed, merged_at, fixed_in}],
@@ -571,14 +584,14 @@ class TrackerDuplicateCheckOutput(BaseModel):
     answer: str = ""
     # On none / related, PRs that may already address the
     # draft (code.pr_check) — [{number, title, state, relation, score, merged_at}]
-    related_prs: list[dict[str, Any]] = Field(default_factory=list)
+    related_prs: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # Set when `as_of` was sent: which items existed and whether each was closed are as
     # of that instant (level `identified`); their titles, texts, vectors and the
     # thresholds are today's, so the block is never complete.
     coverage: Coverage | None = None
 
 
-class TrackerSourceListInput(BaseModel):
+class TrackerSourceListInput(ReplyChars):
     """The tracker sources of an org: every configured source with
     its contract verdict, breaker and freshness, and the tracker namespaces reading
     it — each with the directory row's effective join rule and the caller's
@@ -609,7 +622,9 @@ class TrackerSourceListOutput(BaseModel):
     #                 else an inheriting service account's creator's off a restricted
     #                 namespace; a delegated token's, as its gate admits it, its
     #                 creator's within the token's claim and, on a restricted namespace,
-    #                 at most its own grant; "" for none)}]}]
+    #                 at most its own grant; "" for none),
+    #                 audience_declared (a restricted namespace serves nothing without one),
+    #                 audience: {containers[], values[]} (for an admin of the namespace)}]}]
     sources: list[dict[str, Any]] = Field(default_factory=list)
     # Whether tracker.source.add/rotate/remove answer on this
     # deployment (LOOM_TRACKER_SELF_SERVICE_ENABLED) — the page offers the
@@ -633,6 +648,11 @@ class TrackerSourceNamespaceSpec(BaseModel):
     join_policy: Literal["open", "approval"] | None = Field(
         None, description="For a standard namespace: open (default) or approval."
     )
+    audience: Audience | None = Field(
+        None,
+        description="For a restricted namespace: the containers and audience values its "
+        "readers may see. Without one it serves nothing.",
+    )
 
 
 class TrackerSourceAddInput(BaseModel):
@@ -654,7 +674,9 @@ class TrackerSourceAddInput(BaseModel):
     secure: bool = Field(True, description="TLS.")
     database: str = Field(..., description="The database holding the contract views.")
     user: str = Field(..., description="A READ-ONLY user (SELECT on the views and system.columns).")
-    password: str = Field(..., description="Stored encrypted at rest; never returned.")
+    password: str = Field(
+        ..., description="Stored encrypted at rest; never returned.", json_schema_extra=CREDENTIAL
+    )
     namespaces: list[TrackerSourceNamespaceSpec] = Field(
         ..., min_length=1, max_length=8, description="The tracker namespaces reading this source."
     )
@@ -675,6 +697,34 @@ class TrackerSourceAddInput(BaseModel):
     )
 
 
+class AudienceCheck(BaseModel):
+    """Whether one restricted tracker namespace's audience lets it serve, and what it
+    reaches."""
+
+    # The restricted tracker namespace checked.
+    namespace: str
+    # Whether the namespace declares an audience.
+    declared: bool
+    # Whether it serves: an audience is declared. Unmatched containers are notes.
+    ok: bool
+    # Why it does not serve; "" when it does.
+    problem: str = ""
+    # How many containers and audience values it declares.
+    containers: int = 0
+    values: int = 0
+    # Each restricted table the source provides -> what admits its rows: containers,
+    # values, containers+values, configured container, or not covered.
+    tables: dict[str, str] = Field(default_factory=dict)
+    # Declared containers no row of the source carries; listed for an admin of the
+    # namespace only.
+    unmatched_containers: list[str] = Field(default_factory=list)
+    # How many declared containers no row carries.
+    unmatched_count: int = 0
+    # What the check could not decide, or found inert (values on a table with no
+    # audience column).
+    notes: list[str] = Field(default_factory=list)
+
+
 class TrackerSourceAddOutput(BaseModel):
     # The registered source's name, normalised.
     name: str
@@ -682,7 +732,8 @@ class TrackerSourceAddOutput(BaseModel):
     host: str
     # The database the source reads.
     database: str
-    # [{namespace, repos, classification, join_policy}]
+    # [{namespace, repos, classification, join_policy, audience (a restricted namespace's;
+    #   null for none)}]
     namespaces: list[dict[str, Any]] = Field(default_factory=list)
     # The record-contract report (`ok`, missing tables and columns, type mismatches, …).
     contract: dict[str, Any] = Field(default_factory=dict)
@@ -700,19 +751,55 @@ class TrackerSourceAddOutput(BaseModel):
     # On a dry run: table -> a view draft for each required table the schema fails; `{}` when
     # it meets the contract or a `mapping` was given.
     view_templates: dict[str, str] = Field(default_factory=dict)
+    # One audience check per restricted namespace the add names; its declared containers
+    # are read once the source is stored, so a dry run leaves them unchecked.
+    audiences: list[AudienceCheck] = Field(default_factory=list)
 
 
-class TrackerContractInput(BaseModel):
+class TemplateReadiness(BaseModel):
+    """Whether a source provides what one `tracker.answer` template decides on."""
+
+    template: str
+    access: Literal["public", "restricted"]
+    # `unchecked` without a source, or when the source did not answer
+    status: Literal["ready", "not_provided", "unchecked"]
+    # The deciding inputs (`table`, `table.column`, a setting) the source lacks.
+    not_provided: list[str] = Field(default_factory=list)
+    # Part of the answer -> the inputs it lacks; the answer leaves the part out and names it.
+    parts_not_provided: dict[str, list[str]] = Field(default_factory=dict)
+    # Step parameter -> the inputs it would need and the source lacks.
+    when_not_provided: dict[str, list[str]] = Field(default_factory=dict)
+    # Every input the template declares, deciding or shown.
+    inputs: list[str] = Field(default_factory=list)
+
+
+class TrackerContractInput(ReplyChars):
     """The record contract as the register page shows it before anyone
     connects: every table loom reads, required or optional,
     each column's family, the type a view writes, whether a default is safe,
     what it holds — and a `CREATE OR REPLACE VIEW` template per table with
-    every column at its typed default. No I/O; the same for every caller."""
+    every column at its typed default; and each template's inputs. No I/O and
+    the same for every caller, unless `source` names a tracker source the
+    caller can view: then each template's readiness on it."""
 
     org: str = Field(..., description="The org.")
     database: str = Field(
         "<database>", description="The database the templates name (default a placeholder)."
     )
+    source: str = Field(
+        "",
+        description="A tracker source whose readiness to report; empty reports declared "
+        "inputs only.",
+    )
+
+
+class CurrentRuleView(CurrentRule):
+    """How the reads count one snapshot table: each key once, from its latest row."""
+
+    # The contract table the rule applies to.
+    table: str
+    # The rule in words.
+    text: str
 
 
 class TrackerContractOutput(BaseModel):
@@ -723,9 +810,15 @@ class TrackerContractOutput(BaseModel):
     tables: list[dict[str, Any]] = Field(default_factory=list)
     # Table name -> a `CREATE OR REPLACE VIEW` template with every column at its typed default.
     templates: dict[str, str] = Field(default_factory=dict)
+    # Each tracker.answer template's inputs; with `source`, its readiness on that source.
+    readiness: list[TemplateReadiness] = Field(default_factory=list)
+    # The current-state rule of each snapshot table.
+    current: list[CurrentRuleView] = Field(default_factory=list)
+    # How a version a question names matches the versions a source stores.
+    version_rule: str = ""
 
 
-class TrackerSourceInspectInput(BaseModel):
+class TrackerSourceInspectInput(ReplyChars):
     """Connect with a read-only credential and say what the
     database holds — every table the user can read, its columns and types —
     plus a first mapping of it onto loom's logical model. Writes nothing."""
@@ -742,7 +835,7 @@ class TrackerSourceInspectInput(BaseModel):
     secure: bool = True
     database: str = Field("", description="The database to inspect.")
     user: str = Field("", description="A read-only user.")
-    password: str = Field("", description="Never stored by inspect.")
+    password: str = Field("", description="Never stored by inspect.", json_schema_extra=CREDENTIAL)
     repos: list[str] = Field(
         default_factory=list,
         max_length=16,
@@ -787,12 +880,26 @@ class TrackerSourceSetMappingOutput(BaseModel):
     written: bool = True
 
 
-class TrackerSourceCheckInput(BaseModel):
+class TrackerSourceCheckInput(ReplyChars):
     """Run the record-contract check on a configured tracker source now:
     the same read the boot gate runs, its verdict cached."""
 
     org: str = Field(..., description="The org.")
     name: str = Field(..., description="The source name.")
+
+
+class DanglingEdges(BaseModel):
+    """Edges of a bounded sample whose end matches no item row the source holds."""
+
+    # Edge rows read: the first rows of `edges`, in no order.
+    sampled: int = 0
+    # Sampled edges with an end that matches nothing, each counted once.
+    dangling: int = 0
+    # Dangling edges by the type of their first unmatched end, the `to` end first:
+    # issue, change, restricted (an incident, case or thread) or unknown_type.
+    by_reason: dict[str, int] = Field(default_factory=dict)
+    # "unchecked: <error kind>" when the sample could not be read; "" otherwise.
+    note: str = ""
 
 
 class TrackerSourceCheckOutput(BaseModel):
@@ -806,6 +913,47 @@ class TrackerSourceCheckOutput(BaseModel):
     contract: dict[str, Any] = Field(default_factory=dict)
     # The view drafts for each required table the schema fails on
     view_templates: dict[str, str] = Field(default_factory=dict)
+    # One audience check per restricted namespace that reads the source.
+    audiences: list[AudienceCheck] = Field(default_factory=list)
+    # Each tracker.answer template's readiness on the source; `unchecked` when unreachable.
+    readiness: list[TemplateReadiness] = Field(default_factory=list)
+    # What item ids follow: upstream_id when the source holds the upstream's own id,
+    # else source_id; "" when unreachable.
+    id_basis: Literal["upstream_id", "source_id", ""] = ""
+    # What the basis means for moved items; "" for upstream_id.
+    id_note: str = ""
+    # Dangling edges in a sample, for an admin of one of the source's namespaces (any
+    # caller with auth off); null for anyone else and when unreachable.
+    dangling_edges: DanglingEdges | None = None
+
+
+class TrackerSourceSetAudienceInput(BaseModel):
+    """Declare which restricted rows one restricted namespace of a registered tracker
+    source serves. An admin of that namespace may. Without an audience the namespace
+    serves nothing."""
+
+    org: str = Field(..., description="The org.")
+    name: str = Field(..., description="The tracker source's name.")
+    namespace: str = Field(..., description="The restricted tracker namespace.")
+    audience: Audience | None = Field(
+        None, description="Containers and audience values; null removes the audience."
+    )
+    dry_run: bool = Field(False, description="Check and write nothing.")
+
+
+class TrackerSourceSetAudienceOutput(BaseModel):
+    # The tracker source changed.
+    name: str
+    # The restricted tracker namespace whose audience was set.
+    namespace: str
+    # The audience as stored (normalised); null when removed.
+    audience: Audience | None = None
+    # The namespace's audience check under the new audience.
+    check: AudienceCheck
+    # True when the call only checked.
+    dry_run: bool = False
+    # True when the audience was stored; False on a dry run.
+    written: bool = True
 
 
 class TrackerSourceRotateInput(BaseModel):
@@ -816,7 +964,9 @@ class TrackerSourceRotateInput(BaseModel):
     org: str = Field(..., description="The org.")
     name: str = Field(..., description="The source name.")
     user: str = Field(..., description="The new read-only user.")
-    password: str = Field(..., description="Stored encrypted at rest; never returned.")
+    password: str = Field(
+        ..., description="Stored encrypted at rest; never returned.", json_schema_extra=CREDENTIAL
+    )
 
 
 class TrackerSourceRotateOutput(BaseModel):
@@ -850,7 +1000,7 @@ class TrackerSourceRemoveOutput(BaseModel):
     namespaces_under_legal_hold: list[str] = Field(default_factory=list)
 
 
-class TrackerLinksInput(_TrackerIdentity):
+class TrackerLinksInput(_TrackerIdentity, ReplyChars):
     """Which PR probably fixed this issue — or which issue this PR probably
     fixed — when nobody wrote the link down. Candidates
     computed daily by the `tracker_links` pass: the merged trunk PRs of the
@@ -885,7 +1035,7 @@ class TrackerLinksOutput(BaseModel):
     #   frames_total, closes_mention}, terms, pr_title, pr_url, pr_merged_at,
     #   pr_minor_version, issue_title, issue_created_at, computed_at,
     #   epistemic candidate, source candidate, confirmed_by_record?}]
-    items: list[dict[str, Any]] = Field(default_factory=list)
+    items: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # Always `candidate`: these are computed guesses, not recorded links.
     epistemic: str = "candidate"
     # the tracker graph's fixes edges for the subject: {status served | empty |

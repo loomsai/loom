@@ -335,7 +335,7 @@ async def test_a_search_leaves_out_the_stale_version_and_counts_it(
     async def stats(*a: Any, **kw: Any) -> tuple[float, list[float]]:
         return 1.0, [1.0]
 
-    async def first(input: Any, namespaces: list[str], run: Any) -> Any:
+    async def first(input: Any, namespaces: list[str], run: Any, **_kw: Any) -> Any:
         return await run(namespaces)
 
     async def named(org: str, namespace: str, names: list[str]) -> list[str]:
@@ -400,7 +400,7 @@ async def test_a_search_serves_one_hit_per_chunk_of_a_source_with_no_head(
     async def legs(q: Any) -> list[ChunkHit]:
         return hits[: q.top_k]
 
-    async def first(input: Any, namespaces: list[str], run: Any) -> Any:
+    async def first(input: Any, namespaces: list[str], run: Any, **_kw: Any) -> Any:
         return await run(namespaces)
 
     async def named(org: str, namespace: str, names: list[str]) -> list[str]:
@@ -622,7 +622,7 @@ async def test_a_read_that_cannot_reach_the_heads_fails_closed(
     async def legs(q: Any) -> list[ChunkHit]:
         return [_hit("n", "a.md", 3, 30)]
 
-    async def first(input: Any, namespaces: list[str], run: Any) -> Any:
+    async def first(input: Any, namespaces: list[str], run: Any, **_kw: Any) -> Any:
         return await run(namespaces)
 
     async def named(org: str, namespace: str, names: list[str]) -> list[str]:

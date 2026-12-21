@@ -150,6 +150,26 @@ describe("DiscussionTurns", () => {
     expect(screen.queryByText(/into the recording/)).toBeNull();
   });
 
+  it("labels a bot's message and not a person's", async () => {
+    const d = discussion({ kind: "chat", recording_files: 0 });
+    const message = { offset_start_ms: null, offset_end_ms: null, recording_file: 0 };
+    vi.mocked(getKnowledge).mockResolvedValue(
+      answer({
+        ...d,
+        turns: [
+          turn({ ...message, author_kind: "person" }),
+          turn({ ...message, turn_id: 2, speaker: "Monitor", author_kind: "bot", char_start: 14, char_end: 48 }),
+        ],
+      }),
+    );
+    const { container } = show(d);
+    const [ana, monitor] = await screen.findAllByRole("listitem");
+    expect(monitor).toHaveTextContent(/^MonitorBot/);
+    expect(ana).not.toHaveTextContent("Bot");
+    expect(screen.getAllByText("Bot")).toHaveLength(1);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
   it("reads the next page on request", async () => {
     const d = discussion();
     vi.mocked(getKnowledge)

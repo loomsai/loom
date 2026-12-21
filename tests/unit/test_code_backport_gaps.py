@@ -1382,7 +1382,7 @@ async def test_a_workers_pod_reports_only_the_trunks_its_shard_owns(
 
     placed: list[str] = []
 
-    async def theirs(entries, key=shards.mirror_key):
+    async def theirs(entries, key=shards.mirror_key, namespace=None):
         placed.extend(key(e) for e in entries)
         return []
 

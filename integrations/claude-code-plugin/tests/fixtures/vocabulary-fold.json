@@ -1,0 +1,790 @@
+{
+  "fold_version": 1,
+  "cases": [
+    {
+      "text": "sales_orders",
+      "fold_tokens": ["sale", "order"],
+      "key_text": "sale_order"
+    },
+    {
+      "text": "sales orders",
+      "fold_tokens": ["sale", "order"],
+      "key_text": "sale_order"
+    },
+    {
+      "text": "SalesOrder",
+      "fold_tokens": ["sale", "order"],
+      "key_text": "sale_order"
+    },
+    {
+      "text": "Sales-Order",
+      "fold_tokens": ["sale", "order"],
+      "key_text": "sale_order"
+    },
+    {
+      "text": "SALES_ORDERS",
+      "fold_tokens": ["sale", "order"],
+      "key_text": "sale_order"
+    },
+    {
+      "text": "salesOrders",
+      "fold_tokens": ["sale", "order"],
+      "key_text": "sale_order"
+    },
+    {
+      "text": "billing_account",
+      "fold_tokens": ["billing", "account"],
+      "key_text": "billing_account"
+    },
+    {
+      "text": "billing-account",
+      "fold_tokens": ["billing", "account"],
+      "key_text": "billing_account"
+    },
+    {
+      "text": "billingAccount",
+      "fold_tokens": ["billing", "account"],
+      "key_text": "billing_account"
+    },
+    {
+      "text": "BillingAccount",
+      "fold_tokens": ["billing", "account"],
+      "key_text": "billing_account"
+    },
+    {
+      "text": "billing account",
+      "fold_tokens": ["billing", "account"],
+      "key_text": "billing_account"
+    },
+    {
+      "text": "user.id",
+      "fold_tokens": ["user", "id"],
+      "key_text": "user_id"
+    },
+    {
+      "text": "order_id",
+      "fold_tokens": ["order", "id"],
+      "key_text": "order_id"
+    },
+    {
+      "text": "  padded  name  ",
+      "fold_tokens": ["padded", "name"],
+      "key_text": "padded_name"
+    },
+    {
+      "text": "Mixed_Case-Name.v2",
+      "fold_tokens": ["mixed", "case", "name", "v", "2"],
+      "key_text": "mixed_case_name_v_2"
+    },
+    {
+      "text": "a",
+      "fold_tokens": ["a"],
+      "key_text": "a"
+    },
+    {
+      "text": "",
+      "fold_tokens": [],
+      "key_text": ""
+    },
+    {
+      "text": "HTTPServer",
+      "fold_tokens": ["http", "server"],
+      "key_text": "http_server"
+    },
+    {
+      "text": "getHTTPResponseCode",
+      "fold_tokens": ["get", "http", "response", "code"],
+      "key_text": "get_http_response_code"
+    },
+    {
+      "text": "XMLHttpRequest",
+      "fold_tokens": ["xml", "http", "request"],
+      "key_text": "xml_http_request"
+    },
+    {
+      "text": "APIs",
+      "fold_tokens": ["api"],
+      "key_text": "api"
+    },
+    {
+      "text": "IDs",
+      "fold_tokens": ["id"],
+      "key_text": "id"
+    },
+    {
+      "text": "UUID",
+      "fold_tokens": ["uuid"],
+      "key_text": "uuid"
+    },
+    {
+      "text": "UUIDs",
+      "fold_tokens": ["uuid"],
+      "key_text": "uuid"
+    },
+    {
+      "text": "URLs",
+      "fold_tokens": ["url"],
+      "key_text": "url"
+    },
+    {
+      "text": "CPUs",
+      "fold_tokens": ["cpu"],
+      "key_text": "cpu"
+    },
+    {
+      "text": "OAuth",
+      "fold_tokens": ["o", "auth"],
+      "key_text": "o_auth"
+    },
+    {
+      "text": "parseJSON",
+      "fold_tokens": ["parse", "json"],
+      "key_text": "parse_json"
+    },
+    {
+      "text": "JSONParser",
+      "fold_tokens": ["json", "parser"],
+      "key_text": "json_parser"
+    },
+    {
+      "text": "PDFs and URLs",
+      "fold_tokens": ["pdf", "and", "url"],
+      "key_text": "pdf_and_url"
+    },
+    {
+      "text": "S3Bucket",
+      "fold_tokens": ["s", "3", "bucket"],
+      "key_text": "s_3_bucket"
+    },
+    {
+      "text": "v2Api",
+      "fold_tokens": ["v", "2", "api"],
+      "key_text": "v_2_api"
+    },
+    {
+      "text": "OAuth2Token",
+      "fold_tokens": ["o", "auth", "2", "token"],
+      "key_text": "o_auth_2_token"
+    },
+    {
+      "text": "IPv6Address",
+      "fold_tokens": ["i", "pv", "6", "address"],
+      "key_text": "i_pv_6_address"
+    },
+    {
+      "text": "s3_bucket",
+      "fold_tokens": ["s", "3", "bucket"],
+      "key_text": "s_3_bucket"
+    },
+    {
+      "text": "base64",
+      "fold_tokens": ["base", "64"],
+      "key_text": "base_64"
+    },
+    {
+      "text": "ABC123def",
+      "fold_tokens": ["abc", "123", "def"],
+      "key_text": "abc_123_def"
+    },
+    {
+      "text": "route53",
+      "fold_tokens": ["route", "53"],
+      "key_text": "route_53"
+    },
+    {
+      "text": "2fa_codes",
+      "fold_tokens": ["2", "fa", "code"],
+      "key_text": "2_fa_code"
+    },
+    {
+      "text": "x509Certs",
+      "fold_tokens": ["x", "509", "cert"],
+      "key_text": "x_509_cert"
+    },
+    {
+      "text": "orders",
+      "fold_tokens": ["order"],
+      "key_text": "order"
+    },
+    {
+      "text": "customers",
+      "fold_tokens": ["customer"],
+      "key_text": "customer"
+    },
+    {
+      "text": "keys",
+      "fold_tokens": ["key"],
+      "key_text": "key"
+    },
+    {
+      "text": "ties",
+      "fold_tokens": ["tie"],
+      "key_text": "tie"
+    },
+    {
+      "text": "bus",
+      "fold_tokens": ["bus"],
+      "key_text": "bus"
+    },
+    {
+      "text": "gas",
+      "fold_tokens": ["gas"],
+      "key_text": "gas"
+    },
+    {
+      "text": "its",
+      "fold_tokens": ["its"],
+      "key_text": "its"
+    },
+    {
+      "text": "yes",
+      "fold_tokens": ["yes"],
+      "key_text": "yes"
+    },
+    {
+      "text": "class",
+      "fold_tokens": ["class"],
+      "key_text": "class"
+    },
+    {
+      "text": "address",
+      "fold_tokens": ["address"],
+      "key_text": "address"
+    },
+    {
+      "text": "status",
+      "fold_tokens": ["status"],
+      "key_text": "status"
+    },
+    {
+      "text": "corpus",
+      "fold_tokens": ["corpus"],
+      "key_text": "corpus"
+    },
+    {
+      "text": "analysis",
+      "fold_tokens": ["analysis"],
+      "key_text": "analysis"
+    },
+    {
+      "text": "basis",
+      "fold_tokens": ["basis"],
+      "key_text": "basis"
+    },
+    {
+      "text": "data",
+      "fold_tokens": ["data"],
+      "key_text": "data"
+    },
+    {
+      "text": "order",
+      "fold_tokens": ["order"],
+      "key_text": "order"
+    },
+    {
+      "text": "process",
+      "fold_tokens": ["process"],
+      "key_text": "process"
+    },
+    {
+      "text": "access",
+      "fold_tokens": ["access"],
+      "key_text": "access"
+    },
+    {
+      "text": "policies",
+      "fold_tokens": ["policy"],
+      "key_text": "policy"
+    },
+    {
+      "text": "categories",
+      "fold_tokens": ["category"],
+      "key_text": "category"
+    },
+    {
+      "text": "entries",
+      "fold_tokens": ["entry"],
+      "key_text": "entry"
+    },
+    {
+      "text": "classes",
+      "fold_tokens": ["class"],
+      "key_text": "class"
+    },
+    {
+      "text": "addresses",
+      "fold_tokens": ["address"],
+      "key_text": "address"
+    },
+    {
+      "text": "statuses",
+      "fold_tokens": ["status"],
+      "key_text": "status"
+    },
+    {
+      "text": "buses",
+      "fold_tokens": ["bus"],
+      "key_text": "bus"
+    },
+    {
+      "text": "indexes",
+      "fold_tokens": ["index"],
+      "key_text": "index"
+    },
+    {
+      "text": "boxes",
+      "fold_tokens": ["box"],
+      "key_text": "box"
+    },
+    {
+      "text": "batches",
+      "fold_tokens": ["batch"],
+      "key_text": "batch"
+    },
+    {
+      "text": "matches",
+      "fold_tokens": ["match"],
+      "key_text": "match"
+    },
+    {
+      "text": "dishes",
+      "fold_tokens": ["dish"],
+      "key_text": "dish"
+    },
+    {
+      "text": "hashes",
+      "fold_tokens": ["hash"],
+      "key_text": "hash"
+    },
+    {
+      "text": "Ｃｕｓｔｏｍｅｒｓ",
+      "fold_tokens": ["customer"],
+      "key_text": "customer"
+    },
+    {
+      "text": "ﬁles",
+      "fold_tokens": ["file"],
+      "key_text": "file"
+    },
+    {
+      "text": "cafés",
+      "fold_tokens": ["café"],
+      "key_text": "café"
+    },
+    {
+      "text": "cafés",
+      "fold_tokens": ["café"],
+      "key_text": "café"
+    },
+    {
+      "text": "①_item",
+      "fold_tokens": ["1", "item"],
+      "key_text": "1_item"
+    },
+    {
+      "text": "ЗаказКлиента",
+      "fold_tokens": ["заказ", "клиента"],
+      "key_text": "заказ_клиента"
+    },
+    {
+      "text": "Платёжные_счета",
+      "fold_tokens": ["платёжные", "счета"],
+      "key_text": "платёжные_счета"
+    },
+    {
+      "text": "ΠελάτηςΛογαριασμός",
+      "fold_tokens": ["πελάτης", "λογαριασμός"],
+      "key_text": "πελάτης_λογαριασμός"
+    },
+    {
+      "text": "顧客注文",
+      "fold_tokens": ["顧客注文"],
+      "key_text": "顧客注文"
+    },
+    {
+      "text": "注文ID",
+      "fold_tokens": ["注文id"],
+      "key_text": "注文id"
+    },
+    {
+      "text": "顧客_orders",
+      "fold_tokens": ["顧客", "order"],
+      "key_text": "顧客_order"
+    },
+    {
+      "text": "Straße",
+      "fold_tokens": ["straße"],
+      "key_text": "straße"
+    },
+    {
+      "text": "STRASSE",
+      "fold_tokens": ["strasse"],
+      "key_text": "strasse"
+    },
+    {
+      "text": "Straßen",
+      "fold_tokens": ["straßen"],
+      "key_text": "straßen"
+    },
+    {
+      "text": "alias",
+      "fold_tokens": ["alias"],
+      "key_text": "alias"
+    },
+    {
+      "text": "analytics",
+      "fold_tokens": ["analytics"],
+      "key_text": "analytics"
+    },
+    {
+      "text": "atlas",
+      "fold_tokens": ["atlas"],
+      "key_text": "atlas"
+    },
+    {
+      "text": "bias",
+      "fold_tokens": ["bias"],
+      "key_text": "bias"
+    },
+    {
+      "text": "canvas",
+      "fold_tokens": ["canvas"],
+      "key_text": "canvas"
+    },
+    {
+      "text": "chaos",
+      "fold_tokens": ["chaos"],
+      "key_text": "chaos"
+    },
+    {
+      "text": "cosmos",
+      "fold_tokens": ["cosmos"],
+      "key_text": "cosmos"
+    },
+    {
+      "text": "economics",
+      "fold_tokens": ["economics"],
+      "key_text": "economics"
+    },
+    {
+      "text": "ethos",
+      "fold_tokens": ["ethos"],
+      "key_text": "ethos"
+    },
+    {
+      "text": "kudos",
+      "fold_tokens": ["kudos"],
+      "key_text": "kudos"
+    },
+    {
+      "text": "lens",
+      "fold_tokens": ["lens"],
+      "key_text": "lens"
+    },
+    {
+      "text": "logistics",
+      "fold_tokens": ["logistics"],
+      "key_text": "logistics"
+    },
+    {
+      "text": "mathematics",
+      "fold_tokens": ["mathematics"],
+      "key_text": "mathematics"
+    },
+    {
+      "text": "means",
+      "fold_tokens": ["means"],
+      "key_text": "means"
+    },
+    {
+      "text": "news",
+      "fold_tokens": ["news"],
+      "key_text": "news"
+    },
+    {
+      "text": "physics",
+      "fold_tokens": ["physics"],
+      "key_text": "physics"
+    },
+    {
+      "text": "series",
+      "fold_tokens": ["series"],
+      "key_text": "series"
+    },
+    {
+      "text": "species",
+      "fold_tokens": ["species"],
+      "key_text": "species"
+    },
+    {
+      "text": "abuses",
+      "fold_tokens": ["abuse"],
+      "key_text": "abuse"
+    },
+    {
+      "text": "abuse",
+      "fold_tokens": ["abuse"],
+      "key_text": "abuse"
+    },
+    {
+      "text": "aliases",
+      "fold_tokens": ["alias"],
+      "key_text": "alias"
+    },
+    {
+      "text": "atlases",
+      "fold_tokens": ["atlas"],
+      "key_text": "atlas"
+    },
+    {
+      "text": "avalanches",
+      "fold_tokens": ["avalanche"],
+      "key_text": "avalanche"
+    },
+    {
+      "text": "avalanche",
+      "fold_tokens": ["avalanche"],
+      "key_text": "avalanche"
+    },
+    {
+      "text": "biases",
+      "fold_tokens": ["bias"],
+      "key_text": "bias"
+    },
+    {
+      "text": "brownies",
+      "fold_tokens": ["brownie"],
+      "key_text": "brownie"
+    },
+    {
+      "text": "brownie",
+      "fold_tokens": ["brownie"],
+      "key_text": "brownie"
+    },
+    {
+      "text": "caches",
+      "fold_tokens": ["cache"],
+      "key_text": "cache"
+    },
+    {
+      "text": "cache",
+      "fold_tokens": ["cache"],
+      "key_text": "cache"
+    },
+    {
+      "text": "calories",
+      "fold_tokens": ["calorie"],
+      "key_text": "calorie"
+    },
+    {
+      "text": "calorie",
+      "fold_tokens": ["calorie"],
+      "key_text": "calorie"
+    },
+    {
+      "text": "canvases",
+      "fold_tokens": ["canvas"],
+      "key_text": "canvas"
+    },
+    {
+      "text": "causes",
+      "fold_tokens": ["cause"],
+      "key_text": "cause"
+    },
+    {
+      "text": "cause",
+      "fold_tokens": ["cause"],
+      "key_text": "cause"
+    },
+    {
+      "text": "clauses",
+      "fold_tokens": ["clause"],
+      "key_text": "clause"
+    },
+    {
+      "text": "clause",
+      "fold_tokens": ["clause"],
+      "key_text": "clause"
+    },
+    {
+      "text": "cookies",
+      "fold_tokens": ["cookie"],
+      "key_text": "cookie"
+    },
+    {
+      "text": "cookie",
+      "fold_tokens": ["cookie"],
+      "key_text": "cookie"
+    },
+    {
+      "text": "excuses",
+      "fold_tokens": ["excuse"],
+      "key_text": "excuse"
+    },
+    {
+      "text": "excuse",
+      "fold_tokens": ["excuse"],
+      "key_text": "excuse"
+    },
+    {
+      "text": "fuses",
+      "fold_tokens": ["fuse"],
+      "key_text": "fuse"
+    },
+    {
+      "text": "fuse",
+      "fold_tokens": ["fuse"],
+      "key_text": "fuse"
+    },
+    {
+      "text": "headaches",
+      "fold_tokens": ["headache"],
+      "key_text": "headache"
+    },
+    {
+      "text": "headache",
+      "fold_tokens": ["headache"],
+      "key_text": "headache"
+    },
+    {
+      "text": "houses",
+      "fold_tokens": ["house"],
+      "key_text": "house"
+    },
+    {
+      "text": "house",
+      "fold_tokens": ["house"],
+      "key_text": "house"
+    },
+    {
+      "text": "misuses",
+      "fold_tokens": ["misuse"],
+      "key_text": "misuse"
+    },
+    {
+      "text": "misuse",
+      "fold_tokens": ["misuse"],
+      "key_text": "misuse"
+    },
+    {
+      "text": "movies",
+      "fold_tokens": ["movie"],
+      "key_text": "movie"
+    },
+    {
+      "text": "movie",
+      "fold_tokens": ["movie"],
+      "key_text": "movie"
+    },
+    {
+      "text": "niches",
+      "fold_tokens": ["niche"],
+      "key_text": "niche"
+    },
+    {
+      "text": "niche",
+      "fold_tokens": ["niche"],
+      "key_text": "niche"
+    },
+    {
+      "text": "pauses",
+      "fold_tokens": ["pause"],
+      "key_text": "pause"
+    },
+    {
+      "text": "pause",
+      "fold_tokens": ["pause"],
+      "key_text": "pause"
+    },
+    {
+      "text": "quizzes",
+      "fold_tokens": ["quiz"],
+      "key_text": "quiz"
+    },
+    {
+      "text": "quiz",
+      "fold_tokens": ["quiz"],
+      "key_text": "quiz"
+    },
+    {
+      "text": "reuses",
+      "fold_tokens": ["reuse"],
+      "key_text": "reuse"
+    },
+    {
+      "text": "reuse",
+      "fold_tokens": ["reuse"],
+      "key_text": "reuse"
+    },
+    {
+      "text": "rookies",
+      "fold_tokens": ["rookie"],
+      "key_text": "rookie"
+    },
+    {
+      "text": "rookie",
+      "fold_tokens": ["rookie"],
+      "key_text": "rookie"
+    },
+    {
+      "text": "selfies",
+      "fold_tokens": ["selfie"],
+      "key_text": "selfie"
+    },
+    {
+      "text": "selfie",
+      "fold_tokens": ["selfie"],
+      "key_text": "selfie"
+    },
+    {
+      "text": "smoothies",
+      "fold_tokens": ["smoothie"],
+      "key_text": "smoothie"
+    },
+    {
+      "text": "smoothie",
+      "fold_tokens": ["smoothie"],
+      "key_text": "smoothie"
+    },
+    {
+      "text": "spouses",
+      "fold_tokens": ["spouse"],
+      "key_text": "spouse"
+    },
+    {
+      "text": "spouse",
+      "fold_tokens": ["spouse"],
+      "key_text": "spouse"
+    },
+    {
+      "text": "uses",
+      "fold_tokens": ["use"],
+      "key_text": "use"
+    },
+    {
+      "text": "use",
+      "fold_tokens": ["use"],
+      "key_text": "use"
+    },
+    {
+      "text": "warehouses",
+      "fold_tokens": ["warehouse"],
+      "key_text": "warehouse"
+    },
+    {
+      "text": "warehouse",
+      "fold_tokens": ["warehouse"],
+      "key_text": "warehouse"
+    },
+    {
+      "text": "zombies",
+      "fold_tokens": ["zombie"],
+      "key_text": "zombie"
+    },
+    {
+      "text": "zombie",
+      "fold_tokens": ["zombie"],
+      "key_text": "zombie"
+    }
+  ]
+}

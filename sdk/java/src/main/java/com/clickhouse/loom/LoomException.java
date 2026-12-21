@@ -46,9 +46,26 @@ public final class LoomException extends RuntimeException {
     this.detail = detail == null ? JsonNodeFactory.instance.objectNode() : detail;
   }
 
-  /** The error for a non-2xx answer: the envelope's fields, else the status's class. */
+  /**
+   * The message of the error for an answer with a redirect status. It holds no part of the
+   * answer's body or of its {@code Location} header.
+   */
+  private static final String REDIRECT_MESSAGE =
+      "the server answered a redirect, which the client does not follow: set baseUrl to the"
+          + " address it redirects to";
+
+  /**
+   * The error for a non-2xx answer: the envelope's fields, else the status's class. Nothing of a
+   * redirect's body is read: its error has {@link #REDIRECT_MESSAGE}, the status's class and no
+   * code.
+   */
   static LoomException fromResponse(
       String op, int status, JsonNode body, String requestId, Double retryAfterHeader) {
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+      return new LoomException(
+          op, status, "", REDIRECT_MESSAGE, categoryOf(status), retryableOf(status),
+          retryAfterHeader, requestId, null, null);
+    }
     JsonNode detail = body == null ? null : body.get("detail");
     if (detail != null && detail.isTextual()) {
       detail = JsonNodeFactory.instance.objectNode().put("message", detail.asText());

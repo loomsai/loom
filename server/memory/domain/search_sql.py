@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from server.core.tag_sql import tag_predicate
+from server.core.listed_names import quoted_name
+from server.core.tag_sql import TagFilter, exact_tag_filter, tag_where
 from server.memory.domain.search_types import SearchQuery
 from server.memory.domain.temporal_sql import served_status_sql
 
@@ -25,14 +26,27 @@ def _plane_enabled(q: SearchQuery, plane: str) -> bool:
     return not q.execution_planes or plane in set(q.execution_planes)
 
 
-def hard_tag_filter(tags: Any, tags_soft: Any) -> list[str]:
-    """The tags a request's HARD filter names: its `tags`,
-    unless `tags_soft` turned them into a rank boost. [] = no hard filter.
-    One reading of the request for every candidate-producing leg, so the
-    predicate cannot be honoured by the fact leg and forgotten by another."""
-    if bool(tags_soft):
+def hard_tag_filter(q: Any) -> TagFilter | None:
+    """The HARD tag filter of a search request or SearchQuery: rows carrying any one of
+    its `tags` (every one under `tags_every`), unless `tags_soft` turned them into a rank
+    boost, and none of its `exclude_tags`, which `tags_soft` leaves hard. Tags match as
+    written. None = no hard filter. One reading of the request for every
+    candidate-producing leg, so the predicate cannot be honoured by the fact leg and
+    forgotten by another."""
+    return exact_tag_filter(
+        None if getattr(q, "tags_soft", False) else getattr(q, "tags", None),
+        every=bool(getattr(q, "tags_every", False)),
+        exclude=getattr(q, "exclude_tags", None),
+    )
+
+
+def hard_tag_where(q: Any, params: dict[str, Any], alias: str = "e") -> list[str]:
+    """The predicate of `q`'s hard tag filter over a leg's rows, [] with none; `params`
+    gains the tags it binds. `alias=""` renders the bare column."""
+    tag_filter = hard_tag_filter(q)
+    if tag_filter is None:
         return []
-    return [str(t) for t in (tags or []) if t]
+    return [tag_where(tag_filter, params, f"{alias}.tags" if alias else "tags")]
 
 
 def agent_filter(agent: Any) -> str:
@@ -41,6 +55,19 @@ def agent_filter(agent: Any) -> str:
     the `*` wildcard and the `-` identity default `_build_where` also skips."""
     value = str(agent or "")
     return "" if value in ("*", "-") else value
+
+
+def agent_filter_note(agent: Any, scope: str) -> str:
+    """What an abstaining `memory.search` adds to its reason when an agent filter narrowed
+    it (a concrete agent under `scope="private"`): an empty answer otherwise reads as the
+    namespace holding nothing on the query. '' when the search read every agent."""
+    named = agent_filter(agent) if scope == "private" else ""
+    if not named:
+        return ""
+    return (
+        f'; it was narrowed to agent {quoted_name(named)}: leave out agent, or send "*", '
+        "to read every agent's rows"
+    )
 
 
 def agent_or_shared_predicate(alias: str = "e") -> str:
@@ -59,10 +86,36 @@ def reads_whole_namespace(q: Any) -> bool:
     sort-key predicates (agent, user_id, session_id, session_ids) applies. `q` is a
     memory.search or memory.search_trace input after `pin_read_filters`, which drops a `-`
     or empty user or session. A blank agent counts as whole, as memory.search reads every
-    agent for it. A new sort-key predicate in `_build_where` is added here too."""
+    agent for it. A new sort-key predicate in `_build_where` or `read_bounds` is added here too."""
     if q.scope != "private" or agent_filter(q.agent):
         return False
     return q.user_id is None and q.session_id is None and not q.session_ids
+
+
+def read_bounds(q: SearchQuery, params: dict[str, Any], alias: str = "e") -> list[str]:
+    """The read's user, session and run bounds over a table of memory rows (`alias.` on
+    each column; "" for none), binding `user_id`, `session_id`, `session_ids` and
+    `run_id`. The fact leg and the chunk leg, its chunks and the parent rows that decide
+    them, bound a read with these, so a row outside the read decides nothing."""
+    col = f"{alias}." if alias else ""
+    bounds: list[str] = []
+    if q.user_id is not None:
+        bounds.append(f"{col}user_id = {{user_id:String}}")
+        params["user_id"] = q.user_id
+    # Read scope. `session_id` sits in the sort key of memory_embeddings next to user_id,
+    # so both predicates prune parts before the distance sort: the cheapest place to bound
+    # how far one read can reach.
+    if q.session_id is not None:
+        bounds.append(f"{col}session_id = {{session_id:String}}")
+        params["session_id"] = q.session_id
+    if q.session_ids:
+        # The caller's session set; same sort-key prune.
+        bounds.append(f"{col}session_id IN {{session_ids:Array(String)}}")
+        params["session_ids"] = [str(s) for s in q.session_ids]
+    if q.run_id is not None:
+        bounds.append(f"{col}run_id = {{run_id:String}}")
+        params["run_id"] = q.run_id
+    return bounds
 
 
 def _build_where(q: SearchQuery, *, ranked: bool = True) -> tuple[list[str], dict[str, Any]]:
@@ -127,6 +180,9 @@ def _build_where(q: SearchQuery, *, ranked: bool = True) -> tuple[list[str], dic
     if q.memory_type:
         where.append("e.memory_type = {type:String}")
         params["type"] = q.memory_type
+    elif q.memory_types:
+        where.append("e.memory_type IN {types:Array(String)}")
+        params["types"] = list(q.memory_types)
     else:
         # NON_SEARCHABLE_TYPES (episodic = session replay, profile =
         # always-loaded context) pollute NL-query ranking, and
@@ -137,28 +193,11 @@ def _build_where(q: SearchQuery, *, ranked: bool = True) -> tuple[list[str], dic
 
         where.append("e.memory_type NOT IN {non_searchable:Array(String)}")
         params["non_searchable"] = excluded_from_unfiltered_search()
-    # Hard tag filter — unless tags_soft, in which case tags become a ranking
-    # boost (built in vector_search) rather than an eligibility gate.
-    hard_tags = hard_tag_filter(q.tags, q.tags_soft)
-    if hard_tags:
-        where.append(tag_predicate("e"))
-        params["tags"] = hard_tags
-    if q.user_id is not None:
-        where.append("e.user_id = {user_id:String}")
-        params["user_id"] = q.user_id
-    # Read scope. `session_id` sits in the sort key of memory_embeddings next
-    # to user_id, so both predicates prune parts before the distance sort —
-    # the cheapest place to bound how far one read can reach.
-    if q.session_id is not None:
-        where.append("e.session_id = {session_id:String}")
-        params["session_id"] = q.session_id
-    if getattr(q, "session_ids", None):
-        # The caller's session set; same sort-key prune.
-        where.append("e.session_id IN {session_ids:Array(String)}")
-        params["session_ids"] = [str(s) for s in q.session_ids]
-    if q.run_id is not None:
-        where.append("e.run_id = {run_id:String}")
-        params["run_id"] = q.run_id
+    # Hard tag filter — `tags` unless tags_soft, in which case they become a ranking
+    # boost (built in vector_search) rather than an eligibility gate. `exclude_tags` is
+    # always a hard gate, tags_soft or not.
+    where += hard_tag_where(q, params)
+    where += read_bounds(q, params)
     if q.category and not q.category_soft:
         # Hard-filter to memory_keys linked to a category with this name;
         # subquery resolves name → id then joins through memory_categories.

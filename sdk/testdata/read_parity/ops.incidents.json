@@ -1,0 +1,36 @@
+{
+  "op": "ops.incidents",
+  "request": {
+    "org": "acme"
+  },
+  "answer": {
+    "status": "ok",
+    "incidents": [],
+    "window_minutes": 15,
+    "requests": "read",
+    "sources": {
+      "failing": 1,
+      "sample": [
+        {
+          "namespace": "team",
+          "name": "drive",
+          "status": "credential_invalid"
+        }
+      ],
+      "notice_waiting": 1,
+      "notice_waiting_sample": [
+        {
+          "namespace": "team",
+          "name": "chat",
+          "channel_id": "C0123ABCD",
+          "channel_name": "eng-api",
+          "waiting_since": "2026-12-14T09:30:00+00:00",
+          "status": "source_notice_waiting"
+        }
+      ],
+      "read": "read"
+    },
+    "objectives": null
+  },
+  "volatile": []
+}

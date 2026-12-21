@@ -17,7 +17,9 @@ from typing import Any
 
 import pytest
 
+from server.auth import authz
 from server.core.errors import AuthInsufficientError, NotFoundError, ValidationError
+from server.identity.app import restricted_access
 from server.memory.api.models_copy_rules import MemoryCopyRuleRunInput
 from server.memory.app import copy_rules
 from server.memory.app.pg_admission import ProjectionBehindError
@@ -159,8 +161,11 @@ def preview(monkeypatch: pytest.MonkeyPatch) -> Any:
         yield
 
     monkeypatch.setattr(copy_rules.repo, "find", find)
-    monkeypatch.setattr(copy_rules, "row_in_scope", row_in_scope)
-    monkeypatch.setattr(copy_rules, "note_restricted_access", note_restricted_access)
+    # The handler's own checks, and those `named_namespaces` makes.
+    for module in (copy_rules, authz):
+        monkeypatch.setattr(module, "row_in_scope", row_in_scope)
+    for module in (copy_rules, restricted_access):
+        monkeypatch.setattr(module, "note_restricted_access", note_restricted_access)
     monkeypatch.setattr(copy_rules.pg_validation, "published_reads", published_reads)
     monkeypatch.setattr(copy_rules, "get_client", lambda: state.ch)
     monkeypatch.setattr(copy_rules, "naive_utc_now", lambda: NOW)
@@ -429,9 +434,8 @@ async def test_a_caller_who_cannot_read_the_source_is_refused_before_any_read(
 ) -> None:
     with pytest.raises(AuthInsufficientError) as refused:
         await run(OUTSIDER)
-    assert str(refused.value) == (
-        "the caller cannot read acme/alice-notes, the source of copy rule 'runbooks'"
-    )
+    # The source is named only to a reader of it.
+    assert str(refused.value) == "the caller cannot read the source of copy rule 'runbooks'"
     assert preview.asked == [(SOURCE, Role.VIEWER)]
     assert (preview.published, preview.restricted) == ([], [])
 

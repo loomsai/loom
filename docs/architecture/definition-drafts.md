@@ -7,15 +7,15 @@ and review; [knowledge gaps](knowledge-gaps.md) describes recording and grouping
 
 ## Evidence and access
 
-The Library's **Draft definition** action calls `knowledge.gaps.draft`. It rereads the
+The Documents page's **Draft definition** action calls `knowledge.gaps.draft`. It rereads the
 gap's questions against the current seven-day miss window and requires at least
 `knowledge_gaps_min_askers` distinct askers for each question. It sends only those
 normalized questions to the model. Capture consent is read uncached, and unavailable
 consent refuses the draft. A threshold change or a user erasure during work invalidates
 the evidence and removes that attempt's candidate versions.
 
-`knowledge.query_history.add`, `.list` and `.remove` need namespace admin access. In the
-Library, **Query history** opens the source list and connection form. From a terminal,
+`knowledge.query_history.add`, `.list` and `.remove` need namespace admin access. On the
+Documents page, **Query history** opens the source list and connection form. From a terminal,
 `loom knowledge query-history list`,
 `add <name> --host <host> --user <user> --database <name>` and `remove <name>`, each with
 `--namespace <ns>`, do the same: `add` reads the password from standard input or from
@@ -174,6 +174,11 @@ history and write operations or delete an exact version explicitly.
 Namespace erasure deletes `loom.query_history_sources` through
 `query_history_sources.delete`. The registration holds configuration and a sealed
 credential, so it is classified under that step without a memory-content census row.
+After a root-secret rotation, `loom secrets reseal` seals each credential again from a
+re-read under the namespace's registration lease, and writes it under the org's writer
+fence only while no erasure has reached the namespace, so a registration an erasure
+deleted is not written back. Such an erasure stops the reseal with an error that names
+the namespace: run it again once the erasure finishes.
 Candidates follow the learnings queue's erasure coverage. A historical definition redact
 also scrubs matching private candidates by canonical text hash or the redacted version's
 candidate tags, across every candidate version. It uses the review lease, refuses later

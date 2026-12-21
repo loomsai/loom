@@ -5,9 +5,11 @@ through transport, auth, RBAC, embedding, conflict detection, and the
 conflicts.list / conflicts.resolve wire ops:
 
   1. Semantic conflict: two close-but-different memories → both rows
-     flagged status='conflicted', cross-linked via conflict_with.
+     flagged status='conflicted', cross-linked via conflict_with, and the
+     second write answers the status its row holds.
   2. Canonical merge: a write whose canonical-normalized text matches
-     an existing peer's returns that peer's memory_id (no INSERT).
+     an existing peer's returns that peer's memory_id (no INSERT), and
+     its `next` names the key that holds the fact.
   3. Another user's restatement: written as that user's own row, and each
      user's search finds their own.
   4. Pinned short-circuit: a non-pinned write conflicting with a
@@ -41,8 +43,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 sys.path.insert(0, str(ROOT))
 
+from server.core import pg  # noqa: E402
 from tests.integration._eventually import eventually  # noqa: E402
-from tests.integration._resources import unique_org  # noqa: E402
+from tests.integration._resources import in_postgres, unique_org  # noqa: E402
 
 ORG = unique_org("conflicts")
 
@@ -99,18 +102,66 @@ async def test_semantic_conflict_flags_both_rows(
         )
         await a.memory.set("style", "Always use 2-space indentation", memory_type="semantic")
         await _wait_for_embedding(a, "2-space indentation", "style")
-        await a.memory.set(
+        written = await a.memory.set(
             "style_v2",
             "Always use 2-space indentation throughout the project",
             memory_type="semantic",
         )
         result = await a.conflicts.list()
+        counted = await a.transport.post(
+            "/v1/conflicts.list",
+            {"org": ORG, "namespace": ns, "count_only": True, "fresh": True},
+        )
+        stored = await a.memory.get("style_v2")
     assert len(result["rows"]) == 2, result
+    # The write's answer names the status its row holds once flagged.
+    assert (written["conflict_verdict"], written["status"]) == ("conflict", "conflicted")
+    assert (stored["memory_id"], stored["status"]) == (written["memory_id"], written["status"])
+    # Two rows that name each other are one conflict for the person who decides it.
+    assert (counted["total"], counted["open_conflicts"]) == (2, 1), counted
     # Each row's conflict_with points at the other
     keys_to_peers = {r["memory_key"]: set(r["conflict_with"]) for r in result["rows"]}
     keys_to_ids = {r["memory_key"]: r["memory_id"] for r in result["rows"]}
     assert keys_to_peers["style"] == {keys_to_ids["style_v2"]}
     assert keys_to_peers["style_v2"] == {keys_to_ids["style"]}
+
+
+@pytest.mark.asyncio
+async def test_a_refused_same_key_retirement_answers_the_conflicted_status(
+    control_plane_url,
+    mint_test_token,
+) -> None:
+    """Under `newest_wins`, a session writes `deploy.window` as an `external` source over
+    another session's asserted row of it. The inline check skips its own key (`clear`),
+    and the older row's higher standing refuses its retirement: both rows are flagged.
+    Fails when the write answers `active` for the row it stored as `conflicted`."""
+    from loom import Agent
+
+    ns = f"conf-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"])
+    scope = {"org": ORG, "namespace": ns, "agent": "t", "memory_key": "deploy.window"}
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        await a.namespaces.register(owner_email="itest@loom", default_conflict_policy="newest_wins")
+        held = await a.transport.post(
+            "/v1/memory.set",
+            {**scope, "session_id": "s1", "value": "Deploys go out on Tuesday"},
+        )
+        written = await a.transport.post(
+            "/v1/memory.set",
+            {
+                **scope,
+                "session_id": "s2",
+                "value": "Deploys go out on Thursday",
+                "source_class": "external",
+            },
+        )
+        stored = await a.transport.post("/v1/memory.get", {**scope, "session_id": "s2"})
+        kept = await a.transport.post("/v1/memory.get", {**scope, "session_id": "s1"})
+    assert written["conflict_verdict"] == "clear", written
+    assert (written["status"], stored["status"]) == ("conflicted", "conflicted"), written
+    assert (kept["memory_id"], kept["status"]) == (held["memory_id"], "conflicted")
 
 
 @pytest.mark.asyncio
@@ -143,6 +194,11 @@ async def test_canonical_match_returns_existing_id(
             f"canonical-match should return first's id "
             f"{first['memory_id']!r}, got {second['memory_id']!r}"
         )
+        missed = await a.memory.get("style_v2")
+    # Nothing was stored under style_v2: the answer says so and names the key to read.
+    assert (second["noop"], second["merged_into_key"], second["status"]) == (True, "style", "")
+    assert "memory.get(memory_key='style')" in second["next"], second
+    assert missed is None
 
 
 @pytest.mark.asyncio
@@ -284,6 +340,7 @@ async def test_resolve_revise_supersedes_peers(
             reason="v2 is the complete statement",
         )
         assert resolved["resolved"] is True
+        assert (resolved["total"], resolved["open_conflicts"]) == (0, 0), resolved
         # No remaining conflicts
         post = await a.conflicts.list()
         assert len(post["rows"]) == 0
@@ -575,13 +632,49 @@ async def test_a_pair_without_hashes_allows_nothing(control_plane_url, mint_test
         assert len(await a.conflicts.allowlist_list()) == 1
 
 
+async def _eight_allows(a: Any) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Eight concurrent allows of one pair, half naming the definitions in the other
+    order, each answered resolved: the pair's two sides and the reasons sent."""
+    await _define(a, PLAIN_KEY, THIRTY)
+    await _define(a, FINANCE_KEY, NINETY)
+    by_key = (await _dispute(a))["by_key"]
+    plain, finance = by_key[PLAIN_KEY], by_key[FINANCE_KEY]
+    reasons = [f"decision {i}" for i in range(8)]
+    outs = await asyncio.gather(
+        *(
+            _allow_both(a, *((plain, finance) if i % 2 else (finance, plain)), reason=reason)
+            for i, reason in enumerate(reasons)
+        )
+    )
+    assert [o["resolved"] for o in outs] == [True] * 8
+    return plain, finance, reasons
+
+
+async def _one_exception(a: Any) -> None:
+    """The pair holds one exception, and the dispute reads as allowed."""
+    assert len(await a.conflicts.allowlist_list()) == 1
+    dispute = await _dispute(a)
+    assert (dispute["state"], [e["current"] for e in dispute["exceptions"]]) == (
+        "allowed",
+        [True],
+    )
+
+
+def _own_keys(row: Any, plain: dict[str, Any], finance: dict[str, Any]) -> None:
+    assert (row["memory_key_a"], row["content_sha256_a"]) == (
+        FINANCE_KEY,
+        finance["content_sha256"],
+    )
+    assert (row["memory_key_b"], row["content_sha256_b"]) == (PLAIN_KEY, plain["content_sha256"])
+
+
 @pytest.mark.asyncio
+@pytest.mark.skipif(pg.enabled(), reason="the ClickHouse authority's rows; Postgres's below")
 async def test_two_allows_of_one_pair_at_once_leave_one_exception(
     control_plane_url, mint_test_token
 ) -> None:
-    """Eight concurrent allows of one pair, half naming the definitions in the other
-    order. Fails when two rows are live for the pair, or when a stored row holds a hash
-    under the key of the other definition."""
+    """Fails when two rows are live for the pair after `_eight_allows`, or when a stored row
+    holds a hash under the key of the other definition."""
     from loom import Agent
 
     from server.core.ch import get_client
@@ -591,19 +684,7 @@ async def test_two_allows_of_one_pair_at_once_leave_one_exception(
     async with Agent(
         org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
     ) as a:
-        await _define(a, PLAIN_KEY, THIRTY)
-        await _define(a, FINANCE_KEY, NINETY)
-        by_key = (await _dispute(a))["by_key"]
-        plain, finance = by_key[PLAIN_KEY], by_key[FINANCE_KEY]
-        reasons = [f"decision {i}" for i in range(8)]
-        outs = await asyncio.gather(
-            *(
-                _allow_both(a, *((plain, finance) if i % 2 else (finance, plain)), reason=reason)
-                for i, reason in enumerate(reasons)
-            )
-        )
-        assert [o["resolved"] for o in outs] == [True] * 8
-
+        plain, finance, reasons = await _eight_allows(a)
         params = {"org": ORG, "ns": ns}
         where = "WHERE org = {org:String} AND namespace = {ns:String}"
         fields = "memory_key_a, memory_key_b, content_sha256_a, content_sha256_b, reason"
@@ -614,22 +695,39 @@ async def test_two_allows_of_one_pair_at_once_leave_one_exception(
         # Every row a call wrote, merged or not, holds each hash under its own key.
         assert stored and {r["reason"] for r in stored} <= set(reasons)
         for row in stored:
-            assert (row["memory_key_a"], row["content_sha256_a"]) == (
-                FINANCE_KEY,
-                finance["content_sha256"],
-            )
-            assert (row["memory_key_b"], row["content_sha256_b"]) == (
-                PLAIN_KEY,
-                plain["content_sha256"],
-            )
+            _own_keys(row, plain, finance)
         live = await ch.query_all(
             f"SELECT {fields} FROM loom.conflict_allowlist FINAL {where} AND tombstoned_at IS NULL",
             params=params,
         )
         assert len(live) == 1
-        assert len(await a.conflicts.allowlist_list()) == 1
-        dispute = await _dispute(a)
-        assert (dispute["state"], [e["current"] for e in dispute["exceptions"]]) == (
-            "allowed",
-            [True],
+        await _one_exception(a)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not pg.enabled(), reason="the Postgres authority's allowlist rows")
+async def test_under_postgres_two_allows_of_one_pair_at_once_leave_one_row(
+    control_plane_url, mint_test_token
+) -> None:
+    """Fails when Postgres holds other than one row for the pair after `_eight_allows`
+    (`server.memory.store.pg_conflict_allowlist` keeps one per pair), when that row holds
+    a hash under the key of the other definition, or when its reason is none sent."""
+    from loom import Agent
+
+    ns = f"allow8-{uuid.uuid4().hex[:6]}"
+    tok = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"], subject="lead")
+    async with Agent(
+        org=ORG, namespace=ns, agent="t", base_url=control_plane_url, api_key=tok
+    ) as a:
+        plain, finance, reasons = await _eight_allows(a)
+        stored = in_postgres(
+            lambda conn: conn.fetch(
+                "SELECT memory_key_a, memory_key_b, content_sha256_a, content_sha256_b, reason "
+                "FROM loom.conflict_allowlist WHERE org = $1 AND namespace = $2",
+                ORG,
+                ns,
+            )
         )
+        assert len(stored) == 1 and stored[0]["reason"] in reasons, stored
+        _own_keys(stored[0], plain, finance)
+        await _one_exception(a)

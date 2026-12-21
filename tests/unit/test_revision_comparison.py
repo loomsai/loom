@@ -1187,7 +1187,7 @@ def test_result_sets_are_read_for_an_administrator_and_by_the_stored_hashes() ->
 
         gate.return_value = True
         found = asyncio.run(sr.sets_for_contents("o", "n", KEY, {H1, H2}))
-        reads.assert_awaited_once_with("o", "n", [KEY], target_kind="memory", ch=None)
+        reads.assert_awaited_once_with("o", "n", [KEY], target_kind="memory", cases=False, ch=None)
         assert found == [groups[0], groups[2]]
         # A record that stored neither hash matches no set, and reads none.
         assert asyncio.run(sr.sets_for_contents("o", "n", KEY, set())) == []

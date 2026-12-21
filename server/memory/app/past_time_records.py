@@ -28,7 +28,6 @@ from server.core.ch import caller_shaped, get_client, sequential_reads
 from server.core.past_time import (
     KIND_LEVELS,
     ONE_KIND,
-    Coverage,
     Gap,
     Instants,
     KindCoverage,
@@ -36,6 +35,7 @@ from server.core.past_time import (
     build_coverage,
     kind_coverage,
 )
+from server.core.read_envelope import Coverage
 from server.memory.api.models_records import (
     MemoryRecordQueryInput,
     MemoryRecordQueryOutput,

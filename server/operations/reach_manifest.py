@@ -110,7 +110,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "plugin_hook",
     ),
     "code.examples": ("sdk_method",),
-    "code.files": ("sdk_method",),
+    "code.files": (
+        "sdk_method",
+        "dashboard",
+    ),
     "code.first_build": ("sdk_method",),
     "code.grep": (
         "sdk_method",
@@ -147,8 +150,11 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     "code.outline": (
         "sdk_method",
         "plugin_hook",
+        "dashboard",
     ),
     "code.path_guards": ("sdk_method",),
+    "code.paths_ingest": ("sdk_method",),
+    "code.paths_status": ("sdk_method",),
     "code.pr_check": ("sdk_method",),
     "code.read": (
         "sdk_method",
@@ -287,6 +293,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
+    "collection.settings_set": (
+        "sdk_method",
+        "dashboard",
+    ),
     "conflicts.allowlist_list": (
         "sdk_method",
         "dashboard",
@@ -384,18 +394,22 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     ),
     "cost.agent_summary": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "cost.budget_status": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "cost.record_turns": (
         "sdk_method",
+        "sdk_example",
         "plugin_hook",
     ),
     "cost.summary": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "curator.opinions_request": (
@@ -404,11 +418,6 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     ),
     "curator.status": (
         "sdk_method",
-        "dashboard",
-    ),
-    "decision.chain": (
-        "sdk_method",
-        "sdk_example",
         "dashboard",
     ),
     "decision.outcome": (
@@ -464,6 +473,15 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
+    "erasure.suppressions_list": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "erasure.suppressions_remove": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "experiment.record": ("sdk_method",),
     "extraction_policy.clear": (
         "sdk_method",
         "dashboard",
@@ -536,6 +554,7 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     "grants.unshare_agent": ("sdk_method",),
     "help.get": ("sdk_method",),
     "help.search": ("sdk_method",),
+    "hypothesis.record": ("sdk_method",),
     "inbox.list": (
         "sdk_method",
         "dashboard",
@@ -593,6 +612,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
+    "knowledge.access.explain": (
+        "sdk_method",
+        "dashboard",
+    ),
     "knowledge.add": (
         "sdk_method",
         "sdk_example",
@@ -606,6 +629,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     "knowledge.bulk_delete": (
         "sdk_method",
         "dashboard",
+    ),
+    "knowledge.catalog": (
+        "sdk_method",
+        "sdk_example",
     ),
     "knowledge.citations.check": (
         "sdk_method",
@@ -759,6 +786,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
+    "knowledge.reports.request_removal": (
+        "sdk_method",
+        "dashboard",
+    ),
     "knowledge.reports.submit": (
         "sdk_method",
         "sdk_example",
@@ -811,6 +842,14 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
+    "knowledge.source.held": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "knowledge.source.import_archive": (
+        "sdk_method",
+        "sdk_example",
+    ),
     "knowledge.source.inspect": (
         "sdk_method",
         "dashboard",
@@ -818,6 +857,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     "knowledge.source.list": (
         "sdk_method",
         "sdk_example",
+        "dashboard",
+    ),
+    "knowledge.source.list_org": (
+        "sdk_method",
         "dashboard",
     ),
     "knowledge.source.live": ("sdk_method",),
@@ -839,6 +882,7 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     ),
     "knowledge.source.remove": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "knowledge.source.rotate": (
@@ -849,18 +893,37 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
+    "knowledge.source.set_rules": (
+        "sdk_method",
+        "dashboard",
+    ),
     "knowledge.source.sync_now": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "knowledge.source.update": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
-    "knowledge.source.worker.claim": ("sdk_method",),
-    "knowledge.source.worker.commit": ("sdk_method",),
-    "knowledge.source.worker.put": ("sdk_method",),
-    "knowledge.source.worker.stored": ("sdk_method",),
+    "knowledge.source.worker.claim": (
+        "sdk_method",
+        "sdk_example",
+    ),
+    "knowledge.source.worker.commit": (
+        "sdk_method",
+        "sdk_example",
+    ),
+    "knowledge.source.worker.put": (
+        "sdk_method",
+        "sdk_example",
+    ),
+    "knowledge.source.worker.renew": ("sdk_method",),
+    "knowledge.source.worker.stored": (
+        "sdk_method",
+        "sdk_example",
+    ),
     "knowledge.source.worker_accounts": (
         "sdk_method",
         "dashboard",
@@ -868,6 +931,7 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     "knowledge.source.worker_approve": ("sdk_method",),
     "knowledge.source.worker_assign": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "knowledge.source.worker_assign_preview": (
@@ -933,10 +997,12 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     ),
     "knowledge.vector_search_set": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "knowledge.vector_search_status": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "learnings.list": (
@@ -951,6 +1017,17 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
+    "live.query": ("sdk_method",),
+    "live.source.add": ("sdk_method",),
+    "live.source.approve": ("sdk_method",),
+    "live.source.check": ("sdk_method",),
+    "live.source.list": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "live.source.remove": ("sdk_method",),
+    "live.source.rotate": ("sdk_method",),
+    "live.source.set_spec": ("sdk_method",),
     "memory.agents_list": (
         "sdk_method",
         "dashboard",
@@ -991,6 +1068,11 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     "memory.bulk_set": (
         "sdk_method",
         "sdk_example",
+    ),
+    "memory.chain": (
+        "sdk_method",
+        "sdk_example",
+        "dashboard",
     ),
     "memory.changes": (
         "sdk_method",
@@ -1236,6 +1318,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "plugin_hook",
         "dashboard",
     ),
+    "memory.set_aside": (
+        "sdk_method",
+        "dashboard",
+    ),
     "memory.set_from_messages": (
         "sdk_method",
         "sdk_example",
@@ -1246,7 +1332,16 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
-    "memory.suggestions": ("sdk_method",),
+    "memory.suggestion_decide": (
+        "sdk_method",
+        "plugin_hook",
+        "dashboard",
+    ),
+    "memory.suggestions": (
+        "sdk_method",
+        "plugin_hook",
+        "dashboard",
+    ),
     "memory.sweep_expired": (
         "sdk_method",
         "dashboard",
@@ -1319,6 +1414,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
+    "namespace.confirm_ontology": (
+        "sdk_method",
+        "dashboard",
+    ),
     "namespace.delete": (
         "sdk_method",
         "dashboard",
@@ -1329,6 +1428,7 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     ),
     "namespace.get": (
         "sdk_method",
+        "sdk_example",
         "plugin_hook",
         "dashboard",
     ),
@@ -1362,7 +1462,11 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "dashboard",
     ),
-    "namespace.list": ("sdk_method",),
+    "namespace.list": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "namespace.list_accessible": ("sdk_method",),
     "namespace.list_categories": (
         "sdk_method",
         "dashboard",
@@ -1374,6 +1478,7 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     ),
     "namespace.list_ontology": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "namespace.mark_seen": (
@@ -1391,6 +1496,7 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     ),
     "namespace.register_ontology": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "namespace.restore": (
@@ -1408,6 +1514,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     ),
     "namespace.summary": ("sdk_method",),
     "namespace.taxonomy": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "namespace.try_ontology": (
         "sdk_method",
         "dashboard",
     ),
@@ -1435,7 +1545,11 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_method",
         "plugin_hook",
     ),
-    "ops.capabilities": ("sdk_method",),
+    "ops.capabilities": (
+        "sdk_method",
+        "sdk_example",
+        "dashboard",
+    ),
     "ops.health": (
         "sdk_method",
         "dashboard",
@@ -1450,6 +1564,14 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "dashboard",
     ),
     "ops.projection_failures.retry": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "org.admin.add": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "org.admin.remove": (
         "sdk_method",
         "dashboard",
     ),
@@ -1481,6 +1603,8 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "dashboard",
     ),
     "org.retention": ("sdk_method",),
+    "org.scim.issue": ("sdk_method",),
+    "org.scim.revoke": ("sdk_method",),
     "org.set_model_calls": (
         "sdk_method",
         "dashboard",
@@ -1490,6 +1614,18 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     "org.sso.get": ("sdk_method",),
     "org.sso.set": ("sdk_method",),
     "org.update": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "person.alias_add": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "person.alias_confirm": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "person.alias_remove": (
         "sdk_method",
         "dashboard",
     ),
@@ -1550,6 +1686,7 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "dashboard",
     ),
     "question.ask": ("sdk_method",),
+    "requirement.record": ("sdk_method",),
     "run.active": (
         "sdk_method",
         "sdk_example",
@@ -1806,6 +1943,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "dashboard",
     ),
     "tracker.source.rotate": (
+        "sdk_method",
+        "dashboard",
+    ),
+    "tracker.source.set_audience": (
         "sdk_method",
         "dashboard",
     ),

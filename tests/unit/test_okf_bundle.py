@@ -160,7 +160,7 @@ def test_bundle_has_root_index_sub_indexes_log_and_drift_free_listings() -> None
     pointer = _root_pointer(root)
     assert pointer["concepts"] == 2 and pointer["exported_at"] == "2026-09-11"
     assert pointer["corpus_digest"] == okf.corpus_digest(files) and "build_commit" not in pointer
-    assert "complete" not in pointer  # import-okf --prune refuses it
+    assert "complete" not in pointer  # `loom import --prune` refuses it
     whole = okf.plan_bundle([_entry()], namespace="ns", exported_at=_NOW, complete=True)
     assert _root_pointer(whole["index.md"])["complete"] is True
     assert "* [Deploy window](semantic/deploy_window.md) - Tue and Thu only; never Friday." in root
@@ -222,6 +222,11 @@ def test_round_trip_preserves_key_type_value_tags_and_source() -> None:
     assert back["entities"] == ["deploy", "loom"]
     assert back["valid_at"] == "2026-08-01T00:00:00"
     assert back["confidence"] == 1.0
+    unsure = okf.plan_bundle([_entry(confidence=0.0)], namespace="ns", exported_at=_NOW)
+    c = okf.parse_concept("semantic/deploy_window.md", unsure["semantic/deploy_window.md"])
+    assert okf.concept_to_memory(c)["confidence"] == 0.0  # a stored 0.0 is a confidence too
+    c.loom["confidence"] = ""  # emptied by hand: the default, as for a missing one
+    assert okf.concept_to_memory(c)["confidence"] == 1.0
 
 
 def test_round_trip_json_value() -> None:

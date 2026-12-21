@@ -1,5 +1,5 @@
 # Copies one namespace from a private Loom to a public one every 15 minutes:
-# `loom export-okf` against the private Loom, then `loom import-okf --prune`
+# `loom export` against the private Loom, then `loom import --prune`
 # against the public Loom. It runs inside the private network, so the public
 # side never gets a route or a token into the private Loom. Runbook:
 # docs/operations/okf-sync.md.
@@ -11,7 +11,9 @@
 #   203.0.113.10/32                     the public Loom's address(es), for egress
 #   app.kubernetes.io/instance: loom    the private Loom's Helm release name
 #   kubernetes.io/metadata.name: loom   the namespace the private Loom runs in
-#   ghcr.io/clickhouse/loom:1.0.0       the Loom image (pin a digest)
+#   ghcr.io/clickhouse/loom:1.4.1       the Loom image (pin a digest): a release that has
+#                                       the `loom export` and `loom import` the commands
+#                                       below run
 #
 # The Secret `okf-sync` holds the two tokens (see the runbook):
 #   kubectl create secret generic okf-sync \
@@ -57,7 +59,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: okf-sync
-              image: ghcr.io/clickhouse/loom:1.0.0
+              image: ghcr.io/clickhouse/loom:1.4.1
               imagePullPolicy: IfNotPresent
               # Each command reads its token from LOOM_API_KEY, so neither token is on a
               # command line. The import runs only when the export exited 0.
@@ -65,9 +67,9 @@ spec:
                 - sh
                 - -euc
                 - |
-                  LOOM_API_KEY="$PRIVATE_VIEWER" loom export-okf --server-url "$PRIVATE_URL" \
+                  LOOM_API_KEY="$PRIVATE_VIEWER" loom export --server-url "$PRIVATE_URL" \
                     --namespace "$NAMESPACE" --no-evidence --out /tmp/bundle
-                  LOOM_API_KEY="$PUBLIC_WRITER" loom import-okf /tmp/bundle --server-url "$PUBLIC_URL" \
+                  LOOM_API_KEY="$PUBLIC_WRITER" loom import /tmp/bundle --server-url "$PUBLIC_URL" \
                     --namespace "$NAMESPACE" --agent okf-sync --prune
               env:
                 - name: NAMESPACE

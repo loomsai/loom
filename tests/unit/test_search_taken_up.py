@@ -307,6 +307,35 @@ async def test_taken_up_under_an_all_mine_default_is_settled_to_all_mine(
     assert unset.namespace_scope == "all_mine"
 
 
+@pytest.mark.parametrize(
+    ("default", "settled", "reason"),
+    [
+        ("this", True, "scope_ceiling"),
+        ("this", False, "scope_ceiling"),
+        ("all_mine", True, "fanout_limit"),
+        ("all_mine", False, "fanout_limit"),
+    ],
+)
+def test_the_memory_leg_names_the_limit_of_the_scope_the_search_read(
+    monkeypatch: pytest.MonkeyPatch, default: str, settled: bool, reason: str
+) -> None:
+    """A `taken_up` request read as `all_mine` names the fan-out's limit for the
+    namespaces it left unread, not the scope ceiling; fails when the reason follows the
+    scope the request sent. A parked page (no settled input) settles the request's."""
+    from server.memory.api.models_search import MemorySearchOutput
+    from server.memory.app.search import handler
+    from server.memory.app.search.request import _settle_scope
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_search_default_namespace_scope", default)
+    asked = MemorySearchInput(org="o", namespace=HOME, query="q", namespace_scope="taken_up")
+    out = MemorySearchOutput(results=[], embedding_model="m", namespaces_skipped=["ops"])
+    if settled:
+        out._settled_input = _settle_scope(asked)
+    (leg,) = handler._coverage(asked, out).legs
+    assert (leg.state, leg.reason, leg.namespaces) == ("partial", reason, ["ops"])
+
+
 async def test_a_hit_names_the_writer_of_its_own_row(world: _World) -> None:
     """Fails when a hit is labelled with the writer of another row under its key, when a
     row with no recorded writer names one, or when a hit whose leg read no row identity,
@@ -549,6 +578,8 @@ async def test_a_taken_up_namespace_is_read_in_one_statement(
 
     # the probe of the namespace's key reuse is cached, and is not this read's statement
     monkeypatch.setattr(settings, "memory_search_key_axis", "off")
+    # nor is the patch-part probe a codes-first fact read sends first: the read is exact
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
     world.namespace("t1", ("a", 0.9))
     ch = _Statements([_dense_row("t1", "a")])
     faked = retrieval.vector_search
@@ -640,6 +671,8 @@ async def test_a_recency_weight_and_a_hard_tag_add_no_statement_to_a_taken_up_re
     from server.settings import settings
 
     monkeypatch.setattr(settings, "memory_search_key_axis", "off")
+    # nor is the patch-part probe a codes-first fact read sends first: the read is exact
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
     world.namespace("t1", ("a", 0.9))
     ch = _Statements([_dense_row("t1", "a")])
     faked = retrieval.vector_search

@@ -43,7 +43,12 @@ from server.core.datetimes import naive_utc_now
 from server.llm import customer
 from server.memory.api.models_crud import MemoryDeleteInput, MemorySetInput
 from server.memory.domain.extraction_policy import with_policy
-from server.memory.domain.transcript_rows import EVENT_SOURCE_TRACE, EVENT_TAG, FROM_OBSERVATION_TAG
+from server.memory.domain.transcript_rows import (
+    EVENT_SOURCE_TRACE,
+    EVENT_TAG,
+    FROM_OBSERVATION_TAG,
+    HINT_KEY_PREFIX,
+)
 from server.observability.genai import llm_stage
 from server.settings.budgets import llm_max_tokens
 
@@ -371,7 +376,7 @@ def hint_entities_for(observations: list[Observation]) -> list[str]:
 
 
 def hint_memory_key(session_id: str) -> str:
-    return f"hint:{hashlib.sha1(session_id.encode()).hexdigest()[:16]}"
+    return f"{HINT_KEY_PREFIX}{hashlib.sha1(session_id.encode()).hexdigest()[:16]}"
 
 
 def session_tag(session_id: str) -> str:

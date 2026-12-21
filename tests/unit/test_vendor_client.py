@@ -12,8 +12,10 @@ from typing import Any
 import httpx
 import pytest
 
-from server.clients import _vendor
+from server.clients import _http, _vendor
 from server.core.capped_body import read_capped
+
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 URL = "https://vendor.example/v1/thing"
 SECRET = "doc-title-from-the-body"
@@ -49,6 +51,18 @@ def _google_reason(reason: str) -> dict[str, Any]:
             _google_reason("insufficientPermissions"),
             _vendor.CredentialRefused,
             "thing: http_403",
+        ),
+        (
+            403,
+            _google_reason("insufficientFilePermissions"),
+            _vendor.CredentialRefused,
+            "thing: http_403",
+        ),
+        (
+            403,
+            _google_reason("exportSizeLimitExceeded"),
+            _vendor.TooLarge,
+            "thing: export_too_large",
         ),
         (
             403,
@@ -237,3 +251,82 @@ def test_a_capped_get_reads_the_error_body_to_tell_a_rate_limit_from_a_refusal()
     refused = _client(_answer(403, _google_reason("cannotDownloadFile")))
     with pytest.raises(_vendor.CredentialRefused, match="^download: http_403$"):
         asyncio.run(_vendor.get_capped(refused, URL, "tok", "download", max_bytes=10))
+    # An export past the store's own limit is too large, not a refused credential.
+    over = _client(_answer(403, _google_reason("exportSizeLimitExceeded")))
+    with pytest.raises(_vendor.TooLarge, match="^export: export_too_large$"):
+        asyncio.run(_vendor.get_capped(over, URL, "tok", "export", max_bytes=10))
+
+
+def test_a_capped_get_without_a_token_sends_no_authorization() -> None:
+    seen: list[httpx.Request] = []
+
+    def _record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=b"text")
+
+    body = asyncio.run(_vendor.get_capped(_client(_record), URL, None, "download", max_bytes=10))
+    assert body == b"text" and "Authorization" not in seen[0].headers
+
+
+def test_an_exchange_answered_a_redirect_to_another_origin_sends_its_body_nowhere_else() -> None:
+    """Fails when a token exchange through a client of the shared factory, answered a
+    redirect to another host, sends its assertion there, takes that host's answer as
+    the token, or names that host in its error."""
+    seen: list[httpx.Request] = []
+
+    def _moved(request: httpx.Request) -> httpx.Response:
+        request.read()
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(307, headers={"Location": "https://elsewhere.example/token"})
+        return httpx.Response(200, json={"access_token": "tok"})
+
+    async def exchange() -> None:
+        async with _http._build(transport=httpx.MockTransport(_moved)) as client:
+            await _vendor.exchange_token(
+                client, URL, "token exchange", data={"assertion": "signed-assertion"}
+            )
+
+    with pytest.raises(_vendor.Redirected, match="^token exchange: http_307$") as caught:
+        asyncio.run(exchange())
+    assert [(r.method, str(r.url), r.content) for r in seen] == [
+        ("POST", URL, b"assertion=signed-assertion")
+    ]
+    assert caught.value.status == 307 and not caught.value.refused
+    assert caught.value.location == "https://elsewhere.example/token"
+
+
+_READS: dict[str, Callable[[httpx.AsyncClient], Any]] = {
+    "request_json": lambda client: _vendor.request_json(client, "GET", URL, "thing"),
+    "exchange_token": lambda client: _vendor.exchange_token(client, URL, "thing"),
+    "get_capped": lambda client: _vendor.get_capped(client, URL, "tok", "thing", max_bytes=1000),
+}
+
+
+@pytest.mark.parametrize("read", _READS)
+@pytest.mark.parametrize(
+    ("status", "headers", "raised", "location"),
+    [
+        (
+            302,
+            {"Location": "/v1/elsewhere"},
+            _vendor.Redirected,
+            "https://vendor.example/v1/elsewhere",
+        ),
+        (300, {}, _vendor.VendorError, None),
+    ],
+)
+def test_an_answer_that_is_no_success_is_never_read_as_data(
+    status: int, headers: dict[str, str], raised: type, location: str | None, read: str
+) -> None:
+    """Fails when a request, a token exchange or a capped read on a client that follows
+    no redirect returns the body of a status under 400 that is no success: here an
+    object that holds an `access_token`. A redirect is `Redirected` with the absolute
+    address it names; any other such status is the plain VendorError."""
+    client = _client(
+        lambda request: httpx.Response(status, headers=headers, json={"access_token": "tok"})
+    )
+    with pytest.raises(_vendor.VendorError, match=f"^thing: http_{status}$") as caught:
+        asyncio.run(_READS[read](client))
+    assert type(caught.value) is raised and caught.value.status == status
+    assert getattr(caught.value, "location", None) == location

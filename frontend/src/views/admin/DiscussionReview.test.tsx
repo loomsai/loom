@@ -5,11 +5,18 @@ import type { DecisionCheckFlag } from "../../api";
 import { reviewDecision, type ReviewResult } from "../../api/decisionReview";
 import { listReviewQueue, type ReviewQueuePage } from "../../api/reviewQueue";
 import { ApiError } from "../../lib/errors";
+import { axeViolations } from "../../test/axe";
 import { SENSITIVE_LABEL } from "../../lib/format";
 import { urlParam, useStore } from "../../lib/state";
 import { queueRow } from "../../test/reviewQueue";
 import { COPY_LINK, REOPEN } from "../../components/DecisionReviewActions";
-import { ACTIONS_UNREAD, DiscussionReviewPanel, MARKED_CAPTION } from "./DiscussionReview";
+import {
+  ACTIONS_UNREAD,
+  DiscussionReviewPanel,
+  DiscussionReviewTab,
+  MARKED_CAPTION,
+  MEETINGS_UNAVAILABLE,
+} from "./DiscussionReview";
 
 // The Meetings and chat tab's list. These fail when a filter is applied here instead of
 // sent (the server's page, count and cursor would disagree with what shows), when a link's
@@ -158,9 +165,17 @@ describe("DiscussionReviewPanel", () => {
       rows: [
         row({
           check_flags: [
-            flag(),
-            flag({ category: "name", text: "Russia", char_start: 20, char_end: 26, suggestion: "Rusk" }),
-            flag({ field: "outcome", char_start: 0, char_end: 4 }),
+            flag({ offset_text: "0:05 into recording 2 of 2", recording_file: 2 }),
+            flag({ category: "name", text: "Russia", char_start: 20, char_end: 26 }),
+            flag({ category: "term_near", text: "Russia", char_start: 20, char_end: 26, suggestion: "Rusk" }),
+            flag({
+              category: "term",
+              text: "Rollout",
+              field: "outcome",
+              quote_index: null,
+              char_start: 0,
+              char_end: 4,
+            }),
           ],
         }),
       ],
@@ -169,13 +184,21 @@ describe("DiscussionReviewPanel", () => {
     const item = await screen.findByRole("listitem", {}, WAIT);
     expect(within(item).getByText("From a meeting transcript")).toBeInTheDocument();
     expect(within(item).getByText("Weekly planning")).toBeInTheDocument();
-    expect(item.querySelector("#flag-m-1-0")?.textContent).toBe("Russia (check flag: name, may be Rusk)");
-    expect(item.querySelector("#flag-m-1-1")?.textContent).toBe("18 (check flag: number)");
-    expect(item.querySelector("#flag-m-1-2")).toBeNull();
+    // Each chip names its span's mark; the outcome's term, whose words the quote lacks, names none.
+    const described = (chip: HTMLElement) => item.querySelector(`[id="${chip.getAttribute("aria-describedby")}"]`);
+    const number = within(item).getByRole("button", { name: "18 · number · 0:05 into recording 2 of 2" });
+    expect(described(number)?.textContent).toBe("18 (check flag: number)");
+    expect(number).toHaveAccessibleDescription(/check flag: number/);
+    const name = within(item).getByRole("button", { name: "Russia · name · may be 'Rusk'" });
+    expect(described(name)?.textContent).toBe("Russia (check flag: name, may be Rusk)");
+    expect(item.querySelectorAll("[id^='flag-m-1']")).toHaveLength(2);
+    expect(within(item).getByRole("button", { name: "Rollout · term" })).not.toHaveAttribute("aria-describedby");
+    expect(await axeViolations(item)).toEqual([]);
     const before = within(item).getByText("Ana Ruiz: Where do we start?");
     expect(before.className).toContain("text-text-muted");
     expect(before.className).not.toContain("opacity");
-    expect(within(item).getByText(/0:05 into recording 2 of 2/)).toBeInTheDocument();
+    // The quote's line and the number chip both say where to listen.
+    expect(within(item).getAllByText(/0:05 into recording 2 of 2/)).toHaveLength(2);
     expect(within(item).getByRole("button", { name: "Open recording" })).toBeInTheDocument();
     expect(within(item).getByText("(Nov 3, 2026, 14:00 UTC)", { exact: false })).toHaveClass("sr-only");
   });
@@ -342,5 +365,32 @@ describe("DiscussionReviewPanel", () => {
     expect(screen.queryByText("No meeting or Slack decisions wait for review.")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText("No meeting or Slack decisions wait for review.", {}, WAIT);
+  });
+});
+
+// Fails when the tab opens with the participant filter off for a caller who took part, or
+// shows a fleet mid-upgrade as a failed list.
+describe("DiscussionReviewTab", () => {
+  beforeEach(() => {
+    vi.mocked(listReviewQueue).mockReset();
+    act(() => {
+      useStore.setState({ identity: { org: "acme", namespace: "ns-a", agent: "loom-ui" } });
+    });
+  });
+  afterEach(() => cleanup());
+
+  it("reads the count first and opens on the caller's conversations when any wait", async () => {
+    answered({ total: 3, participant_items: 2 });
+    render(<DiscussionReviewTab />);
+    await waitFor(() => expect(listReviewQueue).toHaveBeenCalledTimes(2), WAIT);
+    expect(sent(0)).toEqual({ limit: 1 });
+    expect(sent(1)).toMatchObject({ participantMine: true });
+  });
+
+  it("says the tab waits for the fleet when a replica runs a build without the op", async () => {
+    vi.mocked(listReviewQueue).mockRejectedValueOnce(new ApiError({ status: 503, code: "OVERLOADED", message: "x" }));
+    render(<DiscussionReviewTab />);
+    await screen.findByText(MEETINGS_UNAVAILABLE, {}, WAIT);
+    expect(listReviewQueue).toHaveBeenCalledTimes(1);
   });
 });

@@ -550,3 +550,32 @@ def test_only_the_bytes_of_text_fields_change() -> None:
     assert changed == {at + k for at in text_at for k in range(3)}
     assert fixed.count(b"sym-" + _SURROGATE) == 2  # the symbol, a name, is not rewritten
     assert convert._text_as_utf8(raw[:-3], pb.Document.DESCRIPTOR) == raw[:-3]
+
+
+def _ts_index(tmp_path: Path, name: str = "ts.scip") -> Path:
+    """One document of a scip-typescript index: `web`'s a.ts defines f."""
+    pb = _pb()
+    index = pb.Index()
+    doc = index.documents.add()
+    doc.relative_path = "web/a.ts"
+    occ = doc.occurrences.add()
+    occ.symbol = "scip-typescript npm web 1.0.0 `a.ts`/f()."
+    occ.symbol_roles = pb.SymbolRole.Definition
+    occ.range.extend([0, 1, 2])
+    out = tmp_path / name
+    out.write_bytes(index.SerializeToString())
+    return out
+
+
+def test_a_full_typescript_conversion_marks_the_full_feature(tmp_path: Path) -> None:
+    """The TypeScript worker retires gone documents only on a pass the converter
+    marks full: the --full backfill, and a config rebuild that reindexed every
+    member (the harness passes --full then). A window, and a rebuild of fewer
+    than every member, bound their claim and carry none."""
+    full, _ = _convert(tmp_path, _ts_index(tmp_path), "--full")
+    assert full.get("features") == ["full"]
+    changed = _lines(tmp_path, "changed.txt", ["web/a.ts"])
+    window, _ = _convert(tmp_path, _ts_index(tmp_path, "win.scip"), "--changed-files", str(changed))
+    assert "features" not in window
+    whole, _ = _convert(tmp_path, _ts_index(tmp_path, "all.scip"))
+    assert "features" not in whole

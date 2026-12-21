@@ -26,12 +26,12 @@ def world(monkeypatch):
             raise ValueError("private resolution failure")
         return knowledge_search.SearchRequest(input.model_copy(deep=True), ("docs", "other"), ())
 
-    async def prepare(org, namespaces):
+    async def prepare(org, namespaces, *, keeps_stale=False):
         assert org == "acme"
         events.append(("prepare", tuple(namespaces), codes_only()))
         if state["marked"]:
             assert request_work.mark_mirrored()
-        return source_access.ReadPlan(org, marked=state["marked"])
+        return source_access.ReadPlan(org, marked=state["marked"], keeps_stale=keeps_stale)
 
     async def gather(_state, *_prepared):
         events.append(("providers", None, codes_only()))

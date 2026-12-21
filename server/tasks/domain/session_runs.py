@@ -38,12 +38,16 @@ REQUEST_GOAL = "Curator opinions (on demand)"
 SESSION_RUN = "session_run"
 
 
-def session_run_id(org: str, subject: str, session_id: str) -> str:
+def session_run_id(org: str, subject: str, session_id: str, pinned_user: str = "") -> str:
     """The implicit run of a token's MCP session: the same for every call and web
-    process of the session, and one no other token can make by sending the same
-    session id."""
-    seed = json.dumps([org, subject, session_id])
-    return "mcp-" + hashlib.sha256(seed.encode()).hexdigest()[:40]
+    process of the session, and one no token of another subject can make by sending the
+    same session id. A token pinned to one end user (`pinned_user`) makes an id that no
+    other pin and no token without one makes: the pin is a part of its own in what is
+    hashed, so no session id stands in for it."""
+    parts = [org, subject, session_id]
+    if pinned_user:
+        parts.append(pinned_user)
+    return "mcp-" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:40]
 
 
 def is_session_run_id(run_id: str) -> bool:

@@ -27,6 +27,7 @@ import {
   runBatch,
 } from "../lib/batchIngest";
 import { invalidateSharedCollections } from "../lib/collectionPlaces";
+import { newCollectionReaders } from "../lib/collections";
 import { inTurn } from "../lib/inTurn";
 import { errorLine } from "../lib/errorWords";
 import { tagsFrom } from "../lib/fileIngest";
@@ -685,8 +686,7 @@ export function BatchUpload({
           options={[
             {
               value: "collections",
-              // As New collection says it: people take one to sit in the namespace shown.
-              hint: `A top-level collection belongs to the org${tree?.shown ? "" : `, not to ${place}`}: only the members you add read it.`,
+              hint: newCollectionReaders(false, tree?.shown ? "" : place),
               label:
                 topPlans.length !== 1
                   ? "Make each dropped folder a top-level collection, its folders inside it"

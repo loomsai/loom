@@ -7,6 +7,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,7 +25,9 @@ from server.memory.domain.sensitivity import (
     detect_sensitivity,
     detector_text,
     has_email,
+    high_kind_spans,
     high_spans,
+    mask_high,
     reads_high,
     resolve_sensitivity,
     value_reads_high,
@@ -41,6 +44,11 @@ from tests.unit.clickhouse_local import CLICKHOUSE, run
 # (`credential,email`) selects a high row through it.
 _HIGH_SHAPE_RE = coarse_shape_re({"credential"})
 
+# The shared secret cases; each case's text is its parts joined.
+_SECRET_VECTORS = json.loads(
+    (Path(__file__).parents[2] / "sdk/testdata/secret_vectors.json").read_text(encoding="utf-8")
+)
+
 # Credential SHAPES are assembled at runtime so no tracked file carries a
 # string the repo's secret guard (tests/unit/test_no_secrets_guard.py) would
 # flag; the detector only ever sees the joined value.
@@ -54,6 +62,22 @@ _FAKE_CREDENTIALS = [
     "client_secret = " + "9f8e7d6c5b4a3210ffee",
     "github token " + "ghp_" + "Ab1" * 12,
     "slack " + "xoxb-" + "1234567890-" + "abcdefghij",
+    "app token " + "xa" + "pp-1-" + "A0B1C2D3E4F-" + "Ab3" * 12,
+    "psql postgres://app:" + "Zq8wV3nT5kLm" + "@db.internal/app",
+    "dsn postgres://app:" + "Tk7%40vR2mXq9L" + "@db.internal/app",
+    "cache redis://:" + "Vb6Nq3Lz8Wk2" + "@cache.internal:6379/0",
+    "mysql -h db.internal -u app -p" + "W7xq2Lr9Tz",
+    "PGPASS" + "WORD=" + "Vn3Kq8Lz5Wt2" + " psql",
+    "https://files.example/o?sig=" + "Qm9Lp2Xr8Tz4Vw6Yb3Nc5Df7",
+    "https://hooks.chat.example/services/T0/B0/" + "Xq7Lm2Np9Rt4Vw8Yz3Bc6Df1",
+    "https://chat.example/api/webhooks/123456/" + "Ab3dEf" * 8,
+    "https://webhook.ci.example/t/" + "Mn4Bv8Cx2Zl6Kj9Hg3Fd",
+    "https://files.example/d/1?token=" + "Rk4Wn8Qz2Lm6Tv9Xb3Pc7Ys5",
+    # each database client with a flag it reads a password after
+    *(
+        f"{client} -h db.internal {flag}" + "W7xq2Lr9Tz"
+        for client, flag in _SECRET_VECTORS["password_clients"].items()
+    ),
 ]
 
 
@@ -370,7 +394,7 @@ def test_an_ordinary_object_never_reads_as_sensitive(value: object) -> None:
         {"password": 'ab"cd12345'},
         {"password": "config/db/pass1"},  # a relative path is not a reference
         {"db_pwd": "hunter2xyz9"},
-        {"db_password": "postgres://app:s3cretPw@db/main"},
+        {"db_password": "postgres://app:" + "s3cretPw@db/main"},
         {"webhook_secret": "https://hooks.example/services/T000/B000/XXXXabc123"},
         # a URL that only names where the secret lives reads high too: a known false positive
         {"db_password": "https://vault.example/v1/secret/db1"},
@@ -736,6 +760,22 @@ def _read_long_runs(n: int) -> None:
     assert detect_sensitivity("a-" * (n // 2)) == ""
     assert detect_sensitivity("a@" + "b." * (n // 2)) == ""
     assert detect_sensitivity("eyJ-" * (n // 4)) == ""
+    # each URL, link and command-line shape reads a bounded run from each start
+    assert detect_sensitivity("a://a:" * (n // 6)) == ""
+    assert detect_sensitivity("x://" + "a1:" * (n // 3)) == ""
+    assert detect_sensitivity("a://:" * (n // 5)) == ""
+    assert detect_sensitivity("a://a:" + "%41" * (n // 3)) == ""
+    assert detect_sensitivity("?sig=" + "a" * n) == ""
+    assert detect_sensitivity("&sig=a1" * (n // 7)) == ""
+    assert detect_sensitivity("https://x.example/webhooks/" + "a1/" * (n // 3)) == ""
+    assert detect_sensitivity("https://hooks.x/" * (n // 16)) == ""
+    assert detect_sensitivity("?key=" + "a-" * (n // 2)) == ""
+    assert detect_sensitivity("mysql " + "x" * n) == ""
+    assert detect_sensitivity("mysql -p " * (n // 9)) == ""
+    assert detect_sensitivity("redis-cli -a" + " " * n) == ""
+    assert detect_sensitivity("A_" * (n // 2) + "PASSWORD") == ""
+    # a mask reads a value's run once, however many values start in it
+    assert mask_high("=A_PASSWORD" * (n // 11)) == "=A_PASSWORD=[redacted]"
 
 
 # The email shape as one regex: a local part of 1-64 characters from a word boundary.
@@ -834,6 +874,23 @@ def test_the_sweeps_coarse_filter_needs_a_value_after_a_pin_label() -> None:
     stored = json.dumps({"note": "PIN:\b4471"})
     assert detect_sensitivity(detector_text(stored)) == ""
     assert not re.search(coarse_shape_re(set()), stored)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mysql against the my-project database",
+        "mysql -h db.example.com\n-p" + "Zq8wV3nT5kLm",  # a flag on the next line
+        "see https://example.com:8443/users/@acme",
+    ],
+)
+def test_the_sweeps_coarse_filter_needs_a_flag_after_a_space_and_a_password_before_the_host(
+    text: str,
+) -> None:
+    # A selected row the detector rejects is selected again on every pass.
+    assert detect_sensitivity(text) == ""
+    assert not re.search(coarse_shape_re(set()), text)
+    assert not re.search(coarse_shape_re(set()), json.dumps(text))
 
 
 @pytest.mark.parametrize(
@@ -940,6 +997,15 @@ _PREFILTER_OBJECTS = [
     {"note": "call 415\n555\n0123"},  # written `415\n555\n0123`
     {"note": "415\u00a0555\u00a00123"},  # written `415\u00a0555\u00a00123`
 ]
+# The shared vectors' cases the coarse filter selects and the detector leaves: a chat token
+# prefix mentioned alone, as every key prefix is, a query value with no digit and a file
+# in a `hooks/` directory.
+_SELECTED_PASS_CASES = {
+    "prefix_mention",
+    "signed_link_word_value",
+    "capability_url_word_value",
+    "webhook_url_file_link",
+}
 _PREFILTER_TEXTS = [
     "PIN is 4471",
     "CARD_CVV=123",
@@ -965,7 +1031,41 @@ _PREFILTER_TEXTS = [
     "番号4111 1111 1111 1111",
     "\u00a04111111111111111",
     "\u30004111111111111111",
+    # the shared secret vectors' texts: each URL, link and command-line credential, and
+    # the placeholders, templates and mentions the detector leaves
+    *(
+        "".join(case["parts"])
+        for case in _SECRET_VECTORS["cases"]
+        if case["id"] not in _SELECTED_PASS_CASES
+    ),
+    # a password flag on the line after its client, a hyphenated word after a client and a
+    # port before an `@` in a path, each left
+    "mysql -h db.example.com\n-p" + "Zq8wV3nT5kLm",
+    "mysql against the my-project database",
+    "see https://example.com:8443/users/@acme",
 ]
+
+
+def _html_escaped(value: object) -> str:
+    """JSON text as an encoder that escapes `&`, `=` and `+` for HTML writes it."""
+    return json.dumps(value).replace("&", "\\u0026").replace("=", "\\u003d").replace("+", "\\u002B")
+
+
+# Stored values whose query, flag or assignment an encoder escaped: the detector reads them
+# decoded.
+_HTML_ESCAPED_VALUES = [
+    _html_escaped({"link": "https://files.example/d/1?a=1&token=" + "Rk4Wn8Qz2Lm6Tv9Xb3Pc7Ys5"}),
+    _html_escaped({"link": "https://store.example/c/b?sp=r&sig=" + "Qm9+Lp2Xr8Tz4Vw6Yb3Nc5Df7"}),
+    _html_escaped({"env": "PGPASS" + "WORD=" + "Vn3Kq8Lz5Wt2"}),
+    _html_escaped({"cmd": "mysqldump --pass=" + "Hq4mT8vW2zRk"}),
+    _html_escaped({"note": "db password=" + "Tr0ub4dor9xyzQ"}),
+]
+
+
+@pytest.mark.parametrize("stored", _HTML_ESCAPED_VALUES)
+def test_the_sweeps_coarse_filter_reads_an_escaped_query_flag_and_assignment(stored: str) -> None:
+    assert detect_sensitivity(scan_text({"value": stored})) == "high"
+    assert re.search(_HIGH_SHAPE_RE, stored)
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -1004,10 +1104,10 @@ def test_the_sweeps_prefilter_selects_on_clickhouse_what_the_detector_labels() -
         "r": coarse_shape_re(set()),
         "h": _HIGH_SHAPE_RE,
         "js": [json.dumps(v) for v in _PREFILTER_OBJECTS],
-        "ts": [json.dumps(t) for t in _PREFILTER_TEXTS],
+        "ts": [json.dumps(t) for t in _PREFILTER_TEXTS] + _HTML_ESCAPED_VALUES,
     }
     rows = run([], sql, params)
-    assert len(rows) == len(_PREFILTER_OBJECTS) + len(_PREFILTER_TEXTS)
+    assert len(rows) == len(_PREFILTER_OBJECTS) + len(_PREFILTER_TEXTS) + len(_HTML_ESCAPED_VALUES)
     over_selected = set()
     for row in rows:
         level = detect_sensitivity(scan_text(row))
@@ -1176,6 +1276,72 @@ def test_shapes_past_the_window_overlap(text: str, whole: str, windowed: str) ->
     assert len(windows) > 1
     assert detect_sensitivity(text) == whole
     assert max_sensitivity(detect_window_sensitivity(w) for w in windows) == windowed
+
+
+# The longest text each URL, link and command-line shape matches: every bounded run at
+# its bound, a webhook URL's in each of its two forms.
+_SEGMENTS = ("s" * 64 + "/") * 4
+_WEBHOOK_TOKEN = "Xq7" * 42 + "Lm"
+_LONGEST_SHAPES = [
+    pytest.param(
+        "credentialed_url",
+        "s" * 32 + "://" + "u" * 128 + ":" + "Zq8" * 85 + "Z" + "@db",
+        id="credentialed_url",
+    ),
+    pytest.param(
+        "password_argument",
+        "clickhouse-client" + " -x" * 85 + "y" + " --password" + " " * 8 + "'" + "W7x" * 42 + "Lr",
+        id="password_argument",
+    ),
+    pytest.param(
+        "signed_link",
+        "?" + "abcdefghijklmnop-" * 3 + "signature=" + "Qm9" * 170 + "Lp",
+        id="signed_link",
+    ),
+    pytest.param(
+        "webhook_url",
+        f"https://{('h' * 63 + '.') * 3}webhooks.{'e' * 200}/{_SEGMENTS}{_WEBHOOK_TOKEN}",
+        id="webhook_url_host_form",
+    ),
+    pytest.param(
+        "webhook_url",
+        f"https://{'e' * 253}/{_SEGMENTS}webhooks/{_SEGMENTS}{_WEBHOOK_TOKEN}",
+        id="webhook_url_path_form",
+    ),
+    pytest.param("capability_url", "?private_token=" + "Rk4" * 85 + "W", id="capability_url"),
+]
+
+
+@pytest.mark.parametrize(("kind", "text"), _LONGEST_SHAPES)
+def test_a_window_holds_each_shape_whole(kind: str, text: str) -> None:
+    from server.memory.domain.sensitivity import (
+        SHAPE_SPAN,
+        detect_window_sensitivity,
+        high_kind_spans,
+    )
+
+    assert len(text) <= SHAPE_SPAN
+    assert {k for _, _, k in high_kind_spans(text)} == {kind}
+    assert detect_window_sensitivity(text) == "high"
+
+
+# A value longer than its pattern's bound, in each shape that bounds its value: the
+# pattern reads its start, and its span and mask take it to its end.
+_PAST_THE_BOUND = {
+    "password_argument": ("redis-cli -a ", "Pk7Rw2Xm9Qd4" * 20, " ping"),
+    "signed_link": ("https://f.example/o?sig=", "Qm9Lp2Xr8Tz4" * 50, "&sp=r"),
+    "webhook_url": ("https://c.example/webhooks/", "Rk4Wn8Qz2Lm6" * 20, " ok"),
+    "capability_url": ("https://f.example/d?key=", "Tq7Wm2Xr9Lp4" * 30, "&x"),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_PAST_THE_BOUND))
+def test_a_mask_takes_a_value_longer_than_its_patterns_bound_whole(kind: str) -> None:
+    before, value, after = _PAST_THE_BOUND[kind]
+    text = before + value + after
+    spans = high_kind_spans(text)
+    assert [(k, end) for _, end, k in spans] == [(kind, len(before + value))]
+    assert mask_high(text).endswith("[redacted]" + after)
 
 
 def test_a_jwt_reads_whole_with_its_signature_and_in_a_window_from_its_start() -> None:

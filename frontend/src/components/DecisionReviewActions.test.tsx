@@ -1,7 +1,7 @@
-import { cleanup, render, screen, waitFor } from "../test/rtl";
+import { cleanup, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DecisionConfirmation, DecisionOrigin } from "../api";
+import type { DecisionCheckFlag, DecisionConfirmation, DecisionOrigin } from "../api";
 import type { ReviewResult } from "../api/decisionReview";
 import { ApiError } from "../lib/errors";
 import { axeViolations } from "../test/axe";
@@ -14,6 +14,7 @@ import {
   REOPENED_AS_ADMIN,
   WITHDRAW_EDIT_STAYS,
   changedFields,
+  confirmFlagsLine,
   decisionLink,
   type ReviewFields,
 } from "./DecisionReviewActions";
@@ -194,6 +195,57 @@ describe("DecisionReviewActions", () => {
     await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith(CHANGED_LINE, "info"));
     expect(reviewed).toHaveBeenCalled();
+  });
+
+  // Confirm marks every open check flag as checked, so it names them first; with none open
+  // it sends at once.
+  it("asks before a confirm marks open check flags as checked", async () => {
+    const flag = (category: DecisionCheckFlag["category"], text: string, more: Partial<DecisionCheckFlag> = {}) => ({
+      category,
+      text,
+      field: "outcome" as const,
+      quote_index: null,
+      char_start: 0,
+      char_end: text.length,
+      offset_ms: null,
+      said_at: null,
+      suggestion: "",
+      reviewed: false,
+      ...more,
+    });
+    const flags = [flag("number", "18"), flag("name", "Russia"), flag("term_near", "Russia", { suggestion: "Rusk" })];
+    const line =
+      "Confirming marks 2 check flags as checked: 18 · number, Russia · name · may be 'Rusk'. Check them against the quote and the recording first.";
+    expect(confirmFlagsLine(flags)).toBe(line);
+    expect(confirmFlagsLine(flags.map((f) => ({ ...f, reviewed: true })))).toBe("");
+    expect(confirmFlagsLine(undefined)).toBe("");
+    const reviewed = vi.fn();
+    vi.mocked(reviewDecision).mockResolvedValue(result(true));
+    show({ review_actions: ["confirm"], check_flags: flags }, "meeting", reviewed);
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(line);
+    expect(reviewDecision).not.toHaveBeenCalled();
+    expect(await axeViolations(document.body)).toEqual([]);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(reviewDecision).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    const again = await screen.findByRole("dialog");
+    await userEvent.click(within(again).getByRole("button", { name: "Confirm" }));
+    await waitFor(() =>
+      expect(reviewDecision).toHaveBeenCalledWith({ org: "dev", namespace: "team" }, "m1", "confirm", {
+        ifMatch: SHA,
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(reviewed).toHaveBeenCalled();
+    cleanup();
+    vi.mocked(reviewDecision).mockClear();
+    show({ review_actions: ["confirm"], check_flags: flags.map((f) => ({ ...f, reviewed: true })) });
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(reviewDecision).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("offers Edit and confirm… on meeting and chat decisions only", () => {

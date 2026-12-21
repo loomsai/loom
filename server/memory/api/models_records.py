@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
-from server.core.past_time import Coverage
-from server.memory.api.models_common import IdentityName
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import Coverage
+from server.memory.api.models_common import IdentityName, RecordTime
+from server.operations.reply_shape import ReplyChars
 
 SchemaFieldType = Literal["string", "number", "integer", "boolean"]
 
@@ -80,7 +82,7 @@ class MemorySchemaRegisterOutput(BaseModel):
     status: str
 
 
-class MemorySchemaListInput(BaseModel):
+class MemorySchemaListInput(ReplyChars):
     org: str
     namespace: str
     # False lists `active` schemas only; True lists every non-tombstoned status.
@@ -97,13 +99,13 @@ class SchemaFieldOutput(BaseModel):
     enum_values: list[str] = Field(default_factory=list)
     # The stored constraints object; {} when the field declares none.
     constraints: dict[str, Any] = Field(default_factory=dict)
-    description: str = ""
+    description: Annotated[str, CONTENT] = ""
 
 
 class MemorySchemaSummary(BaseModel):
     schema_id: str
     name: str
-    description: str = ""
+    description: Annotated[str, CONTENT] = ""
     status: str = "active"
     fields: list[SchemaFieldOutput] = Field(default_factory=list)
 
@@ -133,6 +135,17 @@ class MemorySchemaDecisionOutput(BaseModel):
     updated: bool
 
 
+def _uuid_or_none(v: object, message: str) -> str | None:
+    """`v` as a UUID's text, None when empty; ValueError(`message`) for any other text."""
+    text = "" if v is None else str(v).strip()
+    if not text:
+        return None
+    try:
+        return str(uuid.UUID(text))
+    except ValueError as e:
+        raise ValueError(message) from e
+
+
 class RecordFieldInput(BaseModel):
     value: str | int | float | bool | None = None
     state: Literal["value", "unknown", "rejected", "absent"] = "value"
@@ -144,17 +157,9 @@ class RecordFieldInput(BaseModel):
     @field_validator("evidence_id", mode="before")
     @classmethod
     def _evidence_id_is_uuid_or_none(cls, v: object) -> str | None:
-        if v is None:
-            return None
-        text = str(v).strip()
-        if not text:
-            return None
-        try:
-            return str(uuid.UUID(text))
-        except (ValueError, AttributeError, TypeError) as e:
-            raise ValueError(
-                "evidence_id must be a UUID returned by memory.evidence, or omitted"
-            ) from e
+        return _uuid_or_none(
+            v, "evidence_id must be a UUID returned by memory.evidence, or omitted"
+        )
 
 
 class MemoryRecordWriteInput(BaseModel):
@@ -164,17 +169,28 @@ class MemoryRecordWriteInput(BaseModel):
     schema_name: str
     # The logical key; empty derives it from identity fields, or leaves the record anonymous.
     memory_key: str = ""
-    # The memory row this record cites; stored on the record and on its conflict rows.
+    # The id (UUID) of the memory row this record cites, empty for none; stored on the
+    # record and on its conflict rows.
     memory_id: str | None = None
     agent: str = ""
     user_id: IdentityName = "-"
     session_id: IdentityName = "-"
-    # Field name → value and state; names outside the schema or missing required ones are 400.
+    # Field name → value and state; names outside the schema or missing required ones are 400,
+    # and a field the server sets 422: a hypothesis record's stated_status, stated_at and
+    # stated_by, which a write keeps, or an experiment's assessment_id.
     fields: dict[str, RecordFieldInput] = Field(fail_fast=True)
-    # When the fact became true in the world; closes the superseded record's `valid_to`.
-    valid_at: datetime | None = None
-    # When the fact stops being true; None = open-ended.
-    valid_to: datetime | None = None
+    # When the fact became true in the world, between 1970 and 2106; closes the superseded
+    # record's `valid_to`.
+    valid_at: RecordTime | None = None
+    # When the fact stops being true, between 1970 and 2106; None = open-ended.
+    valid_to: RecordTime | None = None
+
+    # Refused at the wire, as in both modes the record's Nullable(UUID) column cannot hold
+    # it: no statement is sent for a write that would fail.
+    @field_validator("memory_id", mode="before")
+    @classmethod
+    def _memory_id_is_uuid_or_none(cls, v: object) -> str | None:
+        return _uuid_or_none(v, "memory_id must be a memory id (a UUID), or omitted")
 
 
 class MemoryRecordWriteOutput(BaseModel):
@@ -194,11 +210,18 @@ class MemoryRecordWriteOutput(BaseModel):
     # fields the incoming record left empty and the stored record kept from
     # its predecessor; `changed` are the real disagreements, also written
     # to loom.memory_record_conflicts (memory.record.conflicts lists them).
-    fold: dict[str, Any] = Field(default_factory=dict)
+    fold: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # The key's previously active record, now `superseded`; empty when there was none.
     superseded_record_id: str = ""
     # Field disagreements with the superseded record written to the conflicts table.
     conflicts: int = 0
+    # The fields of the record written, and of the record this write superseded (None for
+    # none): not on the wire.
+    _fields: dict[str, Any] = PrivateAttr(default_factory=dict)
+    _prior_fields: dict[str, Any] | None = PrivateAttr(default=None)
+    # Under Postgres with `retire_unless_live`, the record was written retired: its writer
+    # had no live row at the key. Not on the wire.
+    _retired: bool = PrivateAttr(default=False)
 
 
 class RecordPredicate(BaseModel):
@@ -216,7 +239,7 @@ class RecordPredicate(BaseModel):
     value_state: Literal["value", "unknown", "rejected", "absent"] | None = None
 
 
-class MemoryRecordQueryInput(BaseModel):
+class MemoryRecordQueryInput(ReplyChars):
     org: str
     namespace: str
     # The schema whose active records are read.
@@ -241,7 +264,7 @@ class MemoryRecordRow(BaseModel):
     record_id: str
     memory_key: str = ""
     memory_id: str = ""
-    record: dict[str, Any] = Field(default_factory=dict)
+    record: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     field_states: dict[str, str] = Field(default_factory=dict)
     # The version's lifecycle state; memory.record.query selects active rows, or under
     # `as_of` the record that applied then; history also shows superseded versions and the
@@ -274,7 +297,7 @@ class MemoryRecordQueryOutput(BaseModel):
     coverage: Coverage | None = None
 
 
-class MemoryRecordHistoryInput(BaseModel):
+class MemoryRecordHistoryInput(ReplyChars):
     org: str
     namespace: str
     # The record whose stored versions are listed.
@@ -288,7 +311,7 @@ class MemoryRecordHistoryOutput(BaseModel):
     rows: list[MemoryRecordRow]
 
 
-class MemoryRecordConflictsInput(BaseModel):
+class MemoryRecordConflictsInput(ReplyChars):
     """Field-level disagreements recorded when a typed record superseded the
     active record for its logical key: which field, both
     values, both record ids and both citing memories. Filter by schema
@@ -310,8 +333,8 @@ class MemoryRecordConflictRow(BaseModel):
     schema_name: str
     memory_key: str
     field_name: str
-    prior_value: Any = None
-    incoming_value: Any = None
+    prior_value: Annotated[Any, CONTENT] = None
+    incoming_value: Annotated[Any, CONTENT] = None
     prior_record_id: str
     incoming_record_id: str
     prior_memory_id: str = ""

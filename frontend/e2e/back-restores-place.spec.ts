@@ -162,7 +162,7 @@ for (const width of [1400, 375]) {
       expect(await top("Ask AI about this memory")).toBe(await top("Edit"));
       await footer.getByRole("button", { name: "More actions" }).click();
       const menu = page.getByRole("menu", { name: "More actions" });
-      await expect(menu.getByRole("menuitem", { name: "Copy", exact: true })).toBeVisible();
+      await expect(menu.getByRole("menuitem", { name: "Copy as text", exact: true })).toBeVisible();
       // Every item reads in full on a phone.
       const cut = await menu
         .getByRole("menuitem")
@@ -380,12 +380,12 @@ test("a sidebar jump focuses the new page's h1 and says where it went", async ({
   await installApi(page, { memoryRows: 3, knowledgeRows: 2 });
   await page.goto("/memories", { waitUntil: "domcontentloaded" });
   await expect(page.locator("[data-memory-open]").first()).toBeVisible();
-  await sectionLink(page, /^Library/).click();
-  await expect(page).toHaveURL(new RegExp(`/library\\?namespace=${NAMESPACE}$`));
-  await expect(page.getByRole("heading", { level: 1, name: "Library" })).toBeFocused();
-  await expect(page.locator("#loom-nav-status")).toHaveText("Library");
+  await sectionLink(page, /^Documents/).click();
+  await expect(page).toHaveURL(new RegExp(`/documents\\?namespace=${NAMESPACE}$`));
+  await expect(page.getByRole("heading", { level: 1, name: "Documents" })).toBeFocused();
+  await expect(page.locator("#loom-nav-status")).toHaveText("Documents");
   // The tab names the place shown too.
-  await expect(page).toHaveTitle(`Namespace ${NAMESPACE} · Library · Loom`);
+  await expect(page).toHaveTitle(`Namespace ${NAMESPACE} · Documents · Loom`);
   // Back is not a new navigation: the Memories h1 takes the focus, the list at its top.
   await page.goBack();
   await expect(page.getByRole("heading", { level: 1, name: "Memories" })).toBeFocused();
@@ -395,7 +395,7 @@ test("a sidebar jump focuses the new page's h1 and says where it went", async ({
 // link is clicked from script, which leaves the focus on the row as the jump is made.
 test("Back after a jump focuses the Library row that had the focus", async ({ page }) => {
   await installApi(page, { memoryRows: 3, knowledgeRows: 5 });
-  await page.goto("/library", { waitUntil: "domcontentloaded" });
+  await page.goto("/documents", { waitUntil: "domcontentloaded" });
   const open = page.locator("[data-doc-row]").nth(2).locator("[data-row-open]");
   await expect(open).toBeVisible();
   await open.focus();

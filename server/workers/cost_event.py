@@ -11,6 +11,7 @@ counts only what was left.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from datetime import UTC, datetime
@@ -75,6 +76,42 @@ def emit_worker_event(
     )
 
 
+async def write_worker_event(
+    *,
+    cost_usd: float,
+    model: str,
+    org: str,
+    namespace: str,
+    operation: str,
+    started: float,
+    args: dict[str, str],
+    private: bool = False,
+    token: str = "",
+) -> None:
+    """One `kind='worker'` AgentEvent of a call whose price the caller worked out
+    (`cost_usd`, `model`; no tokens), committed before it returns: to loom.agent_events
+    with its spend on the cost counters, or with `private` to the mirror's
+    loom.agent_events_private (`events.write_private_event`, inside the private scope).
+    With `token`, a write naming the token of one that landed is dropped. Raises what the
+    insert raises."""
+    from server.observability import events, metrics
+
+    event = dataclasses.replace(
+        _worker_event(
+            None, org=org, namespace=namespace, operation=operation, started=started, args=args
+        ),
+        upstream_cost_usd=cost_usd,
+        model=model,
+    )
+    if private:
+        await events.write_private_event(event, token=token)
+        return
+    await events.write_event(event, token=token)
+    metrics.record_cost(
+        operation, cost_usd=cost_usd, embed_tokens=0, llm_input_tokens=0, llm_output_tokens=0
+    )
+
+
 def _worker_event(
     snap: Any,
     *,
@@ -90,12 +127,23 @@ def _worker_event(
     user_id: str = "-",
     session_id: str = "-",
 ) -> Any:
+    from server.core import source_context
     from server.observability.events import AgentEvent
+    from server.observability.ledger import turn_identity
 
+    # Work inside a source's turn books to the source, under the turn's id: its statements'
+    # query-log CPU joins the row by that id.
+    source_turn = source_context.current()
+    args = dict(args or {})
+    if source_turn is not None:
+        args.setdefault("source_id", source_turn.source_id)
     cost = float(getattr(snap, "cost_usd", 0.0) or 0.0)
     embed_tokens = int(getattr(snap, "embed_tokens", 0) or 0)
     llm_in = int(getattr(snap, "llm_input_tokens", 0) or 0)
     llm_out = int(getattr(snap, "llm_output_tokens", 0) or 0)
+    # A pass a request runs or starts books to that request's turn, after the request
+    # has returned too; a pass no request started has none.
+    turn = turn_identity()
     return AgentEvent(
         ts=datetime.now(UTC),
         org=org,
@@ -103,19 +151,25 @@ def _worker_event(
         agent=agent,
         user_id=user_id,
         session_id=session_id,
+        prompt_id=turn.prompt_id,
+        tool_call_id=turn.tool_call_id,
+        bot=turn.bot,
+        audience=turn.audience,
         operation=operation,
-        request_id="",
+        request_id=source_turn.turn_id if source_turn is not None else "",
         latency_ms=int((time.monotonic() - started) * 1000) if latency_ms is None else latency_ms,
         success=success,
         error_code=error_code,
         kind="worker",
-        args=dict(args or {}),
+        args=args,
         input_tokens=llm_in,
         output_tokens=llm_out,
         embedding_tokens=embed_tokens,
         upstream_cost_usd=cost,
         model=snap.dominant_model() if snap is not None else "",
         llm_calls=int(getattr(snap, "llm_calls", 0) or 0),
+        unpriced_calls=int(getattr(snap, "unpriced_calls", 0) or 0),
+        cost_by_model=snap.breakdown() if snap is not None else [],
     )
 
 
@@ -128,19 +182,21 @@ def emit_worker_cost_event_for(
     agent: str = "-",
     user_id: str = "-",
     session_id: str = "-",
+    always: bool = False,
+    success: bool = True,
+    error_code: str = "",
 ) -> None:
     """Drain the active cost accumulator into a worker event tagged with a
-    real (org, namespace), when it holds any spend, and with the agent, user and
-    session of the request the work was for when the worker knows them. Fail-quiet:
-    a cost-event insert failing must never interrupt the worker."""
+    real (org, namespace), when it holds any spend (with `always`, also when it holds
+    none: a source turn's one row), with the work's outcome, and with the agent, user and
+    session of the request the work was for when the worker knows them. Fail-quiet: a
+    cost-event insert failing must never interrupt the worker."""
     try:
         from server.observability import cost_accumulator
 
         acc = cost_accumulator.current()
-        if acc is None:
-            return
-        snap = acc.drain()
-        if not spent(snap):
+        snap = acc.drain() if acc is not None else None
+        if not (always or spent(snap)):
             return
         emit_worker_event(
             snap,
@@ -148,6 +204,8 @@ def emit_worker_cost_event_for(
             namespace=namespace,
             operation=operation,
             started=started,
+            success=success,
+            error_code=error_code,
             agent=agent,
             user_id=user_id,
             session_id=session_id,

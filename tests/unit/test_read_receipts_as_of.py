@@ -18,12 +18,12 @@ import pytest
 
 from server.core import instances
 from server.core.past_time import (
-    Coverage,
     Instants,
     build_coverage,
     kind_coverage,
     record_bound_ns,
 )
+from server.core.read_envelope import Coverage
 from server.memory.app import after_write, read_batch
 from server.memory.app import read_receipts as rr
 from server.memory.store import read_receipts as store
@@ -59,8 +59,9 @@ def _block(at: datetime = ASKED, *, defaulted: bool = False) -> Coverage:
             record_bound_ns(ASKED),
         ),
         (SimpleNamespace(coverage={"pages": 3}, history_coverage=None), 0),
-        # a read with no time field carries no block
+        # a read with no time field carries no block, or a block of the present
         (SimpleNamespace(coverage=None), 0),
+        (SimpleNamespace(coverage=Coverage(complete=True, summary="")), 0),
         (SimpleNamespace(results=[]), 0),
         (None, 0),
     ],
@@ -68,7 +69,7 @@ def _block(at: datetime = ASKED, *, defaulted: bool = False) -> Coverage:
 def test_as_of_ns_from_the_answers_coverage(out: Any, expected: int) -> None:
     """Fails when a read with a time field is stored as a read of today's state, when
     the extraction report of a document is read as the block, or when a read with no
-    time field writes a non-zero value."""
+    time field, or with a block of the present, writes a non-zero value or raises."""
     assert rr.as_of_ns(out) == expected
 
 
@@ -83,7 +84,7 @@ def sender(monkeypatch: pytest.MonkeyPatch) -> Any:
         state.batches.append(rows)
 
     monkeypatch.setattr(rr.RECEIPTS, "insert", _insert)
-    monkeypatch.setattr(instances, "live_rows", lambda: [{"schema_version": store.MIGRATION}])
+    monkeypatch.setattr(instances, "live_rows", lambda: [{"schema_version": store.MIGRATION_V2}])
     monkeypatch.setattr(settings, "read_receipts_enabled", True)
     monkeypatch.setattr(read_batch, "_SEND_INTERVAL_S", 0)  # the sender sends at its next turn
     rr._reset_for_tests()
@@ -131,11 +132,11 @@ def test_burst_never_waits_on_the_sender(sender: Any) -> None:
     awaits the insert (the burst would never return), when a queued row of a marked
     answer lacks its record time, or when rows past the queue bound are not dropped and
     counted."""
-    notes: rr.Notes = {}
+    bag = rr._Bag()
 
     async def go() -> tuple[int, list[dict[str, Any]]]:
         sender.release = asyncio.Event()
-        token = rr._notes.set(notes)
+        token = rr._notes.set(bag)
         try:
             for n in range(_ROWS_AN_ANSWER):
                 rr.note_memory("n", f"k{n}", version=n + 1, sha256=SHA)
@@ -146,7 +147,7 @@ def test_burst_never_waits_on_the_sender(sender: Any) -> None:
             for n in range(_ANSWERS_A_SECOND):
                 # Every other answer is one for another time.
                 out = SimpleNamespace(coverage=_block(at) if n % 2 else None)
-                rr._record("memory.bulk_get", _INPUT, out, None, notes)
+                rr._record("memory.bulk_get", _INPUT, out, None, bag)
             # The sender takes what has queued and waits in the store.
             await asyncio.sleep(0)
             await asyncio.sleep(0)

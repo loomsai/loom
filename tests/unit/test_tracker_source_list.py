@@ -37,13 +37,16 @@ def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
     reports.reset_for_tests()
-    qs.reset_warnings_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
+    qs.reset_for_tests()
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
         tracker_sources_json(
-            {REPO: PUB, PREPO: PRIV}, restricted=PRIV, extra_sources=CS, extra_namespaces=CS_NS
+            {REPO: PUB, PREPO: PRIV},
+            restricted=PRIV,
+            extra_sources=CS,
+            extra_namespaces=CS_NS,
+            org=ORG,
         ),
     )
     # the `qa` source has a credential; `clickstack` is declared but has none yet
@@ -164,6 +167,7 @@ async def test_list_names_every_source_with_its_namespaces_rule_and_standing(mon
         "checked_at": "",
         "optional_present": [],
         "features": {},
+        "readiness": None,
     }
     assert cs["breaker"]["state"] == "unconfigured" and cs["freshness"] == {}
     (only,) = cs["namespaces"]
@@ -324,18 +328,23 @@ async def test_list_refuses_another_org_and_the_op_is_org_level_viewer(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_an_org_that_is_not_the_tracker_org_sees_and_checks_no_source(monkeypatch) -> None:
-    """Sources and their namespaces are the tracker org's: a principal of another org,
-    acting in its own org, lists nothing (no host, database or mapping) and cannot run
-    a live contract check against a source."""
+async def test_an_org_with_no_source_of_its_own_sees_and_checks_none(monkeypatch) -> None:
+    """Sources and their namespaces belong to the org their entries name: a principal of
+    another org, acting in its own org, lists nothing (no host, database or mapping),
+    reads nothing past the registry, and cannot run a live contract check against a
+    source of that name."""
+    from unittest.mock import AsyncMock
+
     from server.core.errors import ValidationError
     from server.tracker.api.models import TrackerSourceCheckInput
+    from server.tracker.app import registry_sources
     from server.tracker.app.sources import handle_tracker_source_check
 
     def _no_reads():
         raise AssertionError("another org's listing must not read anything")
 
     monkeypatch.setattr("server.core.ch.get_client", _no_reads)
+    monkeypatch.setattr(registry_sources, "refresh_db_sources", AsyncMock(return_value=[]))
     token = current_auth_var.set(
         AuthInfo(
             subject="bob",
@@ -348,7 +357,7 @@ async def test_an_org_that_is_not_the_tracker_org_sees_and_checks_no_source(monk
     try:
         out = await handle_tracker_source_list(TrackerSourceListInput(org="acme"))
         assert out.sources == []
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match="'qa' is not a configured tracker source"):
             await handle_tracker_source_check(TrackerSourceCheckInput(org="acme", name="qa"))
     finally:
         current_auth_var.reset(token)
@@ -375,15 +384,19 @@ async def test_contract_and_freshness_that_do_not_answer_are_statuses(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_item_counts_carry_the_privacy_predicate(monkeypatch) -> None:
+async def test_item_counts_carry_the_privacy_predicate_and_the_repositories(monkeypatch) -> None:
     seen: list[str] = []
+    bound: list[dict[str, Any]] = []
 
     async def _rows(sql, params=None, *, credential="qa", **kw):
         seen.append(" ".join(sql.split()))
+        bound.append(params or {})
         return [{"n": 3, "newest": "2026-09-16 12:00:00"}]
 
     monkeypatch.setattr(qi, "query_rows", _rows)
     out = await src.TrackerSource(ORG, PUB).item_counts(ORG, PUB)
     assert out == {"issues": 3, "prs": 3, "last_refresh_at": "2026-09-16 12:00:00"}
-    assert len(seen) == 2 and all("WHERE is_private = 0 AND 1" in q for q in seen)
+    scope = "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)}"
+    assert len(seen) == 2 and all(f"WHERE {scope} AND 1" in q for q in seen)
+    assert all(p == {"scope_repos": [REPO]} for p in bound)
     assert any("qa_intelligence.github_issues FINAL" in q for q in seen)

@@ -5,6 +5,7 @@ saved listings or `--uri`; a server that does not support an act exits 2."""
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -13,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from loom import cli
 from loom._person_only import LIMIT_TEXT
@@ -22,7 +24,7 @@ from loom.cli_docs_review import actor_label
 from tests.unit.cli_commands import parsed, session_of
 from tests.unit.cli_notes import NOTED, NOTES
 from tests.unit.docs_cli import BASE_URL, ScriptedServer, Wire, docs, terminal, wiring
-from tests.unit.test_cli_docs_stale import doc, mark, page
+from tests.unit.test_cli_docs_stale import doc, mark, page, repo_doc, trunk_row
 
 DRAFT = "3f2a9c1e-0000-4000-8000-000000000001"
 OTHER = "77777777-0000-4000-8000-000000000002"
@@ -310,6 +312,46 @@ def test_diff_finds_the_document_from_the_stale_listing_or_asks_for_uri(
     assert "+Run it⟨U+200B⟩ after the check." in out
     code, _, err = docs(capsys, "diff", OTHER)
     assert (code, err) == (2, "loom docs diff: name the document with --uri\n")
+
+
+def test_a_repositorys_stale_rows_are_confirmed_and_diffed_in_its_org(
+    wired: Wire, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the follow-ups of a `*` token's stale listing of a repository in another
+    org than the one the token acts in read that one: `confirm --row` finds no row, the
+    printed diff line and a diff by id find no draft, and `confirm --commit` lists the
+    repository where it is unknown."""
+    claims = {"sub": "dana", "org": "*", "namespaces": ["*"], "roles": ["writer"]}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    monkeypatch.setenv("LOOM_API_KEY", f"e30.{payload}.sig")
+    monkeypatch.setattr(
+        "tests.unit.docs_cli.default_namespace_reply",
+        lambda _: httpx.Response(200, json={"org": "acme", "namespace": "team", "readable": []}),
+    )
+    waiting = {"draft_id": DRAFT, "author": "process:ci-bot", "author_kind": "agent", "age_s": 60}
+    listed = repo_doc("docs/a.md", mark()) | {"open_drafts": [waiting]}
+    repository = trunk_row() | {"org": "code-org"}
+    wired(ScriptedServer(code_repos=[{"repos": [repository]}], knowledge_list=[page(listed)]))
+    assert cli.main(["docs", "stale", "--repo", "widgets"]) == 0
+    out = capsys.readouterr().out
+    diff = next(text for text in out.splitlines() if "draft waiting" in text).partition(": ")[2]
+    assert session_of(diff)[0] == "code-org"
+    read = {"found": True, "revision": 3, "text_owner": {"kind": "loom"}}
+    held = {**read, "stale_sections": [mark()]}
+    confirmed = {"outcome": "updated", "marks_cleared": [], "confirm_results": []}
+    server = wired(
+        ScriptedServer(knowledge_get=[held, _get(), _get()], knowledge_update_metadata=[confirmed])
+    )
+    assert cli.main(["docs", "confirm", "--row", "1", "--note", "x"]) == 0
+    assert cli.main(shlex.split(diff)[1:]) == 0
+    assert cli.main(["docs", "diff", DRAFT]) == 0
+    capsys.readouterr()
+    sent = [*server.sent("knowledge.get"), *server.sent("knowledge.update_metadata")]
+    assert {body["org"] for body in sent} == {"code-org"}
+    server = wired(ScriptedServer(code_repos=[{"repos": [repository]}], knowledge_list=[page()]))
+    argv = ["docs", "confirm", "--commit", "a" * 40, "--moved", "--repo", "widgets", "--note", "x"]
+    assert cli.main(argv) == 0
+    assert [body["org"] for body in server.sent("knowledge.list")] == ["code-org"]
 
 
 def test_a_new_documents_draft_says_what_it_creates_and_replaces(

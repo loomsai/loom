@@ -9,11 +9,13 @@ import {
   eventLabel,
   exclusionLabel,
   groupLabel,
+  groupLine,
   groupRows,
   isPreview,
   isZoomLink,
   letsBackInOnly,
   mergeRows,
+  rulesLabel,
   timeline,
   type AuditItem,
   type KnownHashes,
@@ -174,6 +176,87 @@ describe("groupRows", () => {
     ]);
   });
 
+  // Fails when a retention pass's rewrites read as a speaker erasure, or a line drops the
+  // count of messages removed.
+  it("labels a retention pass's rewritten threads", () => {
+    const rewritten = [4, 1].map((turns) =>
+      row("knowledge.document.rewritten", {
+        address_sha256: "h",
+        cause: "retention",
+        pass_id: "p_7",
+        turns,
+        participants: 0,
+        retitled: false,
+      }),
+    );
+    const [item] = groupRows(rewritten, false);
+    expect(labelText(item)).toBe("Older messages removed from 2 threads for retention");
+    expect(rewritten.map((r) => groupLine(r, rewritten, {}))).toEqual([
+      "4 older messages removed",
+      "1 older message removed",
+    ]);
+    expect(eventLabel("knowledge.document.rewritten")).toBe("Document rewritten");
+  });
+
+  // Fails when an attribution opt-out's rewrites read as a speaker erasure that removed
+  // words, or a line drops the count of turns renamed or, for a participant who never
+  // spoke, of participants removed.
+  it("labels an attribution opt-out's rewritten meetings", () => {
+    const rewritten = [3, 1, 0].map((turns) =>
+      row("knowledge.document.rewritten", {
+        address_sha256: "h",
+        cause: "attribution_opt_out",
+        pass_id: "oo_1",
+        turns,
+        participants: 1,
+        retitled: false,
+      }),
+    );
+    const [item] = groupRows(rewritten, false);
+    expect(labelText(item)).toBe("Names removed from 3 meetings for the attribution opt-out");
+    expect(rewritten.map((r) => groupLine(r, rewritten, {}))).toEqual([
+      "3 turns renamed Participant",
+      "1 turn renamed Participant",
+      "1 participant removed",
+    ]);
+  });
+
+  // Fails when a purge of older versions reads as purged documents, for any cause: every
+  // document it touched stays. An opt-out row written before rows said so reads the same.
+  it("labels a pass's purge of older versions by its cause", () => {
+    const passes: [Record<string, unknown>, string][] = [
+      [{ purge_cause: "erasure", pass_id: "e_1", older_versions: true }, "from 2 documents by an erasure"],
+      [
+        { purge_cause: "attribution_opt_out", pass_id: "oo_1", older_versions: true },
+        "from 2 meetings for the attribution opt-out",
+      ],
+      [{ purge_cause: "attribution_opt_out", pass_id: "oo_2" }, "from 2 meetings for the attribution opt-out"],
+    ];
+    for (const [subject, want] of passes) {
+      const purged = ["a", "b"].map((h) => row("knowledge.document.purged", { address_sha256: h, ...subject }));
+      const [item] = groupRows(purged, false);
+      expect(labelText(item)).toBe(`Older versions purged ${want}`);
+    }
+  });
+
+  // Fails when one erasure's purges of kept documents' older versions and of deleted
+  // documents whole share a line, which can name only one of them.
+  it("splits an erasure's older-version purges from its whole purges", () => {
+    const purged = [true, false, true].map((older, i) =>
+      row("knowledge.document.purged", {
+        address_sha256: `h${i}`,
+        purge_cause: "erasure",
+        pass_id: "e_2",
+        mechanism: "erasure",
+        ...(older ? { older_versions: true } : {}),
+      }),
+    );
+    expect(groupRows(purged, false).map((i) => labelText(i))).toEqual([
+      "Older versions purged from 2 documents by an erasure",
+      "Purged 1 document",
+    ]);
+  });
+
   it("leaves a row of no pass as it is", () => {
     const items = groupRows([row("knowledge.delete", { source_uri: "docs://a.md" })], false);
     expect(items).toEqual([expect.objectContaining({ kind: "row" })]);
@@ -192,6 +275,18 @@ describe("isPreview", () => {
     expect(documentVerdict(rows, {}, new Set(), WHEN)?.sentence).toBe(
       "Deleted for good by the source's retention on {when}, pass p_1.",
     );
+  });
+});
+
+describe("rulesLabel", () => {
+  // Fails when a rules row reads as another action, or a rules preview is not hidden with
+  // the other previews.
+  it("labels a rules row by its action, and a rules preview is a preview", () => {
+    expect(rulesLabel({ action: "add" })).toBe("Exclusion rule added");
+    expect(rulesLabel({ action: "remove" })).toBe("Exclusion rule removed");
+    expect(rulesLabel({ action: "cancel" })).toBe("Exclusion rule removed, its deletion stopped");
+    expect(rulesLabel({ action: "a_later_action" })).toBe("Exclusion rules changed");
+    expect(isPreview(row("knowledge.source.set_rules", { action: "preview", dry_run: true }))).toBe(true);
   });
 });
 
@@ -229,6 +324,6 @@ describe("eventLabel", () => {
   it("names the document rows in words", () => {
     expect(eventLabel("knowledge.document.removed")).toBe("Deleted for good");
     expect(eventLabel("knowledge.document.purged")).toBe("Purged");
-    expect(eventLabel("knowledge.restore")).toBe("Library restore");
+    expect(eventLabel("knowledge.restore")).toBe("Document restore");
   });
 });

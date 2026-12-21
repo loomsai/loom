@@ -10,6 +10,7 @@
  */
 
 import type { OpInput, OpOutput } from "./client.js";
+import { sha256Hex } from "./digest.js";
 import { classed, TimeoutError } from "./errors.js";
 import { type CallOptions, defaultSleep, type Transport } from "./transport.js";
 
@@ -96,17 +97,6 @@ async function bytesOf(data: FileData): Promise<Uint8Array> {
   return new Uint8Array(await data.arrayBuffer());
 }
 
-/**
- * The bytes' sha256, for the server to check them against; "" where Web Crypto is
- * missing (a browser page on plain http), as the server checks only a hash it is sent.
- */
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) return "";
-  const digest = await subtle.digest("SHA-256", bytes as BufferSource);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 /** The name of a transcript upload in Loom's JSON form, whose file carries its own title. */
 const TRANSCRIPT_JSON = ".transcript.json";
 
@@ -130,6 +120,8 @@ export function knowledgeFiles(transport: Transport): KnowledgeFiles {
   ): Promise<Upload> => {
     const bytes = await bytesOf(data);
     const { contentType = "", ...call } = opts;
+    // The bytes' sha256, for the server to check them against; none where Web Crypto is
+    // missing (a browser page on plain http), as the server checks only a hash it is sent.
     const sha256 = await sha256Hex(bytes);
     const query = {
       org: scope.org,

@@ -33,6 +33,19 @@ function stashed(): InviteLink | null {
   return takeInviteLink(person()) ?? keptInviteLink(person());
 }
 
+/** What a joined place is called: a collection by its title, which its new member now reads
+ *  (`collection.list`, read afresh), else, or when the read fails, by its address. */
+async function joinedName(org: string, namespace: string): Promise<string> {
+  if (!isCollectionName(namespace)) return namespace;
+  try {
+    const places = await import("../lib/collectionPlaces");
+    places.invalidateSharedCollections();
+    return places.collectionTitleOf(namespace, (await places.sharedCollections(org)).collections, null);
+  } catch {
+    return namespace;
+  }
+}
+
 /** The invitation link this tab opened, for the signed-in person to accept. */
 export function InvitationCard() {
   const [link, setLink] = useState(stashed);
@@ -95,7 +108,8 @@ export function InvitationCard() {
       const onScreen = shown.current?.secret === current.secret;
       drop(current.secret);
       setLink((s) => (s?.secret === current.secret ? null : s));
-      toast(`Joined ${out.namespace} as ${roleWord(out.kind, out.role)}`, "ok");
+      const role = roleWord(out.kind, out.role);
+      void joinedName(current.org, out.namespace).then((name) => toast(`Joined ${name} as ${role}`, "ok"));
       invalidateShared("mine:");
       if (!onScreen) return;
       // A collection, repository or tracker opens where a notice links it; any other becomes the

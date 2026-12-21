@@ -25,6 +25,10 @@ _OTHER_DOCUMENT = "42345678-1234-1234-1234-123456789abc"
 _URL = f"https://linear.app/workspace/document/plan-{_DOCUMENT}"
 
 
+# Each search runs in the draw scope the live broker opens around its leg.
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
+
 def _source() -> KnowledgeSource:
     return KnowledgeSource(
         org="org",
@@ -100,31 +104,33 @@ async def test_linear_search_uses_native_variables_and_only_registered_projects(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(linear, "get_client", lambda: client)
-        hits = await live.search(source, access, query, top_k=2, deadline=access.deadline)
-    assert hits == [live.LiveProviderHit(_DOCUMENT, "Private plan", _URL, "linear")]
+        page = await live.search(source, access, query, top_k=2, deadline=access.deadline)
+    assert page.hits == [live.LiveProviderHit(_DOCUMENT, "Private plan", _URL, "linear")]
     # A truncated provider page is not permission to widen or continue the search.
     assert len(calls) == 1
 
 
+# A row outside the registered projects counts as unplaceable; an unsafe link is
+# dropped without counting, as the row is in scope.
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "unplaceable"),
     [
-        {"project": None},
-        {"project": {}},
-        {"project": {"id": _OTHER_PROJECT}},
-        {"project": {"id": ["invalid"]}},
-        {"trashed": True},
-        {"trashed": 0},
-        {"archivedAt": "2026-01-01T00:00:00Z"},
-        {"archivedAt": False},
-        {"id": "not-a-document-uuid"},
-        {"url": "https://linear.app.evil.example/private"},
-        {"url": "https://checked-token@linear.app/private"},
-        {"url": "http://linear.app/private"},
+        ({"project": None}, 1),
+        ({"project": {}}, 1),
+        ({"project": {"id": _OTHER_PROJECT}}, 1),
+        ({"project": {"id": ["invalid"]}}, 1),
+        ({"trashed": True}, 1),
+        ({"trashed": 0}, 1),
+        ({"archivedAt": "2026-01-01T00:00:00Z"}, 1),
+        ({"archivedAt": False}, 1),
+        ({"id": "not-a-document-uuid"}, 1),
+        ({"url": "https://linear.app.evil.example/private"}, 0),
+        ({"url": "https://checked-token@linear.app/private"}, 0),
+        ({"url": "http://linear.app/private"}, 0),
     ],
 )
 async def test_linear_search_withholds_nonmembers_and_unsafe_links(
-    monkeypatch: pytest.MonkeyPatch, changes: dict[str, Any]
+    monkeypatch: pytest.MonkeyPatch, changes: dict[str, Any], unplaceable: int
 ) -> None:
     access = _access()
     async with httpx.AsyncClient(
@@ -133,7 +139,8 @@ async def test_linear_search_withholds_nonmembers_and_unsafe_links(
         )
     ) as client:
         monkeypatch.setattr(linear, "get_client", lambda: client)
-        assert await live.search(_source(), access, "plan", top_k=1, deadline=access.deadline) == []
+        page = await live.search(_source(), access, "plan", top_k=1, deadline=access.deadline)
+    assert page == live.ProviderPage([], unplaceable)
 
 
 @pytest.mark.parametrize("missing", ["project", "trashed", "archivedAt"])
@@ -147,7 +154,8 @@ async def test_linear_membership_requires_explicit_current_state(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json=_response([row])))
     ) as client:
         monkeypatch.setattr(linear, "get_client", lambda: client)
-        assert await live.search(_source(), access, "plan", top_k=1, deadline=access.deadline) == []
+        page = await live.search(_source(), access, "plan", top_k=1, deadline=access.deadline)
+    assert page == live.ProviderPage([], unplaceable=1)
 
 
 async def test_linear_search_returns_a_document_that_was_never_trashed(
@@ -161,8 +169,8 @@ async def test_linear_search_returns_a_document_that_was_never_trashed(
         )
     ) as client:
         monkeypatch.setattr(linear, "get_client", lambda: client)
-        hits = await live.search(_source(), access, "plan", top_k=1, deadline=access.deadline)
-    assert [hit.id for hit in hits] == [_DOCUMENT]
+        page = await live.search(_source(), access, "plan", top_k=1, deadline=access.deadline)
+    assert [hit.id for hit in page.hits] == [_DOCUMENT]
 
 
 async def test_linear_projects_beyond_the_item_ceiling_are_neither_searched_nor_admitted(
@@ -187,7 +195,8 @@ async def test_linear_projects_beyond_the_item_ceiling_are_neither_searched_nor_
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(linear, "get_client", lambda: client)
-        assert await live.search(source, access, "plan", top_k=1, deadline=access.deadline) == []
+        page = await live.search(source, access, "plan", top_k=1, deadline=access.deadline)
+        assert page == live.ProviderPage([], unplaceable=1)
         hit = live.LiveProviderHit(_DOCUMENT, "Private plan", _URL, "linear")
         assert await live.revalidate(source, access, hit, deadline=access.deadline) is False
     assert sent[0]["projects"] == [_PROJECT]
@@ -422,13 +431,10 @@ async def test_linear_expired_deadline_and_nonproject_scope_never_dispatch(
     clock.advance(2)
     with pytest.raises(live.SearchUnavailable):
         await live.search(_source(), access, "plan", top_k=1, deadline=deadline)
-    assert (
-        await live.search(
-            replace(_source(), items=[{"type": "project", "slug_id": "123456789abc"}]),
-            access,
-            "plan",
-            top_k=1,
-            deadline=access.deadline,
-        )
-        == []
-    )
+    assert await live.search(
+        replace(_source(), items=[{"type": "project", "slug_id": "123456789abc"}]),
+        access,
+        "plan",
+        top_k=1,
+        deadline=access.deadline,
+    ) == live.ProviderPage([])

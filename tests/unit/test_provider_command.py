@@ -45,6 +45,26 @@ async def test_command_enrolls_loads_settings_then_admits_and_retires(setup):
 
 
 @pytest.mark.asyncio
+async def test_command_checks_saved_model_with_live_host_permissions(setup, monkeypatch):
+    from server.core import runtime_overrides, settings_overrides
+
+    async def load():
+        if not command.settings.local_llm_allowed("http://models.example/v1"):
+            setup.close("saved")
+
+    stored = {("model_endpoint_insecure_allowed",): '{"models.example":"local model server"}'}
+    monkeypatch.setattr(
+        runtime_overrides, "load", AsyncMock(return_value={settings_overrides.KIND: stored})
+    )
+    monkeypatch.setattr(command, "load_active_configuration", load)
+    try:
+        async with command.model_command():
+            assert setup.active == 1
+    finally:
+        settings_overrides.reset()
+
+
+@pytest.mark.asyncio
 async def test_pending_transition_never_runs_command(setup):
     setup.close("transition")
     with pytest.raises(ModelChangeInProgress):

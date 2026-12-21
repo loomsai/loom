@@ -8,17 +8,20 @@ keeps the row resting on it, when a walk that stopped early is not capped, when 
 outruns what is left of its op's budget, when a namespace with no counted edge is walked,
 when the health count reads past its slice or answers 0 for a count it could not make,
 when the count of other writers' rows is not the caller's, walks the rows at other keys
-or runs for a count, and when `upstream_key` is taken beside another kind.
+or runs for a count, when a count inside a caller's sequential scope reads plainly, and
+when `upstream_key` is taken beside another kind.
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
+from server.core.ch import sequential_reads, sequential_reads_var
 from server.core.errors import ValidationError
 from server.identity.api.models_worklist import NamespaceWorklistInput
 from server.identity.app import namespace_worklist
@@ -91,6 +94,9 @@ class Store:
         self.reads.append("any_counted_edge")
         return any(counted(e) for e in self.edges)
 
+    async def holds_state_rows(self, *_: Any, **__: Any) -> bool:
+        return False
+
     async def changed_upstreams(
         self, org: str, namespace: str, since: dict[str, datetime], *, limit: int, **_: Any
     ):
@@ -122,7 +128,7 @@ def store(monkeypatch: pytest.MonkeyPatch) -> Store:
     s = Store()
     for name in ("window_end", "counted_edge_window", "edges_into", "any_counted_edge"):
         monkeypatch.setattr(operator_edges, name, getattr(s, name))
-    for name in ("changed_upstreams", "ladder_versions", "pg_head_versions"):
+    for name in ("holds_state_rows", "changed_upstreams", "ladder_versions", "pg_head_versions"):
         monkeypatch.setattr(upstream_reads, name, getattr(s, name))
     monkeypatch.setattr(upstream, "version_rows", s.version_rows)
     monkeypatch.setattr(upstream_worklist, "request_time_left_s", lambda op: 1.0)
@@ -204,6 +210,16 @@ async def test_an_entry_names_the_row_that_rests_on_the_change(store: Store) -> 
     }
 
 
+async def test_an_entry_counts_a_row_revised_and_refuted_once(store: Store) -> None:
+    store.rests("decisions/db", "hyp/pg", 5)
+    store.versions.append(
+        ver("hyp/pg", "id-hyp/pg", 8, "u2", memory_type="hypothesis", state="refuted")
+    )
+    (entry,) = (await upstream_worklist.list_upstream_changed("o", "n", 10, CALLER))[2]
+    assert entry.state == "refuted"
+    assert (entry.upstream_changed_rows, entry.upstream_dependents_flagged) == (1, 1)
+
+
 async def test_an_upstream_key_reads_only_the_edges_into_it(store: Store) -> None:
     store.rests("a/0", "up/a", 1)
     store.rests("b/0", "up/b", 2)
@@ -212,6 +228,21 @@ async def test_an_upstream_key_reads_only_the_edges_into_it(store: Store) -> Non
     )
     assert (_listed(answer), answer.groups) == ([("up/a", "a/0")], 1)
     assert store.reads == ["edges_into"]
+
+
+async def test_a_window_without_a_counted_edge_does_not_wait_for_the_state_gate(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def never(*_: Any, **__: Any) -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(upstream_reads, "holds_state_rows", never)
+    store.rests("a/0", "up/a", 1)
+    answer = await upstream_worklist.list_upstream_changed(
+        "o", "n", 10, CALLER, upstream_key="up/none"
+    )
+    assert answer == (0, False, [])
 
 
 async def test_a_walk_that_stops_early_is_capped(
@@ -369,3 +400,39 @@ async def test_an_upstream_key_is_refused_beside_any_other_kind(kinds: list[str]
     with pytest.raises(ValidationError) as refused:
         await namespace_worklist.handle_namespace_worklist(body)
     assert refused.value.extra == {"reason": "field_not_allowed", "field": "upstream_key"}
+
+
+async def test_a_count_keeps_its_callers_sequential_reads(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a count asked right after a settle (`namespace.worklist`'s `fresh`, which
+    reads inside `sequential_reads()`) reads plainly, so a replica that has not seen the
+    settle counts its note, or when a plain count or a list changes how it reads."""
+    store.rests("child", "up", 1)
+    seen: list[bool] = []
+
+    def watched(module: Any, name: str) -> None:
+        read = getattr(module, name)
+
+        async def recorded(*args: Any, **kwargs: Any) -> Any:
+            seen.append(sequential_reads_var.get())
+            return await read(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, recorded)
+
+    for name in ("any_counted_edge", "window_end", "counted_edge_window"):
+        watched(operator_edges, name)
+    for name in ("changed_upstreams", "ladder_versions"):
+        watched(upstream_reads, name)
+
+    async def reads(limit: int, *, sequential: bool) -> list[bool]:
+        seen.clear()
+        with sequential_reads() if sequential else nullcontext():
+            answer = await upstream_worklist.list_upstream_changed("o", "n", limit, CALLER)
+        assert answer[0] == 1
+        return list(seen)
+
+    plain = await reads(0, sequential=False)
+    assert plain and not any(plain)
+    assert all(await reads(0, sequential=True))
+    assert all(await reads(10, sequential=False))

@@ -247,6 +247,12 @@ async def test_no_more_than_the_bound_of_checks_run_at_once(
         ),
         # A run that gave no name is named by its repository's id.
         ("maintainers", {"repo_id": REPO}, [{"kind": "repo_maintainers", "name": REPO}]),
+        # So is one whose stored name holds an `@`.
+        (
+            "maintainers",
+            {"repo_id": REPO, "repo_name": "ci/made-up@git.example"},
+            [{"kind": "repo_maintainers", "name": REPO}],
+        ),
         ("maintainers", {"repo_id": REPO, "presence": "off"}, []),
         ("maintainers", {}, []),
         ("off", {"repo_id": REPO, "repo_name": "acme/api"}, []),

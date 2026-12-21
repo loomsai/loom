@@ -62,7 +62,7 @@ describe("Library keeps the open document in its URL", () => {
   afterEach(leave);
 
   it("a preview writes ?doc=, closing drops it, and neither adds an entry", async () => {
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     const before = history.length;
     render(<Documents />);
     await settle();
@@ -76,7 +76,7 @@ describe("Library keeps the open document in its URL", () => {
   });
 
   it("a ?doc= link opens the preview on arrival", async () => {
-    history.replaceState(null, "", "/library?doc=docs%2Fhandbook.md");
+    history.replaceState(null, "", "/documents?doc=docs%2Fhandbook.md");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
     await settle();
@@ -88,7 +88,7 @@ describe("Library keeps the open document in its URL", () => {
     api.listKnowledge.mockImplementation(async (_id: unknown, opts: { uriPrefix?: string[] }) =>
       opts.uriPrefix ? { rows: [late], next_cursor: null } : { rows: ROWS, next_cursor: "c-2" },
     );
-    history.replaceState(null, "", "/library?doc=docs%2Flate.md");
+    history.replaceState(null, "", "/documents?doc=docs%2Flate.md");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
     await settle();
@@ -107,7 +107,7 @@ describe("Library keeps the open document in its URL", () => {
       if (!opts.uriPrefix) return { rows: ROWS, next_cursor: "c-2" };
       return opts.cursor ? { rows: [late], next_cursor: null } : { rows: [newer], next_cursor: "p-2" };
     });
-    history.replaceState(null, "", "/library?doc=notes");
+    history.replaceState(null, "", "/documents?doc=notes");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
     await settle();
@@ -119,7 +119,7 @@ describe("Library keeps the open document in its URL", () => {
       if (opts.uriPrefix) throw new Error("down");
       return { rows: ROWS, next_cursor: "c-2" };
     });
-    history.replaceState(null, "", "/library?doc=docs%2Flate.md");
+    history.replaceState(null, "", "/documents?doc=docs%2Flate.md");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
     await settle();
@@ -133,7 +133,7 @@ describe("Library keeps the open document in its URL", () => {
     api.listKnowledge.mockImplementation(async (_id: unknown, opts: { uriPrefix?: string[] }) =>
       opts.uriPrefix ? new Promise((r) => (answer = r)) : { rows: ROWS, next_cursor: "c-2" },
     );
-    history.replaceState(null, "", "/library?doc=docs%2Flate.md");
+    history.replaceState(null, "", "/documents?doc=docs%2Flate.md");
     useStore.getState().bootView("knowledge");
     const view = render(<Documents />);
     await settle();
@@ -151,7 +151,7 @@ describe("Library keeps the open document in its URL", () => {
     api.listKnowledge.mockImplementation(async (_id: unknown, opts: { uriPrefix?: string[] }) =>
       opts.uriPrefix ? new Promise((r) => (answer = r)) : { rows: ROWS, next_cursor: "c-2" },
     );
-    history.replaceState(null, "", "/library?doc=docs%2Flate.md");
+    history.replaceState(null, "", "/documents?doc=docs%2Flate.md");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
     await settle();
@@ -170,7 +170,7 @@ describe("Library keeps the open document in its URL", () => {
     api.listKnowledge.mockImplementation(async (_id: unknown, opts: { uriPrefix?: string[] }) =>
       opts.uriPrefix ? new Promise((r) => (answer = r)) : { rows: ROWS, next_cursor: "c-2" },
     );
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     render(<Documents />);
     await settle();
     fireEvent.click(screen.getByRole("button", { name: "Preview Handbook" }));
@@ -196,7 +196,7 @@ describe("Library keeps the open document in its URL", () => {
       if (opts.uriPrefix) return new Promise((r) => (answer = r));
       return id.namespace === "team" ? { rows: ROWS, next_cursor: "c-2" } : { rows: [], next_cursor: null };
     });
-    history.replaceState(null, "", "/library?doc=docs%2Flate.md");
+    history.replaceState(null, "", "/documents?doc=docs%2Flate.md");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
     await settle();
@@ -212,7 +212,7 @@ describe("Library keeps the open document in its URL", () => {
   it("a namespace switch closes a file's Tables, so its approve never reaches the new place", async () => {
     api.listKnowledge.mockResolvedValue({ rows: [{ ...ROWS[0], has_blob: true }], next_cursor: null });
     api.getDatasets.mockResolvedValue({ found: true, datasets: [] });
-    history.replaceState(null, "", "/library?doc=docs%2Fhandbook.md");
+    history.replaceState(null, "", "/documents?doc=docs%2Fhandbook.md");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
     await settle();
@@ -224,7 +224,7 @@ describe("Library keeps the open document in its URL", () => {
   });
 
   it("a ?doc= link to a document the namespace does not hold opens nothing and leaves the URL", async () => {
-    history.replaceState(null, "", "/library?doc=docs%2Fgone.md");
+    history.replaceState(null, "", "/documents?doc=docs%2Fgone.md");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
     await settle();
@@ -238,7 +238,7 @@ describe("Find a passage in the Library", () => {
   afterEach(leave);
 
   it("a passage found inside the documents opens its document, cited by revision and place", async () => {
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     api.searchKnowledge.mockResolvedValue({
       results: [
         {
@@ -299,7 +299,7 @@ describe("Find a passage in the Library", () => {
   }
 
   it("the arrows move through the list focus is in, the passages or the documents", async () => {
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     const second = { ...ROWS[0], source_uri: "docs/runbook.md", title: "Runbook" };
     api.listKnowledge.mockResolvedValue({ rows: [...ROWS, second], next_cursor: null });
     api.searchKnowledge.mockResolvedValue({
@@ -327,7 +327,7 @@ describe("Find a passage in the Library", () => {
   });
 
   it("another namespace folds the passages, and a list that failed to load shows none", async () => {
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     api.searchKnowledge.mockResolvedValue({ results: [] });
     render(<Documents />);
     await settle();
@@ -346,7 +346,7 @@ describe("Find a passage in the Library", () => {
     fireEvent.click(screen.getByRole("button", { name: "Find" }));
     await settle();
     api.listKnowledge.mockRejectedValueOnce(new Error("boom"));
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:billing" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:billing" } });
     expect(await screen.findByText(/Couldn.t load documents/)).toBeInTheDocument();
     expect(api.listKnowledge).toHaveBeenLastCalledWith(
       expect.anything(),
@@ -360,7 +360,7 @@ describe("Find a passage in the Library", () => {
   });
 
   it("a library that became empty takes the panel away", async () => {
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     api.searchKnowledge.mockResolvedValue({ results: [] });
     render(<Documents />);
     await settle();
@@ -369,7 +369,7 @@ describe("Find a passage in the Library", () => {
     // A filtered read that finds nothing keeps it; an unfiltered one that finds nothing
     // (the last document gone) is an empty library.
     api.listKnowledge.mockResolvedValue({ rows: [], next_cursor: null });
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:billing" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:billing" } });
     await waitFor(() =>
       expect(api.listKnowledge).toHaveBeenLastCalledWith(
         expect.anything(),
@@ -378,11 +378,11 @@ describe("Find a passage in the Library", () => {
     );
     await settle();
     expect(screen.getByLabelText("Passage to find")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "" } });
     await waitFor(() => expect(screen.queryByLabelText("Passage to find")).toBeNull());
     expect(screen.queryByRole("button", { name: "Find a passage" })).toBeNull();
     // A tag typed into the now empty library, its read finding nothing: still no toggle.
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:y" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:y" } });
     await waitFor(() =>
       expect(api.listKnowledge).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ tags: ["y"] })),
     );
@@ -390,7 +390,7 @@ describe("Find a passage in the Library", () => {
     expect(screen.queryByRole("button", { name: "Find a passage" })).toBeNull();
     // A document again: the toggle comes back folded, not open.
     api.listKnowledge.mockResolvedValue({ rows: ROWS, next_cursor: null });
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:x" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:x" } });
     await waitFor(() =>
       expect(api.listKnowledge).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ tags: ["x"] })),
     );
@@ -400,12 +400,12 @@ describe("Find a passage in the Library", () => {
   });
 
   it("an empty library offers no passage search, even with a tag filter typed", async () => {
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     api.listKnowledge.mockResolvedValue({ rows: [], next_cursor: null });
     render(<Documents />);
     await settle();
     expect(screen.queryByRole("button", { name: "Find a passage" })).toBeNull();
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:billing" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:billing" } });
     await waitFor(() =>
       expect(api.listKnowledge).toHaveBeenLastCalledWith(
         expect.anything(),
@@ -417,7 +417,7 @@ describe("Find a passage in the Library", () => {
   });
 
   it("a passage in a document past the first page reads that document and opens it", async () => {
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     const late = { ...ROWS[0], source_uri: "docs/late.md", title: "Late doc" };
     api.listKnowledge.mockImplementation(async (_id: unknown, opts: { uriPrefix?: string[] }) =>
       opts.uriPrefix ? { rows: [late], next_cursor: null } : { rows: ROWS, next_cursor: "c-2" },
@@ -431,12 +431,12 @@ describe("Find a passage in the Library", () => {
   });
 
   it("a passage whose document is gone says so and opens nothing", async () => {
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     api.listKnowledge.mockImplementation(async (_id: unknown, opts: { uriPrefix?: string[] }) =>
       opts.uriPrefix ? { rows: [], next_cursor: null } : { rows: ROWS, next_cursor: null },
     );
     await findPassageIn("docs/gone.md");
-    expect(toast).toHaveBeenCalledWith("docs/gone.md is no longer in this library", "info");
+    expect(toast).toHaveBeenCalledWith("docs/gone.md is no longer here", "info");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(new URLSearchParams(location.search).get("doc")).toBeNull();
   });

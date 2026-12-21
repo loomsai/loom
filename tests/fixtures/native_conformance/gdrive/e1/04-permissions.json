@@ -1,0 +1,18 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/drive/v3/files/1AcmeDocOnboarding01/permissions",
+    "query": {
+      "fields": "nextPageToken,permissions(type,role,emailAddress,domain,allowFileDiscovery,deleted,view)",
+      "pageSize": "100",
+      "supportsAllDrives": "true"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"permissions\":[{\"type\":\"user\",\"role\":\"owner\",\"emailAddress\":\"writer@example.com\"},{\"type\":\"domain\",\"role\":\"reader\",\"domain\":\"example.com\",\"allowFileDiscovery\":true}]}"
+  }
+}

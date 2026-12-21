@@ -5,14 +5,16 @@ A kind's record op writes the version's row and a record of the same fields. A r
 of a historical version reads the key's version stamps and its writer's records, names
 the records of the redacted versions (`redaction_lineage.records_of_versions`) and
 deletes them from the four record tables, each purge bounded by org, namespace, the
-kind's schema and the key. A version of any other memory reads no record table, a
-failed purge fails the redaction, and a repeat finds nothing. The statements are read
-from a recording client; the integration suite runs them.
+kind's schema and the key, and a decision's proposals built on them. A version of any
+other memory reads no record table, a failed purge fails the redaction, and a repeat
+finds nothing. The statements are read from a recording client; the integration suite
+runs them.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,7 +26,7 @@ from server.memory.app import curation
 from server.memory.domain.decision_statement import memory_value
 from server.memory.domain.record_kinds import KINDS, row_text
 from server.memory.domain.redaction_lineage import RecordStamp, Version, records_of_versions
-from server.memory.store import pg_memory, redaction
+from server.memory.store import pg_memory, pg_records, redaction
 from server.memory.store.history import HistoryTarget
 from server.settings import settings
 from tests.unit.ch_fake import RecordingCH
@@ -41,6 +43,8 @@ _RECORD_TABLES = (
     "loom.memory_record_conflicts",
     "loom.memory_record_versions",
 )
+# A decision's purges: the proposals built on its records go before the version mirror.
+_DECISION_TABLES = (*_RECORD_TABLES[:3], "loom.decision_proposals", _RECORD_TABLES[3])
 
 
 def _fields(outcome: str) -> dict[str, str]:
@@ -119,35 +123,36 @@ def _table(sql: str) -> str:
 async def test_a_redaction_deletes_the_record_written_with_that_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without the purge the fields of the redacted version stay in the four tables.
-    Each statement is a lightweight delete bounded by org, namespace and schema, and
-    by the key where the table's sort key has it; only the record written with the
-    redacted version is named, never the head's."""
+    """Without the purge the fields of the redacted version stay in the four tables and
+    in the proposals built on its record. Each statement is a lightweight delete bounded
+    by org and namespace, by the schema in the record tables, and by the key where the
+    table's sort key has it; only the record written with the redacted version is
+    named, never the head's."""
     ch = _ch(monkeypatch)
 
     assert await curation._purge_kind_records("acme", _target(), [10], _head()) == 1
 
     purges = ch.statements(kind="execute")
-    assert [_table(s.sql) for s in purges] == list(_RECORD_TABLES)
+    assert [_table(s.sql) for s in purges] == list(_DECISION_TABLES)
     for s in purges:
-        assert s.sql.startswith("DELETE FROM loom.memory_record")
         assert s.sql.endswith("SETTINGS lightweight_deletes_sync = 2")
         assert "org = {org:String} AND namespace = {ns:String}" in s.sql
-        assert "schema_name IN {schemas:Array(String)}" in s.sql
-        assert (s.params["org"], s.params["ns"], s.params["schemas"]) == (
-            "acme",
-            "team",
-            ["decision"],
-        )
+        assert (s.params["org"], s.params["ns"]) == ("acme", "team")
         assert s.params["ids"] == [_OLD]
-    records, fields, conflicts, versions = purges
-    for s in (records, conflicts, versions):
+    records, fields, conflicts, proposals, versions = purges
+    for s in (records, fields, conflicts, versions):
+        assert s.sql.startswith("DELETE FROM loom.memory_record")
+        assert "schema_name IN {schemas:Array(String)}" in s.sql
+        assert s.params["schemas"] == ["decision"]
+    for s in (records, conflicts, proposals, versions):
         assert "memory_key = {key:String}" in s.sql and s.params["key"] == _KEY
     for s in (records, fields, versions):
         assert "record_id IN {ids:Array(UUID)}" in s.sql
     # A conflict row holds both records' values of a field: it goes by either id.
     assert "prior_record_id IN {ids:Array(UUID)}" in conflicts.sql
     assert "incoming_record_id IN {ids:Array(UUID)}" in conflicts.sql
+    # A proposal built on the record holds its fields with the changes its source stated.
+    assert "base_record_id IN {ids:Array(String)}" in proposals.sql
     # Each purge has a count twin over the same predicate.
     counts = ch.statements("SELECT count() AS n")
     for count, purge in zip(counts, purges, strict=True):
@@ -173,7 +178,7 @@ def test_the_version_mirror_is_purged_last() -> None:
     """The record read finds a record by its version rows: purged first, a failure in a
     later table would leave rows no repeat can name."""
     scrubs = redaction.kind_record_scrubs("acme", "team", _KEY, [_NEW, _OLD], ["decision"])
-    assert [s.table for s in scrubs] == list(_RECORD_TABLES)
+    assert [s.table for s in scrubs] == list(_DECISION_TABLES)
     assert scrubs[-1].table == "loom.memory_record_versions"
     assert all(s.params["ids"] == [_OLD, _NEW] for s in scrubs)
 
@@ -205,7 +210,7 @@ async def test_a_row_tagged_as_a_decision_or_of_unknown_type_is_read(
     payload was cleared names neither type nor tags: both read the key's records."""
     ch = _ch(monkeypatch)
     assert await curation._purge_kind_records("acme", target, [10], _head()) == 1
-    assert len(ch.statements(kind="execute")) == 4
+    assert [_table(s.sql) for s in ch.statements(kind="execute")] == list(_DECISION_TABLES)
 
 
 def _claim(claim: str) -> dict[str, str]:
@@ -244,7 +249,11 @@ async def test_a_revision_of_no_type_reads_every_kind_schema(
     assert await curation._purge_kind_records("acme", target, [10], _head()) == 1
     (read,) = ch.statements("argMin(record_json, version)")
     assert read.params["schemas"] == sorted(spec.schema for spec in KINDS.values())
-    assert all(s.params["schemas"] == read.params["schemas"] for s in ch.statements(kind="execute"))
+    purges = ch.statements(kind="execute")
+    # The decision's schema is among them: its proposals go by the record ids alone.
+    assert [_table(s.sql) for s in purges] == list(_DECISION_TABLES)
+    records = [s for s in purges if _table(s.sql) in _RECORD_TABLES]
+    assert all(s.params["schemas"] == read.params["schemas"] for s in records)
 
 
 def test_a_kind_record_that_states_a_redacted_version_is_deleted() -> None:
@@ -295,7 +304,7 @@ async def test_a_repeat_finds_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     empty = _ch(monkeypatch, rows_per_table=0)
     assert await curation._purge_kind_records("acme", _target(), [10], _head()) == 1
     assert empty.statements(kind="execute") == []
-    assert len(empty.statements("SELECT count() AS n")) == 4
+    assert len(empty.statements("SELECT count() AS n")) == len(_DECISION_TABLES)
 
 
 async def test_a_failed_record_purge_fails_the_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -377,10 +386,123 @@ async def test_under_postgres_the_journals_versions_bound_a_record(
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(pg_memory, "key_versions", journal)
     monkeypatch.setattr(curation.namespace_write_marks, "bump", bump)
+    purged = _postgres_records(monkeypatch, ch)
 
     assert await curation._purge_kind_records("acme", _target(), [10], _head()) == 1
     assert asked == [(_IDENTITY, [_MEMORY])]
     assert {tuple(s.params["ids"]) for s in ch.statements(kind="execute")} == {(_OLD,)}
+    assert purged == [("acme", "team", _KEY, [_OLD], ["decision"], 0)]
+
+
+def _postgres_records(
+    monkeypatch: pytest.MonkeyPatch,
+    ch: RecordingCH,
+    *,
+    heads: Sequence[pg_records.Head] = (),
+    pending: Sequence[dict[str, Any]] = (),
+) -> list[tuple[Any, ...]]:
+    """The writer's record heads and the rows its pending record jobs carry; returns each
+    Postgres purge with the number of ClickHouse deletes already sent when it ran."""
+    purged: list[tuple[Any, ...]] = []
+
+    async def writer_heads(org: str, ns: str, keys: Any, schemas: Any, writer: Any) -> list:
+        assert (org, ns, list(keys), writer) == ("acme", "team", [_KEY], ("agent-1", "u1", "-"))
+        return list(heads)
+
+    async def pending_records(org: str, ns: str, keys: Any, schemas: Any, writer: Any) -> list:
+        assert (org, ns, list(keys), writer) == ("acme", "team", [_KEY], ("agent-1", "u1", "-"))
+        return list(pending)
+
+    async def purge(org: str, ns: str, key: str, ids: Any, schemas: Any) -> None:
+        sent = len(ch.statements(kind="execute"))
+        purged.append((org, ns, key, list(ids), list(schemas), sent))
+
+    monkeypatch.setattr(pg_records, "writer_heads", writer_heads)
+    monkeypatch.setattr(pg_records, "pending_records", pending_records)
+    monkeypatch.setattr(pg_records, "purge_records", purge)
+    return purged
+
+
+async def test_under_postgres_a_record_whose_send_is_pending_is_purged_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The record written with the redacted version never reached ClickHouse: its row is
+    in a pending record job, which the redaction reads and scrubs (with its head, in one
+    transaction) before any ClickHouse delete. A row of a record a caller linked to a
+    memory is its own and is not read."""
+    ch = RecordingCH()
+    new = {
+        "rid": _NEW,
+        "schema": "decision",
+        "first_version": 21,
+        "fields": json.dumps(_fields("new")),
+    }
+    ch.on("argMin(record_json, version)", [new])
+    ch.on("FROM loom.memory_versions", [{"version": 10, "sha": _sha("old")}])
+    ch.on("SELECT count() AS n", [{"n": 1}])
+    ch.install(monkeypatch)
+
+    async def journal(key: Any, memory_ids: Any) -> list[Version]:
+        return [Version(10, _sha("old")), Version(20, _sha("new"))]
+
+    async def bump(*_a: Any) -> None:
+        return None
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(pg_memory, "key_versions", journal)
+    monkeypatch.setattr(curation.namespace_write_marks, "bump", bump)
+    linked = "00000000-0000-0000-0000-0000000000b1"
+    pending = [
+        {"record_id": _OLD, "version": 11, "record_json": json.dumps(_fields("old")),
+         "schema_name": "decision", "memory_id": None},
+        {"record_id": linked, "version": 12, "record_json": json.dumps(_fields("old")),
+         "schema_name": "decision", "memory_id": _MEMORY},
+    ]  # fmt: skip
+    # The head of the newer record, also delivered: it counts once.
+    head = pg_records.Head("decision", _KEY, _NEW, None, 21, json.dumps(_fields("new")))
+    purged = _postgres_records(monkeypatch, ch, heads=[head], pending=pending)
+
+    assert await curation._purge_kind_records("acme", _target(), [10], _head()) == 1
+    assert purged == [("acme", "team", _KEY, [_OLD], ["decision"], 0)]
+    assert {tuple(s.params["ids"]) for s in ch.statements(kind="execute")} == {(_OLD,)}
+
+
+async def test_the_record_stamps_keep_each_record_once_at_its_first_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ch = RecordingCH()
+    ch.on(
+        "argMin(record_json, version)",
+        [{"rid": _NEW, "schema": "decision", "first_version": 21, "fields": "{}"}],
+    )
+    ch.install(monkeypatch)
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    _postgres_records(
+        monkeypatch,
+        ch,
+        heads=[pg_records.Head("decision", _KEY, _NEW, None, 30, "{}")],
+        pending=[
+            {"record_id": _OLD, "version": 25, "record_json": "{}", "schema_name": "decision",
+             "memory_id": None},
+            {"record_id": _OLD, "version": 11, "record_json": "{}", "schema_name": "decision",
+             "memory_id": None},
+        ],
+    )  # fmt: skip
+    stamps = await redaction.kind_records(_IDENTITY, ["decision"])
+    assert [(s.record_id, s.first_version) for s in stamps] == [(_OLD, 11), (_NEW, 21)]
+
+
+async def test_clickhouse_alone_reads_and_purges_no_postgres_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def refused(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("a ClickHouse-only redaction reached Postgres")
+
+    for name in ("writer_heads", "pending_records", "purge_records"):
+        monkeypatch.setattr(pg_records, name, refused)
+    ch = _ch(monkeypatch)
+    assert await curation._purge_kind_records("acme", _target(), [10], _head()) == 1
+    assert [_table(s.sql) for s in ch.statements(kind="execute")] == list(_DECISION_TABLES)
 
 
 async def test_reconcile_runs_the_record_purge_of_a_recorded_redaction(
@@ -438,6 +560,7 @@ async def test_reconcile_runs_the_record_purge_of_a_recorded_redaction(
     monkeypatch.setattr(curation, "_live_link_inputs", empty)
     monkeypatch.setattr(curation.webhooks, "announce", zero)
     monkeypatch.setattr("server.memory.app.definition_review.redact_candidates", none)
+    monkeypatch.setattr("server.memory.app.link_suggestions.scrub_redacted", zero)
     monkeypatch.setattr("server.code.domain.index.repos.require_registry_read", lambda: None)
 
     entry = {"org": "acme", "memory_id": _MEMORY, "version": 10, "redaction_reason": "pii|ops"}
@@ -500,6 +623,22 @@ def _record_rows() -> list[str]:
             f"incoming_record_id) VALUES ('acme', '{ns}', 'decision', '{_KEY}', 'outcome', "
             f"'old', 'new', '{prior}', '{incoming}')"
         )
+    # Proposals: two versions of one built on the redacted record, and one each built on
+    # the head's record, in another namespace and under another key.
+    for proposal, ns, key, base, version in (
+        ("p1", "team", _KEY, _OLD, 1),
+        ("p1", "team", _KEY, _OLD, 2),
+        ("p2", "team", _KEY, _NEW, 1),
+        ("p3", "other", _KEY, _OLD, 1),
+        ("p4", "team", "decision:storage:another", _OLD, 1),
+    ):
+        out.append(
+            "INSERT INTO loom.decision_proposals (org, namespace, agent, memory_key, "
+            "proposal_id, base_record_id, record_json, said_at, doc_namespace, source_uri, "
+            f"state, version) VALUES ('acme', '{ns}', 'agent-1', '{key}', '{proposal}', "
+            f"'{base}', '{json.dumps(_fields('new'))}', '2026-12-01 00:00:00', 'docs', "
+            f"'https://example.com/{proposal}', 'pending', {version})"
+        )
     return out
 
 
@@ -510,12 +649,14 @@ async def test_the_record_read_and_each_purge_select_the_writers_records_of_the_
     schema, never another writer's, namespace's, kind's or key's, and never one a caller wrote with
     a `memory_id` (`decision.record` sets none). Each purge selects every row of the
     named record and no other row; the conflict purge takes a row that names the record
-    on either side, in this namespace only."""
+    on either side, in this namespace only, and the proposal purge every version of a
+    proposal of the key built on it."""
     tables = [
         ddl("memory_records"),
         ddl("memory_record_versions"),
         ddl("memory_record_fields"),
         ddl("memory_record_conflicts"),
+        ddl("decision_proposals"),
     ]
     ch = LocalCH(*tables, *_record_rows())
 
@@ -536,5 +677,6 @@ async def test_the_record_read_and_each_purge_select_the_writers_records_of_the_
         "loom.memory_records": 1,
         "loom.memory_record_fields": 1,
         "loom.memory_record_conflicts": 2,
+        "loom.decision_proposals": 2,
         "loom.memory_record_versions": 2,
     }

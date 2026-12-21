@@ -3,7 +3,10 @@ import type { MyNamespaceEntry } from "../api";
 import type { CodeRepoSummary } from "../api/code";
 import { cleanup, renderHook, waitFor } from "../test/rtl";
 import { sharedCodeRepos } from "./sharedReads";
-import { callerActor, repoLabel, trunkRepository, useTrunkRepository } from "./trunkRepository";
+import { useStore } from "./state";
+import { callerActor, repoLabel, trunkRepository, useTrunkRepository, useTrunkWriterReason } from "./trunkRepository";
+
+const LIMITS = "its own role, and any grant it acts within there, limit it.";
 
 vi.mock("./sharedReads", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./sharedReads")>()),
@@ -137,5 +140,25 @@ describe("callerActor", () => {
     ).toBe("process:sa:bot");
     expect(callerActor({ authenticated: false, subject: "", org: "acme", roles: [] })).toBeNull();
     expect(callerActor(null)).toBeNull();
+  });
+});
+
+describe("useTrunkWriterReason", () => {
+  afterEach(() => useStore.setState({ whoami: null, identity: null, myNamespaces: null }));
+
+  it("names a trunk's maintainer, and tells a scoped token the role it acts as there", () => {
+    const trunk = { ...entry("code-shop", "code"), status: "active" as const };
+    const signIn = (whoami: Record<string, unknown>, row: MyNamespaceEntry) =>
+      useStore.setState({
+        whoami: { authenticated: true, subject: "u@example.com", org: "acme", ...whoami },
+        identity: { org: "acme", namespace: "code-shop", agent: "loom-ui" },
+        myNamespaces: [row],
+      });
+    signIn({ roles: ["USER"] }, trunk);
+    const flat = renderHook(() => useTrunkWriterReason("code-shop", "acme/shop")).result.current;
+    expect(flat("code-shop")).toBe("Needs maintainer on acme/shop. A maintainer of it can grant that.");
+    signIn({ roles: [], ns_roles: { "code-shop": "viewer" } }, { ...trunk, role: "admin", token_role: "viewer" });
+    const scoped = renderHook(() => useTrunkWriterReason("code-shop", "acme/shop")).result.current;
+    expect(scoped("code-shop")).toBe(`Needs maintainer on acme/shop. This token acts as reader there: ${LIMITS}`);
   });
 });

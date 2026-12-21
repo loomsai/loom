@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.cli import tracker_feed as cli
+from server.knowledge.domain.discussion import DOCUMENT_MAX_BYTES
 from server.tracker.app import github_feed as app
 from server.tracker.domain import github_feed as domain
 from server.tracker.domain import linear_feed as linear_domain
@@ -22,6 +23,8 @@ from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH
 OWNER = "00000000-0000-0000-0000-000000000001"
 TARGET = "00000000-0000-0000-0000-000000000002"
 NOW = datetime(2025, 1, 2, tzinfo=UTC)
+# The head lines of `_issue()`: no labels and no author.
+HEAD = "#1 Saved\nRepository: widgets/repo\nState: open\nAuthor: unknown\nOpened: 2025-01-02"
 needs_clickhouse = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 
 
@@ -48,9 +51,16 @@ def _comment(ident, at, body, *, number=1, author="octo", edited=None):
     ) | {"is_private": 0}
 
 
-def _document(issue, comments=(), *, private=False, observed=NOW):
+def _document(issue, comments=(), *, private=False, observed=NOW, team=""):
+    """The document of a repository's issue, or of a team's with `team`."""
     return domain.document_row(
-        issue, list(comments), private=private, observed=observed, ignored=domain.Filters()
+        issue,
+        list(comments),
+        repo=team or "widgets/repo",
+        container_label="Team" if team else "Repository",
+        private=private,
+        observed=observed,
+        ignored=domain.Filters(),
     )
 
 
@@ -66,7 +76,8 @@ def test_a_document_holds_the_whole_body_and_every_comment():
     # Stored order is not time order.
     row = _document(issue, reversed(comments))
     text = row["body"]
-    assert text.startswith("Saved\nState: open. Labels: bug, ui.\n\n" + body + "\n\n")
+    head = HEAD.replace("State: open", "State: open · Labels: bug, ui")
+    assert text.startswith(head + "\n\n" + body + "\n\n")
     assert [text.index(c["body"]) for c in comments] == sorted(
         text.index(c["body"]) for c in comments
     )
@@ -74,15 +85,72 @@ def test_a_document_holds_the_whole_body_and_every_comment():
     assert row["comments_omitted"] == 0 and "not included" not in text
     assert (row["item_id"], row["number"], row["title"]) == ("widgets/repo#1", 1, "Saved")
     assert row["link"] == "https://github.com/widgets/repo/issues/1"
-    assert (row["labels"], row["state"], row["deleted"]) == (["bug", "ui"], "open", 0)
+    assert (row["labels"], row["state"], row["deleted"]) == (
+        ["repository:widgets/repo", "bug", "ui"],
+        "open",
+        0,
+    )
     assert row["created_at"] == NOW and row["updated_at"] == NOW + timedelta(minutes=200)
+
+
+def test_a_document_is_composed_by_the_shared_issue_composer():
+    issue = _issue(
+        body="Steps <!-- template prompt -->\n![Image](https://example.com/a.png)\nmore",
+        labels=[{"name": "bug"}],
+        user={"login": "ana"},
+        closed_at=NOW.isoformat(),
+        state_reason="not_planned",
+    )
+    comments = [
+        _comment(2, NOW + timedelta(minutes=1), "<!-- nothing but a prompt -->"),
+        _comment(1, NOW + timedelta(minutes=1), "first ![diagram](https://example.com/d.png)"),
+        _comment(3, NOW + timedelta(minutes=2), "fixed", author="release[bot]"),
+    ]
+    row = _document(issue, reversed(comments))
+    # Five head lines, the clean body, then each comment that holds text once clean,
+    # oldest first and, at one time, in id order.
+    assert row["body"] == (
+        "#1 Saved\nRepository: widgets/repo\nState: closed (not_planned) · Labels: bug\n"
+        "Author: ana\nOpened: 2025-01-02\n\nSteps \nmore\n\n"
+        "octo commented at 2025-01-02T00:01:00Z:\nfirst diagram\n\n"
+        "release[bot] commented at 2025-01-02T00:02:00Z:\nfixed"
+    )
+    assert row["content_sha256"] == hashlib.sha256(row["body"].encode()).hexdigest()
+    assert row["labels"] == ["repository:widgets/repo", "bug"]
+    assert (row["title"], row["state"], row["comments_omitted"]) == ("Saved", "closed", 0)
+    assert row["updated_at"] == NOW + timedelta(minutes=2)
+
+
+def test_a_team_issue_is_headed_by_its_key_and_its_team():
+    team = "6f1d3c1e-2b9a-4c47-9a2e-0d6f2f1b8a11"
+    issue = linear_domain.item_row(
+        "acme/ENG",
+        dict(
+            number=12,
+            title="Crash on start",
+            description="Body",
+            createdAt="2025-01-02T00:00:00.000Z",
+            updatedAt="2025-01-02T00:00:05.000Z",
+            state={"type": "started"},
+            team={"id": team},
+            creator={"displayName": "Ana Ruiz"},
+        ),
+        team,
+    ) | {"is_private": 1}
+    row = _document(issue, team="acme/ENG")
+    assert row["body"] == (
+        "ENG-12 Crash on start\nTeam: acme/ENG\nState: open\nAuthor: Ana Ruiz\n"
+        "Opened: 2025-01-02\n\nBody"
+    )
+    assert row["labels"] == ["repository:acme/ENG"] and row["is_private"] == 1
 
 
 def test_an_issue_with_no_comment_is_its_title_state_line_and_body():
     closed = _issue(body="Body", closed_at=NOW.isoformat(), state_reason="completed")
-    assert _document(closed)["body"] == "Saved\nState: closed (completed).\n\nBody"
+    head = HEAD.replace("State: open", "State: closed (completed)")
+    assert _document(closed)["body"] == head + "\n\nBody"
     assert _document(closed)["state"] == "closed"
-    assert _document(_issue())["body"] == "Saved\nState: open."
+    assert _document(_issue())["body"] == HEAD
 
 
 def test_over_the_bound_keeps_the_body_and_the_latest_comments_and_counts_the_rest():
@@ -95,7 +163,7 @@ def test_over_the_bound_keeps_the_body_and_the_latest_comments_and_counts_the_re
     text = row["body"]
     omitted = row["comments_omitted"]
     assert 0 < omitted < 80
-    assert len(text.encode()) <= domain.DOCUMENT_MAX_BYTES < 4_000_000
+    assert len(text.encode()) <= DOCUMENT_MAX_BYTES < 4_000_000
     assert body in text
     kept = [c for c in comments if c["body"] in text]
     # The latest comments, in time order, after the line that counts the rest.
@@ -103,9 +171,7 @@ def test_over_the_bound_keeps_the_body_and_the_latest_comments_and_counts_the_re
     assert f"\n\n{omitted} earlier comments are not included.\n\n" in text
     assert text.index("not included.") < text.index(kept[0]["body"])
     # One more comment would not fit.
-    assert len(text.encode()) + len(comments[omitted - 1]["body"].encode()) > (
-        domain.DOCUMENT_MAX_BYTES
-    )
+    assert len(text.encode()) + len(comments[omitted - 1]["body"].encode()) > (DOCUMENT_MAX_BYTES)
 
 
 def test_a_document_exactly_at_the_bound_keeps_every_comment():
@@ -114,16 +180,16 @@ def test_a_document_exactly_at_the_bound_keeps_every_comment():
         return [*full, _comment(61, NOW + timedelta(minutes=61), "z" * last)]
 
     short = len(_document(_issue(), comments(1))["body"].encode())
-    last = 1 + domain.DOCUMENT_MAX_BYTES - short
+    last = 1 + DOCUMENT_MAX_BYTES - short
     assert 1 < last < 65_536
     row = _document(_issue(), comments(last))
-    assert len(row["body"].encode()) == domain.DOCUMENT_MAX_BYTES
+    assert len(row["body"].encode()) == DOCUMENT_MAX_BYTES
     assert row["comments_omitted"] == 0 and "not included" not in row["body"]
     # One byte more, and the earliest comment gives way to the line that counts it.
     over = _document(_issue(), comments(last + 1))
     assert over["comments_omitted"] == 1
     assert "\n\n1 earlier comment is not included.\n\n" in over["body"]
-    assert len(over["body"].encode()) <= domain.DOCUMENT_MAX_BYTES
+    assert len(over["body"].encode()) <= DOCUMENT_MAX_BYTES
 
 
 def test_the_hash_changes_when_a_comment_is_edited_and_not_otherwise():
@@ -155,8 +221,14 @@ def test_a_retracted_issue_is_a_deleted_document_without_text():
         team,
     ) | {"is_private": 1}
     blank = _comment(1, NOW, "said before the trash") | {"body": "", "author": ""}
-    row = _document(issue, [blank], private=True)
-    assert (row["deleted"], row["body"], row["title"], row["labels"]) == (1, "", "", [])
+    row = _document(issue, [blank], private=True, team="acme/ENG")
+    # The row keeps no label of the issue, only the repository tag every row carries.
+    assert (row["deleted"], row["body"], row["title"], row["labels"]) == (
+        1,
+        "",
+        "",
+        ["repository:acme/ENG"],
+    )
     assert row["item_id"] == "acme/ENG#7" and row["is_private"] == 1
 
 
@@ -176,7 +248,7 @@ def test_the_tracker_views_are_unchanged():
     assert len(views) == 3
     # The contract views a tracker source reads: the documents change none of them.
     assert hashlib.sha256("\n".join(views).encode()).hexdigest() == (
-        "e25191da44ea6d41efce34a3a4bd10703de44e3c88cedad1185ba7d808ea2de5"
+        "66e58ac1b7301761d70e939899972459b7056ab09c4648d20296c7bf11c50b3f"
     )
     assert set(store.VIEWS) == {"github_issues", "github_prs", "edges", "documents"}
 
@@ -187,7 +259,7 @@ async def _fence(name, **kwargs):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", [1, 2, 3, 4])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 async def test_initialize_creates_the_table_before_the_marker(monkeypatch, version):
     events = []
     stored = {"version": version}
@@ -211,16 +283,23 @@ async def test_initialize_creates_the_table_before_the_marker(monkeypatch, versi
         return dict(org="team", owner_uuid=OWNER, schema_version=stored["version"])
 
     monkeypatch.setattr(app.store, "owner", owner)
+    rows = [{"repository": "widgets/repo", "cursors": json.dumps({"items": "x"})}]
+    monkeypatch.setattr(app.store, "repositories", AsyncMock(return_value=rows))
+    monkeypatch.setattr(
+        app.store, "put_repository", AsyncMock(side_effect=lambda ch, row: events.append(row))
+    )
     await app.initialize(ch, "team", OWNER)
     table = events.index("CREATE TABLE IF NOT EXISTS feed_documents")
     view = next(i for i, e in enumerate(events) if str(e).startswith("CREATE VIEW IF NOT EXISTS d"))
-    # A cut upgrade leaves the older marker, so the next init repeats it.
-    assert table < view < events.index(5) == len(events) - 1
-    assert app.SCHEMA_VERSION == 5 and stored["version"] == 5
+    # Every repository's rebuild starts again before the marker: a cut upgrade leaves the
+    # older marker, so the next init repeats both.
+    restarted = rows[0] | {"cursors": json.dumps({"documents": 0, "items": "x"})}
+    assert table < view < events.index(restarted) < events.index(7) == len(events) - 1
+    assert app.SCHEMA_VERSION == 7 and stored["version"] == 7
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("build,record", [(4, 5), (3, 4)])
+@pytest.mark.parametrize("build,record", [(5, 6), (4, 5), (3, 4)])
 async def test_a_record_ahead_of_the_binary_is_refused(monkeypatch, build, record):
     monkeypatch.setattr(app, "SCHEMA_VERSION", build)
     monkeypatch.setattr(
@@ -622,7 +701,7 @@ async def test_a_pull_request_is_not_a_document(local):
     rows = await local.query_all(VIEW)
     assert [row["item_id"] for row in rows] == ["widgets/repo#1"]
     assert rows[0]["body"] == (
-        "Saved\nState: open.\n\nBody\n\nocto commented at 2025-01-02T00:00:00Z:\non the issue"
+        HEAD + "\n\nBody\n\nocto commented at 2025-01-02T00:00:00Z:\non the issue"
     )
     assert rows[0]["link"] == "https://github.com/widgets/repo/issues/1"
     stored = await local.query_all(
@@ -668,7 +747,10 @@ async def test_the_view_serves_labels_and_state_as_tags_and_the_version_as_chang
     await local.insert("feed_issues", [labelled | IDENTITY, _issue(2) | IDENTITY])
     await _compose(local, [1, 2])
     first = await local.query_all(VIEW)
-    assert [row["tags"] for row in first] == [["bug", "ui", "state:closed"], ["state:open"]]
+    assert [row["tags"] for row in first] == [
+        ["repository:widgets/repo", "bug", "ui", "state:closed"],
+        ["repository:widgets/repo", "state:open"],
+    ]
     versions = await local.query_all(
         "SELECT item_id, version FROM feed_documents FINAL ORDER BY item_id"
     )

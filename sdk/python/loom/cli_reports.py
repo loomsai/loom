@@ -1,5 +1,6 @@
 """`loom reports`: list a namespace's reports on memories and documents, read one, file
-one, and take, release, resolve, dismiss or reopen one.
+one, ask to remove a meeting, a thread or your words in it, and take, release, resolve,
+dismiss or reopen one.
 
   loom reports list --namespace team
   loom reports list --namespace team --state open --state taken --mine
@@ -20,14 +21,20 @@ one, and take, release, resolve, dismiss or reopen one.
   loom reports file --namespace team --kind outdated --target-kind document \\
       --target-key <source_uri> --problem @problem.txt target_doc_id=<doc_id>
   loom reports file --namespace team --kind missing --problem "Nothing says how refunds work."
+  loom reports request-removal --namespace team --document <address_or_link> \\
+      --remove my_words --note "Please take out what I said about the merger."
+  loom reports resolve <report_id> --namespace team --removal rule_added --removal-ref r_12
 
 A report says that a memory or a document is incorrect or outdated, or that knowledge
-is missing. It never edits what it is about: an admin of the namespace settles it.
+is missing; a removal request asks to remove a meeting transcript, a chat thread or a
+decision from one, or the requester's words in it. Neither edits what it is about: an
+admin of the namespace settles it.
 
-`list` and `show` need the viewer role: an admin of the namespace lists and reads every
-report, anyone else the reports they filed. `file` and `evidence` need the writer role,
-and `evidence` adds to a report its caller filed. `take`, `release`, `ask-evidence`,
-`resolve`, `dismiss` and `reopen` need the admin role and are audited.
+`list`, `show` and `request-removal` need the viewer role: an admin of the namespace
+lists and reads every report, anyone else the reports they filed. `file` and `evidence`
+need the writer role, and `evidence` adds to a report its caller filed. `take`,
+`release`, `ask-evidence`, `resolve`, `dismiss` and `reopen` need the admin role and are
+audited, as `request-removal` is.
 
 `list` prints one line a report, as `knowledge.reports.list` lists them: its id, its
 state, its kind, what it is about (`memory <key>@<version>`, `document <address>@<revision>`,
@@ -53,6 +60,21 @@ missing knowledge what holds the knowledge now (`--resolution-kind`, `--resoluti
 report between the read and the write, nothing is written and the command says: the
 report changed after it was read.
 
+A removal request is resolved with what was done (`--removal`), never a revision:
+`excluded` (out of search and agents, restorable), `deleted_for_good` (a document rule,
+`--removal-ref` its optional rule id), `rule_added` (a meeting or thread rule,
+`--removal-ref` its rule id) or `speaker_erasure` (`--removal-ref` the erasure id). Until
+Loom has removed the item, or the erasure finished, the request stays taken and the
+command says so. `dismiss` on a removal request declines it: the requester reads the
+reason.
+
+`request-removal` asks the namespace's admins to remove a meeting transcript or a chat
+thread (`--document`, its address or a Slack or Drive link to it) or a decision from one
+(`--memory-id`): the item (`--remove item`) or your words in it (`--remove my_words`).
+The request reaches them with your name and email; `show` says what they did. Asking
+again answers the same request; a declined one opens again. `--note @file` reads the
+note from a file and `--note @-` from standard input.
+
 `evidence` adds references to a report: `--run <run_id>`, or `--ref` with a reference as
 the op takes it (`gap:<id>`, `reflection:<id>`, `run:<id>`, `schema_check:<result id>`).
 
@@ -71,8 +93,9 @@ standard input, so a problem that begins with `@` goes in a file. Standard input
 `--json` prints the operation's answer; for an action, the write's.
 
 Exit 0 when a listing was printed, also an empty one, when a report was printed and when
-a write was made. Exit 1 when no report you can read has the id, when the report changed
-after it was read, and when the server refused the call or the call failed. Exit 2 for a
+a write was made. Exit 1 when no report you can read has the id, when no item you can
+read is the one a removal request names, when the report changed after it was read, and
+when the server refused the call or the call failed. Exit 2 for a
 usage error, before any request.
 
 `loom report`, without the `s`, is another command: it prints the environment for a bug
@@ -92,16 +115,25 @@ from loom import cli_fields, cli_output
 from loom.cli_curator import _line, _plural, _session_options
 from loom.cli_docs import docs_session
 from loom.cli_proposals import _age
-from loom.errors import PreconditionFailed
+from loom.errors import NotFound, PreconditionFailed
 
 LIST_OP = "knowledge.reports.list"
 GET_OP = "knowledge.reports.get"
 UPDATE_OP = "knowledge.reports.update"
 EVIDENCE_OP = "knowledge.reports.evidence"
 SUBMIT_OP = "knowledge.reports.submit"
+REQUEST_REMOVAL_OP = "knowledge.reports.request_removal"
 
 STATES = ("open", "taken", "needs_evidence", "resolved", "dismissed")
-KINDS = ("missing", "incorrect", "outdated")
+KINDS = ("missing", "incorrect", "outdated", "remove")
+# The kinds `file` files: a removal request is asked with `request-removal`.
+FILE_KINDS = ("missing", "incorrect", "outdated")
+REMOVE_WHAT = ("item", "my_words")
+# What resolves a removal request; `dismiss` declines one.
+REMOVALS = ("excluded", "deleted_for_good", "rule_added", "speaker_erasure")
+# The removals that name what they did by `--removal-ref`, and the one that takes none.
+_REF_REQUIRED = ("rule_added", "speaker_erasure")
+_NO_REF = "excluded"
 TARGET_KINDS = ("memory", "document")
 RESOLUTION_KINDS = ("memory", "shared", "document")
 # The subcommand that moves a report, and the action the op takes for it.
@@ -125,6 +157,13 @@ _ACTION_HELP = {
 }
 _WITHHELD_DOCUMENT = "a document not named to you"
 _NOT_FOUND = "no report you can read has this id"
+_NO_ITEM = "no meeting, thread or decision you can read has this address or id"
+# The line a removal request resolved with a removal answered `taken` with.
+_TAKEN_UNTIL = {
+    "speaker_erasure": "the erasure resolves it when it finishes",
+    "rule_added": "it resolves when Loom has removed the item",
+    "deleted_for_good": "it resolves when Loom has removed the item",
+}
 
 
 def _subcommand(actions: Any, name: str, help: str) -> argparse.ArgumentParser:
@@ -155,7 +194,10 @@ def _list_parser(actions: Any) -> None:
         help="list only the reports in this state (repeatable; default: every state)",
     )
     p.add_argument(
-        "--kind", action="append", choices=KINDS, help="list only the reports of this kind"
+        "--kind",
+        action="append",
+        choices=KINDS,
+        help="list only the reports of this kind (remove: the removal requests)",
     )
     p.add_argument("--mine", action="store_true", help="list only the reports assigned to you")
     p.add_argument("--filed-by-me", action="store_true", help="list only the reports you filed")
@@ -199,6 +241,17 @@ def _resolve_parser(actions: Any) -> None:
         "--resolution-agent", metavar="AGENT", help="for a memory: the agent it is stored under"
     )
     p.add_argument("--related", action="append", metavar="ID", help="a report to link (repeatable)")
+    p.add_argument(
+        "--removal",
+        choices=REMOVALS,
+        help="for a removal request: what was done, in place of a revision",
+    )
+    p.add_argument(
+        "--removal-ref",
+        metavar="REF",
+        help="with --removal: the rule id (rule_added, optional for deleted_for_good) or the"
+        " erasure id (speaker_erasure)",
+    )
 
 
 def _evidence_parser(actions: Any) -> None:
@@ -219,7 +272,7 @@ def _evidence_parser(actions: Any) -> None:
 def _file_parser(actions: Any) -> None:
     p = _subcommand(actions, "file", "file a report on a memory, a document or missing knowledge")
     p.set_defaults(tokens_op=SUBMIT_OP)
-    p.add_argument("--kind", required=True, choices=KINDS, help="what is wrong")
+    p.add_argument("--kind", required=True, choices=FILE_KINDS, help="what is wrong")
     p.add_argument(
         "--target-kind",
         choices=TARGET_KINDS,
@@ -235,10 +288,37 @@ def _file_parser(actions: Any) -> None:
     p.add_argument("--suggest", metavar="TEXT", help="the correction you suggest")
 
 
+def _request_removal_parser(actions: Any) -> None:
+    p = _subcommand(
+        actions,
+        "request-removal",
+        "ask the namespace's admins to remove a meeting, a thread or your words in it",
+    )
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument(
+        "--document",
+        metavar="ADDRESS_OR_LINK",
+        help="the transcript's or thread's address, or a Slack or Drive link to it",
+    )
+    target.add_argument("--memory-id", metavar="ID", help="a decision from a meeting or thread")
+    p.add_argument(
+        "--remove",
+        required=True,
+        choices=REMOVE_WHAT,
+        help="item: the meeting or thread itself; my_words: your words in it",
+    )
+    p.add_argument(
+        "--note",
+        metavar="TEXT",
+        help="a note for the admins; @file reads it from a file, @- from standard input",
+    )
+
+
 def add_parser(sub: Any) -> None:
     p = sub.add_parser(
         "reports",
-        help="list a namespace's reports on memories and documents, read, file and settle one",
+        help="list a namespace's reports on memories and documents, read, file and settle one,"
+        " and ask to remove a meeting or thread",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -252,6 +332,7 @@ def add_parser(sub: Any) -> None:
             _action_parser(actions, name)
     _evidence_parser(actions)
     _file_parser(actions)
+    _request_removal_parser(actions)
 
 
 def _given(fields: Mapping[str, Any]) -> dict[str, Any]:
@@ -399,9 +480,60 @@ def _search(search: Mapping[str, Any]) -> str:
     return ", ".join(cells)
 
 
+def _discussion(report: Mapping[str, Any]) -> str:
+    """What a removal request's item is: a Slack address names a thread, any other
+    address a meeting; a decision whose document is not named to the caller says both."""
+    address = (
+        report.get("target_key")
+        if report.get("target_kind") == "document"
+        else report.get("cited_document")
+    )
+    if not address:
+        return "the meeting or thread"
+    return "the thread" if str(address).startswith("slack://") else "the meeting"
+
+
+def _removal_action(report: Mapping[str, Any]) -> str:
+    """What was done about a removal request, as its requester reads it: done once the
+    report is resolved, being removed while it is taken."""
+    action = report.get("resolution_action")
+    if not isinstance(action, Mapping) or not action.get("kind"):
+        return ""
+    kind, ref = action["kind"], str(action.get("ref") or "")
+    done = report.get("state") == "resolved"
+    if kind == "declined":
+        return f"Declined: {action.get('reason') or ''}"
+    if kind == "excluded":
+        return "Done: out of search and agents (excluded, restorable)" if done else ""
+    if kind == "speaker_erasure":
+        return f"Done: removed by erasure {ref}" if done else f"Being removed by erasure {ref}"
+    if kind == "rule_added":
+        return f"Done: rule added {ref}" if done else f"Being removed (rule {ref})"
+    return "Done: deleted for good" if done else "Being removed (deleted for good)"
+
+
+def _removal(report: Mapping[str, Any]) -> list[str]:
+    """A removal request's lines: what it asks to remove, what was done, and the
+    requester's email and the decision's document, which only admins are served."""
+    if report.get("kind") != "remove":
+        return []
+    asked = "my words" if report.get("remove_what") == "my_words" else _discussion(report)
+    lines = [_field("asks to remove", asked)]
+    action = _removal_action(report)
+    if action:
+        lines.append(_field("action", action))
+    if report.get("requester_email"):
+        lines.append(_field("requester email", report["requester_email"]))
+    if report.get("cited_document"):
+        lines.append(_field("cited document", report["cited_document"]))
+    return lines
+
+
 def _words(report: Mapping[str, Any]) -> list[str]:
     """The problem and the suggested correction; a line in their place when the server
-    withheld them."""
+    withheld them. A removal request holds a note, which its requester may leave out."""
+    if report.get("kind") == "remove":
+        return _block("note", report["problem"]) if report.get("problem") else []
     lines = _block("problem", report.get("problem") or "")
     if not report.get("problem"):
         lines.append("    not shown: you cannot read the reported item as it was reported")
@@ -427,6 +559,7 @@ def render_show(report: Mapping[str, Any]) -> str:
     ]
     if report.get("run_id"):
         lines.append(_field("run", report["run_id"]))
+    lines += _removal(report)
     lines += _words(report)
     if report.get("evidence"):
         lines += ["  evidence", *(f"    {_line(ref)}" for ref in report["evidence"])]
@@ -505,7 +638,18 @@ def _show(args: argparse.Namespace, base_url: str | None) -> int:
     return _print(args, answer, render_show(report))
 
 
-def _update(args: argparse.Namespace, version: int) -> dict[str, Any]:
+def _resolution_action(args: argparse.Namespace, report: Mapping[str, Any]) -> Any:
+    """What `resolve --removal` names, and the decline `dismiss` sends for a removal
+    request: its requester reads the reason as the action's. None otherwise."""
+    removal = getattr(args, "removal", None)
+    if removal:
+        return _given({"kind": removal, "ref": args.removal_ref})
+    if args.action == "dismiss" and report.get("kind") == "remove":
+        return {"kind": "declined", "reason": args.reason}
+    return None
+
+
+def _update(args: argparse.Namespace, report: Mapping[str, Any], version: int) -> dict[str, Any]:
     """The update one action sends: the action under the version read, and what its
     flags name."""
     resolves = {
@@ -513,6 +657,7 @@ def _update(args: argparse.Namespace, version: int) -> dict[str, Any]:
         "resolution_kind": getattr(args, "resolution_kind", None),
         "resolution_key": getattr(args, "resolution_key", None),
         "resolution_agent": getattr(args, "resolution_agent", None),
+        "resolution_action": _resolution_action(args, report),
         "related": getattr(args, "related", None),
     }
     body = {
@@ -522,6 +667,21 @@ def _update(args: argparse.Namespace, version: int) -> dict[str, Any]:
         "reason": args.reason,
     }
     return _given({**body, **resolves})
+
+
+def _removal_usage(args: argparse.Namespace) -> str:
+    """Why `resolve` flags cannot go together, or '': a removal resolves with no revision,
+    `rule_added` and `speaker_erasure` name what did it, and `excluded` names nothing."""
+    removal = getattr(args, "removal", None)
+    if not removal:
+        return "--removal-ref goes with --removal" if getattr(args, "removal_ref", None) else ""
+    if args.revision or args.resolution_kind or args.resolution_key or args.resolution_agent:
+        return "--removal is not given with --revision or --resolution-kind"
+    if removal in _REF_REQUIRED and not args.removal_ref:
+        return f"--removal {removal} needs --removal-ref"
+    if removal == _NO_REF and args.removal_ref:
+        return f"--removal {_NO_REF} takes no --removal-ref: the server knows the item"
+    return ""
 
 
 async def _read_then_update(
@@ -540,7 +700,7 @@ async def _read_then_update(
             # Without a version the server would apply the update to any state.
             raise ValueError("the report read holds no version; nothing was written")
         try:
-            answer: dict[str, Any] = await agent.call(UPDATE_OP, _update(args, version))
+            answer: dict[str, Any] = await agent.call(UPDATE_OP, _update(args, report, version))
         except PreconditionFailed as e:
             # On this op the code has one cause: the version check.
             if e.code != PreconditionFailed.code:
@@ -550,6 +710,10 @@ async def _read_then_update(
 
 
 def _act(args: argparse.Namespace, base_url: str | None) -> int:
+    usage = _removal_usage(args)
+    if usage:
+        print(f"loom reports {args.action}: {usage}", file=sys.stderr)
+        return 2
     report, answer = asyncio.run(_read_then_update(args, base_url))
     if report is None:
         return _missing(args)
@@ -565,6 +729,10 @@ def _act(args: argparse.Namespace, base_url: str | None) -> int:
         return 1
     holder = f", assigned to {_line(report['assignee'])}" if report.get("assignee") else ""
     was = f"(was {_line(report.get('state') or '-')}{holder})"
+    until = _TAKEN_UNTIL.get(getattr(args, "removal", None) or "")
+    if until and answer.get("state") == "taken":
+        # Taken, not resolved: Loom has not removed the item yet, or the erasure runs.
+        return _print(args, answer, f"taken ({until}): {_line(answer.get('report_id'))} {was}")
     return _print(args, answer, f"{_state_line(answer)} {was}")
 
 
@@ -590,11 +758,34 @@ def _file(args: argparse.Namespace, base_url: str | None) -> int:
     return _print(args, answer, _state_line(answer))
 
 
+def _request_removal(args: argparse.Namespace, base_url: str | None) -> int:
+    target = {"source_uri": args.document} if args.document else {"memory_id": args.memory_id}
+    body = {**_scope(args), "target": target, "remove_what": args.remove}
+    if args.note is not None:
+        # Typed as a field token is: `@file` and `@-` read the text.
+        body |= cli_fields.build_body(REQUEST_REMOVAL_OP, [f"note={args.note}"])
+    try:
+        answer = _call(args, base_url, REQUEST_REMOVAL_OP, body)
+    except NotFound:
+        # The op answers an item the caller may not read as it answers a missing one.
+        print(f"loom reports {args.action}: {_NO_ITEM}", file=sys.stderr)
+        return 1
+    show = ["loom", "reports", "show", str(answer.get("report_id") or "")]
+    show += cli_output.option("--namespace", args.namespace)
+    command = cli_output.printed_command(show, cli_output.session_words(args))
+    text = (
+        f"{_state_line(answer)}\nYour request goes to this namespace's admins with your name"
+        f" and email. See what they do with: {command}"
+    )
+    return _print(args, answer, text)
+
+
 _RUNNERS: Mapping[str, Callable[[argparse.Namespace, str | None], int]] = {
     "list": _list,
     "show": _show,
     "evidence": _evidence,
     "file": _file,
+    "request-removal": _request_removal,
 }
 
 

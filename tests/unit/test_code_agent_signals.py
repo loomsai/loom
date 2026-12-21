@@ -212,7 +212,7 @@ async def test_pr_history_syncs_anonymously_without_token(monkeypatch: pytest.Mo
             return ""
 
     res = w.CodePrHistoryResult()
-    await w._sync_repo(CFG, _R(), res)
+    await w._sync_repo(CFG, _R(), res, w.KeepOut(CFG, w.WORKER_ACTOR))
     assert seen["token"] == ""  # went to GitHub anonymously instead of no-op
     assert res.note != "no token"
 

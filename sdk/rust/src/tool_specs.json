@@ -1,0 +1,149 @@
+[
+  {
+    "name": "loom_remember",
+    "description": "Store one fact about the user or the task under a stable key for later recall within the client's configured reader scope. Use a stable scoped key; the same key updates the fact. Read the receipt: noop or merged_into_key means no new row; conflicts need resolution.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "memory_key": {
+          "type": "string",
+          "description": "Stable identifier, e.g. seat_preference"
+        },
+        "value": {
+          "type": "string",
+          "description": "The fact, one or two sentences, in the third person"
+        },
+        "memory_type": {
+          "type": "string",
+          "description": "semantic (default): a fact; preference: what the user likes; procedural: how to do something",
+          "enum": ["semantic", "preference", "procedural"]
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Repository-relative files this fact concerns; [] clears references. A file reference alone does not prove a resolved code link."
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Classification and repository tags for this fact."
+        },
+        "source_resource_id": {
+          "type": "string",
+          "description": "Supporting source path, document identifier or URL."
+        }
+      },
+      "required": ["memory_key", "value"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "loom_recall",
+    "description": "Search stored memories by meaning. Returns the closest facts with a similarity score; call before answering anything the user may have told you earlier. A result too long to return leaves out its lowest-ranked memories and counts them in omitted. Respect abstention, below_threshold, code_state and provenance; verified requires attestation. retrieval_risk and retrieval_confidence apply only to non-governed hits. A memory with stage undecided was put forward and never decided: ask the user before acting on it. A memory with an event names as unfinished a PR or issue that has since merged or closed: ask the user before relying on it, and never change one whose event.writer is set.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "What you want to know, as a question or phrase"
+        },
+        "top_k": {
+          "type": "integer",
+          "description": "How many facts to return (default 5)",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "required": ["query"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "loom_ask",
+    "description": "Ask the memory store a question and get a grounded answer with the memory keys it cites, or an abstention when the memories do not say. Prefer it over loom_recall when you need an answer, not raw facts.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "The question"
+        }
+      },
+      "required": ["query"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "loom_offload",
+    "description": "Park a large piece of text (a log, a page, a file) outside the conversation and get back a one-line pointer to keep instead. Use for anything over a few hundred lines you may need again.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string",
+          "description": "The text to park"
+        },
+        "summary": {
+          "type": "string",
+          "description": "One line saying what it is"
+        },
+        "blob_key": {
+          "type": "string",
+          "description": "Optional stable key; omit to address by content"
+        }
+      },
+      "required": ["content", "summary"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "loom_read_parked",
+    "description": "Read a parked text back: the lines matching a regex, or a character range. Page with offset until next_offset is -1.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "blob_key": {
+          "type": "string",
+          "description": "The key from the pointer"
+        },
+        "pattern": {
+          "type": "string",
+          "description": "Regex; only matching lines are returned"
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Character offset without pattern; with pattern, how many matching lines to skip",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum characters to return (default 4000, at most 64000)",
+          "minimum": 1,
+          "maximum": 64000,
+          "default": 4000
+        }
+      },
+      "required": ["blob_key"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "loom_note",
+    "description": "Append a line to the working notes that are loaded at the start of every turn: the current plan, an open question, a decision taken.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "addition": {
+          "type": "string",
+          "description": "The line to add"
+        }
+      },
+      "required": ["addition"],
+      "additionalProperties": false
+    }
+  }
+]

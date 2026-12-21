@@ -171,7 +171,7 @@ describe("Library sources", () => {
       collections: [{ namespace: "col-plans", parent: "", personal: false, role, description: "", title: "Plans" }],
       next_cursor: null,
     });
-    history.replaceState(null, "", "/library?collection=col-plans");
+    history.replaceState(null, "", "/documents?collection=col-plans");
     // The header namespace's role is the opposite, so only the collection's can decide.
     show(add ? "viewer" : "admin");
     await openSources();
@@ -192,7 +192,7 @@ describe("Library sources", () => {
       ],
       next_cursor: null,
     });
-    history.replaceState(null, "", "/library?collection=col-plans");
+    history.replaceState(null, "", "/documents?collection=col-plans");
     show("admin");
     useStore.setState({ whoami: { ...whoami, roles: ["ADMIN"] } });
     await waitFor(() =>
@@ -290,7 +290,7 @@ describe("Library sources", () => {
       ],
       next_cursor: null,
     });
-    history.replaceState(null, "", "/library?collection=col-me-1");
+    history.replaceState(null, "", "/documents?collection=col-me-1");
     show("admin");
     await waitFor(() => expect(api.listKnowledge.mock.calls.at(-1)?.[0]).toMatchObject({ namespace: "col-me-1" }));
     expect(sources.listKnowledgeSources).not.toHaveBeenCalled();
@@ -305,7 +305,7 @@ describe("Library sources", () => {
       ],
       next_cursor: null,
     });
-    history.replaceState(null, "", "/library?collection=col-me-1");
+    history.replaceState(null, "", "/documents?collection=col-me-1");
     show("admin");
     const add = await screen.findByRole("button", { name: "Add a source" });
     expect(add.closest("[data-page-header]")).not.toBeNull();
@@ -384,7 +384,7 @@ describe("Library sources", () => {
       within(menu)
         .getAllByRole("menuitem")
         .map((m) => m.textContent),
-    ).toEqual(["Check", "Edit items", "Sync now", "Push notifications", "Privacy and retention…", "Retire"]);
+    ).toEqual(["Check", "Edit items", "Sync now", "Push notifications", "Rate…", "Privacy and retention…", "Retire"]);
   });
 
   it("keeps the list closed, counted on its button, until it is pressed, and closes again", async () => {
@@ -396,8 +396,8 @@ describe("Library sources", () => {
     await user.click(button);
     expect(button).toHaveAttribute("aria-expanded", "true");
     expect(await screen.findByText("team-notes")).toBeInTheDocument();
-    // The heading takes the focus, so the list is next in the tab order.
-    expect(screen.getByRole("heading", { name: "Sources" })).toHaveFocus();
+    // The toggle keeps the focus, so a second press closes what the first opened.
+    expect(button).toHaveFocus();
     await user.click(button);
     expect(button).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("team-notes")).toBeNull();
@@ -489,7 +489,7 @@ describe("Library sources: a source's documents and exclusions", () => {
     const dialog = await screen.findByRole("dialog", { name: "handbook" });
     await user.click(await within(dialog).findByRole("button", { name: "Show its documents" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "handbook" })).toBeNull());
-    const search = screen.getByLabelText("Search library");
+    const search = screen.getByLabelText("Search documents");
     await waitFor(() => expect(search).toHaveValue("tag:source:handbook"));
     await waitFor(() => expect(search).toHaveFocus());
     await waitFor(() =>
@@ -520,9 +520,12 @@ describe("Library sources: a source's documents and exclusions", () => {
     api.listKnowledge.mockResolvedValue({ rows: [], next_cursor: null } as never);
     await user.click(within(confirm).getByRole("button", { name: "Exclude" }));
     await waitFor(() => expect(sources.excludeFromSource).toHaveBeenCalledTimes(1));
-    expect(sources.excludeFromSource).toHaveBeenCalledWith({ org: "acme", namespace: "team" }, "team-notes", {
-      add: [COPY.source_uri],
-    });
+    expect(sources.excludeFromSource).toHaveBeenCalledWith(
+      { org: "acme", namespace: "team" },
+      "team-notes",
+      { add: [COPY.source_uri] },
+      null,
+    );
     await waitFor(() => expect(api.listKnowledge.mock.calls.length).toBe(reads + 1));
     await waitFor(() => expect(listedRow()).toBeNull());
     // The details stay open and keep the focus: on the heading of the list the row moved to.

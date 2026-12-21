@@ -15,7 +15,7 @@ import { humanizeError } from "../lib/errorWords";
 import { invitedNamespace } from "../lib/inviteLink";
 import type { GateReason } from "../lib/state";
 import { Alert } from "../components/ui";
-import { DOCS_QUICKSTART_URL, DOCS_TOKENS_URL } from "../lib/docsLinks";
+import { docsUrl } from "../lib/docsLinks";
 import { LoomBrand } from "../layout/LoomBrand";
 
 interface TokenGateProps {
@@ -213,7 +213,8 @@ function PasswordGate({ onLogin, reason = null }: TokenGateProps) {
   // Sign-in fields
   const [signinIdent, setSigninIdent] = useState("");
   const [signinPassword, setSigninPassword] = useState("");
-  const [signinOrg, setSigninOrg] = useState("");
+  // A link may name the org (the page an org's owner claim ends on does).
+  const [signinOrg, setSigninOrg] = useState(() => new URLSearchParams(window.location.search).get("org") ?? "");
   // An org host names its own org; elsewhere a sign-in names one, or the default org.
   const onOrgHost = Boolean(window.__LOOM_HOST_ORG);
   // Sign-up fields
@@ -452,10 +453,10 @@ function PasswordGate({ onLogin, reason = null }: TokenGateProps) {
           set <code>LOOM_AUTH_REQUIRED=false</code> for a single-user install.
         </p>
         <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
-          <ExternalLink href={DOCS_QUICKSTART_URL} size="sm">
+          <ExternalLink href={docsUrl("getting-started/quickstart.md")} size="sm">
             Quickstart
           </ExternalLink>
-          <ExternalLink href={DOCS_TOKENS_URL} size="sm">
+          <ExternalLink href={docsUrl("guides/tokens-and-grants.md")} size="sm">
             Tokens and grants
           </ExternalLink>
         </div>

@@ -85,6 +85,7 @@ const MEMORY = [
   "conflicts.list",
   "memory.for_file",
   "memory.set_from_messages",
+  "memory.suggestions",
   "memory.user_corrections.list",
   "namespace.audit",
   "namespace.get",

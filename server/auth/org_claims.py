@@ -19,19 +19,21 @@ import logging
 import time
 from datetime import UTC, datetime
 from typing import Any, Protocol
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
 from server.auth import local_orgs, tenancy
 from server.auth.attempts import Attempts, address_key, client_address
-from server.core import org_admins, org_names, write_deadline
+from server.core import org_admins, org_names, pg, pg_registry, write_deadline
 from server.core.errors import (
     ORG_REFUSED,
     BackendUnavailableError,
     LoomServerError,
     WrongCellError,
 )
+from server.core.naming import sent_name_refusal
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -352,7 +354,9 @@ async def _checked(form: dict[str, str], address: str) -> org_admins.Claimable |
     if await _failed_by_address.blocked(address):
         return _page("<h2>Too many tries from here</h2><p>Try again in 15 minutes.</p>", 429)
     org, claim, email = (form.get(k, "").strip() for k in ("org", "claim", "email"))
-    found = await org_directory().claimable(org) if org else None
+    # An org name past the bound a call may send is no org's: the directory is not asked.
+    named = bool(org) and not sent_name_refusal("org", org)
+    found = await org_directory().claimable(org) if named else None
     claim_email = email if found is not None and found.binds_email else ""
     if found is None or not found.admits(claim, claim_email):
         await _failed_by_address.record(address)
@@ -478,6 +482,8 @@ async def _account_exists(org: str, namespace: str) -> bool:
     from server.auth import jit
     from server.core.ch import get_client, sequential_reads
 
+    if pg.enabled():
+        return await pg_registry.exists(org, namespace) or await jit.holds_state(org, namespace)
     with sequential_reads():
         row = await get_client().query_one(
             "SELECT 1 AS x FROM loom.namespaces FINAL "
@@ -542,6 +548,7 @@ async def _redeem_new_account(
         return _refusal(e)
 
 
+@pg_registry.landing()
 async def _redeem(
     found: org_admins.Claimable,
     claim: str,
@@ -647,7 +654,13 @@ async def _claimed_by(org: str, subject: str, *, password: bool) -> Response:
         subject={"org": org, "namespace": subject},
     )
     if password:
-        done = "<p>Sign in at this address with your account name or email and your password.</p>"
+        # The sign-in names the default org unless told: the link names this one.
+        shown = html.escape(org)
+        done = (
+            f'<p><a href="/?org={html.escape(quote(org, safe=""))}">Sign in to {shown}</a> with '
+            "your account name or email and your password. The link fills in the Org field of "
+            "the sign-in.</p>"
+        )
     else:
         done = '<p><a href="/me?sign_in=sso">Sign in</a> with your identity provider.</p>'
     return _page(f"<h2>Org {html.escape(org)} is yours</h2>{done}")
@@ -735,7 +748,7 @@ async def _redeem_for_email(
             )
         # The checks a sign-in makes: an offboarded person's account can still be active,
         # and a subject that cannot sign in gets no org admin row either.
-        if await subjects_revoked([subject], issued_at=int(time.time())) or (
+        if await subjects_revoked([subject], issued_at=int(time.time()), org=org) or (
             await scim.refuses_subject(subject, org=org, verified_email=ident)
         ):
             return _page(

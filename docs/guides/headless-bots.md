@@ -443,7 +443,8 @@ async with Agent(org="acme", namespace="agent-nightly-triage", agent="nightly-tr
 `api_key=`, `LOOM_API_KEY`, then `~/.loom/token`. Other entry points:
 
 - `agent.tools()` hands a model Loom's verbs (`loom_remember`, `loom_recall`, `loom_ask`,
-  `loom_offload`, `loom_fetch`, `loom_note`) as tool definitions with one `execute()`.
+  `loom_offload`, `loom_read_parked`, `loom_note`) as tool definitions with one
+  `execute()`.
 - `agent.session(id)` is the unit an agent framework holds: resume, append, flush, close.
 - A LangGraph graph passes `LoomStore` (`loom.integrations.langgraph`) to
   `compile(store=...)`; a Strands agent uses `LoomMemoryStore` (`loom.integrations.strands`).

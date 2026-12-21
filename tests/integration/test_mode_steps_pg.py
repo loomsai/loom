@@ -2,7 +2,8 @@
 a database of the test's own (LOOM_PG_DSN): a step copies once, two processes booting
 together copy once, a copy stopped after a page resumes at the next with its record
 holding the last committed key, a passed record keeps no cursor, and the CLI refuses a
-saga until every step has passed (server/core/mode_steps.py, server/cli/_ch.py)."""
+saga until every step has passed and the copies of the conversation threads and the saved
+messages have ended (server/core/mode_steps.py, server/cli/_ch.py)."""
 
 from __future__ import annotations
 
@@ -158,6 +159,36 @@ async def test_a_cli_saga_waits_for_every_step(dsn: str, monkeypatch: pytest.Mon
     await pg.execute("DROP TABLE loom.mode_step_passes")
     assert await mode_steps.open_steps([STEP]) == [STEP]
     with pytest.raises(_ch.ModeStepsOpen, match=STEP):
+        await _ch.check_mode_steps()
+
+
+async def test_a_cli_saga_waits_for_the_thread_copy(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.knowledge.app import threads_boot
+
+    monkeypatch.setattr(boot, "MODE_STEPS", {})
+    await _ch.check_mode_steps()  # the database records the copy ended
+    await pg.execute("UPDATE loom.threads_backfill SET copied_through = NULL")
+    with pytest.raises(_ch.ModeStepsOpen, match=threads_boot.STEP):
+        await _ch.check_mode_steps()
+    await pg.execute("DELETE FROM loom.threads_backfill")  # no walk has started
+    with pytest.raises(_ch.ModeStepsOpen, match=threads_boot.STEP):
+        await _ch.check_mode_steps()
+
+
+async def test_a_cli_saga_waits_for_the_saved_message_copy(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.knowledge.app import saved_boot
+
+    monkeypatch.setattr(boot, "MODE_STEPS", {})
+    await _ch.check_mode_steps()  # the database records the copy ended
+    await pg.execute("UPDATE loom.saved_states_backfill SET copied_through = NULL")
+    with pytest.raises(_ch.ModeStepsOpen, match=saved_boot.STEP):
+        await _ch.check_mode_steps()
+    await pg.execute("DELETE FROM loom.saved_states_backfill")  # no walk has started
+    with pytest.raises(_ch.ModeStepsOpen, match=saved_boot.STEP):
         await _ch.check_mode_steps()
 
 

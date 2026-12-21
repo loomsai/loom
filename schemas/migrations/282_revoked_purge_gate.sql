@@ -1,0 +1,5 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- knows the removal cause `credential_revoked` (`REVOKED_PURGE_MIGRATION` in
+-- server/knowledge/domain/sources.py). The sync of a Slack source whose token stays
+-- revoked removes its copies with that cause only once every live process runs this
+-- version (`machines.fleet_at`): an older build's `knowledge.restore` cannot answer it.

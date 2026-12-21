@@ -17,7 +17,7 @@ from server.code.app import anchor_follow
 from server.code.app import memory_links as code
 from server.code.app.anchor_reads import RepoReads
 from server.code.app.index.gitrepo import CommitRef
-from server.code.domain.anchor import Definition, bare_name, cited_fingerprint, resolve
+from server.code.domain.anchor import cited_fingerprint
 from server.code.domain.declaration import fingerprint_version
 from server.core.datetimes import naive_utc_now_ms
 from server.knowledge.app.anchor_subject import DocumentAnchors, Edit
@@ -28,7 +28,6 @@ from server.knowledge.store import document_anchors
 log = logging.getLogger(__name__)
 
 BASELINE_PAGE = 500  # not a setting: rows one page of owed baselines reads
-_CANDIDATE_FILES_MAX = 16  # not a setting: files a moved definition is looked for in
 
 
 async def settle(subject: DocumentAnchors, org: str, cns: str, head: str, *, until: float) -> bool:
@@ -90,29 +89,18 @@ async def _baseline(subject: DocumentAnchors, r: AnchorRow, head: str, version: 
     return Edit(r, writes, subject.part_change(r, new, CommitRef(sha=at, author="", time=0)))
 
 
-def _prints(d: Definition) -> dict[str, Any]:
-    return {
-        "body_hash": d.body_hash,
-        "checked_hash": d.body_hash,
-        "sig_hash": d.sig_hash,
-        "checked_sig_hash": d.sig_hash,
-        "doc_blind_hash": d.doc_blind_hash,
-        "checked_doc_blind_hash": d.doc_blind_hash,
-        "own_hash": d.own_hash,
-        "checked_own_hash": d.own_hash,
-    }
-
-
 async def _symbol(subject: DocumentAnchors, r: AnchorRow, at: str) -> dict[str, Any]:
     """An owed symbol baseline at `at`: where the definition is there (it may have moved
     since the index the write read), else `unresolved` at `at`, which raises: it resolved
     at the write and its text still cites it."""
-    found = await subject.files.defs(at, r["anchored_path"], r["anchored_name"])
-    d = found[0] if found else await _resolve_at(subject, r, at)
+    files, org, cns = subject.files, subject.org, subject.cns
+    path, name = r["anchored_path"], r["anchored_name"]
+    found = await files.defs(at, path, name)
+    d = found[0] if found else await anchor_follow.resolve_at(files, org, cns, name, path, at)
     if d is None:
         return {"state": "unresolved", "changed_since": at, "checked_commit": at}
     return {
-        **_prints(d),
+        **anchor_follow.baseline_prints(d),
         "path": d.path,
         "qualified_name": d.qualified_name,
         "anchored_path": d.path,
@@ -125,39 +113,23 @@ async def _symbol(subject: DocumentAnchors, r: AnchorRow, at: str) -> dict[str, 
     }
 
 
-async def _resolve_at(subject: DocumentAnchors, r: AnchorRow, at: str) -> Definition | None:
-    """The one definition at `at` the anchor's name names, among the files the index
-    places that name in: a definition the write resolved may have moved by then."""
-    name = r["anchored_name"]
-    found = await code.candidates(subject.org, subject.cns, names=[bare_name(name)])
-    paths = sorted({c.path for c in found})[:_CANDIDATE_FILES_MAX]
-    defs: list[Definition] = []
-    for path in paths:
-        file = await subject.files.at(at, path)
-        defs += file.defs if file is not None else []
-    return resolve(name, defs, [r["anchored_path"]])
-
-
 async def _rehashed(files: RepoReads, r: AnchorRow, at: str) -> dict[str, Any] | None:
     """A symbol baseline taken under other rules, hashed again: the baseline at its source,
     what was last checked at the checked commit. A state the new prints contradict turns:
     fresh or moved with a checked text other than the baseline reads changed, changed
     with both equal reads fresh (or moved). None when the baseline left the mirror."""
-    _, path, name = anchor_follow.baseline_source(r)
-    base = await files.defs(at, path, name)
-    if not base:
+    pair = await anchor_follow.rehashed_prints(files, r, at)
+    if pair is None:
         return None
-    read_path = r["checked_path"] or r["path"]
-    checked = await files.defs(r["checked_commit"] or at, read_path, r["qualified_name"])
-    now = checked[0] if checked else base[0]
+    base, now = pair
     fields = {
-        **_prints(base[0]),
+        **anchor_follow.baseline_prints(base),
         "checked_hash": now.body_hash,
         "checked_sig_hash": now.sig_hash,
         "checked_doc_blind_hash": now.doc_blind_hash,
         "checked_own_hash": now.own_hash,
     }
-    return fields | _turned(r, base[0].body_hash, now.body_hash)
+    return fields | _turned(r, base.body_hash, now.body_hash)
 
 
 async def _file(files: RepoReads, r: AnchorRow, at: str, owed: bool) -> dict[str, Any]:

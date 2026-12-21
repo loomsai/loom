@@ -12,7 +12,9 @@ an argument template for missing fields or a validated correction for
 misspelled keys. The example shows `…` in place of the value of an argument
 whose name marks a credential (`masked`), as the caller wrote the name and as the
 example corrects it, and the line after such an example says so
-(`HIDDEN_VALUE_LINE`).
+(`HIDDEN_VALUE_LINE`). It shows a repository reference as the op reads it, without the
+user info of a URL. The value of a field an op declares with `EXAMPLE_HIDDEN` reads `…`
+too, and the same line follows the example.
 """
 
 from __future__ import annotations
@@ -24,17 +26,15 @@ from typing import Annotated, Any, Union, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 
+from server.code.domain.index.remote import READ_REFERENCE, without_user_info
 from server.core.errors import ValidationError as LoomValidationError
 from server.core.hashing import valid_unicode
+from server.core.invisible_chars import strip_invisible
+from server.core.listed_names import names_fit, quoted_name
 from server.observability.audit import is_credential, is_vocabulary
 from server.operations.arguments import IDENTITY_KEYS, TRANSPORT_KEYS, known_fields
-from server.transport.arg_check import (
-    asks_namespace,
-    did_you_mean,
-    names_fit,
-    quoted_name,
-    unknown_args,
-)
+from server.operations.base import EXAMPLE_HIDDEN
+from server.transport.arg_check import asks_namespace, did_you_mean, unknown_args
 
 _MAX_ERRORS = 4
 _MAX_OPTIONAL = 14
@@ -255,6 +255,34 @@ def _marks_credential(key: str) -> bool:
     return any(is_credential(breaks.sub("_", key).lower()) for breaks in _WORD_BREAKS)
 
 
+def _item_annotation(annotation: Any) -> Any:
+    """The annotation of a list field's items, through `Annotated` and a union with None;
+    None for a field that is no list."""
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _item_annotation(get_args(annotation)[0])
+    if origin in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        return _item_annotation(non_none[0]) if len(non_none) == 1 else None
+    return get_args(annotation)[0] if origin is list and get_args(annotation) else None
+
+
+def _as_read(info: Any, items: Any, shown: Any) -> Any:
+    """`shown`, the value under a field an op declares with `info`, with a repository
+    reference as the op reads it (`without_user_info`): a string under a field whose
+    metadata holds `READ_REFERENCE`, and each string of a list whose items, declared
+    `items`, hold it. Any other value is returned as it is."""
+    if isinstance(shown, str) and any(m is READ_REFERENCE for m in info.metadata):
+        return without_user_info(shown)
+    if (
+        isinstance(shown, list)
+        and get_origin(items) is Annotated
+        and any(m is READ_REFERENCE for m in get_args(items)[1:])
+    ):
+        return [without_user_info(item) if isinstance(item, str) else item for item in shown]
+    return shown
+
+
 def masked(model: type[BaseModel] | None, value: Any, *, as_sent: bool = False) -> Any:
     """`value` as an example shows it: in every object, at any depth, `…` in place of a
     non-empty string, array or object under a name that marks a credential
@@ -262,7 +290,11 @@ def masked(model: type[BaseModel] | None, value: Any, *, as_sent: bool = False) 
     `_WORD_BREAKS`). A field `model` declares as a Literal or Enum keeps its value, which
     names a mode; an object in an array is read with no model. A missing array argument
     under such a name reads the plain `…`, not the one-item array that is its template.
-    `value` and what it holds are not changed.
+    A repository reference is shown as the op reads it, without the user info of a URL
+    (`_as_read`): under a field of `model`, of a model nested in it, or of the model a
+    list's items are declared with. In those places a non-empty string, array or object
+    under a field declared with `EXAMPLE_HIDDEN` reads `…`. `value` and what it holds are
+    not changed.
 
     Raises `TooLongToShow` once the members of the objects and arrays read and the
     characters of the strings kept are together more than an example has characters, or
@@ -272,11 +304,16 @@ def masked(model: type[BaseModel] | None, value: Any, *, as_sent: bool = False) 
     as sent, read before a correction renames a key: a string kept there can still be
     hidden under its corrected name, so only members and names are counted. Those are
     counted to bound the read: a call past the room there gets no example, even when its
-    correction would hide the members or rename the key."""
+    correction would hide the members or rename the key. A reference is counted as sent
+    and read after that, so the rule reads no string longer than an example; with
+    `as_sent`, where no string is counted, none is read."""
     room = _MAX_EXAMPLE_CHARS
     counted = (dict, list) if as_sent else (dict, list, str)
 
-    def walk(model: type[BaseModel] | None, value: Any) -> Any:
+    def walk(model: type[BaseModel] | None, value: Any, item: type[BaseModel] | None) -> Any:
+        """`item` is the model an array's objects are declared with: it names their
+        references and their `EXAMPLE_HIDDEN` fields, and keeps no value a name alone
+        would hide."""
         nonlocal room
         if isinstance(value, counted):
             room -= len(value)
@@ -285,10 +322,11 @@ def masked(model: type[BaseModel] | None, value: Any, *, as_sent: bool = False) 
         if not isinstance(value, dict | list):
             return value
         if isinstance(value, list):
-            return [walk(None, item) for item in value]
+            return [walk(None, member, item) for member in value]
         fields = model.model_fields if model is not None else {}
+        declared = fields if model is not None or item is None else item.model_fields
         out: dict[Any, Any] = {}
-        for key, item in value.items():
+        for key, member in value.items():
             if isinstance(key, str) and len(key) > _MAX_EXAMPLE_CHARS:
                 raise TooLongToShow
             info = fields.get(key) if isinstance(key, str) else None
@@ -296,16 +334,44 @@ def masked(model: type[BaseModel] | None, value: Any, *, as_sent: bool = False) 
             if (
                 isinstance(key, str)
                 and _marks_credential(key)
-                and item
-                and isinstance(item, str | list | dict)
+                and member
+                and isinstance(member, str | list | dict)
                 and not is_vocabulary(annotation)
             ):
                 out[key] = "…"
-            else:
-                out[key] = walk(_model_from_annotation(annotation), item)
+                continue
+            typed = declared.get(key) if isinstance(key, str) else None
+            if (
+                typed is not None
+                and member
+                and isinstance(member, str | list | dict)
+                and any(m is EXAMPLE_HIDDEN for m in typed.metadata)
+            ):
+                out[key] = "…"
+                continue
+            of = _item_annotation(typed.annotation) if typed is not None else None
+            below = _model_from_annotation(typed.annotation) if typed is not None else None
+            shown = walk(
+                _model_from_annotation(annotation), member, below or _model_from_annotation(of)
+            )
+            out[key] = shown if as_sent or typed is None else _as_read(typed, of, shown)
         return out
 
-    return walk(model, value)
+    return walk(model, value, None)
+
+
+def _hides(told: Any, sent: Any) -> bool:
+    """Whether `told`, a value as an example shows it, reads `…` where the call holds
+    another value, at any depth. A value the reads returned as it is hides nothing (a
+    NaN is shown as sent and is not equal to itself), and neither does a repository
+    reference shown as the op reads it."""
+    if told is sent:
+        return False
+    if isinstance(told, dict) and isinstance(sent, dict):
+        return any(_hides(item, sent[key]) for key, item in told.items() if key in sent)
+    if isinstance(told, list) and isinstance(sent, list):
+        return any(map(_hides, told, sent))
+    return bool(told == "…" and sent != "…")
 
 
 def _retry_example(
@@ -352,24 +418,23 @@ def _retry_example(
         except ValidationError:
             return None
     # A correction fills nothing, so every argument of its example was sent; without one
-    # an argument the call did not hold is a filled slot. A value the reads returned as
-    # it is hides nothing: a NaN is shown as sent and is not equal to itself.
+    # an argument the call did not hold is a filled slot.
     was_sent = call.keys() if has_correction else call.keys() & kept.keys()
-    hides = any(told[key] is not call[key] and told[key] != call[key] for key in was_sent)
+    hides = any(_hides(told[key], call[key]) for key in was_sent)
     return told, shown, hides
 
 
 def _one_line(text: str) -> str:
-    """`text` as it is when every character is printable, else as an answer repeats a
-    name (`quoted_name`): quoted with each control character escaped, or not shown. A
-    line break in it then makes no line of its own."""
-    return text if text.isprintable() else quoted_name(text)
+    """`text` as it is when every character prints and none renders as nothing, else as
+    an answer repeats a name (`quoted_name`): quoted with each such character escaped, or
+    not shown. A line break in it then makes no line of its own."""
+    return text if text.isprintable() and strip_invisible(text) == text else quoted_name(text)
 
 
 def _error_line(e: dict[str, Any]) -> str:
     loc = e.get("loc") or ()
     path = ".".join(_one_line(p) if isinstance(p, str) else str(p) for p in loc) or "arguments"
-    msg = _one_line(str(e.get("msg") or "").removeprefix("Value error, "))
+    msg = _one_line(str(e.get("msg") or ""))
     return f"{path}: {msg} [{e.get('type') or 'invalid'}]"
 
 
@@ -395,7 +460,8 @@ def feedback(
     if len(errors) + left_out > _MAX_ERRORS:
         lines.append(f"(+{len(errors) + left_out - _MAX_ERRORS} more errors)")
     for key, target in near.items():
-        lines.append(f"unknown {key!r}" + (f" — did you mean {target!r}?" if target else ""))
+        meant = f" — did you mean {target!r}?" if target else ""
+        lines.append(f"unknown {quoted_name(key)}{meant}")
     lines.append("required: " + (", ".join(req) or "none"))
     if opt:
         more = f" (+{len(opt) - _MAX_OPTIONAL})" if len(opt) > _MAX_OPTIONAL else ""

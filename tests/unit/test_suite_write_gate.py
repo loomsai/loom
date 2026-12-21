@@ -5,6 +5,7 @@ checks for that text; a write that serves no new text is never held."""
 from __future__ import annotations
 
 import ast
+import json
 import logging
 import re
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from server.core.ch import sequential_reads_active
 from server.core.errors import BackendUnavailableError, ChecksRequiredError, error_class
 from server.core.hashing import sha256_value
 from server.knowledge.app import suite_checks
+from server.knowledge.domain.suite_pins import Current
 from server.memory import store
 from server.memory.app import suite_holds
 from server.memory.domain import suite_gate as gate
@@ -394,7 +396,11 @@ async def test_required_only_reads_no_counts_for_a_key_no_required_suite_covers(
         counted.append(sorted(keys))
         return []
 
+    async def _no_pins(*_a: Any, **_k: Any) -> dict[str, list[str]]:
+        return {}
+
     monkeypatch.setattr(suite_checks.suite_stores.suites_repo, "selections", _selections)
+    monkeypatch.setattr(suite_checks.suite_stores.suites_repo, "pinned_cases", _no_pins)
     monkeypatch.setattr(suite_checks.suite_stores.suite_results, "newest_counts", _counts)
     sha = "a" * 64
     uncovered = [("notes/style", sha), ("free", sha)]
@@ -465,6 +471,118 @@ def test_a_narrowed_token_gets_no_state_and_no_counts() -> None:
     ]
     assert f"(revision {_REVISION})" in detail["message"]
     assert "failed" not in detail["message"]
+
+
+def test_a_held_entry_serves_its_drifted_cases_beside_the_counts() -> None:
+    """Fails when the cases left out because their pinned evidence changed are lost
+    between the suite's check and the refusal."""
+    check = Check(_SUITE, _REVISION, "missing", passed=3, drifted=2)
+    held = gate.hold(("o", "ns", "deploy_window", "c" * 64), check, high=False, identity=())
+    (entry,) = ChecksRequiredError([held]).to_detail()["held"]
+    assert (entry["state"], entry["passed"], entry["failed"], entry["drifted"]) == (
+        "missing",
+        3,
+        0,
+        2,
+    )
+
+
+def test_a_drifted_hold_names_the_re_pin_before_the_results() -> None:
+    """Fails when a write held on drifted cases asks for results alone: a submit cannot
+    clear drift, so the same write sent again would be held again. Without drift, and
+    for a token served no counts, the message asks for results alone."""
+    pair = ("o", "ns", "deploy_window", "c" * 64)
+    drifted = Check(_SUITE, _REVISION, "missing", passed=3, drifted=2)
+    held = gate.hold(pair, drifted, high=False, identity=())
+    assert ChecksRequiredError([held]).message == (
+        "'deploy_window' is held by required regression suite 'deploys' (revision 3, "
+        "missing): 2 cases drifted: the pinned evidence changed or is gone; an administrator "
+        "of the namespace pins the current evidence (Pin current evidence on the Regression "
+        "suites page, or `loom suites show deploys --namespace <namespace> --out "
+        "suite.json`, then `loom suites publish suite.json --namespace <namespace> --repin "
+        "--apply`, with any pin whose evidence is gone, or its case, removed from "
+        "suite.json first), then records passing results at the new revision for content "
+        f"hash {'c' * 64} with knowledge.suites.submit_results, then send the same write "
+        "again."
+    )
+    high = gate.hold(pair, Check(_SUITE, _REVISION, "missing", drifted=1), high=True, identity=())
+    message = ChecksRequiredError([high]).message
+    assert message.startswith(
+        "'deploy_window' is held by required regression suite 'deploys' (revision 3, "
+        "missing): 1 case drifted: the pinned evidence changed or is gone; read the row "
+        "with memory.get_by_id for its content hash; an administrator of the namespace pins "
+        "the current evidence ("
+    )
+    assert message.endswith(
+        "removed from suite.json first), then records passing results at the new revision "
+        "for it with knowledge.suites.submit_results, then send the same write again."
+    )
+    # The re-pin is worded as the administrator's step, never as the writer's.
+    assert "Pin the current evidence" not in message and "; then " not in message
+    narrowed = ChecksRequiredError([held], narrowed=True).message
+    undrifted = gate.hold(pair, Check(_SUITE, _REVISION, "missing"), high=False, identity=())
+    for message in (narrowed, ChecksRequiredError([undrifted]).message):
+        assert "drifted" not in message and "new revision" not in message
+        assert message.endswith(
+            f"records passing results for content hash {'c' * 64} with "
+            "knowledge.suites.submit_results, then send the same write again."
+        )
+
+
+@pytest.mark.suite_gate
+async def test_a_write_whose_only_passing_set_has_a_drifted_case_is_held_naming_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the write gate counts the outcome of a case whose pinned evidence
+    changed, and so writes on a set that is no evidence, or holds the write without
+    naming the drifted case."""
+    head = _row(value=_OLD)
+    new = _next(head, value=_NEW)
+    org, ns, key, sha = gate._pair(new)
+    pin = {"kind": "memory_version", "namespace": "", "key": "deploy/freeze", "path": ""}
+    pinned = {"case_id": "c-1", "pins": [{**pin, "revision": "7", "digest": "1" * 64}]}
+
+    async def _selections(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "suite": _SUITE,
+                "revision": _REVISION,
+                "required": 1,
+                "memory_keys": [key],
+                "memory_key_prefixes": [],
+            }
+        ]
+
+    async def _pinned(_org: str, _ns: str, revisions: Any, **_k: Any) -> dict[str, list[str]]:
+        assert revisions == {_SUITE: _REVISION}
+        return {_SUITE: [json.dumps(pinned)]}
+
+    async def _counts(_org: str, _ns: str, keys: Any, *, cases: bool, **_k: Any) -> list[Any]:
+        assert cases is True  # a covering case drifted: the counts read takes the case ids
+        group = {"memory_key": key, "suite": _SUITE, "content_sha256": sha, "sets": 1}
+        outcomes = {"case_ids": ["c-1", "c-2"], "candidate": ["pass", "pass"]}
+        counts = {"passed": 2, "failed": 0, "unavailable": 0}
+        return [{**group, "suite_revision": _REVISION, **outcomes, **counts}]
+
+    async def _changed(org: str, namespace: str, keys: list[str]) -> dict[str, Current]:
+        return {"deploy/freeze": Current("8", "2" * 64)}
+
+    monkeypatch.setattr(suite_checks.suite_stores.suites_repo, "selections", _selections)
+    monkeypatch.setattr(suite_checks.suite_stores.suites_repo, "pinned_cases", _pinned)
+    monkeypatch.setattr(suite_checks.suite_stores.suite_results, "newest_counts", _counts)
+    monkeypatch.setattr(suite_checks.suite_pins, "_READS", {"memory_version": _changed})
+    answer = await suite_holds.read_required(org, ns, [(key, sha)], ch=None)
+    with pytest.raises(ChecksRequiredError) as refused:
+        admit([new], _heads(head), writer="human:test", rules={}, suite=answer)
+    (entry,) = refused.value.to_detail()["held"]
+    assert (entry["state"], entry["passed"], entry["failed"], entry["drifted"]) == (
+        "missing",
+        1,
+        0,
+        1,
+    )
+    assert "(revision 3, missing): 1 case drifted: " in refused.value.message
+    assert "records passing results at the new revision for content hash" in refused.value.message
 
 
 def test_a_high_row_the_request_did_not_carry_names_no_hash() -> None:

@@ -1367,7 +1367,9 @@ def _pr_812_merged(
     async def cued(org: str, ns: str, **kw: Any) -> list[dict[str, Any]]:
         return [dict(ref)] if ns == "P" and "rules/k1" in kw["keys"] else []
 
-    async def heads(org: str, memories: list[tuple[str, ...]]) -> list[dict[str, Any]]:
+    async def heads(
+        org: str, memories: list[tuple[str, ...]], *, scope: Any
+    ) -> list[dict[str, Any]]:
         return [head] if any(m[5] == mid(1) for m in memories) else []
 
     async def items(org: str, cns: str, numbers: list[int]) -> dict[int, list[dict[str, Any]]]:

@@ -112,6 +112,7 @@ async def test_probe_connects_to_the_vetted_address_under_the_hostname(monkeypat
         "compress": True,
         "client_name": "loom-tracker-onboarding",
         "settings": {"readonly": 2},
+        "autogenerate_session_id": False,
     }
 
 

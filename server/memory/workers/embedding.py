@@ -15,7 +15,15 @@ accrues `embed_attempts` and retries; after `max_attempts` it's poisoned
 (`embed_failed_at` set, skipped by the query filter) so one bad row can't
 stall the batch. A key the provider refuses (401, Gemini's 400 for a bad key)
 is not a row's failure: the identity's rows wait
-`inference_refusal_cooldown_seconds` with no attempt spent.
+`inference_refusal_cooldown_seconds` with no attempt spent. Nor is a call the
+provider did not answer after the client's own retries (`ProviderUnavailableError`:
+no connection, a timeout, a 429 or a 5xx). A probe follows it (`Outage.probe`):
+when the provider answers the probe, the call's texts were the cause, so its batch is
+isolated like any failed batch and a text it does not answer alone waits 30 s on its
+own, no attempt spent. When it does not, the provider is down: the call's rows not
+answered wait 30 s, and the pass starts no other call. How that compares with code
+embedding recovery: docs/architecture/code-index-architecture.md ("Embeddings and vector
+tables").
 """
 
 from __future__ import annotations
@@ -32,10 +40,13 @@ from server.clients._http_errors import CredentialsRefused, refused_credentials,
 from server.core import org_registry
 from server.core.background import gather_or_cancel
 from server.core.datetimes import utc_now
+from server.core.errors import ProviderUnavailableError
 from server.core.hashing import hash_text
 from server.core.repo_base import query_all_sliced
 from server.embedding import get_embedder
-from server.llm import customer, identity
+from server.embedding.documents import fit_inputs
+from server.embedding.outage import Outage
+from server.llm import customer, endpoint_posture, identity
 from server.memory.app.model_attribution import attribution_for, memory_writers
 from server.memory.domain.embed_text import embedding_texts
 from server.memory.domain.memory_types import is_searchable_type
@@ -44,7 +55,7 @@ from server.memory.store import refusals
 from server.memory.workers import repair_walk
 from server.settings import settings
 from server.workers import pass_context
-from server.workers.holds import Held, hold_seconds
+from server.workers.holds import UNREAD_HOLD_S, Held, hold_seconds
 from server.workers.status import record_pass
 
 log = logging.getLogger(__name__)
@@ -247,25 +258,31 @@ async def _embed_group(
     rows: list[dict[str, Any]],
     fills: list[_Fill | None],
     got: list[_Embedded],
+    outage: Outage,
 ) -> None:
     """One provider batch for the rows of one customer: each row's embed text, then the
     key-axis texts of their fills, each once. Sets `got[i]` to row i's `(vector, error)`.
 
-    A call the pass cuts sets the rows whose texts came back before the cut: an error found
-    while a failed batch was being isolated still spends its row's attempt, or a part whose
-    every text fails would be retried forever. Its other rows keep `got`'s HELD."""
+    A call the pass cuts, or that finds the provider down, sets the rows whose texts came
+    back before that: an error found while a failed batch was being isolated still spends
+    its row's attempt, and a text not answered alone still gives its row a retry time, or
+    a part whose every text fails would be retried forever. Its other rows keep `got`'s
+    HELD."""
     texts = [f.embed_text if f else r["content_excerpt"] for r, f in zip(rows, fills, strict=True)]
     key_texts = sorted({f.key_text for f in fills if f and f.key_text})
     embedded: list[_Embedded] = []
     try:
-        await _embed_batch(embedder, texts + key_texts, embedded)
-    except asyncio.CancelledError:
-        _settle(fills, key_texts, embedded, got)
+        # Cut once, before a failed batch is halved.
+        sent = await fit_inputs(embedder, texts + key_texts, path="memory")
+        await _embed_batch(embedder, sent, embedded, outage)
+    except (asyncio.CancelledError, ProviderUnavailableError):
+        _settle(rows, fills, key_texts, embedded, got)
         raise
-    _settle(fills, key_texts, embedded, got)
+    _settle(rows, fills, key_texts, embedded, got)
 
 
 def _settle(
+    rows: list[dict[str, Any]],
     fills: list[_Fill | None],
     key_texts: list[str],
     embedded: list[_Embedded],
@@ -274,10 +291,14 @@ def _settle(
     """Sets `got[i]` from `embedded`, the results so far of each row's text and then of
     `key_texts`. A row is embedded when both of its vectors came back: its key-axis vector
     is set on its fill, and a key-axis text the provider refused fails its rows with that
-    text's error. A row still waiting for one of its texts is left as it is."""
+    text's error. A row still waiting for one of its texts is left as it is.
+
+    A row whose text the provider did not answer alone after a probe it answered (HELD)
+    waits on its own, no attempt spent, while its writer's other rows go on."""
     # Not strict: `embedded` is short when the call was cut.
     key_results = dict(zip(key_texts, embedded[len(fills) :], strict=False))
-    for i, (f, (vector, error)) in enumerate(zip(fills, embedded, strict=False)):
+    unanswered: list[dict[str, Any]] = []
+    for i, (row, f, (vector, error)) in enumerate(zip(rows, fills, embedded, strict=False)):
         if vector is not None and f is not None and f.key_text:
             if f.key_text not in key_results:
                 continue
@@ -287,6 +308,9 @@ def _settle(
             else:
                 f.key_vector = key_vector
         got[i] = (vector, error)
+        if error == HELD:
+            unanswered.append(row)
+    _retry_at(unanswered, UNREAD_HOLD_S)
 
 
 async def _embed_rows(
@@ -305,7 +329,8 @@ async def _embed_rows(
     backlog keeps every call busy. No call starts past half the pass's deadline (counted
     from `started`, the pass's start), and the calls still running at three quarters of it
     are cut, so the last quarter writes what the calls found: a cut call keeps the vectors
-    and errors of its rows whose texts came back (`_embed_group`). Its other rows, and those
+    and errors of its rows whose texts came back (`_embed_group`). Once a call finds the
+    provider down (`Outage.down`), no other call starts. A cut call's other rows, and those
     of the parts no call took, come back HELD with no retry time (`_left_for_next_pass`):
     nothing is written for them and the next pass takes them again."""
     from server.workers.registry import pass_deadline_seconds
@@ -316,7 +341,9 @@ async def _embed_rows(
     fills = fills or [None] * len(rows)
     if writers is None:
         writers = await memory_writers(rows) if identity.reads_writer() else {}
-    groups = await customer.groups(attribution_for(r, writers) for r in rows)
+    # Read once a pass, so a hold's key has the shape of the group it holds.
+    apart = endpoint_posture.keeps_namespaces_apart()
+    groups = await customer.groups((attribution_for(r, writers) for r in rows), apart=apart)
     width = int(settings.embedding_worker_concurrency)
     share = -(-len(rows) // width)
     parts = [
@@ -327,12 +354,19 @@ async def _embed_rows(
     # One slot per row of each part, set as its call answers: a cut call keeps what it found.
     got: list[list[_Embedded]] = [[(None, HELD)] * len(positions) for _, positions in parts]
     untaken = iter(zip(parts, got, strict=True))
+    # Shared by the calls: an answer to any of them says the provider is up.
+    outage = Outage()
+    down = False
 
     async def take_parts() -> None:
+        nonlocal down
         for (who, positions), slots in untaken:
-            if time.monotonic() >= stop_at:
+            if down or time.monotonic() >= stop_at:
                 return
-            await _embed_part(embedder, rows, positions, who, writers, fills, slots)
+            if await _embed_part(
+                embedder, rows, positions, who, writers, fills, slots, outage, apart=apart
+            ):
+                down = True  # every other call would wait out the same retries
 
     try:
         async with asyncio.timeout(cut_at - time.monotonic()) as cut:
@@ -367,30 +401,45 @@ async def _embed_part(
     writers: dict[tuple[str, ...], str],
     fills: list[_Fill | None],
     got: list[_Embedded],
-) -> None:
+    outage: Outage,
+    *,
+    apart: bool,
+) -> bool:
     """Sets `got[j]` to the `(vector, error)` of the row at `positions[j]`, all of writer
-    `who`; a held row keeps its HELD."""
+    `who`; a held row keeps its HELD. True when the call found the provider down. `apart`
+    is whether the pass keeps namespaces apart (`customer.groups`)."""
     group = [rows[i] for i in positions]
-    remaining = max(_HELD_WHO.left(identity.split_by(attribution_for(r, writers))) for r in group)
+    remaining = max(
+        _HELD_WHO.left(identity.split_by(attribution_for(r, writers), apart=apart)) for r in group
+    )
     if remaining > 0:
-        _hold(group, writers, remaining)
-        return
+        _hold(group, writers, remaining, apart=apart)
+        return False
     try:
         with customer.attributed(who):
             if not customer.names_one():
                 got[:] = [(None, customer.NO_CUSTOMER)] * len(positions)
-                return
-            await _embed_group(embedder, group, [fills[i] for i in positions], got)
+                return False
+            await _embed_group(embedder, group, [fills[i] for i in positions], got, outage)
     except customer.ModelCallsDisabled:
-        return  # the next selection passes over a switched-off org
+        return False  # the next selection passes over a switched-off org
     except customer.GROUP_HOLDS as e:
-        _hold(group, writers, hold_seconds(e))
+        _hold(group, writers, hold_seconds(e), apart=apart)
     except CredentialsRefused as e:
         # The key, not a row: an attempt spent per row would poison every one of
         # them before an operator fixes it.
         log.warning("embedding worker: the provider refused org %s's key (%s)", who.org, e.args[0])
         pass_context.note_failure(e, f"embed:{who.org}")
-        _hold(group, writers, settings.inference_refusal_cooldown_seconds)
+        _hold(group, writers, settings.inference_refusal_cooldown_seconds, apart=apart)
+    except ProviderUnavailableError as e:
+        # The provider, not a row: it answered neither a call nor the probe after it
+        # (`Outage.probe`). An attempt spent per row would poison every row an outage
+        # of a few passes reached; the rows not answered wait, no attempt spent.
+        log.warning("embedding worker: the provider did not answer for org %s (%s)", who.org, e)
+        pass_context.note_failure(e, f"embed:{who.org}")
+        _hold(group, writers, UNREAD_HOLD_S, apart=apart)
+        return True
+    return False
 
 
 # Held rows retain their embedding attempts.
@@ -399,9 +448,23 @@ HELD = "model call held"
 _HELD_WHO: Held[Any] = Held()
 
 
-def _hold(rows: list[dict[str, Any]], writers: dict[tuple[str, ...], str], seconds: float) -> None:
-    """Persist a retry time without spending an embedding attempt."""
-    _HELD_WHO.hold((identity.split_by(attribution_for(r, writers)) for r in rows), seconds)
+def _hold(
+    rows: list[dict[str, Any]],
+    writers: dict[tuple[str, ...], str],
+    seconds: float,
+    *,
+    apart: bool,
+) -> None:
+    """Persist a retry time without spending an embedding attempt, and leave the writers'
+    other rows until then."""
+    _HELD_WHO.hold(
+        (identity.split_by(attribution_for(r, writers), apart=apart) for r in rows), seconds
+    )
+    _retry_at(rows, seconds)
+
+
+def _retry_at(rows: list[dict[str, Any]], seconds: float) -> None:
+    """Persist a retry time on `rows` without spending an embedding attempt."""
     until = utc_now() + timedelta(seconds=seconds)
     for row in rows:
         row["embed_retry_at"] = until
@@ -415,7 +478,9 @@ def _hold(rows: list[dict[str, Any]], writers: dict[tuple[str, ...], str], secon
 _ALONE_UP_TO = 100
 
 
-async def _embed_batch(embedder: Any, texts: list[str], out: list[_Embedded]) -> None:
+async def _embed_batch(
+    embedder: Any, texts: list[str], out: list[_Embedded], outage: Outage
+) -> None:
     """Appends `(vector, error)` per input to `out`, batching the happy path. The results
     go in as each call answers, in input order, so a cut call keeps those it got.
 
@@ -435,6 +500,14 @@ async def _embed_batch(embedder: Any, texts: list[str], out: list[_Embedded]) ->
     be counted. Every vector here is stored, so every call is `embed_many` (the raw
     text); `embed` is the query path and normalises whitespace.
 
+    A call the provider did not answer after the client's retries is followed by a probe
+    (`Outage.probe`), since one text can draw a 5xx or a timeout every time. When the
+    provider answers it, a batch is isolated the same way and a text sent alone gets HELD,
+    its attempts unspent; a few such texts after an answered probe send no probe of their
+    own (`Outage.left_alone`). When the probe goes unanswered, the provider is down
+    (`outage`), and `ProviderUnavailableError` propagates, as it does with no probe from any
+    call the provider leaves unanswered after that.
+
     A length mismatch from `embed_many` is treated as a hard failure rather than
     zipped: pairing vectors to the wrong rows would attach one memory's embedding
     to another and silently corrupt retrieval, which is far worse than being slow.
@@ -444,6 +517,7 @@ async def _embed_batch(embedder: Any, texts: list[str], out: list[_Embedded]) ->
     if len(texts) > 1:
         try:
             vecs = await embedder.embed_many(texts)
+            outage.answered()
             if len(vecs) == len(texts):
                 out.extend((v, "") for v in vecs)
                 return
@@ -455,7 +529,12 @@ async def _embed_batch(embedder: Any, texts: list[str], out: list[_Embedded]) ->
             )
         except customer.HOLDS:
             raise  # the org is switched off, or may be: no row's attempt is spent
+        except ProviderUnavailableError as e:
+            if outage.down or not await outage.probe(embedder):
+                raise  # every part would wait out the same retries
+            log.info("embedding worker: batch of %d not answered (%s); isolating it", len(texts), e)
         except Exception as e:  # noqa: BLE001 — a failed batch is split down to its rows
+            outage.answered()
             if refused := refused_key(e):
                 raise CredentialsRefused(refused) from None
             log.info(
@@ -466,19 +545,31 @@ async def _embed_batch(embedder: Any, texts: list[str], out: list[_Embedded]) ->
             )
         if len(texts) > _ALONE_UP_TO:
             half = len(texts) // 2
-            await _embed_batch(embedder, texts[:half], out)
-            await _embed_batch(embedder, texts[half:], out)
+            await _embed_batch(embedder, texts[:half], out, outage)
+            await _embed_batch(embedder, texts[half:], out, outage)
             return
+    await _embed_alone(embedder, texts, out, outage)
 
+
+async def _embed_alone(
+    embedder: Any, texts: list[str], out: list[_Embedded], outage: Outage
+) -> None:
+    """`_embed_batch`'s calls of one text each."""
     for t in texts:
         try:
             one = await embedder.embed_many([t])
+            outage.answered()
             if len(one) != 1:
                 raise RuntimeError(f"embed_many returned {len(one)} vectors for 1 input")
             out.append((one[0], ""))
         except customer.HOLDS:
             raise
+        except ProviderUnavailableError:
+            if outage.down or not await outage.left_alone(embedder):
+                raise
+            out.append((None, HELD))  # this text alone: it waits, its attempts unspent
         except Exception as e:  # noqa: BLE001 — per-row isolation is the point
+            outage.answered()
             if refused := refused_key(e):
                 raise CredentialsRefused(refused) from None
             # A 403 as its status and code: the provider's message can quote the key.

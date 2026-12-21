@@ -1,0 +1,548 @@
+{
+  "op": "knowledge.catalog",
+  "request": {
+    "org": "acme",
+    "namespace": "team"
+  },
+  "answer": {
+    "coverage": {
+      "complete": true,
+      "legs": [
+        {
+          "leg": "catalog",
+          "state": "searched"
+        }
+      ],
+      "sources": [],
+      "withheld": {},
+      "trimmed": {},
+      "summary": "Searched the catalogue."
+    },
+    "applied": [],
+    "truncated": false,
+    "cut": null,
+    "ignored_args": null,
+    "namespaces_unread_count": null,
+    "set_changed": null,
+    "sources": [
+      {
+        "type": "source",
+        "name": "drafts",
+        "namespace": "team",
+        "kind": "gdrive",
+        "engine": "native",
+        "authority": "unrated",
+        "owner": "namespace",
+        "state": "current",
+        "description": null,
+        "tags": [],
+        "date_kind": "updated",
+        "documents": null,
+        "facet_prefixes": ["created:", "author:"],
+        "mode": {
+          "computed": {
+            "name": "none",
+            "days": null,
+            "ttl_s": null
+          },
+          "capability_ceiling": {
+            "name": "none",
+            "days": null,
+            "ttl_s": null
+          },
+          "terms_ceiling": {
+            "name": "rolling",
+            "days": 30,
+            "ttl_s": null
+          },
+          "admin_choice": null,
+          "missing": ["live_ops"]
+        },
+        "quality_tier": "fetch_only",
+        "capabilities": {
+          "listing": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "search": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "revisions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "removal_evidence": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "subscriptions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "list_changes": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "complete_enumeration": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "document_permissions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "identities": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "service_auth": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "live_ops": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "relations": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "facets": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          }
+        },
+        "clocks": {
+          "content": {
+            "at": "2026-03-02T11:57:00Z",
+            "bound_s": 2700,
+            "state": "current"
+          },
+          "permissions": null,
+          "discoverability": null,
+          "deletion": null
+        },
+        "data_sets": [
+          {
+            "name": "documents",
+            "mode": {
+              "computed": {
+                "name": "none",
+                "days": null,
+                "ttl_s": null
+              },
+              "capability_ceiling": {
+                "name": "none",
+                "days": null,
+                "ttl_s": null
+              },
+              "terms_ceiling": {
+                "name": "rolling",
+                "days": 30,
+                "ttl_s": null
+              },
+              "admin_choice": null,
+              "missing": ["live_ops"]
+            }
+          }
+        ],
+        "items": [],
+        "pending_notice": [],
+        "tags_pending": null,
+        "card_lint": null
+      },
+      {
+        "type": "source",
+        "name": "handbook",
+        "namespace": "team",
+        "kind": "gdrive",
+        "engine": "native",
+        "authority": "unrated",
+        "owner": "namespace",
+        "state": "current",
+        "description": "Team handbook: policies and how-tos.",
+        "tags": ["family:docs"],
+        "date_kind": "updated",
+        "documents": 12,
+        "facet_prefixes": ["created:", "author:", "repo:"],
+        "mode": {
+          "computed": {
+            "name": "none",
+            "days": null,
+            "ttl_s": null
+          },
+          "capability_ceiling": {
+            "name": "none",
+            "days": null,
+            "ttl_s": null
+          },
+          "terms_ceiling": {
+            "name": "rolling",
+            "days": 30,
+            "ttl_s": null
+          },
+          "admin_choice": null,
+          "missing": ["live_ops"]
+        },
+        "quality_tier": "fetch_only",
+        "capabilities": {
+          "listing": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "search": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "revisions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "removal_evidence": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "subscriptions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "list_changes": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "complete_enumeration": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "document_permissions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "identities": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "service_auth": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "live_ops": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "relations": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "facets": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          }
+        },
+        "clocks": {
+          "content": {
+            "at": "2026-03-02T11:55:00Z",
+            "bound_s": 2700,
+            "state": "current"
+          },
+          "permissions": {
+            "at": null,
+            "bound_s": 2700,
+            "state": "not_applicable"
+          },
+          "discoverability": {
+            "at": null,
+            "bound_s": 2700,
+            "state": "not_applicable"
+          },
+          "deletion": {
+            "at": "2026-02-26T12:00:00Z",
+            "bound_s": 259200,
+            "state": "behind"
+          }
+        },
+        "data_sets": [
+          {
+            "name": "documents",
+            "mode": {
+              "computed": {
+                "name": "none",
+                "days": null,
+                "ttl_s": null
+              },
+              "capability_ceiling": {
+                "name": "none",
+                "days": null,
+                "ttl_s": null
+              },
+              "terms_ceiling": {
+                "name": "rolling",
+                "days": 30,
+                "ttl_s": null
+              },
+              "admin_choice": null,
+              "missing": ["live_ops"]
+            }
+          }
+        ],
+        "items": [
+          {
+            "key": "folder:policies",
+            "name": "Policies",
+            "visibility": "full",
+            "follow_state": "",
+            "confirmation": "",
+            "listing_state": "",
+            "description": "Leave, travel and expense policies.",
+            "tags": ["family:policy"],
+            "documents": 12,
+            "oldest_at": "2025-12-02T12:00:00Z",
+            "newest_at": "2026-02-28T12:00:00Z",
+            "content_state": "current"
+          }
+        ],
+        "pending_notice": [],
+        "tags_pending": null,
+        "card_lint": null
+      },
+      {
+        "type": "source",
+        "name": "private",
+        "namespace": "team",
+        "kind": "gdrive",
+        "engine": "native",
+        "authority": "unrated",
+        "owner": "namespace",
+        "state": "current",
+        "description": null,
+        "tags": [],
+        "date_kind": "updated",
+        "documents": 0,
+        "facet_prefixes": ["created:", "author:"],
+        "mode": {
+          "computed": {
+            "name": "none",
+            "days": null,
+            "ttl_s": null
+          },
+          "capability_ceiling": {
+            "name": "none",
+            "days": null,
+            "ttl_s": null
+          },
+          "terms_ceiling": {
+            "name": "rolling",
+            "days": 30,
+            "ttl_s": null
+          },
+          "admin_choice": null,
+          "missing": ["live_ops"]
+        },
+        "quality_tier": "fetch_only",
+        "capabilities": {
+          "listing": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "search": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "revisions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "removal_evidence": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "subscriptions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "list_changes": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "complete_enumeration": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "document_permissions": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "identities": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "service_auth": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "live_ops": {
+            "declared": true,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "relations": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          },
+          "facets": {
+            "declared": false,
+            "proven": false,
+            "proven_at": null,
+            "reason": ""
+          }
+        },
+        "clocks": {
+          "content": {
+            "at": "2026-03-02T11:57:00Z",
+            "bound_s": 2700,
+            "state": "current"
+          },
+          "permissions": {
+            "at": null,
+            "bound_s": 2700,
+            "state": "current"
+          },
+          "discoverability": {
+            "at": null,
+            "bound_s": 2700,
+            "state": "not_applicable"
+          },
+          "deletion": {
+            "at": null,
+            "bound_s": 259200,
+            "state": "behind"
+          }
+        },
+        "data_sets": [
+          {
+            "name": "documents",
+            "mode": {
+              "computed": {
+                "name": "none",
+                "days": null,
+                "ttl_s": null
+              },
+              "capability_ceiling": {
+                "name": "none",
+                "days": null,
+                "ttl_s": null
+              },
+              "terms_ceiling": {
+                "name": "rolling",
+                "days": 30,
+                "ttl_s": null
+              },
+              "admin_choice": null,
+              "missing": ["live_ops"]
+            }
+          }
+        ],
+        "items": [
+          {
+            "key": "channel:plans",
+            "name": "plans",
+            "visibility": "name_only",
+            "follow_state": "ok",
+            "confirmation": "confirmed",
+            "listing_state": "fresh",
+            "description": null,
+            "tags": [],
+            "documents": null,
+            "oldest_at": null,
+            "newest_at": null,
+            "content_state": null
+          }
+        ],
+        "pending_notice": [],
+        "tags_pending": null,
+        "card_lint": null
+      }
+    ],
+    "repository_sets": [],
+    "pushed_sets": [],
+    "summary": [],
+    "next": null
+  },
+  "volatile": []
+}

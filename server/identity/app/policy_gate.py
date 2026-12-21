@@ -1,4 +1,10 @@
-"""The policy gate — runs after the role check, before the handler.
+"""The policy gate — runs after the role check, before the handler. A call whose handler
+finds the namespace of the row it acts on is asked there too, after the handler's check
+(`gate_row`). Every ask the transports' gate and a handler's `gate_row` make for one call
+is made with the agent, user and session its ledger row is filed under, an empty one as
+it is: the ones a rule's leaves over the event trace read and the decision row carries.
+The ask for a lead answer of `code.symbol` and `code.grep`, which is judged as a call of
+its own op, is made with the same three (`kept_labels`, `server.code.app.lead`).
 
 Three modes (`LOOM_POLICY_MODE`):
 
@@ -24,16 +30,25 @@ that fixed reason and never blocks.
 
 The gate never applies to `policy.*` itself (an operator must always be
 able to fix a rule) or to `ops.health`.
+
+`judges` says whether any call of an op is asked for at all, by the transports' gate or
+by its handler, and `unjudged` which entries of a rule's `actions` match no such op:
+what `policy.check` and a rule's answer report.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fnmatch
+import functools
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
+from server.core import request_work
 from server.core.background import TaskSet
 from server.core.errors import LoomServerError, caller_text, unverified_class
+from server.core.listed_names import quoted_scope
 from server.identity.app import history_policy as _policy
 from server.identity.domain import policy_rules
 from server.operations.base import Operation, Role
@@ -42,6 +57,30 @@ log = logging.getLogger(__name__)
 
 _SENTINEL = "-"
 _EXEMPT_PREFIXES = ("policy.", "ops.")
+# The ops whose handler asks the rules of the namespace its own check noted (`gate_row`),
+# once it holds the row.
+HANDLER_ASKS: frozenset[str] = frozenset(
+    {
+        "audit.list",
+        "blacklist.remove",
+        "blacklist.sweep",
+        "code.catch_up",
+        "code.draft_doc",
+        "code.draft_targets",
+        "code.why",
+        "decision.review",
+        "erasure.status",
+        "extraction_policy.get",
+        "memory.apply_everywhere",
+        "memory.copy_to",
+        "memory.cross_promote",
+        "memory.get_by_id",
+        "memory.redact",
+        "memory.update_by_id",
+        "memory.verify",
+        "namespace.register",
+    }
+)
 
 # The loop holds only a weak reference to a task: an unreferenced ledger
 # write can be collected before it runs. The set keeps it until it is done.
@@ -85,6 +124,41 @@ def _mode() -> str:
 
 def is_write_shaped(op: Operation) -> bool:
     return op.required_role.value >= Role.WRITER.value
+
+
+def judges(op: Operation | None) -> bool:
+    """Whether a namespace's rules judge any call of `op`: its handler asks them
+    (`HANDLER_ASKS`), or the role gate checks the namespace the call names, which the
+    transports' gate then asks under. False for a name no op has (`None`) and for the ops
+    `gate` never applies to."""
+    if op is None or op.name.startswith(_EXEMPT_PREFIXES):
+        return False
+    if op.name in HANDLER_ASKS:
+        return True
+    return not op.skip_namespace_authz and "namespace" in op.input_model.model_fields
+
+
+@functools.cache
+def _judged_names() -> tuple[str, ...]:
+    """The names of the ops a call of which is judged. The registry does not change
+    while the process runs, so they are read once, at first use: the registry imports
+    this module's package, so not at import."""
+    from server.operations.registry import ALL_OPERATIONS
+
+    return tuple(op.name for op in ALL_OPERATIONS if judges(op))
+
+
+def unjudged(actions: list[str]) -> list[str]:
+    """The entries of a rule's `actions`, in their order, that match no op a call of
+    which a namespace's rules judge, by the matcher a rule applies with
+    (`PolicyRule.applies_to`): the rule is stored and enforced with them, and they judge
+    no call."""
+    judged = _judged_names()
+    return [
+        action
+        for action in actions
+        if not any(fnmatch.fnmatchcase(name, action) for name in judged)
+    ]
 
 
 def _record(
@@ -139,11 +213,20 @@ def _record(
         log.warning("policy decision record skipped: %s", e)
 
 
+def _label(identity: dict[str, Any], field: str) -> str:
+    """The agent, user or session `identity` holds, as it is, an empty one included; `-`
+    for an absent one."""
+    value = identity.get(field)
+    return _SENTINEL if value is None else str(value)
+
+
 def context_for(
     op: Operation,
     identity: dict[str, Any],
     raw_args: dict[str, Any] | None,
 ) -> policy_rules.CallContext:
+    """The context a rule's leaves and the decision row read for a call of `op`: the org
+    and namespace asked, and the agent, user and session of `identity` (`_label`)."""
     from server.auth.context import current_auth
     from server.observability.event_args import project_args
 
@@ -151,12 +234,13 @@ def context_for(
     return policy_rules.CallContext(
         org=str(identity.get("org", _SENTINEL)),
         namespace=str(identity.get("namespace", _SENTINEL)),
-        agent=str(identity.get("agent", _SENTINEL) or _SENTINEL),
-        user_id=str(identity.get("user_id", _SENTINEL) or _SENTINEL),
-        session_id=str(identity.get("session_id", _SENTINEL) or _SENTINEL),
+        agent=_label(identity, "agent"),
+        user_id=_label(identity, "user_id"),
+        session_id=_label(identity, "session_id"),
         operation=op.name,
         args=project_args(raw_args or {}),
         actor=str(getattr(auth, "subject", "") or "") if auth is not None else "",
+        exposed_as=identity.get("exposed_as"),
     )
 
 
@@ -249,7 +333,8 @@ async def gate(
         if decision.enforcing_protected_history:
             msg = f"{op.name} denied: protected history unavailable"
         elif decision.enforcing_rules:
-            msg = f"{op.name} denied by policy {', '.join(decision.enforcing_rules)} on {org}/{ns}"
+            where = quoted_scope(org, ns)
+            msg = f"{op.name} denied by policy {', '.join(decision.enforcing_rules)} on {where}"
         else:
             msg = (
                 f"{op.name} denied: its history policy could not be evaluated "
@@ -259,4 +344,77 @@ async def gate(
     return decision
 
 
-__all__ = ["PolicyForbiddenError", "context_for", "drain", "gate", "is_write_shaped"]
+@dataclass(slots=True)
+class _HeldCall:
+    """The call the transport's gate judged, with the labels its ledger row is filed
+    under, which that gate and a handler's `gate_row` ask with, kept until the call ends."""
+
+    op: Operation
+    labels: dict[str, str]  # the agent, user and session its ledger row is filed under
+    raw_args: dict[str, Any] | None = field(repr=False)  # what the caller sent
+    request_id: str
+    asked: set[tuple[str, str]]  # the (org, namespace) pairs asked for this call
+
+
+def keeps_calls() -> bool:
+    """Whether the mode judges calls at all: with `off` no call is kept and none asked."""
+    return _mode() != "off"
+
+
+def keep_call(
+    op: Operation,
+    labels: dict[str, str],
+    raw_args: dict[str, Any] | None,
+    *,
+    request_id: str,
+    asked: tuple[str, str],
+) -> None:
+    """Keep the call the transport's gate is about to judge for `asked` with `labels`, so
+    the handler that finds the namespace of the row it acts on asks for that one with the
+    same labels (`gate_row`)."""
+    request_work.keep_policy_call(_HeldCall(op, labels, raw_args, request_id, {asked}))
+
+
+def kept_labels() -> dict[str, str] | None:
+    """The agent, user and session the kept call's ledger row is filed under, for an ask
+    its handler makes for another op on the call's behalf (a code lead answer); None
+    where the request holds no kept call (a pipeline, a worker, or the mode `off`)."""
+    call = request_work.policy_call()
+    return dict(call.labels) if isinstance(call, _HeldCall) else None
+
+
+async def gate_row(op_name: str) -> None:
+    """Judge the call by the rules of the namespace its handler's check noted
+    (`request_work.note_row_namespace`), as `gate` judges a call that names its namespace.
+    The handler of `op_name` calls it once it has the row and has admitted the caller on
+    the row's namespace, before it writes, audits or serves.
+
+    Nothing is asked without a kept call of this op (a handler reached from another op's
+    handler, a pipeline or a worker), without a noted namespace, or for a pair the call
+    was already asked for. Its reads are a wait the op's budget does not price."""
+    call = request_work.policy_call()
+    noted = request_work.row_namespace()
+    if not isinstance(call, _HeldCall) or call.op.name != op_name or noted is None:
+        return
+    if noted in call.asked:
+        return
+    call.asked.add(noted)
+    identity = {**call.labels, "org": noted[0], "namespace": noted[1]}
+    with request_work.gate_wait():
+        await gate(call.op, identity, call.raw_args, request_id=call.request_id)
+
+
+__all__ = [
+    "HANDLER_ASKS",
+    "PolicyForbiddenError",
+    "context_for",
+    "drain",
+    "gate",
+    "gate_row",
+    "is_write_shaped",
+    "judges",
+    "keep_call",
+    "keeps_calls",
+    "kept_labels",
+    "unjudged",
+]

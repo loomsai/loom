@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.code.domain.extract.lang_reference import UNEMBEDDED_BY_DESIGN, UNEMBEDDED_EMBED_EXCLUDE
+from server.embedding.fake import FakeNGramEmbedder
 from server.insights.app import provider_rebuild_batch
 from server.insights.app.provider_rebuild_batch import (
     PASSAGE_TABLES,
@@ -231,7 +232,11 @@ async def test_a_raw_targets_failure_logs_the_providers_own_type(caplog):
         )
 
     with pytest.raises(RebuildBatchError):
-        await rebuild_batch("chunks", [row_for("chunks")], RebuildEmbedder("model", 2, fetch))
+        await rebuild_batch(
+            "chunks",
+            [row_for("chunks")],
+            RebuildEmbedder("model", 2, fetch, FakeNGramEmbedder(dim=2)),
+        )
     assert "rebuild batch (httpx.HTTPStatusError)" in caplog.text
     assert "secret" not in caplog.text
 

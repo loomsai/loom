@@ -38,7 +38,9 @@ class Budget:
 
     def refuse(self) -> None:
         self.refused = True
-        raise AssistantUpstreamError("the answer exhausted its tool cost budget")
+        raise AssistantUpstreamError(
+            "the answer exhausted its tool cost budget", reason="cost_ceiling"
+        )
 
     def reserve(self, model: str, dollars: float) -> None:
         if (

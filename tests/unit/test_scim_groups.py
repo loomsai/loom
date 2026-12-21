@@ -184,14 +184,19 @@ def test_a_group_belongs_to_the_token_s_org(store: _Store) -> None:
 
 
 @pytest.mark.parametrize(
-    ("org", "roles"),
-    [(ORG, ["admin"]), ("*", ["org_admin"])],  # no org admin; an admin of no one org
+    ("org", "roles", "session"),
+    [
+        (ORG, ["admin"], {}),  # no org admin
+        ("*", ["org_admin"], {}),  # an admin of no one org
+        (ORG, ["org_admin"], {"session_id": "client"}),  # a third-party client's session
+    ],
 )
-def test_a_token_that_is_not_one_org_s_admin_is_refused(
-    store: _Store, org: str, roles: list[str]
+def test_a_token_that_is_not_one_org_s_admin_signed_in_itself_is_refused(
+    store: _Store, org: str, roles: list[str], session: dict[str, str]
 ) -> None:
     c = _client()
-    c.headers["Authorization"] = "Bearer " + mint_token("sa:x", org, ["*"], roles, secret=SECRET)
+    token = mint_token("sa:x", org, ["*"], roles, secret=SECRET, **session)
+    c.headers["Authorization"] = "Bearer " + token
     assert c.get("/scim/v2/Groups").status_code == 403
 
 
@@ -226,6 +231,25 @@ def test_a_delete_whose_revoke_fails_leaves_the_group_to_retry(
     monkeypatch.setattr("server.identity.app.grants.revoke_subject", _down)
     assert c.delete("/scim/v2/Groups/ops").status_code == 503
     assert c.get("/scim/v2/Groups/ops").status_code == 200, "still there for the retry"
+
+
+def test_a_group_deletion_revokes_as_a_writer(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deletion passes the revoke its actor alone and no `erasure`: a deleted group's
+    revoke is a writer's, dated by the clock, which the check after a Postgres failover
+    counts."""
+    c = _client()
+    c.post("/scim/v2/Groups", json={"externalId": "ops", "members": [{"value": "bob"}]})
+    asked: list[tuple[str, str, list[str]]] = []
+
+    async def _revoked(org: str, subject: str, **keywords: Any) -> int:
+        asked.append((org, subject, sorted(keywords)))
+        return 0
+
+    monkeypatch.setattr("server.identity.app.grants.revoke_subject", _revoked)
+    assert c.delete("/scim/v2/Groups/ops").status_code == 204
+    assert asked == [(ORG, "group:ops", ["actor"])]
 
 
 def test_a_list_takes_eq_in_any_case_and_any_start(store: _Store) -> None:

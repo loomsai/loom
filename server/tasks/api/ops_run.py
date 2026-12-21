@@ -56,7 +56,11 @@ run_complete = Operation(
     input_model=RunCompleteInput,
     output_model=RunCompleteOutput,
     handler=handle_run_complete,
-    # Re-completing appends usage events again; callers complete once.
+    # A close after the client's credits only the memories no close reported, but two
+    # closes that both read the run active both apply. Of two client closes, or a client's
+    # and its MCP session's, the last row to land keeps its status, confidence and
+    # memories_used; a client's close stands over the idle sweep's, which takes the version
+    # of the row it read plus 1 s.
     idempotent=False,
     required_role=Role.WRITER,
     audit=True,

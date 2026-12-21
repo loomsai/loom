@@ -287,8 +287,9 @@ function MemoryList({
     if (outOfDateDisabled) setOutOfDateOn(false);
   }, [outOfDateDisabled]);
   const phone = useMedia(PHONE_QUERY);
-  // A phone's status and agent filters wait behind the toolbar's Filters button, so the
-  // first memory is inside the chrome budget.
+  // On a narrow page, a phone's or one beside the Ask AI dock, the status and agent filters
+  // wait behind the toolbar's Filters button, so the first memory is inside the chrome
+  // budget and nothing in the bar overlaps.
   const [phoneFilters, setPhoneFilters] = useState(false);
   // First paint mounts the first screen; the rest follow in a transition (see
   // FIRST_SCREEN_CARDS).
@@ -911,7 +912,8 @@ function MemoryList({
       ? ""
       : searchActive
         ? // What a search covers: the newest rows holding the word, when there are more.
-          `${matches(flatList.length)}${keywordTotal > keywordKeys.size ? ` · the newest ${keywordKeys.size.toLocaleString()} of ${keywordTotal.toLocaleString()} holding "${keywordFor}"` : ""}${ranking ? " · finding related…" : ""}`
+          // With no strong match (the low-confidence note), the rows shown are the nearest.
+          `${searchAbstain ? `0 matches · ${flatList.length.toLocaleString()} nearest` : matches(flatList.length)}${keywordTotal > keywordKeys.size ? ` · the newest ${keywordKeys.size.toLocaleString()} of ${keywordTotal.toLocaleString()} holding "${keywordFor}"` : ""}${ranking ? " · finding related…" : ""}`
         : showDeleted || listFiltered
           ? // A tag or agent filter, Pinned, Conflicted, Undecided and the instruction-file
             // statuses are matched on the server, whose total is exact; Verified counts the
@@ -935,8 +937,8 @@ function MemoryList({
   const countShown = searching || refreshing ? lastCount.current : countText;
   const busyList = refreshing || searching || ranking;
 
-  // Opens the time fields. The toolbar draws it from the `sm` width up, and a phone in
-  // the row its Filters button opens: a phone's toolbar has room for the search only.
+  // Opens the time fields. The toolbar draws it on a page of 960 px or more, and a narrower
+  // page in the row its Filters button opens: its toolbar has room for the search only.
   const timeButton = (className: string) => (
     <Button
       type="empty"
@@ -1012,7 +1014,9 @@ function MemoryList({
     </Unavailable>
   );
   return (
-    <PageContainer className="pb-24">
+    // The page is the container the toolbar's filters fold by (`@min-[960px]/memories`): its
+    // width, not the window's, as the sidebar and the Ask AI dock take their share.
+    <PageContainer className="pb-24 @container/memories">
       <PageHeader
         title={repository ? `Memories in ${repository}` : "Memories"}
         description="Find the decisions, preferences, and lessons your agents use across sessions."
@@ -1137,13 +1141,17 @@ function MemoryList({
             ref={searchInputRef}
             value={query}
             onChange={(value) => setQuery(value)}
-            // A phone's field holds the short form only; the desktop one fits a 1400 px window
-            // beside the filters.
+            // A phone's field holds the short form only; the desktop one fits beside the
+            // filters on a page of 1052 px, and beside the Filters button below 960 px.
             placeholder={phone ? "Search, or tag:work" : "Keyword, tag:work, agent:name, or a loom: marker"}
             aria-label="Search memories"
           />
         </ListToolbarSearch>
-        <span className="sm:hidden">
+        {/* The filters stand in the bar on a page of 960 px or more: two 176 px selects, Out
+            of date, Clear filters, Another time, the count and the search at its 160 px
+            least. A narrower page, a phone's or one beside the Ask AI dock, folds them
+            behind Filters. */}
+        <span className="@min-[960px]/memories:hidden">
           <IconButton
             icon="filter"
             // Filled (Click UI's secondary) while a status, an agent or Out of date is picked.
@@ -1154,20 +1162,25 @@ function MemoryList({
             onClick={() => setPhoneFilters((v) => !v)}
           />
         </span>
-        {statusSelect("hidden w-44 shrink-0 sm:block")}
-        {outOfDateToggle("hidden shrink-0 sm:inline-flex")}
-        {agentSelect("hidden w-44 shrink-0 sm:block")}
+        {statusSelect("hidden w-44 shrink-0 @min-[960px]/memories:block")}
+        {outOfDateToggle("hidden shrink-0 @min-[960px]/memories:inline-flex")}
+        {agentSelect("hidden w-44 shrink-0 @min-[960px]/memories:block")}
         {filtering && (
-          <Button type="empty" htmlType="button" className="hidden shrink-0 sm:inline-flex" onClick={clearFilters}>
+          <Button
+            type="empty"
+            htmlType="button"
+            className="hidden shrink-0 @min-[960px]/memories:inline-flex"
+            onClick={clearFilters}
+          >
             Clear filters
           </Button>
         )}
-        {timeButton("hidden shrink-0 sm:inline-flex")}
+        {timeButton("hidden shrink-0 @min-[960px]/memories:inline-flex")}
       </ListToolbar>
-      {/* A phone's toolbar has room for the search only; the filters open under it, and
-          Another time on a line of its own, which leaves the two selects their width. */}
+      {/* A narrow page's toolbar has room for the search only; the filters open under it,
+          and Another time on a line of its own, which leaves the two selects their width. */}
       {phoneFilters && (
-        <div className="-mt-1 mb-3 flex flex-col items-start gap-2 sm:hidden">
+        <div className="-mt-1 mb-3 flex flex-col items-start gap-2 @min-[960px]/memories:hidden">
           <div className="flex w-full items-center gap-2">
             {statusSelect("min-w-0 flex-1")}
             {outOfDateToggle("inline-flex shrink-0")}

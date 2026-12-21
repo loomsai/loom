@@ -58,6 +58,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+Jina Reranker v1 Tiny English reranking model
+---------------------------------------------
+
+Files: /app/models/rerank/jina-v1-tiny/<revision>/ in the server image
+Project: jinaai/jina-reranker-v1-tiny-en,
+https://huggingface.co/jinaai/jina-reranker-v1-tiny-en
+License: Apache License 2.0 (the model card)
+Changes: none; the files are the ONNX export in the model's own repository, the
+one the fastembed package downloads for it; each is byte-identical to the
+revision and sha256 pinned in server/embedding/local_models.py.
+
+The Apache License 2.0 text is in the repository's LICENSE file.
+
 WordNet 3.0 noun lexicon
 ------------------------
 
@@ -208,6 +221,22 @@ its analysis libraries (Apache License 2.0); each stays under its publisher's
 license. The jar carries the Apache License 2.0 as META-INF/LICENSE, and its
 text is in the repository's LICENSE file.
 
+sbt
+---
+
+Files: /opt/loom-jvm/sbt/ in the server image
+Project: sbt, https://www.scala-sbt.org
+Version: 1.13.2, the release tarball, pinned with its checksum in
+scripts/code-toolchains/jvm-toolchain.env
+License: Apache License 2.0
+Changes: bin/sbtn-*, the native clients, are removed; nothing else is changed.
+
+sbt's LICENSE and NOTICE are in /opt/loom-jvm/sbt/ in the server image. The
+NOTICE carries the notices of what the launcher includes: portions of the Scala
+library, JLine (a BSD-style license), the launcher script's BSD license text and
+Apache Ivy (Apache License 2.0). The Apache License 2.0 text is in the
+repository's LICENSE file.
+
 Runtime packages and dashboard assets
 -------------------------------------
 
@@ -222,3 +251,104 @@ ISC, and the SIL Open Font License. Its build creates and embeds
 THIRD_PARTY_NOTICES.txt from the installed production dependency tree so the
 copyright and license text supplied with each package travels with the
 compiled dashboard.
+
+Transcriber models
+------------------
+
+Files: /models/ in the extractor image's `stt` target, each byte-identical to
+the revision and sha256 pinned in extractor/loom_extractor/stt/models.py.
+
+asr/encoder-model.int8.onnx, asr/decoder_joint-model.int8.onnx, asr/vocab.txt,
+asr/config.json
+Project: NVIDIA Parakeet TDT 0.6B v3, https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3,
+as quantized to ONNX at https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx
+License: Creative Commons Attribution 4.0 International
+License URI: https://creativecommons.org/licenses/by/4.0/
+Changes: none; the files are that third party's ONNX conversion, unchanged.
+
+diarize/segmentation.onnx
+Project: pyannote segmentation-3.0, https://huggingface.co/pyannote/segmentation-3.0,
+as converted to ONNX at https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0
+(file model.onnx)
+License: MIT, below
+License URI: https://opensource.org/license/mit
+Changes: none; the file is that third party's ONNX conversion, unchanged.
+
+diarize/embedding.onnx
+Project: WeSpeaker ResNet34-LM trained on VoxCeleb,
+https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md,
+as published at https://huggingface.co/csukuangfj/speaker-embedding-models
+(file wespeaker_en_voxceleb_resnet34_LM.onnx)
+License: Creative Commons Attribution 4.0 International, the licence of the
+VoxCeleb dataset that WeSpeaker's VoxCeleb models follow
+License URI: https://creativecommons.org/licenses/by/4.0/
+Changes: none.
+
+vad/vad.onnx
+Project: Silero VAD, https://github.com/snakers4/silero-vad
+(file src/silero_vad/data/silero_vad.onnx)
+License: MIT, below
+License URI: https://opensource.org/license/mit
+Changes: none.
+
+The segmentation model's licence:
+
+MIT License
+
+Copyright (c) 2022 CNRS
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The voice activity model's licence:
+
+MIT License
+
+Copyright (c) 2020-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+FFmpeg libraries
+----------------
+
+Files: /usr/local/lib/libav*.so*, /usr/local/lib/libsw*.so* in the extractor
+image's `stt` target
+Project: FFmpeg, https://ffmpeg.org/
+License: GNU Lesser General Public License, version 2.1 or later
+License URI: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+Changes: none to the source. The libraries are built in the image from the
+release tarball pinned by sha256 in extractor/Dockerfile, configured with audio
+decoders, demuxers and filters alone and without --enable-gpl. The image holds
+that tarball, the licence and the configuration under
+/usr/share/doc/loom-extractor/ffmpeg/.

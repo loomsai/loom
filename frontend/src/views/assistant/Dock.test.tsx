@@ -1285,7 +1285,7 @@ describe("the conversation", () => {
     signIn("viewer");
     show();
     act(() => useChat.setState({ namespace: "col-research", turns: [done(0)] }));
-    await userEvent.setup().click(await screen.findByRole("button", { name: "Library" }));
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Documents" }));
     expect(useStore.getState().view).toBe("knowledge");
     // It closes the panel too, even one beside the page, which a navigation leaves open.
     expect(useDock.getState().open).toBe(false);
@@ -1295,9 +1295,9 @@ describe("the conversation", () => {
     signIn("viewer");
     show();
     act(() => useChat.setState({ namespace: "col-research", turns: [done(0)] }));
-    expect(
-      await screen.findByText(/^This conversation is about a collection; collections are in the/),
-    ).toHaveTextContent("This conversation is about a collection; collections are in the Library.");
+    expect(await screen.findByText(/^This conversation is about a collection; collections are in/)).toHaveTextContent(
+      "This conversation is about a collection; collections are in Documents.",
+    );
     expect(screen.queryByText(/col-research/)).toBeNull();
     expect(screen.queryByRole("button", { name: /^Switch back to/ })).toBeNull();
     await userEvent.setup().click(screen.getByRole("button", { name: "Start a new one in team" }));
@@ -2225,7 +2225,7 @@ describe("the page a question is asked from", () => {
     act(() => askAbout(item()));
     await waitFor(() => expect(chipText()).toBe("Includes: Memories · key user/pref/lang"));
     act(() => useStore.setState({ view: "knowledge" }));
-    expect(chipText()).toBe("Includes: Library");
+    expect(chipText()).toBe("Includes: Documents");
     expect(useDock.getState().item).toBeNull();
     // A chip removed on one page comes back on the next.
     await userEvent.setup().click(screen.getByRole("button", { name: "Don't include this page" }));

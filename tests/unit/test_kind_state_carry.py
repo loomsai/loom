@@ -31,6 +31,7 @@ from server.memory.app.memory_import import _bulk_input
 from server.memory.app.set_commit import _SetWrite
 from server.memory.app.write import _set_build_memory_row
 from server.memory.domain import record_kinds as rk
+from server.memory.domain.decision_schema import PEOPLE_FAMILY
 from server.memory.store import MemoryRow
 from tests.unit.test_bulk_rows_carry_labels import _build, _stored
 from tests.unit.test_memory_move import _TO, _Harness, _inp, _move, _source
@@ -258,3 +259,43 @@ def test_move_of_a_kind_row_with_state_refuses_while_the_gate_is_closed(
     h = _Harness(monkeypatch, source=_hypothesis(tags=["cache"]))
     _move(_inp())
     assert h.set_inputs[0].tags == ["cache"] and asked == [1]
+
+
+# A decision's people tags are reserved too: only the writer of the decision's record
+# replaces them, inside `state_writer(PEOPLE_FAMILY)`.
+PEOPLE = ["decision:owner:k1", "decision:maker:k2"]
+
+
+def test_the_people_prefixes_are_reserved_in_any_case() -> None:
+    assert set(rk.RESERVED) >= set(PEOPLE_FAMILY)
+    for tag in ("decision:owner:k1", "Decision:Maker:K2", "DECISION:OWNER:"):
+        assert rk.is_reserved(tag)
+    assert not rk.is_reserved("decision:outcome-known")
+    # No reserved prefix starts another, so each tag has one family.
+    assert not any(a != b and a.startswith(b) for a in rk.RESERVED for b in rk.RESERVED)
+
+
+def test_a_callers_people_tags_are_dropped_and_the_heads_kept() -> None:
+    sent = ["Decision:Owner:k9", "decision:maker:k9", "latency"]
+    head = ["old", *STATE, *PEOPLE]
+    assert rk.carry_state(sent, head) == ["latency", *STATE, *PEOPLE]
+
+
+def test_the_people_writer_replaces_the_heads_people_tags_only() -> None:
+    sent = ["latency", "decision:owner:k3", "Kind-Status:refuted"]
+    with rk.state_writer(PEOPLE_FAMILY):
+        tags = rk.carry_state(sent, ["old", *STATE, *PEOPLE])
+    # The kind status and set-aside tags stay the head's; the people tags are the call's.
+    assert tags == ["latency", "decision:owner:k3", *STATE]
+
+
+def test_a_clients_lowercase_people_tag_stays_and_a_mixed_case_one_goes() -> None:
+    # Tags a client stored on a build that did not reserve the prefixes.
+    head = ["decision:owner:x", "Decision:Owner:y", "plain"]
+    assert rk.carry_state(["other"], head) == ["other", "decision:owner:x"]
+    assert rk.holds_reserved(["decision:owner:x"]) and not rk.holds_reserved(["Decision:Owner:y"])
+
+
+def test_memory_set_keeps_the_heads_people_tags() -> None:
+    head = _stored("The cache is cold", memory_type="hypothesis", tags=["old", *STATE, *PEOPLE])
+    assert _set_row(head)["tags"] == ["latency", *STATE, *PEOPLE]

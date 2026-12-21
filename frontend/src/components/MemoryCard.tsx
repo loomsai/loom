@@ -4,6 +4,7 @@ import { Icon } from "@clickhouse/click-ui/Icon";
 import type { Identity, InstructionRef, MemoryListEntry } from "../api";
 import { getMemory, rowIdentity } from "../api";
 import { AgentBadge } from "./AgentBadge";
+import { KindBadge } from "./KindBadge";
 import { ListRow, TagList } from "./ui";
 import { ListTime } from "./ui/ListTime";
 import { Tip } from "./ui/Tooltip";
@@ -243,6 +244,8 @@ export const MemoryCard = memo(function MemoryCard({
                 <span className="sr-only">, undecided: put forward in a session, never decided</span>
               </span>
             )}
+            {/* Refuted or set aside: a person browsing never reads the row as current. */}
+            <KindBadge state={entry.kind_state} />
             {/* Where the row applies: an automatic recall serves it only there. */}
             {scope && (
               <span className="inline-flex shrink-0">

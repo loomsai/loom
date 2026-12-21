@@ -216,7 +216,10 @@ async def test_a_symbol_rechunk_binds_a_caller_that_sorts_before_the_new_definit
             await ingest_pass._maybe_rechunk(repo, cfg, head, result)
         assert result.errors == []
 
-    await rechunk()
+    # The caller must resolve before lib.cpp publishes helper, or the edge walk has nothing to fix.
+    with monkeypatch.context() as first_walk:
+        first_walk.setattr(settings, "code_extractor_rechunk_concurrency", 1)
+        await rechunk()
     assert await _declined(repo, cfg, "src/a_caller.cpp") == [("helper", "unresolved", 2, head)]
     embedded: list[str] = []
     for name in ("embed", "embed_many"):

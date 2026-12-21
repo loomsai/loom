@@ -1,0 +1,301 @@
+{{- /* The transcriber (extractor/Dockerfile target stt): Loom's web and workers pods send
+it audio and video and read back a transcript. Its pods hold the bearer token alone (one
+key of the release Secret), no service-account token, and run non-root on a read-only root
+filesystem. Their NetworkPolicy admits the release's web and workers pods; it allows no
+egress with backend local, and with openai_compatible only the operator's peers for the
+endpoint on its port, plus DNS unless allowDns is false. */}}
+{{- if include "loom.transcriberEnabled" . }}
+{{- with .Values.transcriber }}
+{{- if ne (toString .profile) "cpu" }}
+{{- fail "transcriber.profile must be cpu" }}
+{{- end }}
+{{- /* One call a pod: knowledge_stt_jobs_in_flight follows it, and takes 1 to 64. */}}
+{{- if or (lt (int .replicaCount) 1) (gt (int .replicaCount) 64) }}
+{{- fail "transcriber.replicaCount must be 1 to 64, the transcription calls Loom runs at once" }}
+{{- end }}
+{{- $remote := eq (toString .backend) "openai_compatible" }}
+{{- if not (or $remote (eq (toString .backend) "local")) }}
+{{- fail "transcriber.backend must be local or openai_compatible" }}
+{{- end }}
+{{- /* The names the chart sets: the token, the address, one job a pod (the memory below
+holds one), and every transcriber setting, each tied to a value or a mount here. */}}
+{{- $owned := list "LOOM_EXTRACTOR_TOKEN" "LOOM_EXTRACTOR_HOST" "LOOM_EXTRACTOR_PORT" "LOOM_EXTRACTOR_CONCURRENCY" }}
+{{- range $k, $_ := .env }}
+{{- if or (has $k $owned) (hasPrefix "LOOM_EXTRACTOR_STT" $k) }}
+{{- fail (printf "transcriber.env must not set %s: the chart sets it" $k) }}
+{{- end }}
+{{- end }}
+{{- $resources := .resources | default dict }}
+{{- if or (dig "requests" "memory" "" $resources) (dig "limits" "memory" "" $resources) }}
+{{- fail "transcriber memory follows transcriber.modelMemoryMb; set that instead" }}
+{{- end }}
+{{- include "loom.extractorTokenChecked" $ }}
+{{- $r := .remote | default dict }}
+{{- $port := 0 }}
+{{- if $remote }}
+{{- if not (hasPrefix "https://" (toString $r.url)) }}
+{{- fail "transcriber.remote.url must start with https://" }}
+{{- end }}
+{{- if not $r.model }}
+{{- fail "transcriber.remote.model is required" }}
+{{- end }}
+{{- if not (kindIs "slice" $r.to) }}
+{{- fail "transcriber.remote.to must be a list of NetworkPolicy peers" }}
+{{- end }}
+{{- if not $r.to }}
+{{- fail "transcriber.remote.to must name at least one peer" }}
+{{- end }}
+{{- range $peer := $r.to }}
+{{- if not (and (kindIs "map" $peer) (or (hasKey $peer "ipBlock") (hasKey $peer "podSelector") (hasKey $peer "namespaceSelector"))) }}
+{{- fail "transcriber.remote.to: each peer needs an ipBlock, a podSelector or a namespaceSelector" }}
+{{- end }}
+{{- with $peer.ipBlock }}
+{{- if hasSuffix "/0" (toString .cidr) }}
+{{- fail (printf "transcriber.remote.to must not admit 0.0.0.0/0 or ::/0 (%s)" (toString .cidr)) }}
+{{- end }}
+{{- end }}
+{{- range $selector := list "podSelector" "namespaceSelector" }}
+{{- if hasKey $peer $selector }}
+{{- $s := get $peer $selector | default dict }}
+{{- if not (and (kindIs "map" $s) (or $s.matchLabels $s.matchExpressions)) }}
+{{- fail "transcriber.remote.to must not hold an empty podSelector or namespaceSelector" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $port = int $r.port }}
+{{- if or (lt $port 1) (gt $port 65535) }}
+{{- fail "transcriber.remote.port must be 1 to 65535" }}
+{{- end }}
+{{- else if $r.url }}
+{{- fail "transcriber.remote.url is set but transcriber.backend is local" }}
+{{- end }}
+{{- /* Files the service reads, in one read-only volume outside every directory a job's
+children may read: each one key of the Secret or ConfigMap a chart value names. */}}
+{{- $files := "/run/loom-transcriber" }}
+{{- $refs := list }}
+{{- if $remote }}
+{{- $refs = append $refs (dict "value" "transcriber.remote.tokenSecret" "kind" "secret" "ref" ($r.tokenSecret | default dict) "file" "remote-token" "setting" "LOOM_EXTRACTOR_STT_REMOTE_TOKEN_FILE") }}
+{{- $refs = append $refs (dict "value" "transcriber.remote.caSecret" "kind" "secret" "ref" ($r.caSecret | default dict) "file" "remote-ca.pem" "setting" "LOOM_EXTRACTOR_STT_REMOTE_CA_FILE") }}
+{{- end }}
+{{- $refs = append $refs (dict "value" "transcriber.qualification.configMap" "kind" "configMap" "ref" (dig "configMap" dict (.qualification | default dict)) "file" "qualification.json" "setting" "LOOM_EXTRACTOR_STT_QUALIFICATION_FILE") }}
+{{- $sources := list }}
+{{- $fileEnv := dict }}
+{{- range $refs }}
+{{- if or .ref.name .ref.key }}
+{{- if not (and .ref.name .ref.key) }}
+{{- fail (printf "%s needs a name and a key" .value) }}
+{{- end }}
+{{- $items := list (dict "key" (toString .ref.key) "path" .file) }}
+{{- $sources = append $sources (dict .kind (dict "name" (toString .ref.name) "items" $items)) }}
+{{- $_ := set $fileEnv .setting (printf "%s/%s" $files .file) }}
+{{- end }}
+{{- end }}
+{{- $name := include "loom.transcriberName" $ }}
+{{- $memory := int .modelMemoryMb }}
+{{- $models := dig "volume" dict (.models | default dict) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "loom.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: transcriber
+spec:
+  replicas: {{ .replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "loom.transcriberSelectorLabels" $ | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "loom.transcriberSelectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: transcriber
+      annotations:
+        # A new token restarts these pods with the Loom pods (loom.secretChecksum).
+        checksum/secret: {{ include "loom.secretChecksum" $ }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: transcriber
+          image: {{ if .image.digest }}{{ printf "%s@%s" .image.repository .image.digest }}{{ else }}{{ printf "%s:%s" .image.repository (default $.Chart.AppVersion .image.tag) }}{{ end }}
+          imagePullPolicy: {{ .image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: LOOM_EXTRACTOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "loom.secretName" $ | quote }}
+                  key: LOOM_DOCUMENT_EXTRACTOR_TOKEN
+            - name: LOOM_EXTRACTOR_HOST
+              value: "0.0.0.0"
+            - name: LOOM_EXTRACTOR_PORT
+              value: "8790"
+            - name: LOOM_EXTRACTOR_CONCURRENCY
+              value: "1"
+            - name: LOOM_EXTRACTOR_STT
+              value: "on"
+            - name: LOOM_EXTRACTOR_STT_PROFILE
+              value: {{ .profile | quote }}
+            - name: LOOM_EXTRACTOR_STT_BACKEND
+              value: {{ .backend | quote }}
+            - name: LOOM_EXTRACTOR_STT_MODELS_DIR
+              value: /models
+            - name: LOOM_EXTRACTOR_STT_WORK_DIR
+              value: /work
+            - name: LOOM_EXTRACTOR_STT_THREADS
+              value: {{ .threads | int | toString | quote }}
+            - name: LOOM_EXTRACTOR_STT_MAX_MEDIA_SECONDS
+              value: {{ .maxMediaSeconds | int64 | toString | quote }}
+            - name: LOOM_EXTRACTOR_STT_MAX_BYTES
+              value: {{ .maxBytes | int64 | toString | quote }}
+            - name: LOOM_EXTRACTOR_STT_MODEL_MEMORY_MB
+              value: {{ $memory | toString | quote }}
+            {{- if $remote }}
+            - name: LOOM_EXTRACTOR_STT_REMOTE_URL
+              value: {{ $r.url | quote }}
+            - name: LOOM_EXTRACTOR_STT_REMOTE_MODEL
+              value: {{ $r.model | quote }}
+            - name: LOOM_EXTRACTOR_STT_REMOTE_LANGUAGES
+              value: {{ $r.languages | default "*" | quote }}
+            {{- end }}
+            {{- range $k, $v := $fileEnv }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+            {{- range $k, $v := .env }}
+            - name: {{ $k }}
+              value: {{ $v | toString | quote }}
+            {{- end }}
+          ports:
+            - name: transcriber
+              containerPort: 8790
+          # Before it listens the service transcribes its bundled clip: up to 10 minutes.
+          startupProbe:
+            httpGet: { path: /healthz, port: transcriber }
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /healthz, port: transcriber }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: transcriber }
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            {{- /* The model process's address space, plus 2048 MiB for the decode child and
+            the service: a limit at or under the model's own would end long jobs late. */}}
+            {{- $requests := merge (dict "memory" (printf "%dMi" $memory)) ($resources.requests | default dict) }}
+            {{- $limits := merge (dict "memory" (printf "%dMi" (add $memory 2048))) ($resources.limits | default dict) }}
+            {{- toYaml (dict "requests" $requests "limits" $limits) | nindent 12 }}
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+            {{- if $models }}
+            - name: models
+              mountPath: /models
+              readOnly: true
+            {{- end }}
+            {{- if $sources }}
+            - name: files
+              mountPath: {{ $files }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: {{ .work.sizeLimit | quote }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if $models }}
+        - name: models
+          {{- toYaml $models | nindent 10 }}
+        {{- end }}
+        {{- if $sources }}
+        - name: files
+          projected:
+            sources:
+              {{- toYaml $sources | nindent 14 }}
+        {{- end }}
+      {{- with .nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "loom.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: transcriber
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "loom.transcriberSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: transcriber
+      port: 8790
+      targetPort: transcriber
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "loom.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: transcriber
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "loom.transcriberSelectorLabels" $ | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "loom.selectorLabels" $ | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [web, workers]
+      ports:
+        - port: transcriber
+  {{- if not $remote }}
+  # No rule: the pods reach nothing, DNS included.
+  egress: []
+  {{- else }}
+  egress:
+    - to:
+        {{- toYaml $r.to | nindent 8 }}
+      ports:
+        - { port: {{ $port }}, protocol: TCP }
+    {{- if $r.allowDns }}
+    {{- include "loom.dnsEgress" $ | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}

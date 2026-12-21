@@ -226,6 +226,60 @@ async def test_the_assistant_reads_without_writing_or_recording_usage(
 
 
 @pytest.mark.asyncio
+async def test_an_assistant_tools_reads_are_receipted_under_its_answer(
+    control_plane_url: str, mint_test_token: Any, ch_client: Any
+) -> None:
+    """An assistant tool call runs its op, which leaves its own read receipts: a search
+    sent with an answer's `X-Loom-Run-Id` on a `loom-assistant` token leaves a receipt
+    of the row it served, named `memory.search` and filed under that answer's id."""
+    from server.auth.jwt import mint_token
+
+    ns, answer = f"as-{uuid.uuid4().hex[:6]}", f"answer-{uuid.uuid4().hex[:12]}"
+    writer = mint_test_token(org=ORG, namespaces=[ns], roles=["writer"], subject="writer")
+    token = mint_token(
+        "assistant", ORG, [ns], ["viewer"], ttl_seconds=600, consumer="loom-assistant"
+    )
+    ident = {"org": ORG, "namespace": ns, "agent": "writer"}
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=30) as c:
+        r = await c.post(
+            "/v1/memory.set",
+            json={**ident, "memory_key": "deploy/window", "value": "Tuesdays"},
+            headers={"Authorization": f"Bearer {writer}"},
+        )
+        assert r.status_code == 200, r.text[:400]
+
+        async def _hit() -> Any:
+            body = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "loom_memory_search",
+                    "arguments": {"namespace": ns, "query": "Tuesdays"},
+                },
+            }
+            headers = {**_headers(token), "X-Loom-Run-Id": answer}
+            r = await c.post("/mcp?toolset=assistant", json=body, headers=headers)
+            assert r.status_code == 200, r.text[:400]
+            hits = r.json()["result"]["structuredContent"].get("results") or []
+            return any(h["memory_key"] == "deploy/window" for h in hits)
+
+        await eventually(_hit, description="the assistant's search serves the row")
+
+    async def _receipts() -> list[tuple[Any, ...]]:
+        return list(
+            ch_client.query(
+                "SELECT operation, kind, item_key, consumer FROM loom.read_receipts"
+                " WHERE org = {org:String} AND namespace = {ns:String} AND run_id = {run:String}",
+                parameters={"org": ORG, "ns": ns, "run": answer},
+            ).result_rows
+        )
+
+    rows = await eventually(_receipts, description="the search's receipt lands")
+    assert set(rows) == {("memory.search", "memory", "deploy/window", "loom-assistant")}
+
+
+@pytest.mark.asyncio
 async def test_the_assistant_reads_five_rows_per_kind_with_the_total(
     control_plane_url: str, mint_test_token: Any, ch_client: Any
 ) -> None:
@@ -283,16 +337,22 @@ async def test_the_assistant_reads_five_rows_per_kind_with_the_total(
             "upstream_changed": 0,
             "stale_verification": 0,
             "review": 0,
+            "discussion_decision": 0,
             "proposal": 0,
+            "link_suggestion": 0,
+            "learning": 0,
             "stale_section": 0,
+            "question": 0,
         }
         # A viewer is told which kinds its role does not list, with no count of them.
         assert [(n["kind"], n["cause"]) for n in totals["not_listed"]] == [
             ("report", "role"),
+            ("duplicate", "role"),
             ("curator_draft", "role"),
             ("skill_draft", "role"),
             ("document_draft", "role"),
             ("suite_draft", "role"),
+            ("channel_pending_notice", "role"),
             ("correction", "role"),
         ]
 
@@ -309,7 +369,14 @@ async def test_the_assistant_reads_five_rows_per_kind_with_the_total(
         # The kinds that are not memory rows are counted and, unnamed, list no entry.
         assert out["entries"] == []
         assert kinds["definition_dispute"]["total"] == 0
-        withheld = {"report", "curator_draft", "skill_draft", "suite_draft", "correction"}
+        withheld = {
+            "report",
+            "curator_draft",
+            "skill_draft",
+            "suite_draft",
+            "channel_pending_notice",
+            "correction",
+        }
         assert not withheld & set(kinds)
         assert (kinds["conflict"]["total"], kinds["conflict"]["truncated"]) == (10, True)
         assert (kinds["proposal"]["total"], kinds["proposal"]["truncated"]) == (0, False)

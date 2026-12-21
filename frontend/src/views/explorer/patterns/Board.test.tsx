@@ -69,6 +69,26 @@ describe("Board", () => {
     expect(await axeViolations(container)).toEqual([]);
   });
 
+  it("shows no untested share or count when the tracker records no linked tests", async () => {
+    const rows = ROWS.map((r) => ({ ...r, untested: null }));
+    const { container } = render(
+      <Board
+        board={buildBoard(rows, [])}
+        status="served"
+        selected={null}
+        onSelect={vi.fn()}
+        trackerNamespace="tracker-x"
+        daysLabel="all open"
+      />,
+    );
+    const cell = screen.getByRole("gridcell", { name: "MergeTree medium: 27 open, 1 flaky, 8 bisected" });
+    expect(cell.textContent).toBe("27");
+    expect(screen.getByRole("rowheader", { name: "MergeTree, 233 open" }).textContent).not.toMatch(/%/);
+    expect(screen.getByText(/^cell = open; row = component/)).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/untested/);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
   it("roves focus with the arrow keys and selects with Enter", async () => {
     const user = userEvent.setup();
     const { container, onSelect } = mount();
@@ -100,7 +120,7 @@ describe("Board", () => {
     expect(screen.getByRole("gridcell", { name: /^MergeTree low/ })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("states empty, unavailable and restricted as results in the box", async () => {
+  it("states empty, unavailable, restricted and not provided as results in the box", async () => {
     const empty = render(
       <Board
         board={buildBoard([], [])}
@@ -136,6 +156,17 @@ describe("Board", () => {
       />,
     );
     expect(screen.getByText("Restricted — not available with this token")).toBeInTheDocument();
+    render(
+      <Board
+        board={null}
+        status="not_provided"
+        selected={null}
+        onSelect={vi.fn()}
+        trackerNamespace="tracker-x"
+        daysLabel="all open"
+      />,
+    );
+    expect(screen.getByText("The tracker does not record this")).toBeInTheDocument();
     render(
       <Board
         board={buildBoard([], [])}

@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from loom.cli_output import ignored_line
+from loom.cli_pr_decisions import REPO_NOT_NAMED
 from loom.pr_lines import FOUND_BY, PR_LINES, count_noun
 
 from scripts.codegen import pr_lines as generator
@@ -289,6 +290,15 @@ def test_the_helper_notes_fields_not_applied_as_the_cli_does() -> None:
     }
     names = "branch, pr_files_complete (did you mean pr_files?)"
     assert PR_LINES["not_applied"].format(names=names) == ignored_line(answer)
+
+
+def test_the_helper_names_no_part_of_an_unnamed_repo_in_the_cli_s_sentence() -> None:
+    """Fails when the line the helper prints for a `--repo` that names no repository and
+    holds `://`, an `@`, a `?` or a `#` is not the one `loom pr decisions` prints for it,
+    under the helper's own name, or takes a value to fill in."""
+    line = PR_LINES["helper_repo_not_named"]
+    assert line == REPO_NOT_NAMED.replace("loom pr decisions", "loom-pr-decisions")
+    assert line != REPO_NOT_NAMED and "{" not in line
 
 
 def test_plugin_copy_is_current() -> None:

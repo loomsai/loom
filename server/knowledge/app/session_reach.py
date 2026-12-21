@@ -20,6 +20,7 @@ from server.auth.service_accounts import (
     inheriting_tokens_of,
     read_sa_creator,
 )
+from server.core import pg
 from server.core.errors import BackendUnavailableError
 from server.knowledge.domain.session_reach import Reach, reach_from_rows
 from server.knowledge.store import conversations as conversation_repo
@@ -35,6 +36,8 @@ async def session_reach(org: str, namespaces: list[str]) -> Reach:
     the read (503): reach decides who sees whose turns, so it never guesses."""
     try:
         rows = await conversation_repo.session_reach_rows(org, namespaces)
+    except pg.PostgresUnavailableError:
+        raise  # a refusal of its own: the registry's head is unreachable
     except Exception as e:  # every read failure refuses: reach is a security read, never a guess
         log.warning("session reach read failed: %s", type(e).__name__)
         raise BackendUnavailableError("the namespace directory could not be read") from e

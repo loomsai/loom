@@ -775,7 +775,7 @@ def dashboard_origin() -> str:
 
 
 def review_link(namespace: str, source_uri: str, draft_id: str) -> str:
-    """Where a person reviews the draft: the Library path on the host the write came in
+    """Where a person reviews the draft: the Documents page's path on the host the write came in
     on, an org host or else the public base URL (a bare path when none is set), where
     the person's dashboard session is."""
     path = drafts.review_path(namespace, source_uri, draft_id, collection=is_collection(namespace))
@@ -1520,15 +1520,23 @@ def _publish_of(draft: DraftRow, publisher: str, channel: str) -> DraftPublish:
 async def _prepared(
     draft: DraftRow, publish: DraftPublish
 ) -> tuple[PreparedText | write_outcome.Settled, LinkPlan | None]:
-    """The draft text chunked and embedded as its publish writes it, no claim taken, or
-    how the write path settled it, with nothing embedded; and the draft's links resolved
-    again (`_links`), which the prepared write carries."""
+    """The draft text screened, chunked and embedded as its publish writes it, no claim
+    taken, or how the write path settled it, with nothing embedded; and the draft's links
+    resolved again (`_links`), which the prepared write carries. The draft stores every
+    value its own write held masked (`screening.draft_text`); a placeholder its text keeps
+    from an earlier revision is found again, so its chunk stays unembedded."""
     from server.knowledge.app import writes
 
-    body = await _body(draft)
+    body, screened = await writes.screened_body(await _body(draft))
     links = await _links(body)
     p = await writes.prepare_text(
-        body, route="knowledge.upsert", stamp=_author_stamp(draft), links=links, publish=publish
+        body,
+        route="knowledge.upsert",
+        stamp=_author_stamp(draft),
+        links=links,
+        publish=publish,
+        carry_original=not screened.drop_original,
+        screened=screened,
     )
     return p, links
 

@@ -148,7 +148,7 @@ async def area(
     monkeypatch.setattr(settings, "code_pr_history_enabled", True)
     monkeypatch.setattr(settings, "read_receipts_enabled", True)
     monkeypatch.setattr(
-        instances, "live_rows", lambda: [{"schema_version": receipts_store.MIGRATION}]
+        instances, "live_rows", lambda: [{"schema_version": receipts_store.MIGRATION_V2}]
     )
     nonce = uuid.uuid4().hex[:8]
     org = unique_org("catch-up")

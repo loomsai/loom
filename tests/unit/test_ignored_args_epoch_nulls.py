@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from server.core.invisible_chars import strip_invisible
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
 from server.transport import arg_check
@@ -131,7 +132,19 @@ def _task_out() -> Any:
     return out.model_construct(task=TaskPayload.model_construct(task_id="t", status="done"))
 
 
-def test_http_names_the_dropped_key_and_refuses_the_misspelled_one(_http) -> None:
+# A misspelling of `outcome` and the quoted name a refusal's sentence writes for it: a
+# plain one, and one that holds a character that renders as nothing and a quote mark.
+_MISSPELLED = pytest.mark.parametrize(
+    ("key", "written"),
+    [("outcom", "'outcom'"), ("outco\u3164'm", "'outco\\u3164\\x27m'")],
+    ids=["a-plain-name", "a-name-written-with-escapes"],
+)
+
+
+@_MISSPELLED
+def test_http_names_the_dropped_key_and_refuses_the_misspelled_one(
+    _http, key: str, written: str
+) -> None:
     mount, calls, emitted = _http
     c = mount("task.complete", _task_out())
     body = {"org": "o", "namespace": "n", "agent": "a", "task_id": "t", "fence": 1}
@@ -140,10 +153,15 @@ def test_http_names_the_dropped_key_and_refuses_the_misspelled_one(_http) -> Non
     assert r.json()["ignored_args"] == ["result"] and "did_you_mean" not in r.json()
     assert r.headers["X-Loom-Ignored-Args"] == "result"
     assert len(calls) == 1
-    r = c.post("/v1/task.complete", json={**body, "outcom": {"text": "hi"}})
+    r = c.post("/v1/task.complete", json={**body, key: {"text": "hi"}})
     assert r.status_code == 422, r.text
     detail = r.json()["detail"]
-    assert detail["code"] == "UNKNOWN_ARGUMENT" and detail["did_you_mean"] == {"outcom": "outcome"}
+    assert detail["code"] == "UNKNOWN_ARGUMENT" and detail["did_you_mean"] == {key: "outcome"}
+    assert detail["message"] == (
+        f"task.complete has no argument {written}; did you mean {written} → 'outcome'? "
+        "Nothing was written."
+    )
+    assert detail["ignored_args"] == [key]
     assert len(calls) == 1, "the handler never ran"
     assert emitted[-1]["error_code"] == "UNKNOWN_ARGUMENT"
     r = c.post("/v1/task.complete", json={**body, "outcome": {"text": "hi"}})
@@ -212,7 +230,10 @@ def test_mcp_structured_content_names_the_dropped_key_and_nulls_the_zero_date(
     assert sc.get("last_recalled_at") is None
 
 
-def test_mcp_refuses_a_writes_misspelled_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+@_MISSPELLED
+def test_mcp_refuses_a_writes_misspelled_argument(
+    monkeypatch: pytest.MonkeyPatch, key: str, written: str
+) -> None:
     import server.transport.mcp_call as mcp_call
 
     ran: list[Any] = []
@@ -236,7 +257,7 @@ def test_mcp_refuses_a_writes_misspelled_argument(monkeypatch: pytest.MonkeyPatc
     resp = asyncio.run(
         mcp_call._call_tool(
             1,
-            {"name": tool, "arguments": {"task_id": "t", "fence": 1, "outcom": {"x": 1}}},
+            {"name": tool, "arguments": {"task_id": "t", "fence": 1, key: {"x": 1}}},
             auth=None,
         )
     )
@@ -244,7 +265,9 @@ def test_mcp_refuses_a_writes_misspelled_argument(monkeypatch: pytest.MonkeyPatc
     # JSON-RPC error frame whose data never reached it.
     result = resp["result"]
     assert result["isError"] and result["structuredContent"]["code"] == "UNKNOWN_ARGUMENT", resp
-    assert "'outcom' → 'outcome'" in result["content"][0]["text"]
+    text = result["content"][0]["text"]
+    assert f"{written} → 'outcome'" in text and strip_invisible(text) == text
+    assert result["structuredContent"]["did_you_mean"] == {key: "outcome"}
     assert not ran
 
 

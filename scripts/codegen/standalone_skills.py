@@ -43,8 +43,8 @@ ALL_ZIP = "loom-skills.zip"
 MAX_DESCRIPTION = 200
 DESCRIPTIONS = {
     "loom-memory": (
-        "Loom memory, not code. Use before writing to Loom, when the user states, decides or "
-        "corrects a fact to keep, and to review what to save when a task ends. NOT for "
+        "Loom memory, not code. Use before writing to Loom or explaining a decision, when the "
+        "user states, decides or corrects a fact to keep, and when a task ends. NOT for "
         "duplicate or bisect checks."
     ),
     "loom-code": (

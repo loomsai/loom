@@ -14,16 +14,50 @@ import (
 )
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	streaming := len(os.Args) > 1 && os.Args[1] == "--stream"
+	timeout := 30 * time.Second
+	if streaming {
+		if len(os.Args) != 3 {
+			log.Fatal("usage: runbook --stream <question>")
+		}
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	client := loom.New(loom.Config{
 		Org:       os.Getenv("LOOM_ORG"),
 		Namespace: os.Getenv("LOOM_NAMESPACE"),
 		Agent:     "release-assistant",
 	})
+	if streaming {
+		if err := streamAnswer(ctx, client, os.Args[2]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if err := run(ctx, client); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func streamAnswer(ctx context.Context, client *loom.Client, question string) error {
+	stream, err := client.Assistant.Stream(ctx, question)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	for stream.Next() {
+		event := stream.Event()
+		if event.Answer == nil {
+			fmt.Print(event.Text)
+			continue
+		}
+		fmt.Printf("\nRun %s (%s)\n", event.Answer.RunID, event.Answer.Support)
+		for _, citation := range event.Answer.Citations {
+			fmt.Printf("- %s\n", citation.Text)
+		}
+	}
+	return stream.Err()
 }
 
 func run(ctx context.Context, client *loom.Client) error {

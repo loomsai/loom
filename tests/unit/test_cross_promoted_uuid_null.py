@@ -121,3 +121,33 @@ def test_a_copy_drops_a_delete_version_marker_an_older_restore_left() -> None:
         actor="t",
     )
     assert row["source_trace"] == ""
+
+
+def test_a_copied_set_aside_decision_carries_the_set_aside_trace() -> None:
+    # The copy sets the decision aside where it lands, so the upstream rule must read its
+    # state there; a copy rule's run keeps its own stamp behind the prefix.
+    from server.memory.app.copy_ops import copied_memory_row
+    from server.memory.domain.delete_marks import SET_ASIDE_TRACE, copy_rule_of
+
+    def copied(memory_type: str, tags: list[str], origin: str | None = None) -> str:
+        row = copied_memory_row(
+            _row(memory_type=memory_type, tags=tags, source_trace="ticket 12"),
+            org="o",
+            namespace="dst",
+            agent="a",
+            memory_key="k",
+            memory_id="22222222-2222-2222-2222-222222222222",
+            version=2,
+            value="v",
+            from_memory_id=None,
+            from_namespace="ns",
+            actor="t",
+            origin=origin,
+        )
+        return str(row["source_trace"])
+
+    aside = ["decision", "set-aside:priority"]
+    assert copied("decision", aside) == f"{SET_ASIDE_TRACE}ticket 12"
+    assert copy_rule_of(copied("decision", aside, "copy_rule:shared@3")) == "shared@3"
+    assert copied("decision", ["decision"]) == "ticket 12"
+    assert copied("experiment", ["set-aside:dropped"]) == "ticket 12"

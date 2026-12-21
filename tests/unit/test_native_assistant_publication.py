@@ -52,7 +52,7 @@ def publication(monkeypatch):
         idempotent=True,
         required_role=Role.VIEWER,
     )
-    monkeypatch.setitem(mcp_call.TOOLS_BY_NAME, "loom_knowledge_get", operation)
+    monkeypatch.setitem(mcp_call.TOOLS_BY_NAME, "loom_fetch", operation)
 
     async def readable(auth, org, namespace):
         return True, False
@@ -74,7 +74,7 @@ def publication(monkeypatch):
 
     async def stream(ticket, messages, answer, **kwargs):
         await tools.Tools("acme", "n", "alice", "answer")._request(
-            "loom_knowledge_get", {"org": "acme", "namespace": "n"}
+            "loom_fetch", {"org": "acme", "namespace": "n"}
         )
         if state.stage == "model":
             state.current = False
@@ -251,7 +251,7 @@ def test_stream_never_sends_private_content_after_source_proof_loss(publication,
         try:
             await asyncio.create_task(
                 tools.Tools("acme", "n", "alice", "answer")._request(
-                    "loom_knowledge_get", {"org": "acme", "namespace": "n"}
+                    "loom_fetch", {"org": "acme", "namespace": "n"}
                 )
             )
             yield b"data: notice\n\n"

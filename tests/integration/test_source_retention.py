@@ -189,7 +189,11 @@ async def test_a_deleting_change_is_previewed_confirmed_cancelled_and_applied(
     # A longer retention deletes nothing more and is in force at once; none is too.
     lengthened = _post(url, admin, OP, {**at, "retention_days": 60})
     assert lengthened.status_code == 200, lengthened.text[:300]
-    assert lengthened.json()["previous"] == {"retention_days": 30, "retention_scope": "all"}
+    assert lengthened.json()["previous"] == {
+        "retention_days": 30,
+        "retention_scope": "all",
+        "follow_store": False,
+    }
     off = _post(url, admin, OP, {**at, "retention_days": 0})
     assert off.status_code == 200 and off.json()["retention_days"] == 0
 

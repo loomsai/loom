@@ -75,6 +75,18 @@ def test_knowledge_get_is_checked_by_its_history_block() -> None:
     assert _post("knowledge.get", asked, then) == then
 
 
+def test_a_present_time_block_does_not_answer_a_time_field() -> None:
+    """`search.query` answers a coverage block on every request. Fails when the client
+    takes a block without `clock` for the answer at the time it asked."""
+    present = {"memory": {"results": []}, "coverage": {"complete": True, "summary": "x"}}
+    with pytest.raises(PastTimeNotAnswered) as raised:
+        _post("search.query", {"query": "q", "known_as_of": "2030-01-01T00:00:00Z"}, present)
+    assert raised.value.fields == ("known_as_of",)
+    then = {**present, "coverage": COVERAGE}
+    assert _post("search.query", {"query": "q", "known_as_of": "2030-01-01T00:00:00Z"}, then)
+    assert _post("search.query", {"query": "q"}, present) == present
+
+
 def test_an_answer_with_coverage_is_returned() -> None:
     answer = {"found": False, "verdict": "no_recorded_assertion", "coverage": COVERAGE}
     asked = {"memory_key": "k", "known_as_of": "2030-01-01T00:00:00Z"}
@@ -149,7 +161,7 @@ def _dotnet_table(source: str) -> dict[str, tuple[str, ...]]:
         (
             "sdk/java/src/main/java/com/clickhouse/loom/LoomClient.java",
             _java_table,
-            'answer.hasNonNull("{block}")',
+            'answer.path("{block}")',
         ),
         (
             "sdk/dotnet/src/ClickHouse.Loom/LoomClient.cs",

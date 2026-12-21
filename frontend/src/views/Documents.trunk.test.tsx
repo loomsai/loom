@@ -157,6 +157,17 @@ describe("The Library on a trunk", () => {
     expect(screen.queryByRole("heading", { name: /Documents in/ })).toBeNull();
   });
 
+  // Fails when the rail's Document sources, which opens the Sources panel on any place,
+  // opens nothing on a trunk while the rail marks it as the page shown.
+  it("a trunk opened on its Sources panel says it has no document sources", async () => {
+    window.history.replaceState(null, "", `/library?namespace=${NS}&sources=open`);
+    seed("viewer");
+    render(<Documents />);
+    const panel = await screen.findByRole("region", { name: "Sources" }, { timeout: 5000 });
+    expect(panel).toHaveTextContent("A repository's documents come from its own files: it has no document sources.");
+    expect(screen.queryByRole("button", { name: /^Sources/ })).toBeNull();
+  });
+
   // Fails if a trunk reads "holds no documents" before code.repos says it is a trunk.
   it("a code namespace shows the skeleton until code.repos answers, never noPlace first", async () => {
     let answer: (r: CodeRepoSummary[]) => void = () => {};
@@ -164,7 +175,7 @@ describe("The Library on a trunk", () => {
     seed("viewer");
     render(<Documents />);
     expect(await screen.findByRole("status", { name: "Loading documents" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 1, name: "Library" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Documents" })).toBeInTheDocument();
     expect(screen.queryByText(/holds no documents/)).toBeNull();
     await act(async () => answer(REPOS));
     expect(await screen.findByRole("heading", { level: 1, name: "Documents in acme/shop" })).toBeInTheDocument();
@@ -174,7 +185,7 @@ describe("The Library on a trunk", () => {
   // Fails if a reader is offered a decision the server refuses, or reads it in writer words a
   // repository does not grant.
   it("a reader sees Publish, Reject and Still accurate disabled with Needs maintainer on acme/shop, never Needs writer", async () => {
-    window.history.replaceState(null, "", `/library?namespace=${NS}&doc=${encodeURIComponent(URI)}&draft=d1`);
+    window.history.replaceState(null, "", `/documents?namespace=${NS}&doc=${encodeURIComponent(URI)}&draft=d1`);
     seed("viewer");
     useStore.getState().bootView("knowledge");
     render(<Documents />);
@@ -243,7 +254,6 @@ describe("The Library on a trunk", () => {
         "Replace content",
         "Edit details",
         "Move to…",
-        "Add to collection…",
         "Stewardship…",
         "Place legal hold…",
         "Delete",
@@ -278,7 +288,7 @@ describe("The Library on a trunk", () => {
       expect(screen.queryByRole("button", { name: "Add document" })).toBeNull();
       expect(screen.queryByText(/Upload/)).toBeNull();
       expect(screen.queryByText("Nothing has been added yet. Its members who write can add documents.")).toBeNull();
-      await waitFor(() => expect(screen.queryByText(/Your library is empty/)).toBeNull());
+      await waitFor(() => expect(screen.queryByText(/No documents yet/)).toBeNull());
     });
   }
 });

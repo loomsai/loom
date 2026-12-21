@@ -18,7 +18,7 @@ from server.memory.app.retrieval.side_legs import exclude_pooled
 from server.memory.app.set_chunks import set_chunk_identities
 from server.memory.domain.context_block import hit_date_key
 from server.memory.domain.search_parsing import _iso_date
-from server.memory.domain.search_sql import _build_where
+from server.memory.domain.search_sql import _build_where, hard_tag_filter
 from server.memory.domain.search_types import (
     SHARED_AGENT,
     ChunkRef,
@@ -55,9 +55,8 @@ async def _recency_backfill(
     weight = float(q.recency_pool_weight)
     if not (q.recency_intent and weight > 0.0 and int(q.top_k) > 0):
         return hits
-    from server.memory.domain.search_sql import hard_tag_filter
-
-    if not hard_tag_filter(q.tags, q.tags_soft):
+    hard = hard_tag_filter(q)
+    if hard is None or not hard.tags:  # excluded tags alone scope nothing
         return hits
     where, params = _build_where(q)
     exclude_pooled(where, params, hits)

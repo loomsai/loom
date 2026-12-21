@@ -393,6 +393,28 @@ async def test_a_projection_waited_out_once_is_not_waited_on_again(server: _Serv
 
 
 @pytest.mark.asyncio
+async def test_the_erasure_wait_waits_on_a_projection_a_walk_gave_up_on(server: _Server) -> None:
+    """The user erasure's prune waits on every projection in flight, even one a walk of
+    this process waited out, and reads nothing once its time is spent."""
+    token = server.another_process()
+    await gwm.last_write("o", "n", wait_s=0.1)  # the walk gives up on it
+
+    async def it_ends() -> None:
+        await asyncio.sleep(0.15)
+        del server.busy[token]
+
+    ending = asyncio.create_task(it_ends())
+    t0 = time.monotonic()
+    await gwm.wait_projections("o", "n", wait_s=2.0)
+    await ending
+    assert 0.1 <= time.monotonic() - t0 < 1.0
+    reads = server.reads
+    server.another_process()
+    await gwm.wait_projections("o", "n", wait_s=0)
+    assert server.reads == reads
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("no_window")
 async def test_no_walk_is_remembered_while_a_waited_out_projection_is_recorded(
     monkeypatch: pytest.MonkeyPatch, server: _Server

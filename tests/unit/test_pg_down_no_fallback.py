@@ -68,6 +68,11 @@ BODIES: dict[str, tuple[str, dict[str, Any]]] = {
     ),
     "memory.import": ("memory.import", {**_IDENT, "entries": [{"memory_key": "k", "value": "v"}]}),
     "memory.import_curated": ("memory.import_curated", {**_DOC, "content": "a document"}),
+    # The key filter reads the authority's heads of its keys before any suggestion.
+    "memory.suggestions.keys": (
+        "memory.suggestions",
+        {"org": "o", "namespace": "n", "memory_keys": ["k"]},
+    ),
     # Its chunks are ClickHouse's alone, but their insert passes the refusal fence, which
     # Postgres holds under its authority.
     "memory.import_evidence": (
@@ -120,9 +125,13 @@ BODIES: dict[str, tuple[str, dict[str, Any]]] = {
     "memory.provenance": ("memory.provenance", _KEY),
     "memory.evidence": ("memory.evidence", _KEY),
     "memory.related": ("memory.related", _KEY),
+    "memory.chain": ("memory.chain", _KEY),
     "memory.changes": ("memory.changes", {**_IDENT, "since": "2020-01-01T00:00:00Z"}),
     "memory.list": ("memory.list", _IDENT),
     "memory.definitions.disputes": ("memory.definitions.disputes", _IDENT),
+    # The shared heads hold the definitions it lists and the copy it traces.
+    "memory.definitions.list": ("memory.definitions.list", {"org": "o", "namespace": "n"}),
+    "memory.lineage": ("memory.lineage", _KEY),
     "memory.search": ("memory.search", _QUERY),
     "memory.search_trace": ("memory.search_trace", _QUERY),
     "memory.ask": ("memory.ask", _QUERY),
@@ -180,6 +189,12 @@ BODIES: dict[str, tuple[str, dict[str, Any]]] = {
         "knowledge.covering",
         {"org": "o", "namespace": "n", "repo": _TRUNK, "path": _FILE},
     ),
+    # A report is a Postgres head under its authority: both read it there.
+    "knowledge.reports.get": (
+        "knowledge.reports.get",
+        {"org": "o", "namespace": "n", "report_id": "r"},
+    ),
+    "knowledge.reports.list": ("knowledge.reports.list", {"org": "o", "namespace": "n"}),
     "knowledge.dataset_get": ("knowledge.dataset_get", _DOC),
     "knowledge.dataset_approve": (
         "knowledge.dataset_approve",
@@ -189,6 +204,29 @@ BODIES: dict[str, tuple[str, dict[str, Any]]] = {
     "knowledge.ingest": ("knowledge.ingest", {**_DOC, "upload_id": _ID}),
     "knowledge.ingest_status": ("knowledge.ingest_status", _JOB),
     "knowledge.ingest_cancel": ("knowledge.ingest_cancel", _JOB),
+    # The registry its cards are read from is Postgres's under its authority.
+    "knowledge.catalog": ("knowledge.catalog", {"org": "o", "namespace": "n"}),
+    # The registry its pages are read from is Postgres's under its authority.
+    "knowledge.source.list_org": ("knowledge.source.list_org", {"org": "o"}),
+    # The namespace's mirrored sources are read from the registry, Postgres's under its
+    # authority, before the item's document head.
+    "knowledge.access.explain": (
+        "knowledge.access.explain",
+        {"org": "o", "namespace": "n", "item": "doc.md", "principal": "carol@example.com"},
+    ),
+    # The source it names is read from the registry, Postgres's under its authority,
+    # before any held row is read or written.
+    "knowledge.source.held": (
+        "knowledge.source.held",
+        {
+            "org": "o",
+            "namespace": "n",
+            "name": "src",
+            "action": "purge",
+            "item_id": "ab",
+            "confirm": "ab",
+        },
+    ),
     "knowledge.source.remove": (
         "knowledge.source.remove",
         {"org": "o", "namespace": "n", "name": "src", "confirm": "src"},
@@ -196,6 +234,16 @@ BODIES: dict[str, tuple[str, dict[str, Any]]] = {
     "knowledge.source.worker.commit": (
         "knowledge.source.worker.commit",
         {"org": "o", "namespace": "n", "name": "src", "claim": "c", "seq": 1},
+    ),
+    # The namespace's index state is Postgres's under its authority: each op reads it
+    # first, and a set writes its method there.
+    "knowledge.vector_search_set": (
+        "knowledge.vector_search_set",
+        {"org": "o", "namespace": "n", "method": "brute_force"},
+    ),
+    "knowledge.vector_search_status": (
+        "knowledge.vector_search_status",
+        {"org": "o", "namespace": "n"},
     ),
 }
 
@@ -238,8 +286,6 @@ EXEMPT: dict[str, str] = {
             "knowledge.query_history.list",
             "knowledge.query_history.remove",
             "knowledge.reads",
-            "knowledge.reports.get",
-            "knowledge.reports.list",
             "knowledge.schema_checks.get",
             "knowledge.schema_checks.list",
             "knowledge.source.add",
@@ -257,6 +303,7 @@ EXEMPT: dict[str, str] = {
             "knowledge.source.update",
             "knowledge.source.worker.claim",
             "knowledge.source.worker.put",
+            "knowledge.source.worker.renew",
             "knowledge.source.worker.stored",
             "knowledge.suites.add_draft",
             "knowledge.suites.dismiss_drafts",
@@ -264,19 +311,15 @@ EXEMPT: dict[str, str] = {
             "knowledge.suites.list",
             "knowledge.suites.results",
             "knowledge.suites.submit_results",
-            "knowledge.vector_search_set",
-            "knowledge.vector_search_status",
             "memory.auto_retirements",
             "memory.copy_rule.delete",
             "memory.copy_rule.list",
             "memory.copy_rule.run",
             "memory.copy_rule.set",
-            "memory.definitions.list",
             "memory.digests",
             "memory.extraction_retry_mine",
             "memory.extraction_status",
             "memory.extraction_status_mine",
-            "memory.lineage",
             "memory.link",
             "memory.recall",
             "memory.record.conflicts",
@@ -313,6 +356,8 @@ EXEMPT: dict[str, str] = {
         (
             "knowledge.citations.check",
             "knowledge.query",
+            "knowledge.source.set_retention",
+            "knowledge.source.set_rules",
             "knowledge.synthesize",
             "memory.assign_category",
             "memory.consolidate",
@@ -324,6 +369,8 @@ EXEMPT: dict[str, str] = {
             "memory.outcome_run",
             "memory.reindex",
             "memory.resolve_orphan_duplicates",
+            # Its ids name suggestions, which the test's ClickHouse does not hold.
+            "memory.suggestion_decide",
             "memory.sweep_expired",
         ),
         _NO_ROW_FOUND,
@@ -338,11 +385,15 @@ EXEMPT: dict[str, str] = {
             "knowledge.corrections.open",
             "knowledge.query_history.add",
             "knowledge.reports.evidence",
+            "knowledge.reports.request_removal",
             "knowledge.reports.submit",
             "knowledge.reports.update",
             "knowledge.schema_checks.run",
             "knowledge.schema_checks.set",
+            "knowledge.source.import_archive",
             "knowledge.suites.publish",
+            # Its kinds gate reads the test's ClickHouse, which holds no live replica.
+            "memory.set_aside",
         ),
         _ROLLOUT,
     ),
@@ -577,3 +628,26 @@ def test_a_file_read_serves_no_document_while_postgres_is_down(down: dict[str, A
     assert any("documents_dropped (POSTGRES_UNAVAILABLE" in n for n in noted), answer
     assert down["attempts"], "the documents part answered without trying Postgres"
     assert _writes(down["ch"].calls) == []
+
+
+_THREAD = {**_IDENT, "thread_id": "t"}
+
+
+@pytest.mark.parametrize(
+    ("op", "body"),
+    [
+        ("conversation.create", {**_THREAD, "title": "a title"}),
+        ("conversation.update", {**_THREAD, "title": "a title"}),
+        ("conversation.get", _THREAD),
+    ],
+)
+def test_a_thread_op_answers_503_and_sends_no_thread_statement(
+    down: dict[str, Any], op: str, body: dict[str, Any]
+) -> None:
+    # Fails when the op reads or writes ClickHouse's thread table, the heads' projection,
+    # while Postgres, which holds the thread heads, is unreachable.
+    r = down["client"].post(f"/v1/{op}", json=body)
+    assert r.status_code == 503, r.text
+    assert r.json()["detail"]["code"] == "POSTGRES_UNAVAILABLE", r.text
+    assert down["attempts"], f"{op} answered 503 without trying Postgres"
+    assert [s for s in down["ch"].calls if "conversation_threads" in s.sql + str(s.table)] == []

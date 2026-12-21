@@ -1,0 +1,6 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads a Slack source's `follow` item and confirms its waiting channels
+-- (`SLACK_FOLLOW_MIGRATION` in server/knowledge/domain/sources.py). knowledge.source.add
+-- and knowledge.source.update accept a follow item and `confirm_channels` only once every
+-- live process runs this version (`machines.fleet_at`): an older build's sync reads every
+-- item of a Slack source as a channel, so a follow item would fail its turns.

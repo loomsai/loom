@@ -1,0 +1,128 @@
+{
+  "op": "knowledge.query",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "datasets": [
+      {
+        "source_uri": "parity/orders.csv",
+        "dataset_id": "ds_dce1df96e72e122f2d352103"
+      }
+    ],
+    "group_by": [
+      {
+        "column": {
+          "column": "team"
+        }
+      }
+    ],
+    "aggregates": [
+      {
+        "fn": "sum",
+        "column": {
+          "column": "amount"
+        },
+        "name": "total"
+      },
+      {
+        "fn": "count",
+        "name": "orders"
+      }
+    ],
+    "order_by": [
+      {
+        "by": "team"
+      }
+    ],
+    "limit": 5
+  },
+  "answer": {
+    "columns": [
+      {
+        "name": "team",
+        "type": "string"
+      },
+      {
+        "name": "total",
+        "type": "number"
+      },
+      {
+        "name": "orders",
+        "type": "number"
+      }
+    ],
+    "rows": [["platform", 125.25, 2], ["search", 0.25, 1]],
+    "row_ids": [],
+    "truncated": false,
+    "complete": true,
+    "incomplete": [],
+    "receipt": {
+      "snapshots": [
+        {
+          "alias": "d",
+          "source_uri": "parity/orders.csv",
+          "dataset_id": "ds_dce1df96e72e122f2d352103",
+          "revision": 1,
+          "snapshot_id": "1797635291625104396",
+          "row_count": 3,
+          "rejected_rows": 0,
+          "complete": true,
+          "schema_state": "inferred"
+        }
+      ],
+      "plan": {
+        "datasets": [
+          {
+            "alias": "d",
+            "source_uri": "parity/orders.csv",
+            "dataset_id": "ds_dce1df96e72e122f2d352103"
+          }
+        ],
+        "where": [],
+        "joins": [],
+        "group_by": [
+          {
+            "column": {
+              "dataset": "",
+              "column": "team"
+            },
+            "bucket": "",
+            "name": ""
+          }
+        ],
+        "aggregates": [
+          {
+            "fn": "sum",
+            "column": {
+              "dataset": "",
+              "column": "amount"
+            },
+            "name": "total"
+          },
+          {
+            "fn": "count",
+            "column": null,
+            "name": "orders"
+          }
+        ],
+        "select": [],
+        "order_by": [
+          {
+            "by": "team",
+            "desc": false
+          }
+        ],
+        "limit": 5
+      },
+      "sql": "SELECT q0.s1 AS c0, sum(toDecimal256(q0.n1, 9)) AS c1, count() AS c2 FROM (SELECT row_id, n1, s1 FROM loom.dataset_rows WHERE org = {p0:String} AND namespace = {p1:String} AND dataset_id = {p2:String} AND snapshot_id = {p3:UInt64}) AS q0 GROUP BY c0 ORDER BY c0 LIMIT {p4:UInt32}",
+      "params": {
+        "p0": "acme",
+        "p1": "team",
+        "p2": "ds_dce1df96e72e122f2d352103",
+        "p3": "1797635291625104396",
+        "p4": "6"
+      }
+    }
+  },
+  "volatile": []
+}

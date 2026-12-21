@@ -5,17 +5,31 @@ import { invalidateShared } from "../../lib/sharedReads";
 import { useStore } from "../../lib/state";
 import { Users } from "./Users";
 import { ApiError } from "../../lib/errors";
+import { ToastViewport } from "../../components/Toast";
 
 // The page reads up to 1,000 accounts at a time, adds the next ones on "Load more
 // accounts", and pages them in Click UI's Table, 50 at a time. A filter starts again from
-// the first page; the first read is the Table's header over a skeleton.
+// the first page; the first read is the Table's header over a skeleton. An answer whose
+// note says the listing could not check which namespaces the reader can read is a read
+// that failed, and the page then holds no earlier answer as current: a read in flight
+// draws the loading state. Any other note is shown above the accounts.
 
+const addAlias = vi.fn();
+const removeAlias = vi.fn();
+vi.mock("../../api/aliases", () => ({
+  addAlias: (...a: unknown[]) => addAlias(...a),
+  removeAlias: (...a: unknown[]) => removeAlias(...a),
+}));
 const adminListUsers = vi.fn();
+const changeOrgAdmin = vi.fn();
+const confirmAction = vi.fn();
+vi.mock("../../components/ConfirmDialog", () => ({ confirmAction: (...a: unknown[]) => confirmAction(...a) }));
 vi.mock("../../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api")>();
   return {
     ...actual,
     adminListUsers: (...a: unknown[]) => adminListUsers(...a),
+    changeOrgAdmin: (...a: unknown[]) => changeOrgAdmin(...a),
     listCollections: vi.fn(async () => ({
       collections: [{ namespace: "col-r", parent: "", personal: false, role: "admin", title: "Research" }],
       next_cursor: null,
@@ -54,6 +68,8 @@ const bodyRows = () =>
 
 beforeEach(() => {
   adminListUsers.mockReset();
+  changeOrgAdmin.mockReset();
+  confirmAction.mockReset();
   localStorage.clear();
   useStore.setState({
     identity: { org: "acme", namespace: "team", agent: "loom-ui" },
@@ -76,6 +92,31 @@ describe("Users gate", () => {
     expect(screen.getByText("Operators only")).toBeInTheDocument();
     await new Promise((r) => setTimeout(r, 20));
     expect(adminListUsers).not.toHaveBeenCalled();
+  });
+
+  // A token of `*` administers no org (`authz.org_admin_of`), whatever role it holds.
+  it("reads nothing for an org admin's token of org `*`, and says which token opens it", async () => {
+    useStore.setState({
+      whoami: { authenticated: true, subject: "op@example.com", org: "*", roles: ["ORG_ADMIN"], namespaces: [] },
+    });
+    render(<Users />);
+    expect(
+      screen.getByText("A token of org * administers no org: sign in, or use a token, of the org you administer."),
+    ).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(adminListUsers).not.toHaveBeenCalled();
+  });
+
+  it("tells a caller without the role which accounts the view lists", () => {
+    useStore.setState({
+      whoami: { authenticated: true, subject: "op@example.com", org: "acme", roles: ["ADMIN"], namespaces: [] },
+    });
+    render(<Users />);
+    expect(
+      screen.getByText(
+        "The Users view lists the accounts with a grant or a namespace of their own in the org, outside the restricted namespaces an admin cannot read. It's gated to platform / org admins — the operators running this Loom. Your token doesn't carry that role.",
+      ),
+    ).toBeInTheDocument();
   });
 });
 
@@ -115,6 +156,29 @@ describe("Users table", () => {
     expect(await screen.findByText("user-1@example.com")).toBeInTheDocument();
     expect(bodyRows()).toHaveLength(3);
     expect(screen.queryByRole("navigation", { name: "Users pages" })).toBeNull();
+  });
+
+  // Fails when a person who signs in with a token reads as a service account, a service
+  // account as a person, or an account with no evidence either way (a person granted
+  // before their first call) as either.
+  it("says how each account signs in, and which are service accounts", async () => {
+    adminListUsers.mockResolvedValue(
+      result([
+        user(1),
+        { ...user(2), has_password_auth: false, is_service_account: false },
+        { ...user(3), has_password_auth: false, is_service_account: true },
+        { ...user(4), has_password_auth: false, is_service_account: null },
+        { ...user(5), has_password_auth: false },
+      ]),
+    );
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    const [pw, person, bot, unknown, older] = bodyRows();
+    expect(within(pw).getByText("password")).toBeInTheDocument();
+    expect(within(person).getByText("token or SSO")).toBeInTheDocument();
+    expect(within(bot).getByText("service account")).toBeInTheDocument();
+    expect(within(unknown).getByText("token / SA")).toBeInTheDocument();
+    expect(within(older).getByText("token / SA")).toBeInTheDocument();
   });
 
   it("draws the first read as the table's header over a skeleton, marked busy", async () => {
@@ -195,10 +259,267 @@ describe("Users count, times and failure", () => {
     render(<Users />);
     expect(await screen.findByText("Couldn't load users")).toBeInTheDocument();
     expect(screen.getByText(/req-7/)).toBeInTheDocument();
-    expect(screen.queryByText("No accounts yet")).toBeNull();
+    expect(screen.queryByText("No accounts to show")).toBeNull();
     adminListUsers.mockResolvedValue(result([user(1)]));
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("user-1@example.com")).toBeInTheDocument();
+  });
+});
+
+const UNREAD_LINE = "Loom couldn't check which namespaces you can read just now, so it listed no account. Try again.";
+/** The answer of a listing that could not check which namespaces the reader can read; its
+ *  note may carry a reason after the effect. */
+const unread = (reason = ""): AdminUsersResult => ({
+  ...result([]),
+  next_cursor: null,
+  degraded: [`identity: restricted_unread${reason}`],
+});
+const countRegion = () => toolbar()?.querySelector('[aria-live="polite"]');
+const notice = () => screen.getByText("Part of this answer is missing:").closest<HTMLElement>('[role="status"]');
+
+describe("Users, what the list holds", () => {
+  it("describes the list as outside the restricted namespaces the reader cannot read", async () => {
+    adminListUsers.mockResolvedValue(result([user(1)]));
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(
+      screen.getByText(
+        "See the accounts with a grant or a namespace of their own in the organization, outside the restricted namespaces you cannot read, what they can reach, and when they were last active.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says a complete answer with no account has no accounts to show", async () => {
+    adminListUsers.mockResolvedValue(result([]));
+    render(<Users />);
+    expect(await screen.findByText("No accounts to show")).toBeInTheDocument();
+    expect(
+      screen.getByText("People who own or are granted on a namespace you can read appear here."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("draws no notice for a complete answer", async () => {
+    adminListUsers.mockResolvedValue(result([user(1)]));
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(screen.queryByText("Part of this answer is missing:")).toBeNull();
+  });
+});
+
+describe("Users, a list that could not be read", () => {
+  it("says the list could not be read, with Retry, and draws no empty state, filters or count", async () => {
+    adminListUsers.mockResolvedValueOnce(unread());
+    render(<Users />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't load users");
+    expect(alert).toHaveTextContent(UNREAD_LINE);
+    expect(screen.queryByText("No accounts to show")).toBeNull();
+    expect(screen.queryByLabelText("Filter users")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "Include service accounts" })).toBeNull();
+    expect(countRegion()).toBeEmptyDOMElement();
+    expect(document.body).not.toHaveTextContent("restricted_unread");
+
+    // A Retry answered the same way, its note carrying a reason, is the failed read again.
+    let answer: (v: unknown) => void = () => {};
+    adminListUsers.mockReturnValueOnce(new Promise((r) => (answer = r)));
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await act(async () => answer(unread(" (a reason)")));
+    const again = await screen.findByRole("alert");
+    expect(again).toHaveTextContent("Couldn't load users");
+    expect(again).toHaveTextContent(UNREAD_LINE);
+    expect(screen.queryByText("No accounts to show")).toBeNull();
+    expect(document.body).not.toHaveTextContent("restricted_unread");
+    expect(adminListUsers).toHaveBeenCalledTimes(2);
+
+    adminListUsers.mockResolvedValueOnce(result([user(1)]));
+    fireEvent.click(within(again).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("user-1@example.com")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(adminListUsers).toHaveBeenCalledTimes(3);
+  });
+
+  it("draws a Refresh that could not be read as the failed read, with no account and no count", async () => {
+    adminListUsers.mockResolvedValueOnce(result([user(1), user(2)]));
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    adminListUsers.mockResolvedValueOnce(unread());
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    expect(await screen.findByText("Couldn't load users")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(UNREAD_LINE);
+    expect(screen.queryByText("user-1@example.com")).toBeNull();
+    expect(screen.queryByText("No accounts to show")).toBeNull();
+    expect(countRegion()).toBeEmptyDOMElement();
+    // The filters and the checkbox stay, and no filter carries a figure.
+    expect(screen.getByLabelText("Filter users")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Include service accounts" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /All/ })).toHaveTextContent(/^All$/);
+  });
+
+  it("draws the loading state, and nothing of an earlier answer, while a Retry after such a Refresh is in flight", async () => {
+    adminListUsers.mockResolvedValueOnce({
+      ...result([user(1), user(2)]),
+      total: 2500,
+      next_cursor: "c1",
+      degraded: ["identity: restricted_unverified"],
+    });
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    adminListUsers.mockResolvedValueOnce(unread());
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    const alert = await screen.findByRole("alert");
+    let answer: (v: unknown) => void = () => {};
+    adminListUsers.mockReturnValueOnce(new Promise((r) => (answer = r)));
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(adminListUsers).toHaveBeenCalledTimes(3);
+    // No account, count, notice or Load more of the earlier answer: the skeleton, marked busy.
+    expect(screen.queryByText("user-1@example.com")).toBeNull();
+    const table = screen.getByRole("table", { name: "Users" });
+    expect(table).toHaveAttribute("aria-busy", "true");
+    expect(within(table).getByRole("status", { name: "Loading users" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load more accounts" })).toBeNull();
+    expect(screen.queryByText("Part of this answer is missing:")).toBeNull();
+    expect(countRegion()).toBeEmptyDOMElement();
+    expect(screen.getByRole("button", { name: /All/ })).toHaveTextContent(/^All$/);
+    expect(screen.getByRole("checkbox", { name: "Include service accounts" })).toBeInTheDocument();
+
+    await act(async () => answer(result([user(3)])));
+    expect(await screen.findByText("user-3@example.com")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /All/ })).toHaveTextContent("All1");
+  });
+
+  it("draws the service-accounts read that could not be read as the failed read, and Retry reads with them", async () => {
+    adminListUsers.mockResolvedValueOnce(result([user(1), user(2)]));
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    adminListUsers.mockResolvedValueOnce(unread());
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include service accounts" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't load users");
+    expect(screen.queryByText("user-1@example.com")).toBeNull();
+    expect(countRegion()).toBeEmptyDOMElement();
+
+    adminListUsers.mockResolvedValueOnce(result([user(3)]));
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("user-3@example.com")).toBeInTheDocument();
+    expect(adminListUsers).toHaveBeenCalledTimes(3);
+    expect(adminListUsers.mock.calls[2][0]).toMatchObject({ include_service_accounts: true });
+  });
+
+  it("adds nothing from a Load more that could not be read, says so, and sends its cursor again", async () => {
+    adminListUsers
+      .mockResolvedValueOnce({ ...result([user(1), user(2)]), total: 2500, next_cursor: "c1" })
+      .mockResolvedValueOnce(unread())
+      .mockResolvedValueOnce({ ...result([user(3)]), total: 2500, next_cursor: "c2" });
+    render(
+      <>
+        <Users />
+        <ToastViewport />
+      </>,
+    );
+    await screen.findByText("user-1@example.com");
+    fireEvent.click(screen.getByRole("button", { name: "Load more accounts" }));
+    expect(
+      await screen.findByText(
+        "Loading more accounts failed: Loom couldn't check which namespaces you can read just now. Try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(bodyRows()).toHaveLength(2);
+    expect(toolbar()).toHaveTextContent("the first 2 of 2,500 accounts");
+    expect(screen.queryByText("Couldn't load users")).toBeNull();
+    expect(document.body).not.toHaveTextContent("restricted_unread");
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more accounts" }));
+    expect(await screen.findByText("user-3@example.com")).toBeInTheDocument();
+    expect(adminListUsers.mock.calls[2][0]).toMatchObject({ cursor: "c1" });
+    expect(bodyRows()).toHaveLength(3);
+  });
+});
+
+describe("Users, an answer with part missing", () => {
+  it("says so above the accounts, and lists a note once after Load more", async () => {
+    adminListUsers
+      .mockResolvedValueOnce({
+        ...result([user(1), user(2)]),
+        total: 3,
+        next_cursor: "c1",
+        degraded: ["identity: restricted_unverified", "example: part_left_out"],
+      })
+      // The next page carries the first note again.
+      .mockResolvedValueOnce({
+        ...result([user(3)]),
+        total: 3,
+        next_cursor: null,
+        degraded: ["identity: restricted_unverified"],
+      });
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(notice()).toHaveTextContent("identity: restricted_unverified");
+    expect(notice()).toHaveTextContent("example: part_left_out");
+    expect(screen.queryByRole("alert")).toBeNull();
+    // The notice is above the accounts.
+    const table = screen.getByRole("table", { name: "Users" });
+    expect(notice()?.compareDocumentPosition(table)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more accounts" }));
+    expect(await screen.findByText("user-3@example.com")).toBeInTheDocument();
+    // The note both pages carry is listed once, and the loaded page's other note stays.
+    expect(within(notice() as HTMLElement).getAllByText("identity: restricted_unverified")).toHaveLength(1);
+    expect(within(notice() as HTMLElement).getAllByText("example: part_left_out")).toHaveLength(1);
+  });
+
+  it("shows a later page's note after Load more", async () => {
+    adminListUsers
+      .mockResolvedValueOnce({ ...result([user(1), user(2)]), total: 3, next_cursor: "c1" })
+      .mockResolvedValueOnce({
+        ...result([user(3)]),
+        total: 3,
+        next_cursor: null,
+        degraded: ["identity: restricted_unverified"],
+      });
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(screen.queryByText("Part of this answer is missing:")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Load more accounts" }));
+    expect(await screen.findByText("user-3@example.com")).toBeInTheDocument();
+    expect(notice()).toHaveTextContent("identity: restricted_unverified");
+  });
+
+  it("says so above the empty state when the answer lists no account", async () => {
+    adminListUsers.mockResolvedValue({ ...result([]), degraded: ["identity: restricted_unverified"] });
+    render(<Users />);
+    const empty = await screen.findByText("No accounts to show");
+    expect(notice()).toHaveTextContent("identity: restricted_unverified");
+    expect(notice()?.compareDocumentPosition(empty)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.queryByText("Couldn't load users")).toBeNull();
+  });
+
+  it("draws no notice beside a failed read", async () => {
+    const noted = { ...result([user(1)]), degraded: ["identity: restricted_unverified"] };
+    adminListUsers.mockResolvedValueOnce(noted);
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(notice()).toHaveTextContent("identity: restricted_unverified");
+
+    // A Refresh that could not be read.
+    adminListUsers.mockResolvedValueOnce(unread());
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(UNREAD_LINE);
+    expect(screen.queryByText("Part of this answer is missing:")).toBeNull();
+    expect(document.body).not.toHaveTextContent("restricted_unverified");
+
+    // The notice is back with the accounts, and leaves again for a Refresh that threw.
+    adminListUsers.mockResolvedValueOnce(noted);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("user-1@example.com");
+    expect(notice()).toHaveTextContent("identity: restricted_unverified");
+    adminListUsers.mockRejectedValueOnce(new ApiError({ status: 503, message: "down", requestId: "req-8" }));
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load users");
+    expect(screen.queryByText("Part of this answer is missing:")).toBeNull();
   });
 });
 
@@ -267,7 +588,7 @@ describe("Users, the service-accounts toggle", () => {
     // Titles repeat: the collection's place and address are in its tip.
     const tag = screen.getByText(/collection Research · writer/).closest('[role="note"]') as HTMLElement;
     tag.focus();
-    expect(await screen.findByRole("tooltip")).toHaveTextContent("Library · col-r");
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Documents · col-r");
     // One the viewer cannot read: its place is unknown, so the tip claims none.
     tag.blur();
     const hidden = screen.getByText(/collection col-hidden · viewer/).closest('[role="note"]') as HTMLElement;
@@ -351,5 +672,176 @@ describe("Users, the service-accounts toggle", () => {
     });
     render(<Users />);
     expect(await screen.findByText(/^collection personal collection · viewer$/)).toBeInTheDocument();
+  });
+});
+
+describe("Users, org admins", () => {
+  const admin = (i: number): AdminUserRow => ({ ...user(i), is_org_admin: true });
+  const member = (i: number): AdminUserRow => ({ ...user(i), is_org_admin: false });
+
+  it("marks an org admin with a badge", async () => {
+    adminListUsers.mockResolvedValue(result([admin(1), member(2)]));
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    const [first, second] = bodyRows();
+    expect(within(first).getByText("Org admin")).toBeInTheDocument();
+    expect(within(second).queryByText("Org admin")).toBeNull();
+  });
+
+  // The confirm says what the role reaches; the list is read again once the server took it.
+  it("makes an org admin after a confirm that says what the role does", async () => {
+    adminListUsers.mockResolvedValue(result([member(1)]));
+    confirmAction.mockResolvedValue(true);
+    changeOrgAdmin.mockResolvedValue(undefined);
+    render(<Users />);
+    fireEvent.click(await screen.findByRole("button", { name: "Make org admin: user-1@example.com" }));
+    await waitFor(() => expect(changeOrgAdmin).toHaveBeenCalledWith("acme", "user-1@example.com", true));
+    const asked = confirmAction.mock.calls[0][0];
+    expect(asked.title).toBe("Make user-1@example.com an org admin?");
+    expect(asked.message).toContain("every standard namespace of acme");
+    expect(asked.message).toContain("Restricted namespaces and repositories stay out of their reach");
+    await waitFor(() => expect(adminListUsers).toHaveBeenCalledTimes(2));
+  });
+
+  it("removes an org admin after a danger confirm, and sends nothing when it is cancelled", async () => {
+    adminListUsers.mockResolvedValue(result([admin(1)]));
+    confirmAction.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    changeOrgAdmin.mockResolvedValue(undefined);
+    render(<Users />);
+    const remove = await screen.findByRole("button", { name: "Remove org admin: user-1@example.com" });
+    fireEvent.click(remove);
+    await waitFor(() => expect(confirmAction).toHaveBeenCalledTimes(1));
+    expect(changeOrgAdmin).not.toHaveBeenCalled();
+    fireEvent.click(remove);
+    await waitFor(() => expect(changeOrgAdmin).toHaveBeenCalledWith("acme", "user-1@example.com", false));
+    expect(confirmAction.mock.calls[1][0].danger).toBe(true);
+  });
+
+  // Fails when Remove stays live on the org's only org admin, whom the server never removes
+  // (the click then ends in a failure toast), or when it is held back while another org
+  // admin exists, or on a server that does not say how many there are.
+  it("holds Remove back on the org's only org admin, with the reason", async () => {
+    adminListUsers.mockResolvedValue({ ...result([admin(1), member(2)]), org_admin_count: 1 });
+    const { unmount } = render(<Users />);
+    const remove = await screen.findByRole("button", { name: "Remove org admin: user-1@example.com" });
+    expect(remove).toHaveAttribute("aria-disabled", "true");
+    expect(remove).toHaveAccessibleDescription("The last org admin of acme can't be removed: make another one first.");
+    fireEvent.click(remove);
+    expect(confirmAction).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Make org admin: user-2@example.com" })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    unmount();
+    for (const counted of [{ org_admin_count: 2 }, {}]) {
+      adminListUsers.mockResolvedValue({ ...result([admin(1)]), ...counted });
+      const view = render(<Users />);
+      expect(await screen.findByRole("button", { name: "Remove org admin: user-1@example.com" })).not.toHaveAttribute(
+        "aria-disabled",
+      );
+      view.unmount();
+    }
+  });
+
+  it("offers the change to a platform admin of another org", async () => {
+    useStore.setState({
+      whoami: { authenticated: true, subject: "root@example.com", org: "root", roles: ["platform_admin"] },
+    });
+    adminListUsers.mockResolvedValue(result([member(1)]));
+    render(<Users />);
+    expect(await screen.findByRole("button", { name: "Make org admin: user-1@example.com" })).toBeInTheDocument();
+  });
+
+  // The server lets an org admin change only its own org's org admins.
+  it("offers no change to an org admin of another org, nor where the server does not say or keeps none", async () => {
+    useStore.setState({
+      whoami: { authenticated: true, subject: "op@example.com", org: "other", roles: ["org_admin"] },
+    });
+    adminListUsers.mockResolvedValue(result([member(1)]));
+    const { unmount } = render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(screen.queryByRole("button", { name: /org admin:/ })).toBeNull();
+    unmount();
+    useStore.setState({
+      whoami: { authenticated: true, subject: "op@example.com", org: "acme", roles: ["org_admin"] },
+    });
+    adminListUsers.mockResolvedValue(result([user(1), { ...user(2), is_org_admin: null }]));
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(screen.queryByRole("button", { name: /org admin:/ })).toBeNull();
+  });
+
+  // The note says where one is made only where the server keeps org admin rows.
+  it("says who makes an org admin only where the server keeps them", async () => {
+    adminListUsers.mockResolvedValue(result([{ ...user(1), is_org_admin: null }]));
+    const { unmount } = render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(screen.queryByText(/makes one here/)).toBeNull();
+    unmount();
+    adminListUsers.mockResolvedValue(result([member(1)]));
+    render(<Users />);
+    expect(await screen.findByText(/makes one here/)).toBeInTheDocument();
+  });
+});
+
+describe("Users, a person's email aliases", () => {
+  const withAlias = (state: "pending" | "verified"): AdminUserRow => ({
+    ...user(1),
+    is_service_account: false,
+    aliases: [{ alias_id: "a1", address: "u1@acme.example.com", state, origin: "admin", proved_at: null }],
+  });
+
+  // Only the person confirms an alias: the admin's row says where, and offers no Confirm.
+  it("says a pending alias waits for the person, with no Confirm", async () => {
+    adminListUsers.mockResolvedValue(result([withAlias("pending")]));
+    render(<Users />);
+    fireEvent.click(await screen.findByRole("button", { name: "Aliases (1)" }));
+    const panel = screen.getByRole("group", { name: "Aliases of user-1@example.com" });
+    expect(panel).toHaveTextContent("u1@acme.example.com");
+    expect(panel).toHaveTextContent("Waiting for the person to confirm it in Settings → Connected accounts");
+    expect(within(panel).queryByRole("button", { name: /Confirm/ })).toBeNull();
+  });
+
+  it("adds an alias and reads the list again, and removes one once confirmed", async () => {
+    adminListUsers.mockResolvedValue(result([withAlias("verified")]));
+    addAlias.mockResolvedValue({ person: "user-1@example.com", alias: {}, changed: true });
+    removeAlias.mockResolvedValue({ removed: true });
+    confirmAction.mockResolvedValue(true);
+    render(<Users />);
+    fireEvent.click(await screen.findByRole("button", { name: "Aliases (1)" }));
+    expect(screen.getByRole("group", { name: "Aliases of user-1@example.com" })).toHaveTextContent("Confirmed");
+    fireEvent.change(screen.getByRole("textbox", { name: "New alias of user-1@example.com" }), {
+      target: { value: " u1-other@acme.example.com " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add alias" }));
+    await waitFor(() =>
+      expect(addAlias).toHaveBeenCalledWith("acme", "user-1@example.com", "u1-other@acme.example.com"),
+    );
+    await waitFor(() => expect(adminListUsers).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: "Remove alias u1@acme.example.com" }));
+    await waitFor(() => expect(removeAlias).toHaveBeenCalledWith("acme", "user-1@example.com", "u1@acme.example.com"));
+    // A removal ends what a list naming the address admits; a grant made to it is the person's.
+    const asked = confirmAction.mock.calls[0][0];
+    expect(asked.message).toContain("Documents whose access lists name this address stop reaching this person.");
+    expect(asked.message).toContain("Grants made to it while it was confirmed are the person's and stay.");
+  });
+
+  // The server lists and writes aliases on the login-handle row, the one naming an email: a
+  // row granted under that email points there, and a row with no account offers none.
+  it("offers aliases on the login-handle row alone", async () => {
+    const handle = { ...user(1), subject: "lee", contact_email: "lee@example.com", is_service_account: false };
+    const byEmail = { ...user(2), subject: "Lee@Example.com", is_service_account: false };
+    const noAccount = { ...user(3), is_service_account: false };
+    adminListUsers.mockResolvedValue(result([handle, byEmail, noAccount]));
+    render(<Users />);
+    expect(await screen.findByRole("button", { name: "Aliases (0)" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /^Aliases/ })).toHaveLength(1);
+    expect(screen.getByText("Aliases: on the row of lee")).toBeInTheDocument();
+  });
+
+  it("offers no aliases for a service account", async () => {
+    adminListUsers.mockResolvedValue(result([{ ...user(1), is_service_account: true }]));
+    render(<Users />);
+    await screen.findByText("user-1@example.com");
+    expect(screen.queryByRole("button", { name: /^Aliases/ })).toBeNull();
   });
 });

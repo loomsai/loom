@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from server.core import claim_conditions
 
 _ORG = "The org whose issuers these are: the caller's own."
 # Printable ASCII, so its 1024 characters fit the primary key's index row.
@@ -21,6 +23,8 @@ _Issuer = Annotated[
         description="The `iss` its tokens carry (printable ASCII, no spaces), compared exactly.",
     ),
 ]
+# A claim name's own rule (printable ASCII, no space) is `claim_conditions.parse`'s.
+_ClaimValue = Annotated[str, Field(min_length=1, max_length=claim_conditions.MAX_CHARS)]
 
 
 class OrgIssuersSetInput(BaseModel):
@@ -30,8 +34,11 @@ class OrgIssuersSetInput(BaseModel):
     and an org has at most 20 issuers. It refuses an issuer the deployment already accepts
     (Loom's own, a trusted or a platform end-user issuer) and a `jwks_url` that is not https
     at a public host. It cannot see another cell's issuers: behind a router a token of an
-    issuer another cell accepts goes to that cell, so a row naming one verifies nothing. A
-    field left out keeps its stored value on a change, or takes its default on a create."""
+    issuer another cell accepts goes to that cell, so a row naming one verifies nothing. Its
+    `required_claims`, at most 16, refuse a token the issuer signed for another application;
+    a call that names any answers 503 `rollout_incomplete` until every replica runs a build
+    that enforces them. A field left out keeps its stored value on a change, or takes its
+    default on a create."""
 
     org: str = Field(description=_ORG)
     issuer: _Issuer
@@ -56,6 +63,23 @@ class OrgIssuersSetInput(BaseModel):
         default=None,
         description="Whether its tokens are accepted; default true.",
     )
+    required_claims: dict[str, _ClaimValue] | None = Field(
+        default=None,
+        max_length=claim_conditions.MAX_CONDITIONS,
+        fail_fast=True,
+        description=(
+            "Claims every token of this issuer must carry, as claim name to the exact value or "
+            f"a prefix ending in `*`, at most {claim_conditions.MAX_CONDITIONS}; omit to keep "
+            "the stored conditions (none on a create), `{}` clears them."
+        ),
+    )
+
+    @field_validator("required_claims")
+    @classmethod
+    def _conditions(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is not None:
+            claim_conditions.parse(value, what="required_claims")
+        return value
 
 
 class OrgIssuer(BaseModel):
@@ -66,6 +90,14 @@ class OrgIssuer(BaseModel):
     )
     enabled: bool = Field(description="Whether its tokens are accepted.")
     version: int = Field(description="Raised by every change.")
+    required_claims: dict[str, str] | None = Field(
+        default_factory=dict,
+        description=(
+            "Claims every token of this issuer must carry: claim name to the exact value or a "
+            "`prefix*`. Null when the stored conditions cannot be read: every token of the "
+            "issuer is then refused until a set replaces them."
+        ),
+    )
 
 
 class OrgIssuersOutput(BaseModel):

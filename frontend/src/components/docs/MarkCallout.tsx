@@ -1,21 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Link } from "@clickhouse/click-ui/Link";
 import type { CodeRepoSummary } from "../../api/code";
 import type { OpenDraft } from "../../api/documentDrafts";
 import type { CheckStateOut, MarkOut, OpenDocument, PartOut, TextOwner } from "../../api/knowledge";
+import { decisionConfirm, decisionParts } from "../../lib/decisionParts";
 import { displayLink } from "../../lib/displayLink";
 import { sharedCodeRepos } from "../../lib/sharedReads";
 import { docsText, shortCommit } from "../../lib/docsText";
 import { declaration, markTone, onlyMissing, openParts, trustLabel } from "../../lib/trust";
 import { Unavailable } from "../ui";
 import { ExternalLink } from "../ui/ExternalLink";
+import { DecisionPartList, DecisionStillAccurate, PARTS_SHOWN } from "./DecisionPartList";
 import { type ConfirmMode, type ConfirmTarget, StillAccurateDialog } from "./StillAccurateDialog";
 import { TextOwnerLink } from "./TextOwnerLink";
-
-/** How many anchors a callout names before "+N more". */
-const PARTS_SHOWN = 2;
 
 /** A text percent-encoded as the server encodes what it fills a link template with: every
  *  character but letters, digits and `-._~`. */
@@ -25,14 +24,15 @@ const encoded = (text: string) =>
 /** View change: the changed file on the code host at the part's latest commit, from the
  *  repository's document link template (`{commit}`, `{branch}`, `{path}`, each path segment
  *  percent-encoded), which links a file at a commit; null when the caller cannot read the
- *  change or no part's repository has a template. */
+ *  change or no part's repository has such a template. A template with `{doc_path}` links a
+ *  page of the documentation site, not a commit's file. */
 export function changeLink(mark: MarkOut, templateOf: (repo: string) => string): string | null {
   if (mark.cause !== "code" || !mark.change_readable) return null;
   for (const p of openParts(mark)) {
     const commit = p.latest_commit || mark.latest_commit;
     const path = p.place?.path || p.was?.path;
     const template = p.repo ? templateOf(p.repo) : "";
-    if (!commit || !path || !template) continue;
+    if (!commit || !path || !template || template.includes("{doc_path}")) continue;
     const at = encoded(commit);
     const link = displayLink(
       template
@@ -108,6 +108,9 @@ export interface MarkCalloutProps {
   onReviewDraft?: (draftId: string) => void;
   onConfirmed: () => void;
   onReload: () => void;
+  /** Reads the document again keeping the view mounted, after a failed decision read or
+   *  while the mark is behind a decision's version (Retry); default `onReload`. */
+  onRetry?: () => void;
 }
 
 /**
@@ -118,6 +121,9 @@ export interface MarkCalloutProps {
  * on its sources and names none itself; View source opens its first changed source the
  * caller reads. A caller who cannot read the change gets the server's note on who can check
  * it in their place. When an open draft clears the section, Review the draft comes first.
+ * A decision mark lists its parts as the reader may see them (`DecisionPartList`), each
+ * readable one with Open decision, and offers Still accurate by `decisionConfirm`; a Retry
+ * that reads every part moves the focus back to the callout.
  * Its region is named by the section, so the jump list's focus lands on a named place.
  */
 export function MarkCallout({
@@ -134,8 +140,15 @@ export function MarkCallout({
   onReviewDraft,
   onConfirmed,
   onReload,
+  onRetry = onReload,
 }: MarkCalloutProps) {
   const [confirming, setConfirming] = useState<ConfirmMode | null>(null);
+  const region = useRef<HTMLElement>(null);
+  // Set by Retry until its answer: the Retry buttons leave once every part is read and the
+  // mark has caught up with the versions a 409 named, and the focus then goes to the
+  // callout; otherwise a Retry button stays and keeps it.
+  const retried = useRef(false);
+  const decision = mark.cause === "decision";
   const parts = openParts(mark);
   const shown = parts.slice(0, PARTS_SHOWN);
   const commits = commitLine(mark);
@@ -148,8 +161,20 @@ export function MarkCallout({
   const mode: ConfirmMode = missingOnly ? "ignore" : "confirm";
   // `clears_marks` names each section as the document's marks do, "" for the document level.
   const clearing = onReviewDraft ? openDrafts?.find((d) => d.clears_marks.includes(mark.section)) : undefined;
+  const retry = () => {
+    retried.current = true;
+    onRetry();
+  };
+  useEffect(() => {
+    if (!retried.current) return;
+    retried.current = false;
+    if (decisionParts(parts).unread.length === 0 && decisionConfirm(parts, target.org) !== "updating") {
+      region.current?.focus();
+    }
+  }, [mark]);
   return (
     <section
+      ref={region}
       id={id}
       aria-labelledby={`${id}-title`}
       tabIndex={-1}
@@ -162,6 +187,7 @@ export function MarkCallout({
         </span>
       </div>
       {mark.note && <p className="m-0">{mark.note}</p>}
+      {decision && <DecisionPartList mark={mark} id={`${id}-decisions`} onRetry={retry} />}
       {anchors.length > 0 && (
         <ul className="m-0 flex list-none flex-wrap gap-x-3 gap-y-1 p-0 text-text-muted">
           {anchors.map((p) => (
@@ -198,15 +224,26 @@ export function MarkCallout({
           </Link>
         )}
         <TextOwnerLink owner={owner} onUpload={onUpload} onReplace={onReplace} writeReason={writeReason} />
-        {mark.change_readable && (
-          <Unavailable reason={writeReason}>
-            <Button type="secondary" htmlType="button" onClick={() => setConfirming(mode)}>
-              {docsText(missingOnly ? "ui.callout.ignore_missing" : "ui.callout.still_accurate")}
-            </Button>
-          </Unavailable>
+        {decision ? (
+          <DecisionStillAccurate
+            mark={mark}
+            org={target.org}
+            writeReason={writeReason}
+            onConfirm={() => setConfirming("confirm")}
+            onRetry={retry}
+          />
+        ) : (
+          mark.change_readable && (
+            <Unavailable reason={writeReason}>
+              <Button type="secondary" htmlType="button" onClick={() => setConfirming(mode)}>
+                {docsText(missingOnly ? "ui.callout.ignore_missing" : "ui.callout.still_accurate")}
+              </Button>
+            </Unavailable>
+          )
         )}
       </div>
-      {!mark.change_readable && mark.cannot_check_note && <p className="m-0">{mark.cannot_check_note}</p>}
+      {/* A decision mark's DecisionPartList says who can check what the reader cannot. */}
+      {!decision && !mark.change_readable && mark.cannot_check_note && <p className="m-0">{mark.cannot_check_note}</p>}
       {missing.length > 0 && (
         <ul className="m-0 list-none space-y-1 p-0">
           {missing.map((p) => (

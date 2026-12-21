@@ -6,7 +6,9 @@ leg's stages, the lexical union fallback, the key-match arm, graph / triple
 
 from __future__ import annotations
 
+import itertools
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from server.core.tag_sql import TagFilter
@@ -70,20 +72,45 @@ async def _lexical(ch: RecordingCH, c: dict[str, Any]) -> None:
         user_id="alice" if c["user_id"] else None,
         tags=["kind:lesson"] if c["tags"] else [],
     )
-    await _lexical_recall_fallback(ch, q, limit=50, max_distance=0.9)
+    # a full ranking of two rows at two scores: the rows above the cut and at it are read
+    await _lexical_recall_fallback(ch, q, limit=2, max_distance=0.9)
+
+
+def _ranked_row(key: str, score: float) -> dict[str, Any]:
+    return {
+        "agent": AGENT,
+        "user_id": "-",
+        "session_id": "-",
+        "memory_key": key,
+        "lex_score": score,
+    }
+
+
+_LEXICAL_ROWS = rows_by_substring(
+    {"ORDER BY lex_score DESC": [_ranked_row("k1", 2.0), _ranked_row("k2", 1.0)]}
+)
 
 
 def _leg_input(c: dict[str, Any]) -> Any:
-    """A request as the handler's leg predicates read it (agent, run, tags)."""
+    """A request as the handler's leg predicates read it (agent, run, tags). `tags` is
+    False, True (any one tag) or "every" (every one of two, with an excluded tag)."""
     from types import SimpleNamespace
 
+    every = c.get("tags") == "every"
+    tags: list[str] = []
+    if every:
+        tags = ["kind:lesson", "kind:fact"]
+    elif c.get("tags"):
+        tags = ["kind:lesson"]
     return SimpleNamespace(
         org=ORG,
         namespace=NS,
         agent=AGENT if c.get("agent") else "*",
         run_id="r" if c.get("run_id") else "",
-        tags=["kind:lesson"] if c.get("tags") else [],
+        tags=tags,
         tags_soft=False,
+        tags_every=every,
+        exclude_tags=["wip"] if every else [],
         include_duplicates=None,
     )
 
@@ -149,12 +176,14 @@ _KEY_PARAMS = {
 
 async def _key_match(ch: RecordingCH, c: dict[str, Any]) -> None:
     from server.memory.app.search.sql import key_match_component_sql, key_match_sql
+    from server.memory.domain.search_sql import hard_tag_where
 
+    params: dict[str, Any] = dict(_KEY_PARAMS)
     where = _KEY_WHERE + (" AND e.run_id = {run_id:String}" if c["run_id"] else "")
-    if c["tags"]:
-        where += " AND hasAny(e.tags, {tags:Array(String)})"
+    for term in hard_tag_where(_leg_input(c), params):
+        where += f" AND {term}"
     fn = key_match_component_sql if c["component"] else key_match_sql
-    await ch.query_all(fn(where), {**_KEY_PARAMS, "tags": ["kind:lesson"]})
+    await ch.query_all(fn(where), params)
 
 
 async def _key_match_precheck(ch: RecordingCH, c: dict[str, Any]) -> None:
@@ -202,6 +231,10 @@ async def _graph_legs(ch: RecordingCH, c: dict[str, Any]) -> None:
     )
 
 
+# A search's hard tag filter at its widest: every one of two tags, none of another.
+_SUMMARY_TAGS = TagFilter(("kind:lesson", "kind:fact"), "exact_all", ("wip",))
+
+
 async def _summary_legs(ch: RecordingCH, c: dict[str, Any]) -> None:
     from server.memory.app.retrieval import (
         fetch_current_state_observation,
@@ -240,6 +273,7 @@ async def _summary_legs(ch: RecordingCH, c: dict[str, Any]) -> None:
         query_vec=VEC,
         embedding_model=MODEL,
         entity_filter=["nate"],
+        tag_filter=_SUMMARY_TAGS if c["tag_filter"] else None,
     )
     await fetch_temporal_diff(
         ch,
@@ -252,6 +286,7 @@ async def _summary_legs(ch: RecordingCH, c: dict[str, Any]) -> None:
         observation_date="2026-01-01" if c["observed"] else None,
         to_observation=c["observed"],
         run_id="run-1" if c["user_id"] else "",
+        tag_filter=_SUMMARY_TAGS if c["tag_filter"] else None,
     )
 
 
@@ -373,7 +408,15 @@ async def _past_time_search(ch: RecordingCH, scope: Any, record_ns: int, *, narr
     from server.memory.store import past_time, past_time_search
 
     words = _q(query_text="binoculars trip", search_mode="lexical")
-    for served in (("active", "conflicted"), None):
+    tag_filters = (
+        (
+            TagFilter(("kind:fact",), "exact_any"),
+            TagFilter(("kind:fact", "kind:lesson"), "exact_all", ("wip",)),
+        )
+        if narrowed
+        else (None,)
+    )
+    for served, tag_filter in itertools.product((("active", "conflicted"), None), tag_filters):
         search = past_time_search.SearchSet(
             query=past_time.ScopeQuery(
                 org=ORG,
@@ -385,7 +428,7 @@ async def _past_time_search(ch: RecordingCH, scope: Any, record_ns: int, *, narr
             served=served,
             memory_type="preference" if narrowed else None,
             excluded_types=() if narrowed else ("episodic", "profile", "reflection"),
-            tags=("kind:fact",) if narrowed else (),
+            tag_filter=tag_filter,
             run_id="run-1" if narrowed else None,
             session_ids=("s1", "s2") if narrowed else (),
             exclude_keys=("k9",) if narrowed else (),
@@ -401,6 +444,46 @@ async def _past_time_search(ch: RecordingCH, scope: Any, record_ns: int, *, narr
         await past_time_search.candidates(sql, params | score_params, "score", ch=ch)
 
 
+# A hypothesis version the ladder reads, so `ladder_versions` reads the kind versions'
+# states with its second statement.
+_LADDER_ROWS = rows_by_substring(
+    {
+        "AS aside": [
+            {
+                "agent": AGENT,
+                "user_id": "-",
+                "session_id": "-",
+                "memory_key": "k1",
+                "memory_id": "00000000-0000-0000-0000-000000000001",
+                "version": 1_700_000_000_000_000_000,
+                "status": "active",
+                "sha256": "a" * 64,
+                "actor": "",
+                "memory_type": "hypothesis",
+                "tombstoned_at": None,
+                "invalid_at": None,
+                "expires_at": None,
+                "valid_to": None,
+                "on_expire": "",
+                "superseded_by": "",
+                "duplicate_of": "",
+                "verified_by": "",
+                "verified_at": None,
+                "verified_sha256": "",
+                "redacted_at": None,
+                "redaction_reason": "",
+                "pinned": 0,
+                "lock_mode": "",
+                "lock_until": None,
+                "correction": 0,
+                "aside": 0,
+                "moved": "",
+            }
+        ]
+    }
+)
+
+
 async def _upstream_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     """The statements of upstream notes: the watched edges out of keys and into them, the
     namespace's edge windows, the versions of keys without their text and their changes
@@ -408,7 +491,7 @@ async def _upstream_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     from datetime import UTC, datetime
 
     from server.identity.domain.read_scope import ReadFilters
-    from server.memory.store import operator_edges, upstream_reads
+    from server.memory.store import operator_edges, reads, upstream_reads
 
     scope = (
         ReadFilters(scope="own_session", user_id="u1", session_id="s1")
@@ -418,6 +501,16 @@ async def _upstream_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     await operator_edges.counted_edges(ORG, NS, ["k1", "k2"], ch=ch)
     # Every stored column of the watched edges out of one key, for an edge write to copy.
     await operator_edges.watched_edge_rows(ORG, NS, "k1", ch=ch)
+    # The evidence edges out of experiments, whose hypotheses a status recompute reads.
+    await operator_edges.edge_rows_out(
+        ORG, NS, ["k1", "k2"], relations=("supports", "refutes", "tests", "validates"), ch=ch
+    )
+    # The live edges among exact triples, which an accepted link suggestion reads first.
+    await operator_edges.live_between(
+        ORG, NS, [("k1", "k2", "depends_on"), ("k3", "k2", "refutes")], ch=ch
+    )
+    # An erased user's experiment keys by namespace (the user erasure's `kinds.recompute`).
+    await reads.experiment_keys_of_user(ORG, "u1", ch=ch)
     await upstream_reads.ladder_versions(ORG, NS, ["k1", "k2"], scope=scope, ch=ch)
     await operator_edges.edges_into(ORG, NS, ["k1"], ch=ch)
     await operator_edges.window_end(ORG, NS, after="", rows=100_000, ch=ch)
@@ -425,9 +518,19 @@ async def _upstream_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     await operator_edges.counted_edge_window(ORG, NS, after="k9", end=None, ch=ch)
     await operator_edges.any_counted_edge(ORG, NS, ch=ch)
     since = datetime(2026, 1, 1, tzinfo=UTC)
-    await upstream_reads.changed_upstreams(
-        ORG, NS, {"k1": since, "k2": since}, scope=scope, limit=2_000, ch=ch
-    )
+    # Whether the namespace holds kind rows, and the changes with and without their states.
+    await upstream_reads.holds_state_rows(ORG, NS, scope=scope, ch=ch)
+    for states in (False, True):
+        await upstream_reads.changed_upstreams(
+            ORG,
+            NS,
+            {"k1": since, "k2": since},
+            scope=scope,
+            limit=2_000,
+            states=states,
+            declared={"k1": since},
+            ch=ch,
+        )
     # The keys the rows a move retired went to.
     moved = "00000000-0000-0000-0000-000000000001"
     await upstream_reads.keys_of_ids(ORG, NS, [moved], scope=scope, ch=ch)
@@ -619,7 +722,9 @@ async def _memory_finders(ch: RecordingCH, c: dict[str, Any]) -> None:
     await M.earliest_version_in_namespace(ORG, NS, **window, ch=ch)
     await M.fetch_version_rows(ORG, NS, [("k1", 1)], ch=ch)
     await M.status_before(
-        memory_head(org=ORG, namespace=NS, agent=AGENT, memory_key="k1", version=7), ch=ch
+        memory_head(org=ORG, namespace=NS, agent=AGENT, memory_key="k1", version=7),
+        skipping=("superseded", "tombstoned"),
+        ch=ch,
     )
     await M.rollback_change_rows(
         ORG, NS, 5, memory_keys=["k1"] if c["vector"] else None, **window, ch=ch
@@ -1025,6 +1130,67 @@ async def _link_pages(ch: RecordingCH, c: dict[str, Any]) -> None:
     await _unlinkable_under_postgres(ch, {ORG: {mid}}, code_links.TABLE)
 
 
+async def _revision_cursors(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """Postgres mode's link worker: a rescan page of namespaces and whole orgs (one shape
+    from the ranges' start or after an identity), the first pass's queue-tail and view
+    reads, a read of named cursors, and the erasure's scrub and delete of the cursors and
+    rescan entries of the erased namespaces."""
+    from server.code.store.index.base import CodeRepoBase
+    from server.erasure.store import steps_memory
+    from server.memory.store import code_links
+
+    after = (ORG, NS, AGENT, "-", "-", "k")
+    await code_links.rescan_page([(ORG, ""), (ORG, NS)], after, 5, ["code-a"], ch=ch)
+    await code_links.queue_namespaces(0, ch=ch)
+    await code_links.queue_view_listed(ch=ch)
+    await CodeRepoBase(ch).state_of_keys(ORG, "memory_code_links", [f"seq/{ORG}/{NS}"])  # type: ignore[arg-type]
+    await steps_memory._scrub_rescan_entries(ORG, {NS}, "bob", ch)  # type: ignore[arg-type]
+    await steps_memory._delete_namespace_cursors(ORG, {NS}, ch)  # type: ignore[arg-type]
+
+
+class _Runner:
+    """The migrate runner's clickhouse_connect client, recorded in `ch`. Each read counts
+    one, so the step reaches its drop."""
+
+    def __init__(self, ch: RecordingCH) -> None:
+        self.ch = ch
+
+    def query(self, sql: str, parameters: Any = None, settings: Any = None) -> Any:
+        self.ch.calls.append(("query_all", sql, dict(parameters or {})))
+        return SimpleNamespace(result_rows=[(1,)])
+
+    def command(self, sql: str, settings: Any = None) -> None:
+        self.ch.calls.append(("command", sql, {}))
+
+    def close(self) -> None: ...
+
+
+async def _queue_view_drop(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """Postgres mode's drop of the code-link queue's view, once the worker's marker is
+    written: the view and marker reads and the drop, on a client of its own."""
+    from unittest import mock
+
+    from server.core.schema import link_queue_view, migrate
+
+    runner = _Runner(ch)
+    with mock.patch.object(migrate, "client", lambda **_: runner):
+        link_queue_view.drop(runner)  # type: ignore[arg-type]
+
+
+# The scrub finds one rescan entry whose `after` names a memory of the erased namespace.
+_RESCAN_ROWS = rows_by_substring(
+    {
+        "startsWith(state_key": [
+            {
+                "state_key": f"rescan/{ORG}/{NS}",
+                "state_value": f'{{"after": ["{ORG}", "{NS}", "{AGENT}", "-", "-", "k"]}}',
+                "version": 3,
+            }
+        ],
+    }
+)
+
+
 async def _unlinkable_under_postgres(
     ch: RecordingCH, by_org: dict[str, set[str]], table: str
 ) -> None:
@@ -1073,13 +1239,27 @@ async def _event_refs(ch: RecordingCH, c: dict[str, Any]) -> None:
     await event_refs.cued_in_namespace(
         ORG,
         NS,
+        scope=WHOLE_NAMESPACE,
         cns="code-a" if c["scoped"] else "",
         keys=["k"] if c["scoped"] else (),
         limit=5,
         ch=ch,
     )
     await event_refs.code_namespaces_of(ORG, NS, ch=ch)
-    await event_refs.has_cued_refs(ORG, NS, ["code-a", "repo:0123456789"], ch=ch)
+    repos = ["code-a", "repo:0123456789"]
+    await event_refs.has_cued_refs(ORG, NS, repos, scope=WHOLE_NAMESPACE, ch=ch)
+    memory = (NS, AGENT, "u1", "s1", "k", _REF_MID)
+    await code_links.heads_by_identity(ORG, [memory], scope=WHOLE_NAMESPACE, ch=ch)
+    # the heads behind a hit's code state, read by the identity
+    await code_links.served_heads(ORG, [memory[:5]], scope=WHOLE_NAMESPACE, ch=ch)
+    if c["scoped"]:
+        # a session-start slot narrowed to one session: its refs, its gap check, its heads,
+        # and the heads behind the code state of its listing's rows
+        own = ReadFilters(scope="own_session", user_id="u1", session_id="s1")
+        await event_refs.cued_in_namespace(ORG, NS, scope=own, cns="code-a", limit=5, ch=ch)
+        await event_refs.has_cued_refs(ORG, NS, repos, scope=own, ch=ch)
+        await code_links.heads_by_identity(ORG, [memory], scope=own, ch=ch)
+        await code_links.served_heads(ORG, [memory[:5]], scope=own, ch=ch)
     await event_refs.ref_repos(ch=ch)
     head = {"namespace": NS, "agent": AGENT, "user_id": "-", "session_id": "-", "memory_key": "k"}
     await event_refs.first_written(ORG, [head | {"mid": _REF_MID, "sha": "a" * 64}], ch=ch)
@@ -1092,6 +1272,17 @@ async def _event_refs(ch: RecordingCH, c: dict[str, Any]) -> None:
     await code_links.sweep_page(after, 5, table=event_refs.TABLE, ch=ch)
     row = event_refs.ref_row(_REF, written_at=datetime(2026, 1, 1))
     await event_refs.insert([row], ch=ch)
+
+
+async def _scope_ended_runs(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """The runs read behind a session memory's end: the whole namespace's, and the one a
+    request narrowed to one session sends."""
+    from server.memory.store import scope_ended
+
+    await scope_ended.session_runs(ORG, NS, {"s1": ["s1"]}, WHOLE_NAMESPACE, ch=ch)
+    if c["scoped"]:
+        own = ReadFilters(scope="own_session", user_id="u1", session_id="s1")
+        await scope_ended.session_runs(ORG, NS, {"s1": ["s1"]}, own, ch=ch)
 
 
 async def _instruction_refs(ch: RecordingCH, c: dict[str, Any]) -> None:
@@ -1144,12 +1335,13 @@ def cases() -> list[Case]:
                 "user_id": (False, True),
                 "tags": (False, True),
             },
+            rows=_LEXICAL_ROWS,
         ),
         Case(
             "key_match",
             HS,
             _key_match,
-            {"component": (False, True), "run_id": (False, True), "tags": (False, True)},
+            {"component": (False, True), "run_id": (False, True), "tags": (False, True, "every")},
         ),
         Case("key_match_precheck", HS, _key_match_precheck),
         # The arms that read loom.memory_embeddings outside the fact leg
@@ -1168,10 +1360,22 @@ def cases() -> list[Case]:
             },
         ),
         Case(
+            "anchor_pool.tag_filters",
+            HS,
+            _anchor_pool,
+            {
+                "entities": (True, False),
+                "dates": (False, True),
+                "agent": (False, True),
+                "tags": ("every",),
+                "vector_search_quantized_codes": (True, False),
+            },
+        ),
+        Case(
             "digest_descent",
             HS,
             _digest_descent,
-            {"agent": (False, True), "run_id": (False, True), "tags": (False, True)},
+            {"agent": (False, True), "run_id": (False, True), "tags": (False, True, "every")},
         ),
         Case(
             "graph_legs",
@@ -1188,6 +1392,7 @@ def cases() -> list[Case]:
             {
                 "user_id": (False, True),
                 "observed": (False, True),
+                "tag_filter": (False, True),
             },
         ),
         Case(
@@ -1203,7 +1408,13 @@ def cases() -> list[Case]:
         ),
         Case("memory_repo.related", MR, _related_by_entities, {}, rows=_RELATED_ROWS),
         Case("memory_repo.past_time", MR, _past_time_reads, {"narrowed": (False, True)}),
-        Case("memory_repo.upstream", MR, _upstream_reads, {"narrowed": (False, True)}),
+        Case(
+            "memory_repo.upstream",
+            MR,
+            _upstream_reads,
+            {"narrowed": (False, True)},
+            rows=_LADDER_ROWS,
+        ),
         Case(
             "memory_repo.finders",
             MR,
@@ -1259,6 +1470,12 @@ def cases() -> list[Case]:
         Case("served.sums", "server.memory.store.served", _served_sums, {}),
         Case("me_routes.sharing_agents", "server.identity.app.me_routes", _sharing_agents, {}),
         Case(
+            "scope_ended.runs",
+            "server.memory.store.scope_ended",
+            _scope_ended_runs,
+            {"scoped": (False, True)},
+        ),
+        Case(
             "code_links.stale_of_served",
             "server.memory.store.code_links",
             _stale_links,
@@ -1269,6 +1486,18 @@ def cases() -> list[Case]:
             "server.memory.store.code_links",
             _link_pages,
             {"after": (False, True)},
+        ),
+        Case(
+            "code_links.revision_cursors",
+            "server.memory.store.code_links",
+            _revision_cursors,
+            {},
+            rows=_RESCAN_ROWS,
+        ),
+        Case(
+            "code_links.queue_view_drop",
+            "server.core.schema.link_queue_view",
+            _queue_view_drop,
         ),
         Case(
             "code_links.unlinked_reads",

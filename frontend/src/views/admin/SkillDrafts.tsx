@@ -38,14 +38,16 @@ const savedByService = (author: string) => author.startsWith("process:");
  * served. A row opens the skill's page on Changes at the draft's revision, where it is
  * published or sent back; the panel holds no decision.
  *
- * It reads when the tab opens, for a role that decides on a draft, and a page at a time
- * past the first. Any other role sees the role a decision needs, and nothing is read. A
- * deployment that does not serve skills says so in one line.
+ * It reads when the tab opens, for a writer, to whom the server lists drafts, and a page at
+ * a time past the first; the Review queue says that an admin decides them. A viewer sees
+ * the role it needs, and nothing is read. A deployment that does not serve skills says so
+ * in one line.
  */
 export function SkillDraftsPanel() {
   const identity = useIdentity();
   const navigate = useStore((s) => s.navigate);
-  const reason = useOpReason("skill.decide", identity.namespace);
+  // `skill.list` names the drafts to a role that may save one.
+  const reason = useOpReason("skill.save", identity.namespace);
   const [rows, setRows] = useState<SkillRow[] | null>(null);
   // The server's count over every page; null when it answered none.
   const [total, setTotal] = useState<number | null>(null);

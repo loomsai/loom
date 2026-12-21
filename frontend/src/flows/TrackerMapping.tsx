@@ -33,7 +33,7 @@ import {
 
 const TYPE_VALUES = [
   "fixes",
-  "related_to",
+  "references",
   "duplicate_of",
   "caused_by",
   "backport_of",

@@ -74,9 +74,15 @@ authentication (`LOOM_AUTH_REQUIRED`) and mirrored sources
 answers `denied`. Version 1 of the JSON file contains a `workers` list. Each entry names
 a `worker_id`, HTTPS `origin`, grant `issuer`, and a `profiles` map from exact
 organization names to lists of profile entries. Each entry lists a `digest`, approved
-`modes` (any of `live`, `snapshot` and `selected_refresh`), and optional `team_access`
-and `person_authorization`. `person_authorization` is the operator's statement that the
-worker's profile carries an authorization block, so a person connects their own account
+`modes` (any of `live`, `snapshot` and `selected_refresh`), and optional `team_access`,
+`person_authorization` and `fields`. `fields` is the operator's statement of the
+profile's [field profile](mcp-source-worker.md#field-profiles), `keep` paths and
+`redact` lines as the worker's `profile_fields` prints them, at most 500 of each: Loom
+shows it to the administrator who approves the profile and enforces nothing with it,
+since the worker applies its own. A server one release behind refuses a routes file
+that holds the key, so it is added once every server replica runs a build that reads
+it. `person_authorization` is the operator's statement that the worker's profile
+carries an authorization block, so a person connects their own account
 on it from a browser ([a person's own authorization](#a-persons-own-authorization)); the
 file is refused when a worker entry holds such a profile and no
 `enrollment_verifier_file`, since the account is linked through an enrollment.
@@ -114,8 +120,9 @@ pages through the profiles the routes file provisions for the organization, up t
 a time, ordered by worker and digest. Each entry gives the provisioned modes and team
 access, the modes and team access the collection approves within that provision, whether
 the worker has an enrollment key, whether the stored approval is active even when the
-provision no longer allows any of its modes, and the approval generation as exact
-decimal text, `0` when the collection has none. It returns opaque identifiers only,
+provision no longer allows any of its modes, the field profile the routes file states
+(`fields`, null for none), and the approval generation as exact decimal text, `0` when
+the collection has none. It returns opaque identifiers only,
 never origins, certificates, keys or upstream credentials. The pages also hold the
 collection's active approvals of profiles the routes file no longer provisions, in the
 same order, with no provisioned or approved modes and their stored generation, so the
@@ -316,7 +323,7 @@ ref `loom`, from the list it is given.
 A source in a shared namespace has no host: an operator runs the engine's turns as a
 process, `loom-source-sync` (`source_worker/loom_source_worker/sync_main.py`), over
 `ServiceBackend` (`service_backend.py`) and `HttpLoom` (`loom_client.py`), which sends
-the four turn ops to `POST /v1/{op}`. It is a second process, not a mode of the dialed
+the five turn ops to `POST /v1/{op}`. It is a second process, not a mode of the dialed
 read service, because the two hold different things:
 
 |                         | The dialed read service (`loom-source-worker`)                    | The sync worker (`loom-source-sync`)                                       |
@@ -359,6 +366,36 @@ profile's `origin`, with the credential file read before each request and sent a
 bearer token. A path that names another host is refused before a request, and a
 redirect is answered to the reader as it came and followed by nobody, so the credential
 reaches no address but the profile's own origin.
+
+**Pacing.** A turn, here as beside a host, paces its reader's steps, each a page of the
+listing, a fetch, or a removal or move check, to the turn's share of the worker
+connection's upstream budget, which Loom answers with the turn's exchanges
+([remote holders](upstream-budgets.md#remote-holders)). The share counts a step once: a
+step that sends the upstream more than one request, such as a sitemap fetch that reads a
+page's Markdown source and then the page, sends the rest at the reader's own pace. A
+rate limit of the upstream ends the turn, and its last commit carries the upstream's
+answer to Loom as a status and its rate-limit headers alone.
+
+**Qualification.** A profile may hold a `conformance` block: the capability words its
+reader claims, of the thirteen the
+[source contract](source-contract.md#capability-words) names, the absolute directory of
+the fixtures recorded from its upstream, their digest and the scopes its credential was
+granted. The block is part of the profile, so its digest moves the profile's. A claim
+answered by a server that lists `contract_v2` in its `server_features` may name
+`qualify` on the turn. The worker then runs the conformance harness on the bound profile
+before the listing, on its fixtures and then against its upstream, within the turn and a
+bound of its own. A replayed reader's profile sends through the recording, credential
+included, so no request of the fixture stage reaches the upstream. Each call of a live
+check is a step of the turn's share. A rate limit the upstream answers, a stop and a lost
+claim end the turn once the report is made, as at any step, and no live check calls the
+upstream after one. The turn's last commit carries the report as `qualification`:
+per word an outcome, a reason that is a code and the fixture directory's name, never
+upstream text. The commit answers `stored`, `other_digest` for a report of another
+profile, or nothing from a server of the release before, which names the field in
+`ignored_args`; the worker logs the answer. A harness that fails fails each claimed word
+`harness_error` and costs the turn nothing, and a worker that sees no `contract_v2`
+sends no report. How the server reads a stored report is in
+[qualification](source-contract.md#qualification).
 
 **Stopping.** The worker runs one turn at a time. `SIGTERM` ends it: a request to Loom
 in flight is awaited to its answer and no further op is sent, a wait a rate limit asked
@@ -792,7 +829,7 @@ worker has an enrollment key, and the caller's own account on the profile: wheth
 linked, its connection ID and its generation as exact decimal text, `0` when the caller
 has none. `authorization` says who creates an account on the profile: `person`, by
 connecting it in a browser, for a profile the routes file marks `person_authorization`,
-with `connect_url`, the collection's Library on the deployment's public address (a
+with `connect_url`, the collection's Documents page on the deployment's public address (a
 relative address when none is set); `operator` otherwise, by provisioning a connection
 to enroll. When the caller holds several accounts on one profile, the entry shows the
 linked account written last, else the account written last. A member never sees a
@@ -871,7 +908,7 @@ profile that is not provisioned read alike.
   held an `error`, else `{state, code}`. An address with no `state`, with neither a
   `code` nor an `error`, or with a `state` or a `code` past the route's bounds is not
   posted. For `connected`, `declined` and `unavailable` the page is replaced with the
-  Library of the answered collection, its Sources section open, where the result is
+  answered collection on the Documents page, its Sources section open, where the result is
   said once; `expired`, an answer with no collection and a failed request end on the
   page. The values go with the page: a person whose sign-in loads the dashboard again
   starts the connection again. The page at that address answers
@@ -1473,8 +1510,8 @@ interval has passed, or one whose stored row's metadata has no `source_document_
 turn's read of its copies returns that with each row), is read through the worker's live
 path; a reply with the stored digest writes nothing unless the row lacks that key. A copy
 written without the keys, a snapshot's included, gains them on one further read: that read
-is a copy request, so it spends the pass's document bound, and the rewrite chunks and embeds
-the copy again (`knowledge.upsert` embeds every write, unchanged text included). A snapshot
+is a copy request, so it spends the pass's document bound, and the rewrite chunks the copy
+again and embeds only the windows whose text changed. A snapshot
 copy whose resource changed upstream since it was copied takes the current text on that
 read, and its `copied_at` moves. A source with more such copies than the bound takes several
 passes, its turns marking `pass bound reached` (the dashboard's Incomplete) meanwhile. A

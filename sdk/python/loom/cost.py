@@ -30,9 +30,12 @@ class CostClient:
         namespace: str | None | object = ...,
         agent: str | None = None,
         operation: str | None = None,
+        measures: list[str] | None = None,
     ) -> dict[str, Any]:
         """Default: per-namespace summary scoped to the calling Agent's
-        namespace. Pass `namespace=None` for an org-wide rollup."""
+        namespace. Pass `namespace=None` for an org-wide rollup. `measures` adds
+        "storage", "index_memory" and "compute" to the rows grouped by namespace (or
+        to the ungrouped row) and to the totals; compute goes on every row."""
         ns: str | None
         if namespace is ...:
             ns = self._agent.namespace  # default: caller's own ns
@@ -50,4 +53,6 @@ class CostClient:
             payload["agent"] = agent
         if operation is not None:
             payload["operation"] = operation
+        if measures:
+            payload["measures"] = measures
         return await self._agent.transport.post("/v1/cost.summary", payload)

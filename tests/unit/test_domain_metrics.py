@@ -20,6 +20,13 @@ from typing import Any
 
 import pytest
 
+from server.core.read_envelope import (
+    Coverage,
+    LegCoverage,
+    SourceCoverage,
+    SourceNote,
+    finish_coverage,
+)
 from server.observability import metrics as m
 from server.observability import metrics_gauges
 
@@ -316,6 +323,17 @@ def test_assist_flags_reference_keys_the_handler_actually_writes() -> None:
     written = set(re.findall(r'(?:actual_)?work\[\s*"([a-z_]+)"\s*\]', handler_src))
     missing = sorted(keys - written)
     assert not missing, f"assist counter reads retrieval_work keys nothing writes: {missing}"
+
+
+def test_knowledge_windows_count_by_class_and_nothing_when_none_was_planned(
+    monkeypatch,
+) -> None:
+    rec = _Recorder()
+    monkeypatch.setattr(m, "_knowledge_windows", rec)
+    m.record_knowledge_windows("prose", 3)
+    m.record_knowledge_windows("", 5)  # a recheck that copied its chunks cut none
+    m.record_knowledge_windows("code", 0)
+    assert rec.calls == [(3, {"content_class": "prose"})]
 
 
 def test_non_search_response_is_ignored(instruments) -> None:
@@ -797,11 +815,209 @@ def test_no_module_that_makes_an_instrument_names_a_tenant_label_outside_a_span(
     assert all((root / rel).is_file() for rel in _SPAN_ONLY)
 
 
-def test_governance_removals_count_by_kind_and_cause_only(monkeypatch) -> None:
+def test_governance_removals_count_by_kind_cause_and_reason_only(monkeypatch) -> None:
     removed, deferred = _Recorder(), _Recorder()
     monkeypatch.setattr(m, "_governance_removed", removed)
     monkeypatch.setattr(m, "_governance_deferred", deferred)
     m.record_governance_removals(kind="recording", cause="retention", removed=497, deferred=3)
     m.record_governance_removals(kind="gdrive", cause="retention", removed=0, deferred=0)
-    attrs = {"kind": "recording", "cause": "retention"}
-    assert removed.calls == [(497, attrs)] and deferred.calls == [(3, attrs)]
+    m.record_governance_removals(kind="slack", cause="rule", removed=2, deferred=1, reason="legal")
+    # `reason` is one of the closed set removals.REASONS, or '' when no person asked.
+    unasked = {"kind": "recording", "cause": "retention", "reason": ""}
+    asked = {"kind": "slack", "cause": "rule", "reason": "legal"}
+    assert removed.calls == [(497, unasked), (2, asked)]
+    assert deferred.calls == [(3, unasked), (1, asked)]
+
+
+def test_store_check_counts_by_mode_and_verdict_only(monkeypatch) -> None:
+    checked = _Recorder()
+    monkeypatch.setattr(m, "_store_check_checked", checked)
+    m.record_store_check(mode="check", verdict="missing")
+    m.record_store_check(mode="follow", verdict="present")
+    assert checked.calls == [
+        (1, {"mode": "check", "verdict": "missing"}),
+        (1, {"mode": "follow", "verdict": "present"}),
+    ]
+
+
+def test_store_check_recording_never_raises(monkeypatch) -> None:
+    class Broken:
+        def add(self, *_: object, **__: object) -> None:
+            raise RuntimeError("the exporter broke")
+
+    monkeypatch.setattr(m, "_store_check_checked", Broken())
+    m.record_store_check(mode="check", verdict="unknown")
+
+
+def test_revalidation_counts_by_kind_and_outcome_only(monkeypatch) -> None:
+    counter = _Recorder()
+    monkeypatch.setattr(m, "_revalidation", counter)
+    m.record_revalidation("k" * 40, {"checked": 3, "changed": 1, "gone": 0, "partial": 0})
+    m.record_revalidation("notion", {"error": 1})
+    assert counter.calls == [
+        (3, {"kind": "k" * 32, "outcome": "checked"}),
+        (1, {"kind": "k" * 32, "outcome": "changed"}),
+        (1, {"kind": "notion", "outcome": "error"}),
+    ]
+
+
+def test_revalidation_recording_never_raises(monkeypatch) -> None:
+    class Broken:
+        def add(self, *_: object, **__: object) -> None:
+            raise RuntimeError("the exporter broke")
+
+    monkeypatch.setattr(m, "_revalidation", Broken())
+    m.record_revalidation("notion", {"checked": 1})
+
+
+def test_source_qualification_counts_by_stage_word_and_outcome_only(monkeypatch) -> None:
+    counter = _Recorder()
+    monkeypatch.setattr(m, "_source_qualification", counter)
+    m.record_source_qualification("live", "listing", "proven")
+    m.record_source_qualification("live", "document_permissions", "failed")
+    assert counter.calls == [
+        (1, {"stage": "live", "kind": "listing", "outcome": "proven"}),
+        (1, {"stage": "live", "kind": "document_permissions", "outcome": "failed"}),
+    ]
+    assert all(set(attrs) <= _ALLOWED_KEYS for _, attrs in counter.calls)
+
+
+def test_source_qualification_recording_never_raises(monkeypatch) -> None:
+    class Broken:
+        def add(self, *_: object, **__: object) -> None:
+            raise RuntimeError("the exporter broke")
+
+    monkeypatch.setattr(m, "_source_qualification", Broken())
+    m.record_source_qualification("live", "listing", "proven")
+
+
+def test_source_fields_count_by_kind_only_and_skip_zero(monkeypatch) -> None:
+    dropped, redactions, refused = _Recorder(), _Recorder(), _Recorder()
+    monkeypatch.setattr(m, "_source_fields_dropped", dropped)
+    monkeypatch.setattr(m, "_source_redactions", redactions)
+    monkeypatch.setattr(m, "_source_profile_refused", refused)
+    m.record_source_fields(dropped=4, redactions={"domain": 2, "mask": 0, "drop": 1}, refused=0)
+    m.record_source_fields(dropped=0, redactions={}, refused=1)
+    assert dropped.calls == [(4, {})]
+    assert redactions.calls == [(2, {"kind": "domain"}), (1, {"kind": "drop"})]
+    assert refused.calls == [(1, {})]
+    assert all(set(attrs) <= _ALLOWED_KEYS for _, attrs in redactions.calls)
+
+
+def test_source_fields_recording_never_raises(monkeypatch) -> None:
+    class Broken:
+        def add(self, *_: object, **__: object) -> None:
+            raise RuntimeError("the exporter broke")
+
+    monkeypatch.setattr(m, "_source_fields_dropped", Broken())
+    m.record_source_fields(dropped=1, redactions={}, refused=0)
+
+
+def test_admission_sheds_are_exported_by_criticality_only() -> None:
+    """The request pool's refusals by class: one series per class, whatever was refused,
+    read from the process's own counts with no store touched."""
+    from server.core import admission
+
+    gauges: dict[str, Any] = {}
+
+    class _Meter:
+        def __getattr__(self, kind: str) -> Any:
+            def create(*, name: str, callbacks: list[Any] | None = None, **_: Any) -> Any:
+                gauges[name] = callbacks
+                return _Recorder()
+
+            return create
+
+    metrics_gauges._register_process_gauges(_Meter())
+    (callback,) = gauges["loom.admission.shed_total"]
+    points = list(callback(None))
+    assert {key for p in points for key in p.attributes} == {"criticality"}
+    assert {p.attributes["criticality"]: p.value for p in points} == (
+        admission.reading()["shed_total"]
+    )
+
+
+def test_idempotency_outcomes_are_exported_by_op_and_result_only() -> None:
+    """One series per (op, result) the process counted, read with no store touched; no
+    key, caller or tenant reaches the series."""
+    from server.core import idempotency
+
+    gauges: dict[str, Any] = {}
+
+    class _Meter:
+        def __getattr__(self, kind: str) -> Any:
+            def create(*, name: str, callbacks: list[Any] | None = None, **_: Any) -> Any:
+                gauges[name] = callbacks
+                return _Recorder()
+
+            return create
+
+    idempotency.note("memory.update", "store_failed")
+    metrics_gauges._register_process_gauges(_Meter())
+    (callback,) = gauges["loom.idempotent.replays_total"]
+    points = list(callback(None))
+    assert {key for p in points for key in p.attributes} == {"loom.operation", "result"}
+    assert {
+        (p.attributes["loom.operation"], p.attributes["result"]): p.value for p in points
+    } == idempotency.outcomes()
+
+
+def _coverage(**parts: Any) -> Coverage:
+    cov = Coverage(complete=True, summary="", **parts)
+    return finish_coverage(cov, empty=False, view="full")
+
+
+def test_an_incomplete_answer_counts_each_reason_once(monkeypatch) -> None:
+    rec = _Recorder()
+    monkeypatch.setattr(m, "_search_coverage_incomplete", rec)
+    cov = _coverage(
+        legs=[
+            LegCoverage(leg="memory", state="searched"),
+            LegCoverage(leg="knowledge", state="partial", reason="fanout_limit"),
+            LegCoverage(leg="live:wiki", state="partial", reason="deadline"),
+            LegCoverage(leg="decisions", state="skipped", reason="filtered_out"),
+        ],
+        sources=[
+            SourceCoverage(name="wiki", kind="web", state="behind"),
+            SourceCoverage(name="drive", kind="web", state="current"),
+        ],
+        withheld={"unverified_copy": 2, "acl_stale": 1},
+    )
+    m.record_coverage("search.query", cov)
+    assert [a["reason"] for _, a in rec.calls] == [
+        "leg_partial",
+        "source_behind",
+        "withheld_unverified_copy",
+        "withheld_acl_stale",
+    ]
+    assert {k for _, a in rec.calls for k in a} == {"loom.operation", "reason"}
+    assert {a["loom.operation"] for _, a in rec.calls} == {"search.query"}
+
+
+def test_a_source_note_counts_under_its_reason_and_a_failed_recheck_counts_nothing(
+    monkeypatch,
+) -> None:
+    rec = _Recorder()
+    monkeypatch.setattr(m, "_search_coverage_incomplete", rec)
+    note = SourceNote(name="Handbook", namespace="team")
+    cov = _coverage(
+        legs=[LegCoverage(leg="knowledge", state="searched")],
+        source_withheld=[note],
+        connect_to_read=[note],
+        rechecked=2,
+        recheck_unavailable=["r1"],
+    )
+    m.record_coverage("knowledge.search", cov)
+    assert [a["reason"] for _, a in rec.calls] == ["connect_to_read", "source_withheld"]
+    rec.calls.clear()
+    m.record_coverage("knowledge.search", _coverage(rechecked=2, recheck_unavailable=["r1"]))
+    assert rec.calls == []
+
+
+def test_a_complete_answer_counts_nothing(monkeypatch) -> None:
+    rec = _Recorder()
+    monkeypatch.setattr(m, "_search_coverage_incomplete", rec)
+    cov = _coverage(legs=[LegCoverage(leg="memory", state="searched")], trimmed={"below_floor": 3})
+    assert cov.complete
+    m.record_coverage("memory.search", cov)
+    assert rec.calls == []

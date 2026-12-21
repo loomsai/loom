@@ -12,8 +12,13 @@ MAX_SECTION_CHARS per block, locator spans that are ranges, coverage counts
 within their total, a `complete` flag that matches the counts, strings that are
 valid Unicode, numbers that are JSON (no `NaN` or `Infinity`), signed 64-bit
 integers and other numbers within a double, and nesting depth in `attrs` and
-`options`. A field the contract does not name is dropped, so an
-extractor may add one without a version bump.
+`options`. An audio or video artifact holds its text in a `transcript` object,
+never in blocks or tables, counts its coverage in `seconds` and names only
+MEDIA_LOST as lost; the transcript's own form is checked where it is read
+(`server.knowledge.domain.media`). A block's hidden-text mark carries one of the
+contract's reasons; a reader of an artifact the server stored after its screen
+passes the screen's reasons too. A field the contract does not name is
+dropped, so an extractor may add one without a version bump.
 
 Pure and I/O-free.
 """
@@ -25,6 +30,7 @@ import math
 from collections.abc import Iterable
 from typing import Any, get_args
 
+from server.core.document_formats import MEDIA_FORMATS
 from server.knowledge.domain import hidden_text
 from server.knowledge.domain.extract.artifact import (
     MAX_COLUMN_CHARS,
@@ -33,6 +39,7 @@ from server.knowledge.domain.extract.artifact import (
     MAX_KEYS,
     MAX_SECTION_CHARS,
     MAX_SECTION_DEPTH,
+    MEDIA_LOST,
     SCHEMA_VERSION,
     Artifact,
     Block,
@@ -163,7 +170,7 @@ def _locator(d: dict[str, Any], path: str) -> Locator:
     return loc
 
 
-def _block(d: dict[str, Any], path: str, seen: set[str]) -> Block:
+def _block(d: dict[str, Any], path: str, seen: set[str], reasons: frozenset[str]) -> Block:
     block_id = _str(d, "id", path)
     if not block_id or block_id in seen:
         raise _fail(f"{path}.id", "is empty or repeats an earlier block's")
@@ -178,7 +185,7 @@ def _block(d: dict[str, Any], path: str, seen: set[str]) -> Block:
         raise _fail(f"{path}.depth", "is negative")
     attrs = _obj(d, "attrs", path)
     # A mark the server could not read would serve hidden text as visible: refused.
-    if fault := hidden_text.check_block_attrs(attrs, kind):
+    if fault := hidden_text.check_block_attrs(attrs, kind, reasons):
         raise _fail(f"{path}.attrs.{fault[0]}", fault[1])
     return Block(
         id=block_id,
@@ -274,6 +281,25 @@ def _coverage(d: dict[str, Any], path: str) -> Coverage:
     return cov
 
 
+def _transcript(d: dict[str, Any]) -> dict[str, Any]:
+    """An audio or video artifact's transcript: an object, with no text in blocks or tables."""
+    if not isinstance(d.get("transcript"), dict):
+        raise _fail("artifact.transcript", "is not an object")
+    if isinstance(d.get("blocks"), list) and d["blocks"]:
+        raise _fail("artifact.blocks", "a media artifact holds its text in transcript")
+    if "tables" in d:
+        raise _fail("artifact.tables", "a media artifact holds no tables")
+    return _obj(d, "transcript", "artifact")
+
+
+def _media_coverage(cov: Coverage) -> None:
+    if cov.unit != "seconds":
+        raise _fail("coverage.unit", "a media artifact counts seconds")
+    for name in cov.lost:
+        if name not in MEDIA_LOST:
+            raise _fail("coverage.lost", f"{name[:40]!r} is not a media capability")
+
+
 def _no_constant(name: str) -> Any:
     """`NaN` and `Infinity` are not JSON; the artifact's own bytes must be."""
     raise ValueError(f"{name} is not a JSON number")
@@ -298,9 +324,13 @@ def _finite(text: str) -> float:
     return value
 
 
-def parse_artifact(data: bytes, *, fmt: str, max_bytes: int) -> Artifact:
+def parse_artifact(
+    data: bytes, *, fmt: str, max_bytes: int, reasons: frozenset[str] = hidden_text.EXTRACTED
+) -> Artifact:
     """The artifact in `data`, an extractor's response for a `fmt` source, or
-    InvalidArtifact. `max_bytes` bounds the response before it is decoded."""
+    InvalidArtifact. `max_bytes` bounds the response before it is decoded. A block's
+    hidden-text reason is one of `reasons`: the extractor contract's, or for an artifact
+    the server stored after its screen, `hidden_text.DETECTED`."""
     if len(data) > max_bytes:
         raise _fail("artifact", f"is {len(data)} bytes, over the {max_bytes} allowed")
     try:
@@ -316,13 +346,15 @@ def parse_artifact(data: bytes, *, fmt: str, max_bytes: int) -> Artifact:
     parser, parser_version = _str(d, "parser", "artifact"), _str(d, "parser_version", "artifact")
     if not parser or not parser_version:
         raise _fail("artifact", "names no parser or parser_version")
+    # Any other format's `transcript` is a field the contract does not name: dropped.
+    transcript = _transcript(d) if fmt in MEDIA_FORMATS else None
     raw_blocks = d.get("blocks")
     if not isinstance(raw_blocks, list):
         raise _fail("artifact.blocks", "is not a list")
     seen: set[str] = set()
     blocks = []
     for i, b in enumerate(raw_blocks):
-        block = _block(_record(b, f"blocks[{i}]"), f"blocks[{i}]", seen)
+        block = _block(_record(b, f"blocks[{i}]"), f"blocks[{i}]", seen, reasons)
         seen.add(block.id)
         blocks.append(block)
     raw_tables = d.get("tables", [])
@@ -336,16 +368,20 @@ def parse_artifact(data: bytes, *, fmt: str, max_bytes: int) -> Artifact:
     attrs = _obj(d, "attrs", "artifact")
     if not isinstance(attrs.get("hidden_checked", False), bool):
         raise _fail("artifact.attrs.hidden_checked", "is not a boolean")
+    coverage = _coverage(_record(d.get("coverage"), "coverage"), "coverage")
+    if transcript is not None:
+        _media_coverage(coverage)
     return Artifact(
         format=fmt,
         parser=parser,
         parser_version=parser_version,
         blocks=tuple(blocks),
-        coverage=_coverage(_record(d.get("coverage"), "coverage"), "coverage"),
+        coverage=coverage,
         warnings=_strs(d, "warnings", "artifact"),
         options=_obj(d, "options", "artifact"),
         attrs=attrs,
         tables=tables,
+        transcript=transcript,
     )
 
 

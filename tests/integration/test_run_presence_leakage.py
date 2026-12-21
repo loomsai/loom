@@ -59,7 +59,7 @@ from tests.integration._eventually import (  # noqa: E402
     overrides_adopted_sync,
     registry_change_adopted,
 )
-from tests.integration._resources import unique_org  # noqa: E402
+from tests.integration._resources import grant_rows, register_rows, unique_org  # noqa: E402
 
 SHARED, QUIET, SYMBOL = "src/shared.py", "src/quiet.py", "pkg.shared_fn"
 # The file only the run of the restricted namespace changes.
@@ -206,9 +206,10 @@ def _build(base: str, mint: Callable[..., str]) -> _World:
     async def register() -> None:
         # The restricted namespace's directory row and its person's grant, before any
         # request names the org, so the server's first classification read holds them.
+        # Under Postgres both live in Postgres heads; a ClickHouse row alone is never read.
         now = naive_utc_now().replace(microsecond=0)
-        await get_client().insert(
-            "loom.namespaces",
+        await register_rows(
+            get_client(),
             [
                 {
                     "org": org,
@@ -225,8 +226,8 @@ def _build(base: str, mint: Callable[..., str]) -> _World:
                 }
             ],
         )
-        await get_client().insert(
-            "loom.namespace_grants",
+        await grant_rows(
+            get_client(),
             [
                 {
                     "org": org,

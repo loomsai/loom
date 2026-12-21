@@ -31,6 +31,8 @@ from tests.unit.test_knowledge_source_recordings import (  # noqa: F401
 )
 from tests.unit.test_knowledge_source_sync import _detail, _World, world  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
 LINK = "https://zoom.us/rec/share/x"
 
 
@@ -202,6 +204,8 @@ def _switch(monkeypatch: pytest.MonkeyPatch, on: bool) -> None:
                 "follow_store": 0,
                 "recording_links": int(on),
                 "optout_reaction": "",
+                "secret_policy": "",
+                "secret_allow_patterns": [],
                 "version": 1,
             }
         }

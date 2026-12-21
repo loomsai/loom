@@ -7,6 +7,8 @@ go through `RecordingCH`, the clock is `scope_ended.naive_utc_now`."""
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -14,10 +16,11 @@ from typing import Any
 
 import pytest
 
+from server.auth.jwt import AuthInfo
 from server.clients import forgejo, github
 from server.code.workers.pr_history import pr_rows
 from server.core import ttl_cache
-from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters
+from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters, read_filters_bound
 from server.memory.api.models_crud import MemoryListInput, MemoryListOutput, _MemoryListEntry
 from server.memory.api.models_search import MemorySearchInput, MemorySearchOutput, _MemorySearchHit
 from server.memory.app import scope_ended, serve_line
@@ -35,6 +38,7 @@ from server.observability import degradations
 from server.settings import settings
 from tests.unit.ch_fake import RecordingCH
 from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
+from tests.unit.principals import acting_as, principal
 
 ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 12, 12, 12, 0, 0)
@@ -64,7 +68,7 @@ def _head(sql: str) -> str:
 
 class World(NS):
     ch: RecordingCH
-    runs: dict[str, dict[str, Any]]
+    runs: dict[str, dict[str, Any] | list[dict[str, Any]]]
     merges: dict[str, datetime]
     memory: list[dict[str, Any]]
     readable: set[str]
@@ -72,16 +76,28 @@ class World(NS):
 
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> World:
-    """loom.agent_runs as `runs` (by lowercased session id), loom.code_pr_history as
-    `merges` (branch -> merged at) in the code namespace `code-ns` that indexes `REPO` and
-    the caller may read (`readable`), and loom.memory's session and branch rows as
-    `memory`; the time is `NOW`."""
+    """loom.agent_runs as `runs` (by lowercased session id: one session's aggregate, or
+    one aggregate a user), loom.code_pr_history as `merges` (branch -> merged at) in the
+    code namespace `code-ns` that indexes `REPO` and the caller may read (`readable`), and
+    loom.memory's session and branch rows as `memory`; the time is `NOW`. The runs read
+    answers the fold of the aggregates inside the read scope its statement binds."""
     w = World(runs={}, merges={}, memory=[], readable={"code-ns"})
 
     def runs(_sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        return [
-            {"sid": fact_scope.ascii_lower(s), **w.runs[s]} for s in params["sids"] if s in w.runs
-        ]
+        user, session = params.get("scope_uid"), params.get("scope_sid")
+        out = []
+        for s in params["sids"]:
+            held = w.runs.get(s, []) if session in (None, s) else []
+            inside = [
+                r
+                for r in (held if isinstance(held, list) else [held])
+                if user in (None, r["run_user"])
+            ]
+            if inside:
+                newest = max(inside, key=lambda r: r["last_at"])
+                active = sum(r["active"] for r in inside)
+                out.append({"sid": fact_scope.ascii_lower(s), **newest, "active": active})
+        return out
 
     def merges(_sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         assert params["ns"] == "code-ns"
@@ -96,7 +112,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
 
     w.ch = (
         RecordingCH()
-        .on(store._SESSION_RUNS_SQL, runs)
+        .on(_head(store._SESSION_RUNS_SQL), runs)
         .on("FROM loom.code_pr_history", merges)
         .on(_head(store._SCOPED_LINES_SQL), lambda _sql, _params: w.memory)
         .on(_head(store._OWN_SCOPED_SQL), lambda _sql, _params: w.memory)
@@ -356,7 +372,7 @@ async def test_head_ref_from_github_and_forgejo(monkeypatch: pytest.MonkeyPatch)
         pr = await client._hydrate_pr("o/r", "t", _pr(7), merged, None)
         assert pr.head_ref == "feat/x" and pr.target_branch == "main"
         # The PR history worker stores it.
-        (row,) = await pr_rows(None, "o", "code-ns", [pr])
+        (row,) = await pr_rows(None, "o", "code-ns", [pr], repository="o/r")
         assert row["head_ref"] == "feat/x"
 
 
@@ -367,7 +383,7 @@ async def test_fork_pr_ends_nothing(world: World, monkeypatch: pytest.MonkeyPatc
     assert github.pr_head_ref({"head": {"ref": "feat/x"}}) == ""
     monkeypatch.setattr(forgejo, "pr_files", _no_files)
     fork = await forgejo._hydrate_pr("o/r", "t", _pr(8), NOW, None)
-    (row,) = await pr_rows(None, "o", "code-ns", [fork])
+    (row,) = await pr_rows(None, "o", "code-ns", [fork], repository="o/r")
     assert row["head_ref"] == ""
     # The merge read asks for the row's branch by name, which a row with no head branch
     # never matches: the branch stays served.
@@ -575,7 +591,9 @@ async def test_full_reads_are_noted_or_batched(
         ]
     monkeypatch.setattr(store, "_SESSIONS_PER_READ", 2)
     world.runs.update({s: _run(48) for s in ("s-1", "s-2", "s-3")})
-    runs = await store.session_runs("o", "ns", {s: [s] for s in ("s-1", "s-2", "s-3")})
+    runs = await store.session_runs(
+        "o", "ns", {s: [s] for s in ("s-1", "s-2", "s-3")}, WHOLE_NAMESPACE
+    )
     assert sorted(runs) == ["s-1", "s-2", "s-3"]
     assert [c.params["sids"] for c in world.ch.statements("FROM loom.agent_runs")][-2:] == [
         ["s-1", "s-2"],
@@ -662,7 +680,7 @@ async def test_search_op_labels_ended(world: World, monkeypatch: pytest.MonkeyPa
     # run. An entry of a list at another time keeps the state it had then.
     from server.memory.api.ops_crud import memory_list
 
-    assert memory_list.handler is query.handle_memory_list_op
+    assert memory_list.handler.__wrapped__ is query.handle_memory_list_op  # type: ignore[attr-defined]
     then = entry.model_copy(update={"verdict": "value"})
 
     async def listed_by(_input: MemoryListInput) -> MemoryListOutput:
@@ -864,7 +882,7 @@ async def test_hot_paths_read_no_runs(world: World, monkeypatch: pytest.MonkeyPa
 
     # The pack's own run reads (mentor reliance) are not the ended reads.
     ended_reads = (
-        store._SESSION_RUNS_SQL,
+        _head(store._SESSION_RUNS_SQL),
         _head(store._SCOPED_LINES_SQL),
         _head(store._OWN_SCOPED_SQL),
     )
@@ -878,6 +896,66 @@ async def test_hot_paths_read_no_runs(world: World, monkeypatch: pytest.MonkeyPa
         if any(isinstance(n, ast.Attribute) and n.attr == "mark_ended" for n in ast.walk(tree)):
             callers.add(str(path.relative_to(ROOT)))
     assert callers == _MARK_CALLERS
+
+
+_APP = "server/memory/app/scope_ended.py"
+_STORE = "server/memory/store/scope_ended.py"
+
+
+def _read_in(name: str) -> set[tuple[str, str]]:
+    """Where the two `scope_ended` modules and the server modules that name them read
+    `name`: each file with the function the read is in ("" at module level)."""
+    found: set[tuple[str, str]] = set()
+
+    def visit(node: ast.AST, file: str, inside: str) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            inside = node.name
+        if (
+            (isinstance(node, ast.Attribute) and node.attr == name)
+            or (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load))
+            or (isinstance(node, ast.alias) and node.name == name)
+        ):
+            found.add((file, inside))
+        for child in ast.iter_child_nodes(node):
+            visit(child, file, inside)
+
+    for path in (ROOT / "server").rglob("*.py"):
+        text = path.read_text()
+        if name in text and "scope_ended" in f"{path.stem} {text}":
+            visit(ast.parse(text), str(path.relative_to(ROOT)), "")
+    return found
+
+
+def test_the_runs_are_read_through_the_request_scope_alone() -> None:
+    """loom.agent_runs has one reader here, and one way to it: the store's one runs
+    statement is sent by `session_runs`, which `_session_runs` alone calls, which
+    `_lineage_runs` alone calls with the request's read scope, asked before anything is
+    read."""
+    assert _read_in("_SESSION_RUNS_SQL") == {(_STORE, "session_runs")}
+    assert _read_in("session_runs") == {(_APP, "_session_runs")}
+    assert _read_in("_session_runs") == {(_APP, "_lineage_runs")}
+
+    app, stored = (ast.parse((ROOT / file).read_text()) for file in (_APP, _STORE))
+    (lineage_runs,) = [
+        n for n in app.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_lineage_runs"
+    ]
+    # The first statement after the docstring.
+    assert ast.unparse(lineage_runs.body[1]) == "scope = request_scope()"
+    handed = [
+        [ast.unparse(arg) for arg in n.args]
+        for n in ast.walk(app)
+        if isinstance(n, ast.Call)
+        and ast.unparse(n.func) in ("_session_runs", "store.session_runs")
+    ]
+    assert len(handed) == 2 and all("scope" in args for args in handed)
+
+    # One statement of the two modules names the table.
+    named = [
+        n.value
+        for n in (*ast.walk(app), *ast.walk(stored))
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and "loom.agent_runs" in n.value
+    ]
+    assert len(named) == 1 and named[0] in store._SESSION_RUNS_SQL
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -919,7 +997,7 @@ async def test_store_reads_on_the_production_tables() -> None:
     # A run is found under the id its session's rows store (`S-Two`) or lowercased
     # (`s-one`), and keyed lowercased.
     runs = await store.session_runs(
-        "o", "ns", {"s-one": ["S-One"], "s-two": ["S-Two"], "s-none": []}, ch=ch
+        "o", "ns", {"s-one": ["S-One"], "s-two": ["S-Two"], "s-none": []}, WHOLE_NAMESPACE, ch=ch
     )
     assert runs == {
         "s-one": store.SessionRuns(
@@ -948,3 +1026,369 @@ async def test_store_reads_on_the_production_tables() -> None:
     ]
     own = await store.own_scoped_rows("o", "ns", actors, "", u2, ch=ch)
     assert [r.memory_key for r in own] == ["c"]
+
+
+# The runs read of a request that reads the whole namespace, as it is sent.
+_WHOLE_RUNS_SQL = """
+    SELECT lower(session_id) AS sid, countIf(status = 'active') AS active,
+           max(coalesce(completed_at, started_at)) AS last_at,
+           argMax(substringUTF8(goal, 1, 120), started_at) AS goal,
+           argMax(user_id, started_at) AS run_user,
+           argMax(JSONExtractBool(metadata, 'off_record'), started_at) AS off_record
+    FROM loom.agent_runs FINAL
+    WHERE org = {org:String} AND namespace = {ns:String}
+      AND session_id IN {sids:Array(String)}
+    GROUP BY sid
+    LIMIT 1000
+"""
+_U1 = ReadFilters(scope="own_user", user_id="u1", session_id=None)
+_WEEK = NOW - timedelta(days=7)
+
+
+def _session_row(key: str, session: str = "s-1", lineage: str = "") -> dict[str, Any]:
+    """A session row as both rows reads of the module answer it."""
+    tags = ["scope:session", *([f"lineage:{lineage}"] if lineage else [])]
+    return {
+        "memory_key": key,
+        "session_id": session,
+        "lineage": lineage or session,
+        "tags": tags,
+        "created_at": NOW - timedelta(days=3),
+        "repo_tag": "",
+        "branch_tag": "",
+        "is_session": True,
+    }
+
+
+def _entry(row: dict[str, Any]) -> _MemoryListEntry:
+    return _MemoryListEntry(
+        memory_key=row["memory_key"],
+        memory_type="semantic",
+        confidence=1.0,
+        version=1,
+        created_at=row["created_at"],
+        tags=row["tags"],
+        session_id=row["session_id"],
+    )
+
+
+Caller = tuple[AuthInfo | None, ReadFilters | None]
+
+
+def _pinned(user: str) -> Caller:
+    """A caller whose token is pinned to `user`: the token alone resolves its scope."""
+    return principal("writer", read_user_id=user), None
+
+
+def _whole() -> Caller:
+    return principal("writer"), None
+
+
+@contextmanager
+def _as(caller: Caller) -> Iterator[None]:
+    """The request of `caller`: a principal (None with auth off) and the read scope the
+    transport bound for it, None when the token alone decides."""
+    auth, bound = caller
+    with acting_as(auth):
+        if bound is None:
+            yield
+        else:
+            with read_filters_bound(auth, bound):
+                yield
+
+
+async def _answers(
+    world: World,
+    caller: Caller,
+    key: str = "plan",
+    session: str = "s-1",
+    lineage: str = "",
+) -> tuple[tuple[int, list[str]] | None, tuple[list[str], list[Any]], tuple[bool, str], bool]:
+    """What `caller` reads of the session row `key`, each reader asked with nothing
+    remembered: the weekly count and its keys, `applies="ended"`'s lineages and merges, a
+    search hit's mark and label, a list entry's mark."""
+    row = _session_row(key, session, lineage)
+    world.memory = [row]
+    hit, entry = _hit(key, row["tags"], session), _entry(row)
+    with _as(caller):
+        ttl_cache.clear_all()
+        counted = await scope_ended.scoped_ended("o", "ns", _WEEK)
+        ttl_cache.clear_all()
+        listed = await scope_ended.ended_filter("o", "ns")
+        ttl_cache.clear_all()
+        await _mark([hit])
+        ttl_cache.clear_all()
+        await _mark([entry], op="memory.list")
+    ttl_cache.clear_all()
+    return (
+        (counted.count, counted.keys) if counted is not None else None,
+        listed,
+        (hit.fact_scope_ended, hit.fact_scope_label),
+        entry.fact_scope_ended,
+    )
+
+
+_ENDED = ((1, ["plan"]), (["s-1"], []), (True, "(session ended)"), True)
+
+
+async def test_the_runs_read_carries_the_read_scope(world: World) -> None:
+    """The runs read is bounded by the read scope it is handed: under `own_user` to the
+    scope's user, under `own_session` to that user's runs in the scope's session. A scope
+    that reads the whole namespace sends the statement with no scope predicate and binds
+    `org`, `ns` and `sids` alone, also when it names a user and a session."""
+    sessions = {"s-1": ["s-1"]}
+    await store.session_runs("o", "ns", sessions, _U1)
+    own_session = ReadFilters(scope="own_session", user_id="u1", session_id="s-1")
+    await store.session_runs("o", "ns", sessions, own_session)
+    await store.session_runs("o", "ns", sessions, WHOLE_NAMESPACE)
+    named = ReadFilters(scope="namespace", user_id="u1", session_id="s-1")
+    await store.session_runs("o", "ns", sessions, named)
+    user, session, whole, body = world.ch.statements("FROM loom.agent_runs")
+
+    assert user.sql == _WHOLE_RUNS_SQL.replace(
+        "{sids:Array(String)}\n", "{sids:Array(String)} AND user_id = {scope_uid:String}\n"
+    )
+    assert user.params == {"org": "o", "ns": "ns", "sids": ["s-1"], "scope_uid": "u1"}
+    assert session.sql == _WHOLE_RUNS_SQL.replace(
+        "{sids:Array(String)}\n",
+        "{sids:Array(String)} AND user_id = {scope_uid:String}"
+        " AND session_id = {scope_sid:String}\n",
+    )
+    assert session.params == user.params | {"scope_sid": "s-1"}
+    for read in (whole, body):
+        assert read.sql == _WHOLE_RUNS_SQL
+        assert read.params == {"org": "o", "ns": "ns", "sids": ["s-1"]}
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+async def test_the_runs_read_keeps_to_the_read_scope_on_the_production_table() -> None:
+    """On loom.agent_runs as schema.sql defines it, with two users' runs under one session
+    id: the whole namespace reads every run of the id, a scope narrowed to one user that
+    user's runs, `own_session` those of its session alone, and a user with none reads
+    none."""
+    ch = LocalCH(
+        ddl("agent_runs"),
+        "INSERT INTO loom.agent_runs (org, namespace, run_id, session_id, user_id, status, goal,"
+        " started_at, completed_at, metadata) VALUES"
+        " ('o', 'ns', 'r1', 's-1', 'u1', 'completed', 'goal of u1', '2026-12-09 09:00:00',"
+        " '2026-12-09 10:00:00', '{}'),"
+        " ('o', 'ns', 'r2', 's-1', 'u2', 'active', 'goal of u2', '2026-12-12 11:00:00', NULL,"
+        " '{}'),"
+        " ('o', 'ns', 'r3', 's-2', 'u1', 'completed', 'later goal', '2026-12-10 09:00:00',"
+        " '2026-12-10 10:00:00', '{}')",
+    )
+    sessions = {"s-1": ["s-1"], "s-2": ["s-2"]}
+
+    async def read(scope: ReadFilters) -> dict[str, store.SessionRuns]:
+        return await store.session_runs("o", "ns", sessions, scope, ch=ch)
+
+    def runs(active: int, last_at: datetime, goal: str, user: str) -> store.SessionRuns:
+        return store.SessionRuns(
+            active=active, last_at=last_at, goal=goal, run_user=user, off_record=False
+        )
+
+    first = runs(0, datetime(2026, 12, 9, 10, 0), "goal of u1", "u1")
+    open_ = runs(1, datetime(2026, 12, 12, 11, 0), "goal of u2", "u2")
+    later = runs(0, datetime(2026, 12, 10, 10, 0), "later goal", "u1")
+    assert await read(WHOLE_NAMESPACE) == {"s-1": open_, "s-2": later}
+    assert await read(_U1) == {"s-1": first, "s-2": later}
+    u2 = ReadFilters(scope="own_user", user_id="u2", session_id=None)
+    assert await read(u2) == {"s-1": open_}
+    assert await read(ReadFilters(scope="own_session", user_id="u1", session_id="s-2")) == {
+        "s-2": later
+    }
+    assert await read(ReadFilters(scope="own_user", user_id="u3", session_id=None)) == {}
+
+
+def _narrowed_to_u1() -> list[Caller]:
+    """The three requests narrowed to `u1`: a pinned token, a token with the `own_session`
+    claim whose request names the user and the session, and a namespace-wide token whose
+    request narrows itself."""
+    return [
+        _pinned("u1"),
+        (
+            principal("writer", read_scope="own_session"),
+            ReadFilters(scope="own_session", user_id="u1", session_id="s-1"),
+        ),
+        (principal("writer"), _U1),
+    ]
+
+
+@pytest.mark.parametrize("form", range(3), ids=["pinned", "own_session", "request_own_user"])
+@pytest.mark.parametrize(
+    "other",
+    [[_run(1, active=1, run_user="u2")], [_run(4, run_user="u2")], []],
+    ids=["other_open", "other_recent", "no_other"],
+)
+async def test_a_narrowed_request_is_told_a_sessions_end_from_its_own_runs(
+    world: World, monkeypatch: pytest.MonkeyPatch, form: int, other: list[dict[str, Any]]
+) -> None:
+    """A request narrowed to one user reads its session's memories as ended once that
+    user's runs under the session id closed and idled, whatever state another user's run
+    under the same id is in: the weekly count, `applies="ended"`, a search hit and a list
+    entry all say so."""
+    monkeypatch.setattr(scope_ended, "session_owner", lambda: "human:dana@example.com")
+    world.runs["s-1"] = [_run(48, run_user="u1"), *other]
+    assert await _answers(world, _narrowed_to_u1()[form]) == _ENDED
+
+
+async def test_a_session_with_no_run_inside_the_scope_has_not_ended(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lineage with no run inside the read scope has not ended: a request narrowed to a
+    user who holds a session memory and no run under its session id reads no end."""
+    monkeypatch.setattr(scope_ended, "session_owner", lambda: "human:dana@example.com")
+    world.runs["s-1"] = [_run(48, run_user="u1")]
+    assert await _answers(world, _pinned("u2"), key="notes") == (
+        (0, []),
+        ([], []),
+        (False, ""),
+        False,
+    )
+
+
+async def test_the_label_names_the_goal_of_a_run_inside_the_scope(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The label of a session memory that has not ended names the goal of the newest run
+    inside the read scope. A run outside it lends no goal."""
+    monkeypatch.setattr(scope_ended, "session_owner", lambda: "human:dana@example.com")
+    theirs = _run(1, active=1, run_user="u2", goal="goal of u2")
+    world.runs["s-1"] = [_run(48, run_user="u1", goal="goal of u1"), theirs]
+    *_, (ended, label), _ = await _answers(world, _pinned("u2"), key="notes")
+    assert (ended, label) == (False, '(applies to: session of 1 Dec, "goal of u2")')
+    *_, (_, label), _ = await _answers(world, _pinned("u1"))
+    assert "goal of u2" not in label
+
+    # The newest run inside the scope is named, also when a run outside it is newer.
+    world.runs["s-1"] = [_run(2, active=1, run_user="u1", goal="goal of u1"), theirs]
+    *_, (ended, label), _ = await _answers(world, _pinned("u1"))
+    assert (ended, label) == (False, '(applies to: session of 1 Dec, "goal of u1")')
+
+    # A run of another user handed to the label lends no goal either.
+    held = [("s-1", store.SessionRuns(**theirs))]
+    monkeypatch.setattr(scope_ended, "request_scope", lambda: _U1)
+    assert scope_ended._goal(held, "s-1", "s-1") == ""
+    u2 = ReadFilters(scope="own_user", user_id="u2", session_id=None)
+    monkeypatch.setattr(scope_ended, "request_scope", lambda: u2)
+    assert scope_ended._goal(held, "s-1", "s-1") == "goal of u2"
+
+
+async def test_the_runs_cache_holds_no_answer_across_scopes(world: World) -> None:
+    """The runs read is remembered per read scope: a request is never handed the runs
+    read for another scope, requests of one scope share one read, and requests that read
+    the whole namespace share one whatever user or session their bodies name. A scope
+    narrowed to a user and one narrowed to that user's session are two scopes."""
+    world.runs["s-1"] = [
+        _run(48, run_user="u1", goal="goal of u1"),
+        _run(1, active=1, run_user="u2", goal="goal of u2"),
+    ]
+    theirs = (False, '(applies to: session of 1 Dec, "goal of u2")')
+    mine = (True, "(session ended)")
+    own_session = ReadFilters(scope="own_session", user_id="u1", session_id="s-1")
+    named = ReadFilters(scope="namespace", user_id="u1", session_id="s-1")
+    callers = [
+        (_pinned("u2"), theirs),
+        (_pinned("u1"), mine),
+        (_pinned("u1"), mine),
+        ((principal("writer", read_scope="own_session"), own_session), mine),
+        (_whole(), theirs),
+        ((principal("writer"), named), theirs),
+    ]
+
+    async def asked(order: list[tuple[Caller, tuple[bool, str]]]) -> list[int]:
+        ttl_cache.clear_all()
+        before = len(world.ch.statements("FROM loom.agent_runs"))
+        sent = []
+        for caller, answer in order:
+            hit = _hit("plan", ["scope:session"], "s-1")
+            with _as(caller):
+                await _mark([hit])
+            assert (hit.fact_scope_ended, hit.fact_scope_label) == answer
+            sent.append(len(world.ch.statements("FROM loom.agent_runs")) - before)
+        return sent
+
+    assert await asked(callers) == [1, 2, 2, 3, 4, 4]
+    assert await asked(callers[::-1]) == [1, 1, 2, 3, 3, 4]
+
+
+@pytest.mark.parametrize("signed_in", [True, False], ids=["namespace_token", "auth_off"])
+async def test_the_whole_namespace_reads_every_run_of_a_session_id(
+    world: World, monkeypatch: pytest.MonkeyPatch, signed_in: bool
+) -> None:
+    """A request that reads the whole namespace judges a session id as one lineage,
+    whoever's runs it holds: not ended while any run under it is open or recent, ended
+    once all closed and idled. Its runs statement carries no scope predicate."""
+    monkeypatch.setattr(scope_ended, "session_owner", lambda: "human:dana@example.com")
+    caller: Caller = _whole() if signed_in else (None, None)
+    mine = _run(48, run_user="u1", goal="goal of u1")
+    not_ended = ((0, []), ([], []), (False, '(applies to: session of 1 Dec, "goal of u2")'), False)
+    for theirs in (
+        _run(1, active=1, run_user="u2", goal="goal of u2"),
+        _run(4, run_user="u2", goal="goal of u2"),
+    ):
+        world.runs["s-1"] = [mine, theirs]
+        assert await _answers(world, caller) == not_ended
+    world.runs["s-1"] = [mine, _run(30, run_user="u2")]
+    assert await _answers(world, caller) == _ENDED
+    # One runs read for each of the four readers in each of the three worlds.
+    reads = world.ch.statements("FROM loom.agent_runs")
+    assert len(reads) == 12 and {r.sql for r in reads} == {_WHOLE_RUNS_SQL}
+    assert all(r.params == {"org": "o", "ns": "ns", "sids": ["s-1"]} for r in reads)
+
+
+async def test_an_unresolved_scope_reads_no_run(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under a read scope that does not resolve no runs statement is sent: nothing is
+    marked, listed or counted as ended, and each answer is noted as partial."""
+    monkeypatch.setattr(scope_ended, "session_owner", lambda: "human:dana@example.com")
+    world.runs["s-1"] = _run(48)
+    world.memory = [_session_row("plan")]
+    hit = _hit("plan", ["scope:session"], "s-1")
+    with _as((principal("writer", read_scope="own_user"), None)), degradations.unit():
+        await _mark([hit])
+        assert await scope_ended.ended_filter("o", "ns") == ([], [])
+        assert await scope_ended.scoped_ended("o", "ns", _WEEK) is None
+        notes = degradations.current()
+    assert [note.split(" (")[0] for note in notes] == [
+        "memory.search: fact_scope_unverified",
+        "memory.list: fact_scope_unverified",
+        "context.pack: fact_scope_unverified",
+    ]
+    assert all("IDENTITY_INCOMPLETE" in note for note in notes)
+    assert (hit.fact_scope_ended, hit.fact_scope_label) == (False, "")
+    assert not world.ch.statements("FROM loom.agent_runs")
+
+
+async def test_under_own_session_a_lineage_ends_with_its_own_session(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under `own_session` a lineage is judged by the scope's session alone: a memory of a
+    later session of the lineage ends once the scope's user's runs in that session closed
+    and idled, also while a run of the lineage's first session is open. Under `own_user`
+    and for the whole namespace every session of the lineage counts. A memory of the
+    scope's session whose lineage's runs are all in another session has not ended under
+    `own_session`, and has under `own_user` once those runs closed and idled."""
+    monkeypatch.setattr(scope_ended, "session_owner", lambda: "human:dana@example.com")
+    world.runs["s-1"] = _run(1, active=1)
+    world.runs["s-2"] = _run(48)
+    own_session: Caller = (
+        principal("writer", read_scope="own_session"),
+        ReadFilters(scope="own_session", user_id="u1", session_id="s-2"),
+    )
+
+    async def later(caller: Caller) -> Any:
+        return await _answers(world, caller, key="later", session="s-2", lineage="s-1")
+
+    ended = ((1, ["later"]), (["s-1"], []), (True, "(session ended)"), True)
+    assert await later(own_session) == ended
+    for caller in (_pinned("u1"), _whole()):
+        answers = await later(caller)
+        assert answers[:2] == ((0, []), ([], []))
+        assert (answers[2][0], answers[3]) == (False, False)
+
+    # Only the lineage's first session holds a run, closed and idle.
+    world.runs = {"s-1": _run(48)}
+    assert await later(own_session) == ((0, []), ([], []), (False, ""), False)
+    assert await later(_pinned("u1")) == ended

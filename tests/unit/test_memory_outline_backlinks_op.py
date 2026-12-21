@@ -207,6 +207,41 @@ async def test_backlinks_of_an_unknown_key_is_empty_not_an_error(
 
 
 @pytest.mark.asyncio
+async def test_backlinks_of_a_decision_key_list_its_resting_documents_or_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.knowledge.app.resting_documents import RestingDocuments
+    from server.memory.api.models_decision import RestingDocumentOut
+    from server.memory.app import decisions as svc
+    from server.observability import degradations
+
+    doc = RestingDocumentOut(namespace="docs", source_uri="runbook.md", title="Rollback runbook")
+    asked: list[tuple[list[str], int]] = []
+
+    async def resting(org, ns, keys, *, cap):
+        asked.append((list(keys), cap))
+        return RestingDocuments([doc], 3)
+
+    ch = _RoutedCH({"loom.memory_versions": [{"version": 1, "status": "active"}]})
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    monkeypatch.setattr(cur, "resting_documents", resting)
+    key = svc.decision_key("deploy", "Roll back or hotfix the image?")
+    inp = MemoryBacklinksInput(org="o", namespace="n", agent="a", memory_key=key, limit=5)
+    out = await cur.handle_memory_backlinks(inp)
+    assert asked == [([key], 5)]
+    assert out.resting_documents == [doc] and out.resting_documents_total == 3
+
+    async def unread(org, ns, keys, *, cap):
+        raise TimeoutError("the link table did not answer")
+
+    monkeypatch.setattr(cur, "resting_documents", unread)
+    degradations.begin()
+    out = await cur.handle_memory_backlinks(inp)
+    assert out.found and out.resting_documents == [] and out.resting_documents_total == 0
+    assert degradations.current() == ["memory.backlinks: resting_documents_unread (TimeoutError)"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("qualified_outline_sources")
 async def test_outline_shows_no_headline_for_a_digest_that_reads_as_a_credential(
     monkeypatch: pytest.MonkeyPatch,

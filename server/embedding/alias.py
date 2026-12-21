@@ -43,6 +43,13 @@ class AliasEmbedder:
         self.model_name = spec
         self.dim = base.dim
 
+    @property
+    def max_input_tokens(self) -> int | None:
+        return self.base.max_input_tokens
+
+    def count_tokens(self, text: str) -> int:
+        return self.base.count_tokens(text)
+
     async def embed(self, text: str) -> list[float]:
         return await self.base.embed(text)
 

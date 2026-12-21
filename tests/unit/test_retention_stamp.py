@@ -67,6 +67,67 @@ async def test_a_cached_stamp_needs_no_read_and_a_forgotten_one_is_read_again() 
     assert len(ch.statements(NS_READ)) == 2
 
 
+_FORGETS = {
+    "namespace": lambda: retention_stamp.forget("o", "a"),
+    "org": lambda: retention_stamp.forget_org("o"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forget", sorted(_FORGETS))
+async def test_a_read_under_way_across_a_forget_keeps_no_entry(forget: str) -> None:
+    own = {("o", "a"): (30, 0)}
+    ch = _ch(own, {})
+    real = ch.query_all
+
+    async def across(sql: str, params: Any = None, **kw: Any) -> Any:
+        rows = await real(sql, params)
+        if NS_READ in sql and len(ch.statements(NS_READ)) == 1:
+            own[("o", "a")] = (7, 0)  # a register lands after the first read saw the row
+            _FORGETS[forget]()
+        return rows
+
+    ch.query_all = across  # type: ignore[method-assign]
+    assert (await retention_stamp.stamps({("o", "a")}, ch=ch))[("o", "a")].retention_days == 30
+    # The next write stamps what the register wrote, not what was read before it.
+    assert (await retention_stamp.stamps({("o", "a")}, ch=ch))[("o", "a")].retention_days == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forget", sorted(_FORGETS))
+async def test_a_stamp_asked_after_a_forget_does_not_wait_on_a_read_begun_before_it(
+    forget: str,
+) -> None:
+    own = {("o", "a"): (30, 0)}
+    ch = _ch(own, {})
+    real = ch.query_all
+    gates = [asyncio.Event(), asyncio.Event()]  # one per namespace read, in order
+
+    async def held(sql: str, params: Any = None, **kw: Any) -> Any:
+        rows = await real(sql, params)
+        if NS_READ in sql:
+            await gates[len(ch.statements(NS_READ)) - 1].wait()
+        return rows
+
+    ch.query_all = held  # type: ignore[method-assign]
+    before = asyncio.ensure_future(retention_stamp.stamps({("o", "a")}, ch=ch))
+    await asyncio.sleep(0)
+    own[("o", "a")] = (7, 0)
+    _FORGETS[forget]()
+    after = asyncio.ensure_future(retention_stamp.stamps({("o", "a")}, ch=ch))
+    await asyncio.sleep(0)
+    gates[0].set()
+    assert (await before)[("o", "a")].retention_days == 30
+    # The read begun before the forget ended without taking the later one's place: a third
+    # stamp waits on that one.
+    third = asyncio.ensure_future(retention_stamp.stamps({("o", "a")}, ch=ch))
+    await asyncio.sleep(0)
+    gates[1].set()
+    assert (await after)[("o", "a")].retention_days == 7
+    assert (await third)[("o", "a")].retention_days == 7
+    assert len(ch.statements(NS_READ)) == 2
+
+
 @pytest.mark.asyncio
 async def test_an_entry_ages_from_the_start_of_its_read(monkeypatch: pytest.MonkeyPatch) -> None:
     """A read that took longer than the TTL serves its batch and is not cached, so a
@@ -192,6 +253,36 @@ async def test_an_insert_into_a_stamped_table_without_a_stamper_refuses(
     with pytest.raises(RuntimeError, match="no retention stamper"):
         await retention_stamps.stamp_rows(None, "loom.conversations", [{"org": "o"}])
     await retention_stamps.stamp_rows(None, "loom.audit_log", [{"org": "o"}])  # not stamped
+
+
+async def test_inserts_inside_read_ahead_take_its_stamps_and_send_by(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A block that holds a pooled Postgres connection through its inserts reads their
+    stamps first: an insert of a namespace it read reads nothing, and its attempts start
+    by that read plus the cap. Another namespace is read as before."""
+    reads: list[list[tuple[str, str]]] = []
+
+    async def stamper(_ch: Any, _table: str, rows: list[dict[str, Any]]) -> float:
+        reads.append([(r["org"], r["namespace"]) for r in rows])
+        for r in rows:
+            r.update(retention_days=7, org_retention_days=30, warm_days=len(reads))
+        return 100.0 * len(reads)
+
+    monkeypatch.setattr(retention_stamps, "_stamper", stamper)
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    cap = retention_stamps.cache_cap_s()
+    async with retention_stamps.read_ahead(None, [{"org": "o", "namespace": "n"}] * 2):
+        rows = [{"org": "o", "namespace": "n", "memory_key": k} for k in "ab"]
+        assert await retention_stamps.stamp_rows(None, "loom.memory_embeddings", rows) == 100 + cap
+        other = [{"org": "o", "namespace": "m"}]
+        assert await retention_stamps.stamp_rows(None, "loom.memory", other) == 200 + cap
+    assert reads == [[("o", "n")], [("o", "m")]]
+    stamps = {"retention_days": 7, "org_retention_days": 30, "warm_days": 1}
+    assert rows == [{"org": "o", "namespace": "n", "memory_key": k, **stamps} for k in "ab"]
+    assert other == [{"org": "o", "namespace": "m", **stamps, "warm_days": 2}]
+    after = [{"org": "o", "namespace": "n"}]
+    assert await retention_stamps.stamp_rows(None, "loom.memory", after) == 300 + cap
 
 
 def test_the_stamped_tables_are_the_managed_tables_but_the_audit_log() -> None:

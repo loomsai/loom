@@ -27,17 +27,18 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from server.core.event_source import event_source
-from server.core.naming import not_reserved_sql
+from server.core.naming import NAMESPACE_MAX_LEN, not_reserved_sql
 from server.core.sql_literal import sql_string
 
 # Bumped whenever the allowlist, the profile or the policy shape changes. The
 # profile carries it, and a build writes the entities only when its version is
 # at least the stored one, so during a rolling upgrade build N-1 never puts
 # back its narrower grants over N's (`needs_rewrite`).
-ENTITY_VERSION = 8
+ENTITY_VERSION = 11
 
 # ClickHouse server error codes.
 BAD_ARGUMENTS = 36
+PROFILE_MISSING = 180  # THERE_IS_NO_PROFILE
 ACCESS_DENIED = 497
 
 ANALYST_USER = "loom_analyst"
@@ -61,6 +62,11 @@ EVENT_VIEWS = (ORDINARY_EVENTS_VIEW, EVENTS_VIEW)
 CANARY_TABLE = "analysis_canary"
 CANARY_ORG = ""
 CANARY_NAMESPACE = ""
+# The probe's leak counts are signed for the canary's org and this namespace, one character
+# longer than any call may name (`naming.sent_name_refusal`), so no row sits in that scope.
+# The canary's own scope holds the deployment's outbound host refusal rows
+# (`server/observability/egress.py`), which a count there would read, every one.
+PROBE_NAMESPACE = "x" * (NAMESPACE_MAX_LEN + 1)
 # Custom settings carry the scope and the profiles' stamps. A server takes
 # one only under a prefix it names in custom_settings_prefixes: ClickHouse's
 # default config names `SQL_`, ClickHouse Cloud `custom_`. Loom uses the first
@@ -138,8 +144,7 @@ class Table:
     notes: str
     columns: tuple[Column, ...]
     # The rows the policy admits beside the scope, after FINAL: a row a
-    # deletion or an erasure tombstoned is gone, as on every read path
-    # (`server.erasure.store.census` counts the same predicates).
+    # deletion or an erasure tombstoned is gone, as on every read path.
     live: str = "1"
 
 
@@ -167,6 +172,8 @@ _EVENT_COLUMNS = (
     *_IDENTITY,
     *_WRITER,
     _c("run_id", "String", "the run the call belonged to"),
+    _c("prompt_id", "String", "the client's prompt id, '' when it declared none"),
+    _c("tool_call_id", "String", "the client's tool-call id, '' when it declared none"),
     _c("operation", "LowCardinality(String)", "the op name, e.g. memory.search"),
     _c("request_id", "String", "the request id"),
     _c("latency_ms", "UInt32", "server time in ms"),
@@ -178,7 +185,7 @@ _EVENT_COLUMNS = (
     _c("input_tokens", "UInt32", "model input tokens the call spent"),
     _c("output_tokens", "UInt32", "model output tokens the call spent"),
     _c("upstream_cost_usd", "Decimal(18, 6)", "model spend in USD"),
-    _c("model", "LowCardinality(String)", "the model the call used most"),
+    _c("model", "LowCardinality(String)", "the LLM model with the largest cost share"),
     _c("consumer", "LowCardinality(String)", "the client the call came from"),
     _c("subject", "LowCardinality(String)", "the token subject that called"),
     _c("transport", "LowCardinality(String)", "http or mcp"),
@@ -390,8 +397,8 @@ def _pads(key: bytes) -> tuple[bytes, bytes]:
     return bytes(b ^ 0x36 for b in padded), bytes(b ^ 0x5C for b in padded)
 
 
-# key_spellings and policy_spellings serve the log checks (the isolation
-# tests and the mixed-version gate), kept beside the pads they spell.
+# key_spellings serves the log checks (the isolation tests and the
+# mixed-version gate), kept beside the pads it spells.
 def key_spellings(key: bytes) -> list[str]:
     """The hex spellings of `key` and its HMAC pads, and the printable runs
     of 0x36 ('6') and 0x5C ('\\') its zero padding XORs to."""
@@ -401,16 +408,6 @@ def key_spellings(key: bytes) -> list[str]:
 # A hex literal in a policy's text, as written or TSV-escaped: the key and
 # its pads are spelled so.
 KEY_LITERAL = re.compile(r"unhex\(\\?'([0-9A-Fa-f]+)\\?'\)")
-
-
-def policy_spellings(select_filter: str) -> list[str]:
-    """The spellings of the key a policy filter holds; the filter may be
-    TSV-escaped."""
-    literals = KEY_LITERAL.findall(select_filter)
-    key = next((h for h in literals if len(h) == 64), None)
-    if key is None:
-        raise ValueError("the policy holds no 32-byte key literal")
-    return key_spellings(bytes.fromhex(key))
 
 
 def _hmac_sql(key: bytes, payload: str) -> str:
@@ -475,6 +472,12 @@ def profile_settings() -> list[str]:
         "format_display_secrets_in_show_and_select = 0 CONST",
         "use_query_condition_cache = 0 CONST",
     ]
+
+
+def inherit_settings(name: str) -> list[str]:
+    """The operator's profile, first in a SETTINGS list so every later element wins: an
+    `ALTER SETTINGS PROFILE … SETTINGS` replaces the whole list, so each one starts with it."""
+    return [f"INHERIT {sql_string(name)}"] if name else []
 
 
 def caps_settings(caps: Caps) -> list[str]:
@@ -545,6 +548,18 @@ def policy_sql(db: str, name: str, table: str, using: str, to: str) -> str:
     )
 
 
+def scope_policies_sql(db: str, names: SettingNames, key: bytes) -> dict[str, str]:
+    """The analyst's scope policy by table, in the scope `key` signs: a policy
+    table's live rows, the canary's every row. `db` is already quoted."""
+    condition = policy_filter(names, key)
+    user = f"`{ANALYST_USER}`"
+    scoped = {
+        t.name: policy_sql(db, POLICY_NAME, t.name, f"({t.live}) AND {condition}", user)
+        for t in policy_tables()
+    }
+    return {**scoped, CANARY_TABLE: policy_sql(db, POLICY_NAME, CANARY_TABLE, condition, user)}
+
+
 def event_views_sql(db: str, names: SettingNames, key: bytes, event_columns: str) -> list[str]:
     """Project signed, masked events without giving the analyst a physical table grant."""
     selected = ", ".join(c.name for c in _EVENT_COLUMNS)
@@ -572,6 +587,7 @@ def entity_sql(
     roles: frozenset[str] = frozenset(),
     *,
     event_columns: str,
+    inherit: str = "",
 ) -> list[str]:
     """Every statement that writes the analyst user, in an order that never
     leaves a granted table without its policy (ClickHouse lets a user with no
@@ -586,11 +602,12 @@ def entity_sql(
     in clear, and before every grant, so a new pin is in force before the
     grant it guards. A private table keeps a policy that reads nothing. The
     stamp comes last, so a write cut short is written again by the next boot.
-    `db` is already quoted."""
+    The main profile inherits the operator's profile `inherit` ('' for none) first,
+    so Loom's pins and caps win over it. `db` is already quoted."""
     user = f"`{ANALYST_USER}`"
     identified = f"IDENTIFIED WITH sha256_password BY {sql_string(password)}"
-    condition = policy_filter(names, key)
-    profile = profile_settings()
+    scoped = scope_policies_sql(db, names, key)
+    profile = [*inherit_settings(inherit), *profile_settings()]
 
     out = [
         f"CREATE SETTINGS PROFILE IF NOT EXISTS {user} SETTINGS " + ", ".join(profile),
@@ -599,14 +616,14 @@ def entity_sql(
     ]
     for t in policy_tables():
         out.append(policy_sql(db, OTHERS_POLICY_NAME, t.name, "1", f"ALL EXCEPT {user}"))
-        out.append(policy_sql(db, POLICY_NAME, t.name, f"({t.live}) AND {condition}", user))
+        out.append(scoped[t.name])
     for name in REFUSED_TABLES:
         out.append(policy_sql(db, OTHERS_POLICY_NAME, name, "1", f"ALL EXCEPT {user}"))
         out.append(policy_sql(db, POLICY_NAME, name, "0", user))
     out.append(f"INSERT INTO {db}.{CANARY_TABLE} (id) VALUES (0)")
     out.append(policy_sql(db, OTHERS_POLICY_NAME, CANARY_TABLE, "1", f"ALL EXCEPT {user}"))
     # Last of the policies: a canary that reads under the key means all of them do.
-    out.append(policy_sql(db, POLICY_NAME, CANARY_TABLE, condition, user))
+    out.append(scoped[CANARY_TABLE])
     out.append(f"ALTER SETTINGS PROFILE {user} SETTINGS " + ", ".join(profile))
     out.extend(f"REVOKE SELECT ON {db}.{table} FROM {user}" for table in EVENT_STORAGE_TABLES)
     out.extend(
@@ -675,6 +692,8 @@ def structure_digest(event_columns: str) -> str:
         policy_filter(SettingNames("SQL_"), b"\0" * 32),
         CANARY_TABLE,
         f"{CAPS_PROFILE}:TO {ANALYST_USER}",
+        # The operator's profile, when one is named, comes first in the main profile.
+        "inherit:first",
     ]
     parts += event_views_sql("`loom`", SettingNames("SQL_"), b"\0" * 32, event_columns)
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
@@ -706,13 +725,31 @@ _PASSWORD_FIX = (
 )
 
 
-def error_cause(code: int, name: str | None, text: str) -> tuple[str, str]:
+def profile_missing(code: int | None, text: str, profile: str) -> bool:
+    """Whether ClickHouse's error says the operator's profile `profile` does not exist.
+    ClickHouse quotes the name; the quotes keep it apart from Loom's own profiles and from a
+    word of the message."""
+    return (
+        code == PROFILE_MISSING
+        and bool(profile)
+        and (f"`{profile}`" in text or f"'{profile}'" in text)
+    )
+
+
+def error_cause(code: int, name: str | None, text: str, *, profile: str = "") -> tuple[str, str]:
     """(cause, fix) for a ClickHouse error: its code, its error name and, for a
     known cause, what it means. Never the message `text`, which can quote a
-    policy; '' is health's default fix."""
+    policy; '' is health's default fix. `profile` is the operator's profile the
+    main profile inherits, which a missing-profile error may name."""
     shown = f"Code {code} ({name})" if name else f"Code {code}"
     if code == BAD_ARGUMENTS and "Invalid password" in text:
         return f"{shown}: the password does not meet the server's password policy", _PASSWORD_FIX
     if code == ACCESS_DENIED:
         return f"{shown}: a privilege the statement needs is missing", ""
+    if profile_missing(code, text, profile):
+        return (
+            f"{shown}: the settings profile named by LOOM_CH_PROFILE_ANALYST does not exist "
+            "in ClickHouse",
+            "",
+        )
     return shown, ""

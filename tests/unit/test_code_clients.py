@@ -8,7 +8,6 @@ import re
 from pathlib import Path
 
 from server.code.domain import clients
-from server.observability import invocation
 
 
 def test_the_client_ids_are_fixed_in_order():
@@ -58,10 +57,6 @@ def test_the_checked_versions():
         "gemini": ("0.73.0",),
         "opencode": ("2.5.1",),
     }
-
-
-def test_the_id_rule_is_the_declared_value_rule():
-    assert clients.ID_RE == "^" + invocation._ID.pattern + "$"
 
 
 def test_the_plugin_clients_get_their_hook_from_the_plugin():

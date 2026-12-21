@@ -15,6 +15,8 @@ raised with a code (`server_failure`) keeps its code and retry hint there.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from typing import Any
 
 
@@ -69,11 +71,14 @@ def server_failure(e: BaseException) -> dict[str, Any] | None:
 
 
 def refusal_text(body: dict[str, Any]) -> str:
-    """One line for the text block: code, message, and the next step."""
+    """One line for the text block: code, message, and the next step, a sentence or the
+    tool call a rendered `next` names."""
     line = f"{body.get('code')}: {body.get('message') or ''}".strip()
     nxt = body.get("next") or body.get("instead")
     if isinstance(nxt, str) and nxt and nxt not in line:
         line += f" Next: {nxt}"
+    elif isinstance(nxt, dict) and isinstance(tool := nxt.get("tool"), str):
+        line += f" Next: call {tool} with {json.dumps(nxt.get('arguments') or {})}"
     return line
 
 
@@ -89,27 +94,53 @@ def classify_tool_errors(resp: dict[str, Any]) -> dict[str, Any]:
     A fault carries its code (`INTERNAL_ERROR` for one Loom does not name)."""
     from server.core.errors import classified
 
+    return _on_refusal(resp, classified, _class_line)
+
+
+def _class_line(body: dict[str, Any]) -> str:
+    # The text says it too, for a host that shows the model only the text.
+    said = "do not retry unchanged"
+    if body["retryable"]:
+        wait = body.get("retry_after_s")
+        said = "retry later" if wait is None else f"retry after {wait} s"
+    return f"\n({body['category']}: {said})"
+
+
+def with_error_detail(
+    resp: dict[str, Any], annotate: Callable[[dict[str, Any], int], dict[str, Any]]
+) -> dict[str, Any]:
+    """`resp` with the op's own fields (`Operation.error_detail`) on its coded refusal
+    body, and its `next_step` as a line of each text block, or on its JSON-RPC error
+    `data`, as HTTP's `detail` carries them."""
+    return _on_refusal(resp, annotate, _step_line)
+
+
+def _step_line(body: dict[str, Any]) -> str:
+    step = body.get("next_step")
+    return f"\n{step}" if isinstance(step, str) and step else ""
+
+
+def _on_refusal(
+    resp: dict[str, Any],
+    change: Callable[[dict[str, Any], int], dict[str, Any]],
+    line: Callable[[dict[str, Any]], str],
+) -> dict[str, Any]:
+    """`resp` with `change(body, status)` in place of its coded refusal body, and `line`
+    of the changed body added to each text block; or `change(data, status)` in place of
+    its coded JSON-RPC error `data`. Anything else is returned unchanged."""
     result = resp.get("result")
     if isinstance(result, dict) and result.get("isError"):
         body = result.get("structuredContent")
-        if isinstance(body, dict) and body.get("code"):
-            classed = classified(body, _status_of(body, 0))
-            # The text says it too, for a host that shows the model only the text.
-            said = "do not retry unchanged"
-            if classed["retryable"]:
-                wait = classed.get("retry_after_s")
-                said = "retry later" if wait is None else f"retry after {wait} s"
-            line = f"\n({classed['category']}: {said})"
-            content = [_with_line(c, line) for c in result.get("content") or []]
-            answer = {**result, "structuredContent": classed, "content": content}
-            return {**resp, "result": answer}
-        return resp
+        if not isinstance(body, dict) or not body.get("code"):
+            return resp
+        changed = change(body, _status_of(body, 0))
+        said = line(changed)
+        content = [_with_line(c, said) for c in result.get("content") or []]
+        return {**resp, "result": {**result, "structuredContent": changed, "content": content}}
     error = resp.get("error")
-    if not isinstance(error, dict):
-        return resp
-    data = error.get("data")
-    if isinstance(data, dict) and data.get("code"):
-        return {**resp, "error": {**error, "data": classified(data, _status_of(data, 500))}}
+    data = error.get("data") if isinstance(error, dict) else None
+    if isinstance(error, dict) and isinstance(data, dict) and data.get("code"):
+        return {**resp, "error": {**error, "data": change(data, _status_of(data, 500))}}
     return resp
 
 

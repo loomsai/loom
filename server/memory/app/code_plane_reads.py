@@ -18,8 +18,10 @@ from server.code.domain.draft_doc import Scope
 from server.code.domain.extract import bounded_parse
 from server.core.background import gather_or_cancel
 from server.core.hashing import hash_text
+from server.identity.app.request_scope import request_narrowed
 from server.identity.domain.read_scope import ReadFilters
-from server.memory.domain import memory_stage, pr_block_select
+from server.llm import endpoint_posture
+from server.memory.domain import memory_stage, pr_block_select, record_kinds
 from server.memory.domain.code_change import LOCATED, relocation, worst
 from server.memory.domain.decision_schema import CONSTRAINT_TAG
 from server.memory.store import code_links as links_store
@@ -44,7 +46,10 @@ async def lesson_namespaces(org: str, code_namespace: str, extra: Sequence[str])
     candidates = [*own, *extra, trunk_namespace(org, code_namespace) or code_namespace]
     names = list(dict.fromkeys(n for n in candidates if n))
     seen = await readable_namespaces(org, set(names))
-    return [ns for ns in names if ns in seen]
+    shown = [ns for ns in names if ns in seen]
+    for ns in shown:  # the read's answer may quote their memories
+        endpoint_posture.note_quoted(org, ns, records=None)
+    return shown
 
 
 def _named(qualified_name: str, defs: list[Definition]) -> list[Definition]:
@@ -230,14 +235,17 @@ PER_PATH_ROWS = 50
 class DecisionRows(NamedTuple):
     """What `decisions_for_paths` read: the rows it serves, the rows the cap left out,
     how many paths' reads reached PER_PATH_ROWS (more rows may match there), how many
-    paths' code-links reads failed (rows reached only by a link are missing there), and
-    whether the caller was refused the trunk namespace (nothing was read)."""
+    paths' code-links reads failed (rows reached only by a link are missing there),
+    whether the caller was refused the trunk namespace (nothing was read), and whether
+    the request is narrowed to one user or session, whose rows the read cannot keep to
+    (nothing was read)."""
 
     served: list[dict[str, Any]]
     left_out: list[dict[str, Any]]
     paths_full: int = 0
     links_skipped: int = 0
     refused: bool = False
+    narrowed: bool = False
 
 
 async def decisions_for_paths(
@@ -258,14 +266,18 @@ async def decisions_for_paths(
     path, `found_on` the paths whose read returned it, in the order given, `line` (the
     pre-edit block's line, the value cut) and `text` (the value as that read holds it:
     cut at its ceiling when `value_truncated`). Each path's read keeps its
-    top PER_PATH_ROWS rows. `refused`, and nothing read, when the caller may not read
-    `trunk_ns`."""
+    top PER_PATH_ROWS rows. `narrowed`, and nothing read (no grant, memory row or link),
+    for a request narrowed to one user or session or whose scope does not resolve: the
+    row statements bind no user or session. `refused`, and nothing read, when the caller
+    may not read `trunk_ns`."""
     from server.memory.api.models_for_file import MemoryForFileInput
     from server.memory.app.code_link_reads import readable_namespaces
     from server.memory.app.for_file import listing_line, listing_rows, value_text
 
     if not trunk_ns or not paths:
         return DecisionRows([], [])
+    if request_narrowed():
+        return DecisionRows([], [], narrowed=True)
     if trunk_ns not in await readable_namespaces(org, {trunk_ns}):
         return DecisionRows([], [], refused=True)
     unique = list(dict.fromkeys(paths))
@@ -325,19 +337,21 @@ class ScopeDecision:
 class ScopeDecisions:
     """The decisions a drafted document of a scope lists and counts."""
 
-    # One a key, newest row first: decided, and its active record's writer holds a live,
-    # team-scoped, not sensitive row at the key.
+    # One a key, newest row first: decided, neither refuted nor set aside, and its active
+    # record's writer holds a live, team-scoped, not sensitive row at the key.
     listed: tuple[ScopeDecision, ...]
-    # Keys holding an undecided, team-scoped, not sensitive decision row; never cut.
+    # Keys holding an undecided, team-scoped, not sensitive decision row neither refuted
+    # nor set aside; never cut.
     undecided: int
     # The decided read reached its limit, so older decided decisions were not read.
     truncated: bool
 
 
 async def decisions_in_scope(org: str, trunk: str, *, scope: Scope, limit: int) -> ScopeDecisions:
-    """The decisions of the trunk code namespace `trunk` that name a file of `scope`, as a
-    public document may show them: the decided ones with their active record's text, and
-    a count of the undecided ones. The two are separate reads, so neither cuts the other."""
+    """The decisions of the trunk code namespace `trunk` that name a file of `scope` and
+    that the team still pursues, as a public document may show them: the decided ones with
+    their active record's text, and a count of the undecided ones. The two are separate
+    reads, so neither cuts the other."""
     from server.memory.app.decisions import parse_record_json
     from server.memory.app.for_file import current_file_rows
 
@@ -348,8 +362,8 @@ async def decisions_in_scope(org: str, trunk: str, *, scope: Scope, limit: int) 
     )
     rows = cast(list[dict[str, Any]], decided)
     read = len(rows)
-    # Under the Postgres authority, a head ClickHouse has not received yet may have become
-    # private, sensitive or undecided: the statement's rules again, on the head.
+    # Under the Postgres authority, current_file_rows merges each head it keeps at the row's
+    # version; the statement's rules run again on the merged row so the two never disagree.
     rows, _gone = await current_file_rows(org, rows)
     by_key: dict[str, list[pr_block_select.KeyRowFacts]] = {}
     for r in rows:
@@ -363,7 +377,11 @@ async def decisions_in_scope(org: str, trunk: str, *, scope: Scope, limit: int) 
             tuple(r["files"]),
             live=True,  # the statement read only live rows; current_file_rows kept it live
         )
-        if pr_block_select.private_reason(facts) is None and memory_stage.row_stage(r) == "decided":
+        if (
+            pr_block_select.private_reason(facts) is None
+            and memory_stage.row_stage(r) == "decided"
+            and not record_kinds.state_value(str(r["memory_type"]), r["tags"])
+        ):
             by_key.setdefault(facts.memory_key, []).append(facts)
     found = await records.active_decision_records(org, trunk, list(by_key)) if by_key else []
     # Two active records at a key: the newest, as decision.get serves it.

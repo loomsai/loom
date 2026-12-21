@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from server.memory.domain import code_change, served_label
+from server.memory.domain.check_flags import check_lines
 from server.memory.domain.context_layout import (
     author_label,
     dispute_item_line,
@@ -73,8 +74,10 @@ def render_reader_block(
     order `memory.ask` would read them for this question (chronological for
     temporal questions, rank order otherwise). A hit with use guidance names its next
     step after its key (`[use: <step>]`): the excerpt follows the type and the code note,
-    and nothing but a restatement note follows the excerpt, so a row served short ends
-    with its cut mark (`cut_mark.marked`). A hit from `label_namespace`
+    and nothing but a restatement note follows the excerpt on its line, so a row served
+    short ends with its cut mark (`cut_mark.marked`). A meeting decision's words no person
+    checked follow on lines indented under it, one `Check …` line each
+    (`check_flags.check_lines`). A hit from `label_namespace`
     names it beside its type: `(decision, code-acme)`. A hit that names code says
     before its excerpt which state its code is in, the commit its link was anchored
     at and the day it was written, and one whose code is now at another name or path
@@ -153,6 +156,7 @@ def render_reader_block(
         code = "" if quiet else code_change.hit_note(h)
         by = author_label([writer]) if writer else ""
         text = served_label.lead(lbl) + (f"{lead} {text}" if lead else text)
+        checks = "".join(f"\n  {c}" for c in check_lines(_get(h, "check_flags") or ()))
         items = ""
         for claim in claims:
             line = dispute_item_line(claim, body_chars=None, read=not read_named)
@@ -164,7 +168,7 @@ def render_reader_block(
             note, read_named = unshown_note(read=not read_named), True
         parts.append(
             f"[{_date_of(h)}] [{key}]{use} ({mtype}){code}{by} {text}"
-            f"{_restatement_note(h, keys)}{items}{note}"
+            f"{_restatement_note(h, keys)}{checks}{items}{note}"
         )
     compared = code_change.compared(str(_get(h, "code_state") or "") for h in ordered)
     legend = served_label.legend(labels, writer_shown=writer_shown)

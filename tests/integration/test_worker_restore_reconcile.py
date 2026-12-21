@@ -8,8 +8,9 @@ reconciles. Then nothing the deletion removed is left, and what it did not remov
 the copy held it.
 
 `loom reconcile` acts on the whole deployment, so this file runs with the reconcile
-drills, after the storage tests, with no background workers and `--allow-live` (the
-server under test is up).
+drills, after the storage tests, with no background workers. A Postgres drill runs it
+with `--allow-live` (the server under test is up), as `reconciled_live` runs it; a
+ClickHouse drill, which refuses it, runs it as with every worker stopped.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from tests.integration.test_mcp_worker_pg_erasure import fleet as fleet
 from tests.integration.test_mcp_worker_pg_erasure import stores as stores
 from tests.integration.test_pg_authority import pg_authority as pg_authority
 from tests.integration.test_pg_authority import pg_conn as pg_conn
+from tests.integration.test_restore_reconcile import reconciled_live
 
 pytestmark = pytest.mark.asyncio
 
@@ -97,18 +99,17 @@ async def _restore_registry(org: str, backup: list[dict[str, Any]]) -> None:
 
 
 async def _queued(org: str) -> list[tuple[str, str, str, str, str]]:
-    """Each pending retirement entry of the org as the retirement worker reads it: its
-    home, namespace, name, source id and kind."""
-    from server.core.ch import get_client
+    """Each pending retirement entry of the org as the retirement worker reads it, page by
+    page from the store that holds the queue: its home, namespace, name, source id and
+    kind."""
     from server.knowledge.store import source_retirements as queue
 
-    rows = await get_client().query_all(
-        f"SELECT org, namespace, state_key, detail FROM {queue.TABLE} FINAL "
-        "WHERE org = {org:String} AND startsWith(state_key, {prefix:String}) "
-        "AND state_value = 'pending' ORDER BY state_key",
-        params={"org": org, "prefix": queue.PREFIX},
-    )
-    entries = [queue.from_row(dict(row)) for row in rows]
+    rows: list[dict[str, Any]] = []
+    after = ("", "")
+    while page := await queue.page(after):
+        rows += [row for row in page if row["org"] == org]
+        after = (page[-1]["state_key"], page[-1]["org_cursor"])
+    entries = [queue.from_row(row) for row in rows]
     return [(e.home, e.namespace, e.name, e.source_id, e.kind) for e in entries]
 
 
@@ -116,9 +117,9 @@ async def _reconcile(restored: str, point: datetime, *, apply: bool) -> int:
     from server.cli import restore as cli_restore
     from server.core.ch import get_client
 
-    return await cli_restore.reconcile(
-        restored, point, apply=apply, live=True, ch=get_client(), steps=[]
-    )
+    if restored == "postgres":
+        return await reconciled_live(restored, point, apply=apply, ch=get_client())
+    return await cli_restore.reconcile(restored, point, apply=apply, ch=get_client(), steps=[])
 
 
 async def test_an_owners_deletion_is_run_again_in_a_restored_registry(
@@ -136,18 +137,20 @@ async def test_an_owners_deletion_is_run_again_in_a_restored_registry(
     org = fleet.org
     erased, kept = f"erased-{uuid4().hex[:8]}", f"kept-{uuid4().hex[:8]}"
     accounts = await fleet.seed(_TEAM, (erased, kept))
+    # Named for this test alone: the reconcile prints every org's held sources by uri.
+    source = f"handbook-{uuid4().hex[:8]}"
     mirror, handbook = new_mirror_name(), ""
     try:
         await get_client().insert(
             "loom.knowledge_sources",
             [
-                _source(org, "handbook", owner=erased, connection=str(accounts[erased])),
+                _source(org, source, owner=erased, connection=str(accounts[erased])),
                 _source(org, "wiki", owner=kept, connection=str(accounts[kept])),
                 _assignment(org),
             ],
         )
         backup = await _registry(org)
-        assert [row["name"] for row in backup] == ["assigned", "handbook", "wiki"]
+        assert [row["name"] for row in backup] == ["assigned", source, "wiki"]
         point = datetime.now(UTC)
 
         await fleet.erase_owner(erased)
@@ -156,7 +159,7 @@ async def test_an_owners_deletion_is_run_again_in_a_restored_registry(
         await _restore_registry(org, backup)
         # The namespace has a mirror by the reconcile: the home of a registration's copies.
         await mirrors.add_mirror(org, _TEAM, mirror)
-        handbook = next(str(row["source_id"]) for row in backup if row["name"] == "handbook")
+        handbook = next(str(row["source_id"]) for row in backup if row["name"] == source)
         assert await _queued(org) == []
 
         capsys.readouterr()
@@ -173,12 +176,12 @@ async def test_an_owners_deletion_is_run_again_in_a_restored_registry(
         assert f"worker sources removed: 1 in org {org}, namespace {_TEAM}" in applied
         assert "worker sources whose owner's account is gone, removed: 1 in 1 namespaces" in applied
         # No line names the owner, the source or the account.
-        for stored in (erased, "handbook", str(accounts[erased])):
+        for stored in (erased, source, str(accounts[erased])):
             assert stored not in dry + applied
         assert await _registry(org) == untouched
         # The removed registration's copies are queued under the mirror, and nothing is
         # queued for the kept registration or the assignment.
-        retirement = [(mirror, _TEAM, "handbook", handbook, "mcp")]
+        retirement = [(mirror, _TEAM, source, handbook, "mcp")]
         assert await _queued(org) == retirement
 
         # A second run finds nothing to remove.
@@ -189,7 +192,7 @@ async def test_an_owners_deletion_is_run_again_in_a_restored_registry(
         remove_worker_sources(ch_client, [org])
         # No worker runs here: end the entry as a retirement does, the mirror as an erasure does.
         if handbook:
-            ended = queue.Retirement(org, _TEAM, "handbook", handbook, "mcp", mirror)
+            ended = queue.Retirement(org, _TEAM, source, handbook, "mcp", mirror)
             await queue.write(ended, pending=False)
             await mirrors.forget_mirrors(org, {mirror: _TEAM})
 
@@ -249,21 +252,24 @@ async def test_a_cleanup_with_one_store_runs_beside_an_assignment_and_leaves_it(
 ) -> None:
     """`loom restore-cleanup` has no second store to verify a registration against, and an
     assignment needs none: the worker step, the connected-account cleanup and the crawl
-    cleanup run, dry and applied, and the assignment's raw rows are as they were."""
+    cleanup run, dry and applied, and the assignment's row is as it was, read where the
+    server keeps it."""
     from server.cli import restore as cli_restore
     from server.core.ch import get_client
     from server.knowledge.domain.restore import RestoreRefused
     from server.knowledge.store import sources
+    from tests.integration._sources import retirement as registry_rows
+    from tests.integration.test_assigned_source_ch import HOME
     from tests.integration.test_assigned_source_ch import _row as assigned
 
     org = fleet.org
     try:
         await sources.insert_assigned_source(assigned(org))
-        stored = await _registry(org)
+        stored = registry_rows(ch_client, org, HOME, "*")
         assert len(stored) == 1
         for apply in (False, True):
             await cli_restore._restore_private_sources(get_client(), apply=apply, restored=None)
-            assert await _registry(org) == stored
+            assert registry_rows(ch_client, org, HOME, "*") == stored
 
         # A registration beside it refuses the cleanup, which names `loom reconcile`.
         await get_client().insert(
@@ -276,21 +282,28 @@ async def test_a_cleanup_with_one_store_runs_beside_an_assignment_and_leaves_it(
         remove_worker_sources(ch_client, [org])
 
 
-async def _directory_row(uid: str, subject: str, *, deleted: bool, version: int) -> None:
-    """The directory's row of a user it deactivated (`deleted` false) or deleted."""
-    from server.core.ch import get_client
+async def _directory_row(uid: str, subject: str, *, deleted: bool) -> None:
+    """The directory's row of a user it deactivated (`deleted` false) or deleted, in the
+    Postgres table every SCIM read of the Postgres authority serves."""
+    from server.auth import pg_scim
 
-    row = {
-        "id": uid,
-        "user_name": f"{subject}@example.test",
-        "email": f"{subject}@example.test",
-        "emails": "[]",
-        "active": 0,
-        "deleted": int(deleted),
-        "subjects": [subject],
-        "version": version,
-    }
-    await get_client().insert("loom.scim_users", [row])
+    await pg_scim.upsert(
+        {
+            "id": uid,
+            "user_name": f"{subject}@example.test",
+            "email": f"{subject}@example.test",
+            "emails": "[]",
+            "addresses": [],
+            "work_addresses": [],
+            "active": 0,
+            "deleted": int(deleted),
+            "subjects": [subject],
+        }
+    )
+
+
+async def _forget_directory_row(conn: Any, uid: str) -> None:
+    await conn.execute("DELETE FROM loom.scim_users WHERE org = '' AND id = $1", uid)
 
 
 async def _worker_rows(conn: Any, org: str) -> dict[str, list[Any]]:
@@ -319,7 +332,7 @@ async def _restore_worker_rows(conn: Any, org: str, backup: dict[str, list[Any]]
 
 
 async def test_a_deleted_owners_worker_rows_are_deleted_again_in_a_restored_postgres(
-    fleet: _Fleet, ch_client: Any, capsys: pytest.CaptureFixture[str]
+    fleet: _Fleet, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """After a Postgres restore the deleted owner's accounts, challenges and reader links
     are back: the reconcile deletes them again from the directory's deletion and the
@@ -332,7 +345,7 @@ async def test_a_deleted_owners_worker_rows_are_deleted_again_in_a_restored_post
     backup = await _worker_rows(conn, org)
     point = datetime.now(UTC)
     try:
-        await _directory_row(uid, erased, deleted=True, version=1)
+        await _directory_row(uid, erased, deleted=True)
         await fleet.erase_owner(erased)  # stubs the owner's outright revocation
         assert await _rows(conn, org, _TEAM, erased) == _expected(0, 1)
         await _restore_worker_rows(conn, org, backup)
@@ -356,16 +369,12 @@ async def test_a_deleted_owners_worker_rows_are_deleted_again_in_a_restored_post
 
         # A deactivation is no deletion: the same owner, revoked, keeps every row.
         await _restore_worker_rows(conn, org, backup)
-        await _directory_row(uid, erased, deleted=False, version=2)
+        await _directory_row(uid, erased, deleted=False)
         assert await _reconcile("postgres", point, apply=True) == 0
         assert "deleted again: 0 of 0 owners" in capsys.readouterr().out
         assert await _worker_rows(conn, org) == backup
     finally:
-        ch_client.command(
-            "DELETE FROM loom.scim_users WHERE id = {id:String}",
-            parameters={"id": uid},
-            settings={"lightweight_deletes_sync": 2},
-        )
+        await _forget_directory_row(conn, uid)
 
 
 async def test_a_link_in_flight_is_an_account_row_to_each_restore_step(
@@ -422,7 +431,7 @@ async def test_a_link_in_flight_is_an_account_row_to_each_restore_step(
         assert await _registry(org) == registry and await _worker_rows(conn, org) == backup
         remove_worker_sources(ch_client, [org])
 
-        await _directory_row(uid, erased, deleted=True, version=1)
+        await _directory_row(uid, erased, deleted=True)
         await fleet.erase_owner(erased)  # stubs the owner's outright revocation
         assert not await fleet.accounts() & set(links[erased])
         await _restore_worker_rows(conn, org, backup)
@@ -453,11 +462,7 @@ async def test_a_link_in_flight_is_an_account_row_to_each_restore_step(
             assert await _worker_rows(conn, org) == left
     finally:
         remove_worker_sources(ch_client, [org])
-        ch_client.command(
-            "DELETE FROM loom.scim_users WHERE id = {id:String}",
-            parameters={"id": uid},
-            settings={"lightweight_deletes_sync": 2},
-        )
+        await _forget_directory_row(conn, uid)
 
 
 async def test_the_account_read_answers_only_the_connections_postgres_does_not_hold(

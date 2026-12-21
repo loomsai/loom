@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from loom_source_worker import direct_backend, mcp_client
 from loom_source_worker.credential_store import CredentialRecord
 from loom_source_worker.direct_backend import ApprovedProfile, DirectBackend
+from loom_source_worker.field_profile import FieldsSpec
 from loom_source_worker.http_service import create_app
 from loom_source_worker.mcp_client import (
     MCPBearer,
@@ -355,6 +356,25 @@ async def test_a_search_through_a_mapping_without_a_cursor_is_never_complete(
     # Nothing in the mapping could send the cursor.
     _refused(await worker.page("alpha", "invented"), 422, "unsupported")
     assert upstream.calls("tools/call") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_search_beside_a_read_field_profile_answers_each_row_by_its_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a search row's title, which no field profile reads, leaves the worker
+    while the profile's read mapping keeps what may leave of a document."""
+    upstream = _Upstream(resources=False)
+    read_input = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+    read_tool = {"name": "read", "inputSchema": read_input, "outputSchema": {"type": "object"}}
+    upstream.handlers["tools/list"] = lambda params: {"tools": [_SEARCH_TOOL, read_tool]}
+    fields = FieldsSpec.model_validate_json(json.dumps({"keep": ["id", "text", "title", "uri"]}))
+    read = MCPToolMapping("read", read_input, {"type": "object"}, "id", fields=fields)
+    worker = _Worker(monkeypatch, upstream, _config(search=_SEARCH, read=read))
+    rows = [{"id": "doc-1", "title": _MARKER}, {"id": "doc-2"}]
+    upstream.handlers["tools/call"] = lambda params: _found(rows, next=None)
+    answer = (await worker.page("alpha")).json()
+    assert answer["items"] == [{"id": "doc-1", "title": "doc-1"}, {"id": "doc-2", "title": "doc-2"}]
 
 
 @pytest.mark.asyncio

@@ -47,6 +47,23 @@ def test_lite_publishes_nothing_on_its_own_events() -> None:
     assert "tags" not in lite[True]["push"] and "workflow_call" in lite[True]
 
 
+def test_windows_service_installs_only_hashed_wheels() -> None:
+    (install,) = [
+        line.split()
+        for step in _jobs()["windows-service"]["steps"]
+        for line in step.get("run", "").splitlines()
+        if "pip install" in line
+    ]
+    assert {"--user", "--require-hashes", "--only-binary=:all:", "--no-deps"} <= set(install)
+    # The test's requirements travel with the wheels but must stay out of the release.
+    requirements = install[install.index("-r") + 1]
+    assert any(
+        line.startswith("rm ") and requirements in line.split()
+        for step in _jobs("release.yml")["pypi-lite"]["steps"]
+        for line in step.get("run", "").splitlines()
+    )
+
+
 def test_a_final_release_publishes_both_wheels_after_the_release_is_out() -> None:
     jobs = _jobs("release.yml")
     assert jobs["lite"]["uses"] == "./.github/workflows/lite.yml"
@@ -66,6 +83,24 @@ def test_a_final_release_publishes_both_wheels_after_the_release_is_out() -> Non
         str(step.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
         for step in publish["steps"]
     )
+
+
+def test_npm_publishes_the_smoked_launcher_after_its_python_package() -> None:
+    lite = _jobs()
+    publish = _jobs("release.yml")["npm-lite"]
+    assert publish["environment"]["name"] == "npm"
+    assert "pypi-lite" in publish["needs"]
+    assert "needs.pypi-lite.result == 'success'" in publish["if"]
+    for job, action in [
+        (lite["build"], "upload"),
+        (lite["smoke"], "download"),
+        (publish, "download"),
+    ]:
+        assert any(
+            step.get("uses", "").startswith(f"actions/{action}-artifact@")
+            and step["with"]["name"] == "lite-npm"
+            for step in job["steps"]
+        )
 
 
 def test_the_integration_suite_on_lite_runs_on_a_manual_dispatch_alone() -> None:

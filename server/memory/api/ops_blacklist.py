@@ -67,6 +67,8 @@ blacklist_remove = Operation(
 # needs, on the PATTERN's reach, not the body's namespace: the handler asks
 # WRITER on a namespace pattern's own namespace (a foreign one answers 404,
 # like an unknown id) and ORG_ADMIN of this org for an org or global pattern.
+# The history rules of a namespace pattern's own namespace judge the sweep in
+# the handler, beside those of the namespace the call names.
 # It is idempotent: a swept row is tombstoned and no longer matches
 # `tombstoned_at IS NULL`.
 blacklist_sweep = Operation(

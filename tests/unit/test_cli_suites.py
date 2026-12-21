@@ -403,6 +403,39 @@ def test_show_of_a_revision_sends_it_and_prints_no_drafts(
     assert not any("drafts" in line for line in lines)
 
 
+# The evidence `refund-window` pins: a document, at the revision and digest stored.
+PIN = {
+    "kind": "document_revision",
+    "namespace": "",
+    "key": "docs/refunds.md",
+    "path": "",
+    "revision": "4",
+    "digest": "c" * 64,
+}
+FILE_PIN = {**PIN, "kind": "commit", "key": "", "path": "src/refunds.py", "revision": "d" * 40}
+PINNED = {**REFUND, "pins": [PIN]}
+
+
+def test_show_marks_a_drifted_case_and_prints_each_pin(
+    server: _Server, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pinned = {**REFUND, "pins": [PIN, FILE_PIN]}
+    server.suites["finance"] = _suite(cases=[pinned, OLD], drifted=["refund-window"])
+    code, out, err = _run(capsys, "show", "finance")
+    assert (code, err) == (0, "")
+    lines = out.split("\n")
+    assert lines[8:15] == [
+        "  cases              2, 1 drifted",
+        "    refund-window  expect  drifted",
+        "      prompt       How long does a customer have to ask for a refund?",
+        "      expectation  Thirty days from delivery.",
+        f"      origin       run team/run-1; report team/{REPORT}",
+        "      pin          document_revision docs/refunds.md @ 4 cccccccccccc",
+        f"      pin          commit src/refunds.py @ {'d' * 40} cccccccccccc",
+    ]
+    assert lines[15] == "    old-refund-window  must_not_state"
+
+
 def test_show_of_a_missing_suite_exits_1(
     server: _Server, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -612,6 +645,51 @@ def test_publish_dry_run_marks_a_waiting_draft_the_file_takes(
         "  required           kept (the file does not name it)",
         APPLY_HINT,
         "",
+    ]
+
+
+def test_publish_dry_run_compares_pins_and_repin_empties_them(
+    server: _Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when a dry run calls a file that keeps every pin a change, misses a pin
+    added or a case re-pinned, or when `--repin` leaves a revision or a digest in the
+    body."""
+    server.suites["finance"] = _suite(cases=[PINNED, OLD], drifted=["refund-window"])
+    # what `show --out` wrote: every pin as stored
+    path = _written(tmp_path, _file(cases=[PINNED, OLD]))
+    code, out, _ = _run(capsys, "publish", path)
+    assert (
+        code == 0
+        and out == "finance: the file is revision 5 already; --apply would publish nothing\n"
+    )
+    code, out, _ = _run(capsys, "publish", path, "--repin")
+    assert code == 0 and out.split("\n")[5:8] == [
+        "  cases              2 -> 2: 0 added, 0 removed, 1 changed",
+        "    ~ refund-window (drifted, re-pinned)",
+        "  required           kept (the file does not name it)",
+    ]
+    # a pin added to a case that holds none is a change
+    added = _written(tmp_path, _file(cases=[PINNED, {**OLD, "pins": [FILE_PIN]}]), "added.json")
+    code, out, _ = _run(capsys, "publish", added)
+    assert code == 0 and "    ~ old-refund-window" in out.split("\n")
+    server.calls.clear()
+    code, _, err = _run(capsys, "publish", path, "--repin", "--apply")
+    assert (code, err) == (0, "")
+    ((op, sent),) = server.calls
+    emptied = {**PIN, "revision": "", "digest": ""}
+    assert op == PUBLISH and sent["cases"] == [{**PINNED, "pins": [emptied]}, OLD]
+    # A case that did not drift is a change too: its item may be at a new revision with
+    # the same digest, which the publish stores and the dry run does not read.
+    server.suites["finance"] = _suite(cases=[PINNED, OLD])
+    code, out, _ = _run(capsys, "publish", path, "--repin")
+    assert code == 0 and out.split("\n")[:7] == [
+        "would publish finance: revision 5 -> 6",
+        "  memory keys        no change",
+        "  key prefixes       no change",
+        "  documents          kept (the file does not name them)",
+        "  document prefixes  kept (the file does not name them)",
+        "  cases              2 -> 2: 0 added, 0 removed, 1 changed",
+        "    ~ refund-window (re-pinned)",
     ]
 
 
@@ -1094,6 +1172,26 @@ def test_results_of_a_memory_key_print_one_line_per_case(
     assert json.loads(out) == KnowledgeSuitesResultsOutput(**RECORDED).model_dump(mode="json")
 
 
+def test_results_mark_a_drifted_case_and_count_it_apart(
+    server: _Server, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = [{**RECORDED["cases"][0], "drifted": True}, RECORDED["cases"][1]]
+    server.results = {
+        **RECORDED,
+        "state": "missing",
+        "failed": 0,
+        "drifted": 1,
+        "cases": cases,
+    }
+    code, out, err = _run(capsys, "results", "--key", "billing/refund-window", "--sha256", HASH)
+    assert (code, err) == (0, "")
+    assert out.split("\n")[:3] == [
+        "finance revision 5: missing; 1 passed, 0 failed, 0 unavailable, 1 drifted; required",
+        "  fail  refund-window      expect          baseline pass  regressed    drifted",
+        "  pass  old-refund-window  must_not_state  baseline -     no_baseline",
+    ]
+
+
 def test_results_of_a_document_send_its_address(
     server: _Server, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1181,7 +1279,20 @@ def test_submit_apply_sends_the_file_and_prints_the_state(
     _piped(monkeypatch, json.dumps(RESULT_FILE).encode())
     code, out, err = _run(capsys, "submit", "-", "--apply", "--json")
     assert (code, err) == (0, "")
-    assert json.loads(out) == {"state": "failed", "passed": 1, "failed": 1, "unavailable": 0}
+    assert json.loads(out) == {
+        "state": "failed",
+        "passed": 1,
+        "failed": 1,
+        "unavailable": 0,
+        "drifted": 0,
+    }
+    # A drifted case is counted apart, as `results` counts it.
+    server.extra[SUBMIT] = {"state": "missing", "passed": 1, "failed": 0, "drifted": 1}
+    code, out, _ = _run(capsys, "submit", _written(tmp_path, RESULT_FILE), "--apply")
+    assert code == 0
+    assert out == (
+        "recorded for finance revision 5: missing; 1 passed, 0 failed, 0 unavailable, 1 drifted\n"
+    )
 
 
 def test_a_submit_for_another_revision_exits_1(

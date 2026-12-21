@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from server.llm.json_text import strip_code_fence
+from server.llm.json_text import looks_truncated, salvage_objects, strip_code_fence
 
 OBJ = '{"a": 1}'
 
@@ -36,3 +36,26 @@ def test_edge_inputs() -> None:
     assert strip_code_fence(None) == ""  # type: ignore[arg-type]
     # A backtick inside the payload survives.
     assert strip_code_fence('```json\n{"a": "`x`"}\n```') == '{"a": "`x`"}'
+
+
+CUT = (
+    '```json\n{"kinds": [{"row": "N1", "kind": "decision"}], "links": [{"from": "S1", '
+    '"to": "N1", "quote": "a"}, {"from": "S2", "to": "N1", "quo'
+)
+
+
+def test_salvage_objects_keeps_the_complete_items_of_a_key() -> None:
+    assert salvage_objects(CUT, "kinds") == [{"row": "N1", "kind": "decision"}]
+    assert salvage_objects(CUT, "links") == [{"from": "S1", "to": "N1", "quote": "a"}]
+
+
+def test_salvage_objects_without_a_complete_item_is_none() -> None:
+    assert salvage_objects('{"links": [{"from": "S1", "to"', "links") is None
+    assert salvage_objects('{"links": []}', "links") is None
+    assert salvage_objects('{"kinds": []}', "links") is None
+
+
+def test_looks_truncated() -> None:
+    assert looks_truncated(CUT)
+    assert not looks_truncated('{"kinds": [], "links": []}')
+    assert not looks_truncated("no json here")

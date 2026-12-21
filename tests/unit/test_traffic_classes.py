@@ -9,6 +9,7 @@ cost.summary dimension, the token claim and the registry row.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -253,6 +254,24 @@ async def test_registry_cache_expires_and_note_registered_fills_it(
 
 
 @pytest.mark.asyncio
+async def test_a_registry_read_under_way_across_a_register_keeps_nothing() -> None:
+    class _Across(_RegistryCH):
+        async def query_one(
+            self, sql: str, params: dict[str, Any] | None = None
+        ) -> dict[str, Any] | None:
+            seen = await super().query_one(sql, params)
+            # a register lands after the read saw the row
+            reg.note_registered("o", "n", {"kind": "bench", "tags": ["bench"]})
+            return seen
+
+    assert await reg.registry_class("o", "n", ch=_Across({"kind": "memory", "tags": []})) == (
+        "production"
+    )
+    # The next request runs as the class the register wrote, not the one read before it.
+    assert reg.cached_class("o", "n") == "bench"
+
+
+@pytest.mark.asyncio
 async def test_registry_read_failure_is_unclassified_not_an_error() -> None:
     class Boom:
         async def query_one(self, sql: str, params: Any = None) -> Any:
@@ -284,6 +303,57 @@ async def test_classify_cached_then_classify_read_after_authorization(monkeypatc
         "bench",
         tc.SOURCE_HINT,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_call_without_a_principal_takes_its_hint_whatever_the_cache_holds(
+    monkeypatch,
+) -> None:
+    """Fails when a call without a principal reads the class cache: a signed-in call, or an
+    answer's tool call, fills it with the row's class, and the tokenless calls after it
+    would run under that class until the entry expires."""
+    ch = _RegistryCH({"kind": "bench", "tags": []})
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    assert reg.classify_cached(None, "o", "n", {}) == ("interactive", tc.SOURCE_DEFAULT)
+    signed_in = SimpleNamespace(traffic_class="")
+    assert await reg.classify(signed_in, "o", "n", {}) == ("bench", tc.SOURCE_NAMESPACE)
+    assert reg.cached_class("o", "n") == "bench"
+    assert reg.classify_cached(None, "o", "n", {}) == ("interactive", tc.SOURCE_DEFAULT)
+    assert reg.classify_cached(None, "o", "n", {"consumer": "membench"}) == (
+        "bench",
+        tc.SOURCE_HINT,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_assistants_auth_off_stand_in_classes_as_a_call_without_a_principal(
+    monkeypatch,
+) -> None:
+    from server.assistant.app import routes, runtime
+    from server.settings import settings
+
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: False)
+    ch = _RegistryCH({"kind": "memory", "tags": []})
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    you = runtime.caller(None, "o")
+    await routes._classify(you, "o", "n", {})
+    assert tc.current_traffic_class() == "interactive"
+    assert ch.calls == [] and reg.cached_class("o", "n") is None
+    # a signed-in call fills the cache; the stand-in's early charge still takes its hint
+    assert await reg.classify(SimpleNamespace(traffic_class=""), "o", "n", {}) == (
+        "production",
+        tc.SOURCE_NAMESPACE,
+    )
+    charged: list[str] = []
+
+    def charge_route(op: str, auth: object, *, traffic_class: str) -> SimpleNamespace:
+        charged.append(traffic_class)
+        return SimpleNamespace(settle=lambda: None)
+
+    monkeypatch.setattr("server.core.ratelimit.charge_route", charge_route)
+    with contextlib.ExitStack() as slots:
+        routes._charge(you, "n", {}, slots)
+    assert charged == ["interactive"]
 
 
 # ---------------------------------------------------------------- rate buckets
@@ -620,7 +690,7 @@ class _CostCH:
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None
+        self, sql: str, params: dict[str, Any] | None = None, *, external_data: Any = None
     ) -> list[dict[str, Any]]:
         self.calls.append((sql, params or {}))
         return [
@@ -632,6 +702,7 @@ class _CostCH:
                 "ops": 3,
                 "errors": 1,
                 "lat_q": (1.0, 2.0, 3.0),
+                "unpriced_ops": 0,
             },
         ]
 
@@ -657,7 +728,7 @@ async def test_cost_summary_groups_and_filters_by_class(monkeypatch) -> None:
     )
     sql, params = ch.calls[0]
     assert "FROM loom.agent_events" in sql  # the events scan, like `model`
-    assert "traffic_class AS traffic_class" in sql and "GROUP BY traffic_class" in sql
+    assert "SELECT traffic_class, " in sql and "GROUP BY traffic_class" in sql
     assert "AND traffic_class = {tclass:String}" in sql and params["tclass"] == "bench"
     assert out.rows[0].traffic_class == "bench" and out.rows[0].ops == 3
 

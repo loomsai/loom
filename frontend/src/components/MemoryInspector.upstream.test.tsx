@@ -2,9 +2,11 @@ import { cleanup, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryDetail, MyNamespaceEntry, WhoAmI } from "../api";
+import type { KindState } from "../api/kinds";
 import type { UpstreamChange } from "../api/upstream";
 import { ApiError } from "../lib/errors";
 import { errorLine } from "../lib/errorWords";
+import { restoreConfirm } from "../lib/kinds";
 import { useStore } from "../lib/state";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
 import * as U from "../lib/upstream";
@@ -29,8 +31,10 @@ vi.mock("../api", async (importOriginal) => ({
   isSingleUser: vi.fn(() => false),
   conflictKeys: vi.fn(async (): Promise<string[]> => []),
   listMine: vi.fn(async () => []),
+  getMemoryById: vi.fn(async () => ({ found: false })),
 }));
 vi.mock("../api/upstream", () => ({ linkEdge: vi.fn(), countDependents: vi.fn(async () => 0) }));
+vi.mock("../api/kinds", () => ({ setAside: vi.fn(), restoreRow: vi.fn() }));
 vi.mock("../api/memoryLifecycle", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/memoryLifecycle")>()),
   memoryBacklinks: vi.fn(),
@@ -44,11 +48,12 @@ vi.mock("../lib/upstream", async (importOriginal) => ({
   rememberRow: vi.fn(),
 }));
 import * as api from "../api";
+import { restoreRow, setAside } from "../api/kinds";
 import { memoryBacklinks } from "../api/memoryLifecycle";
 import { searchMemory } from "../api/search";
 import { linkEdge } from "../api/upstream";
 import { confirmAction } from "./ConfirmDialog";
-import { toast } from "./Toast";
+import { toast, toastError } from "./Toast";
 
 const successor = { key: "assumption/x2", memory_id: "u-2", agent: "a", user_id: "-", session_id: "-" };
 const change = (over: Partial<UpstreamChange> = {}): UpstreamChange => ({
@@ -303,5 +308,214 @@ describe("MemoryInspector whole-row settles of upstream notes", () => {
       ),
     ).toBeInTheDocument();
     expect(useStore.getState().inspectedSection).toBeUndefined();
+  });
+});
+
+describe("MemoryInspector settles of a row of the four kinds", () => {
+  const refutedUp = change({
+    key: "hyp:x",
+    memory_id: "u-h",
+    change: "refuted",
+    changed_at: "2026-12-14 10:00:00",
+    successor: null,
+    cause: { kind: "experiment", experiment_key: "exp:run" },
+  });
+  const decided: KindState = { kind: "decision", status: "decided", status_by: "", status_on: "" };
+  const kindRow = (over: Partial<MemoryDetail>): MemoryDetail => ({
+    ...FLAGGED,
+    upstream_changes: [refutedUp],
+    ...over,
+  });
+  const ASIDE = U.lineNames.setAsideToo("hyp:x");
+
+  it("shows Set this aside too beside Still true on a decision served without review actions, and on a hypothesis", async () => {
+    let section = await open(kindRow({ memory_type: "decision" }));
+    expect(within(section).getByRole("button", { name: ASIDE })).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: "Still true" })).toBeInTheDocument();
+    cleanup();
+    section = await open(
+      kindRow({
+        memory_type: "hypothesis",
+        kind_state: { kind: "hypothesis", status: "open", status_by: "", status_on: "" },
+      }),
+    );
+    expect(within(section).getByRole("button", { name: ASIDE })).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: "Still true" })).toBeInTheDocument();
+  });
+
+  it("shows Confirm, not Still true, beside Set this aside too on a decision whose read offers it", async () => {
+    const section = await open(
+      kindRow({
+        memory_type: "decision",
+        origin: "meeting",
+        review_actions: ["confirm"],
+        review_refusals: {},
+        review_refusal_text: {},
+      }),
+    );
+    expect(within(section).getByRole("button", { name: ASIDE })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Confirm" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Still true" })).toBeNull();
+  });
+
+  it("reads a set-aside row's words in its Status, and Restore brings it back with focus on the Status", async () => {
+    const aside = kindRow({
+      memory_type: "decision",
+      upstream_changes: [],
+      kind_state: { ...decided, set_aside: { reason: "premise", note: "hyp:x", on: "2026-12-15" } },
+    });
+    vi.mocked(restoreRow).mockResolvedValue({
+      memory_key: "decisions/db",
+      rows: [{ memory_id: "m-1", agent: "claude-code", user_id: "-", session_id: "-", changed: true }],
+      kind_state: decided,
+      notes_settled: [],
+    });
+    vi.mocked(api.getMemory).mockResolvedValue(aside);
+    useStore.setState({ authed: true, whoami: bob, myNamespaces: [writer], identity });
+    render(<MemoryInspector identity={identity} memoryKey="decisions/db" onClose={() => {}} onChanged={() => {}} />);
+    await screen.findByText(aside.value as string);
+    const status = screen.getByText('Active · set aside: a premise changed, "hyp:x", 15 Dec');
+    expect(status.tagName).toBe("DD");
+    vi.mocked(api.getMemory).mockResolvedValue({ ...aside, kind_state: undefined });
+    await userEvent.click(within(status).getByRole("button", { name: "Restore" }));
+    expect(confirmAction).toHaveBeenCalledWith(restoreConfirm("decisions/db"));
+    expect(restoreRow).toHaveBeenCalledWith(identity, { ...hitRow, memory_id: "m-1" });
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Restored decisions/db", "ok"));
+    await waitFor(() => expect(screen.getByText("Active")).toHaveFocus());
+    expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
+  });
+
+  it("reads the row again after Set this aside too, and moves focus to its Status", async () => {
+    const asideState: KindState = { ...decided, set_aside: { reason: "premise", note: "hyp:x", on: "2026-12-15" } };
+    vi.mocked(setAside).mockResolvedValue({
+      memory_key: "decisions/db",
+      rows: [{ memory_id: "m-1", agent: "claude-code", user_id: "-", session_id: "-", changed: true }],
+      kind_state: asideState,
+      notes_settled: [],
+    });
+    const section = await open(kindRow({ memory_type: "decision" }));
+    vi.mocked(api.getMemory).mockResolvedValue(
+      kindRow({ memory_type: "decision", upstream_changes: [], kind_state: asideState }),
+    );
+    await userEvent.click(within(section).getByRole("button", { name: ASIDE }));
+    expect(setAside).toHaveBeenCalledWith(
+      identity,
+      expect.objectContaining({
+        key: "decisions/db",
+        memory_id: "m-1",
+        agent: "claude-code",
+        user_id: "-",
+        session_id: "-",
+      }),
+      "premise",
+      "hyp:x",
+    );
+    const status = await screen.findByText('Active · set aside: a premise changed, "hyp:x", 15 Dec');
+    await waitFor(() => expect(status).toHaveFocus());
+  });
+
+  it("toasts a refused Restore as a failed restore of the key", async () => {
+    const refused = new ApiError({ status: 500, code: "INTERNAL", message: "boom" });
+    vi.mocked(restoreRow).mockRejectedValue(refused);
+    await open(
+      kindRow({
+        memory_type: "decision",
+        kind_state: { ...decided, set_aside: { reason: "scope", note: "", on: "2026-12-15" } },
+      }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Restore of decisions/db failed", refused));
+  });
+
+  it("moves no focus on the next memory after a Restore whose re-read finds the row gone", async () => {
+    const asideState: KindState = { ...decided, set_aside: { reason: "scope", note: "", on: "2026-12-15" } };
+    vi.mocked(restoreRow).mockResolvedValue({
+      memory_key: "decisions/db",
+      rows: [{ memory_id: "m-1", agent: "claude-code", user_id: "-", session_id: "-", changed: true }],
+      kind_state: decided,
+      notes_settled: [],
+    });
+    vi.mocked(api.getMemory).mockResolvedValue(kindRow({ memory_type: "decision", kind_state: asideState }));
+    useStore.setState({ authed: true, whoami: bob, myNamespaces: [writer], identity });
+    const view = render(
+      <MemoryInspector identity={identity} memoryKey="decisions/db" onClose={() => {}} onChanged={() => {}} />,
+    );
+    await screen.findByText(FLAGGED.value as string);
+    vi.mocked(api.getMemory).mockResolvedValue({ ...FLAGGED, found: false });
+    await userEvent.click(screen.getByRole("button", { name: "Restore" }));
+    await screen.findByText("Memory not found. It may have been deleted.");
+    const other = kindRow({
+      memory_id: "m-2",
+      value: "we stay on MySQL",
+      memory_type: "decision",
+      kind_state: asideState,
+    });
+    vi.mocked(api.getMemory).mockResolvedValue(other);
+    view.rerender(
+      <MemoryInspector identity={identity} memoryKey="decisions/mq" onClose={() => {}} onChanged={() => {}} />,
+    );
+    await screen.findByText("we stay on MySQL");
+    expect(screen.getByText("Active · set aside: out of scope, 15 Dec")).not.toHaveFocus();
+  });
+
+  // Fails if a row whose premise holds again is offered Set this aside too or Still holds in
+  // the section, or if a Restore leaves the note it ended showing on a read that lags it.
+  it("offers Keep set aside and Restore under a premise that holds again, and Restore drops that note", async () => {
+    const back = change({
+      key: "hyp:x",
+      memory_id: "u-h",
+      change: "reinstated",
+      changed_at: "2026-12-16 10:00:00",
+      successor: null,
+    });
+    // A row of its own: the settle memory holds what this Restore ends for 20 s.
+    const aside = kindRow({
+      memory_id: "m-back",
+      memory_type: "decision",
+      upstream_changes: [back],
+      kind_state: { ...decided, set_aside: { reason: "premise", note: "hyp:x", on: "2026-12-15" } },
+    });
+    vi.mocked(restoreRow).mockResolvedValue({
+      memory_key: "decisions/db",
+      rows: [{ memory_id: "m-back", agent: "claude-code", user_id: "-", session_id: "-", changed: true }],
+      kind_state: decided,
+      notes_settled: [
+        {
+          upstream_key: "hyp:x",
+          relation: "depends_on",
+          change: "reinstated",
+          changed_at: back.changed_at,
+          rows: [{ memory_id: "m-back", agent: "claude-code", user_id: "-", session_id: "-" }],
+        },
+      ],
+    });
+    const section = await open(aside);
+    expect(
+      within(section)
+        .getAllByRole("button")
+        .map((b) => b.getAttribute("aria-label") ?? b.textContent),
+    ).toEqual([
+      U.lineNames.openUpstream("hyp:x"),
+      U.lineNames.keepSetAside("hyp:x"),
+      U.lineNames.restore("hyp:x"),
+      "Still true",
+    ]);
+    // The Status row's Restore: the read after it still serves the note.
+    await userEvent.click(screen.getByRole("button", { name: "Restore" }));
+    expect(restoreRow).toHaveBeenCalledWith(identity, { ...hitRow, memory_id: "m-back" });
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Restored decisions/db", "ok"));
+    await waitFor(() => expect(screen.queryByRole("region", { name: U.SECTION })).toBeNull());
+  });
+
+  it("restores nothing when the confirm is cancelled", async () => {
+    vi.mocked(confirmAction).mockResolvedValueOnce(false);
+    await open(
+      kindRow({
+        memory_type: "decision",
+        kind_state: { ...decided, set_aside: { reason: "scope", note: "", on: "2026-12-15" } },
+      }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Restore" }));
+    expect(restoreRow).not.toHaveBeenCalled();
   });
 });

@@ -23,7 +23,9 @@ from server.workers import pass_context
 
 
 def _src(name: str, namespace: str = "team") -> Any:
-    return SimpleNamespace(org="org", namespace=namespace, name=name)
+    return SimpleNamespace(
+        org="org", namespace=namespace, name=name, kind="notion", source_id=name, connection_id=""
+    )
 
 
 def _states(names: list[str]) -> dict[str, dict[str, str]]:
@@ -302,10 +304,12 @@ async def test_each_turn_writes_its_own_result_under_its_own_tenant(monkeypatch)
         seen[src.name] = (customer.attribution().namespace, pipeline_actor_var.get())
         return source_sync.TurnResult(changed=int(src.name[1:]))
 
-    async def write_state(src: Any, read: dict, result: source_sync.TurnResult) -> None:
+    async def write_state(
+        src: Any, read: dict, result: source_sync.TurnResult, *, wait_s: float
+    ) -> None:
         written[src.name] = (src.namespace, result.changed)
 
-    async def start(src: Any, *, prompt: bool = False) -> tuple[Any, dict]:
+    async def start(src: Any, *, prompt: bool = False, wait_s: float) -> tuple[Any, dict]:
         return src, {}
 
     monkeypatch.setattr(source_sync.leases, "cluster_lease", lease)
@@ -315,7 +319,16 @@ async def test_each_turn_writes_its_own_result_under_its_own_tenant(monkeypatch)
     started = time.monotonic()
     names = [f"w{i}" for i in range(5)]
     await source_sync._sync_mirrored(
-        [SimpleNamespace(**vars(_src(n, f"ns-{n}")), credential_mode="") for n in names],
+        [
+            SimpleNamespace(
+                **vars(_src(n, f"ns-{n}")),
+                credential_mode="",
+                access="",
+                worker_history=None,
+                rate_budget={},
+            )
+            for n in names
+        ],
         {},
         PassBudget(started, started + 60),
         source_sync.PassResult(),

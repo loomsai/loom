@@ -19,7 +19,7 @@ from server.auth.context import current_auth
 from server.clients import gdrive
 from server.clients._checked_access import CheckedAccess
 from server.core import request_work
-from server.core.errors import BadConfigError, ValidationError
+from server.core.errors import BadConfigError, OverloadedError, ValidationError
 from server.core.secrets_at_rest import unseal
 from server.knowledge.api.models_sources import (
     KnowledgeSourceAddInput,
@@ -33,8 +33,9 @@ from server.knowledge.api.models_sources import (
 from server.knowledge.app import connected_accounts as accounts
 from server.knowledge.app import connected_sources, source_access, source_titles, sources
 from server.knowledge.domain.connected_accounts import CREDENTIAL_PURPOSE
-from server.knowledge.domain.sources import KnowledgeSource
+from server.knowledge.domain.sources import GDRIVE_FORMATS_MIGRATION, KnowledgeSource
 from server.knowledge.store import mirrors, source_push, source_retirements
+from server.knowledge.store import sources as source_store
 from server.operations.base import Role, grant_rank
 from tests.unit.principals import acting_as
 from tests.unit.test_connected_source_authority import (
@@ -46,6 +47,8 @@ from tests.unit.test_connected_source_authority import (
 from tests.unit.test_connected_source_authority import (
     _World as _AuthorityWorld,
 )
+
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 _SOURCE_ID = "11111111-2222-4333-8444-555555555555"
 _FILE = "owned-file-0001"
@@ -106,6 +109,10 @@ class _World(_AuthorityWorld):
         if "FROM loom.knowledge_mirrors" in query:
             assert params["namespaces"] == ["shared-space"]
             return [{"mirror": _MIRROR, "namespace": "shared-space"}]
+        if (
+            "SELECT person, address FROM loom.person_aliases" in query
+        ):  # nobody holds an email alias
+            return []
         assert "FROM loom.namespaces" in query
         self.directory_reads += 1
         subject = self.row_owner(params["sub"])
@@ -141,7 +148,7 @@ class _World(_AuthorityWorld):
         assert org == "team" and all(self.row_owner(s) in self.roles for s in spellings)
         return self.account_active
 
-    async def deactivated(self, email: str) -> bool:
+    async def deactivated(self, email: str, *, org: str = "") -> bool:
         assert self.row_owner(email) in self.roles
         return self.scim_ended
 
@@ -280,6 +287,115 @@ async def test_a_connected_update_naming_only_the_mining_switch_is_not_told_to_n
     assert state.source_writes == []
 
 
+@pytest.mark.parametrize("rolled_out", [False, True])
+async def test_a_connected_update_naming_a_new_drive_kind_waits_for_the_fleet(
+    world, monkeypatch: pytest.MonkeyPatch, rolled_out: bool
+) -> None:
+    """Fails when the owner's update stores a file kind an older build's listing cannot
+    name before every live process reads it."""
+    state, bag = world
+    at = GDRIVE_FORMATS_MIGRATION if rolled_out else GDRIVE_FORMATS_MIGRATION - 1
+
+    async def fleet_at(ch: Any, migration: int) -> bool:
+        return migration <= at
+
+    monkeypatch.setattr(machines, "fleet_at", fleet_at)
+    update = KnowledgeSourceUpdateInput(**_SCOPE, include=["pdf", "sheets"])
+    with request_work.bind(bag), acting_as(_auth()):
+        if not rolled_out:
+            with pytest.raises(OverloadedError) as refused:
+                await sources.handle_knowledge_source_update(update)
+            assert refused.value.to_detail()["reason"] == "rollout_incomplete"
+            assert state.source_writes == []
+            return
+        await sources.handle_knowledge_source_update(update)
+    [saved] = state.source_writes
+    assert saved.config["include"] == ["pdf", "sheets"]
+
+
+@pytest.mark.parametrize(
+    ("rolled_out", "dry_run"),
+    [(False, False), (True, False), (False, True)],
+    ids=["refused-below-the-gate", "stored-at-the-gate", "dry-run-asks-no-gate"],
+)
+async def test_a_connected_add_naming_a_new_drive_kind_waits_for_the_fleet(
+    world, monkeypatch: pytest.MonkeyPatch, rolled_out: bool, dry_run: bool
+) -> None:
+    """Fails when the owner's add stores a file kind an older build's listing cannot name
+    before every live process reads it, or when a dry run, which stores nothing, waits."""
+    state, bag = world
+    at = GDRIVE_FORMATS_MIGRATION if rolled_out else GDRIVE_FORMATS_MIGRATION - 1
+    asked: list[int] = []
+
+    async def fleet_at(ch: Any, migration: int) -> bool:
+        asked.append(migration)
+        return migration <= at
+
+    async def free(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    for check in ("_require_source_namespace", "_require_no_erasure", "_require_free"):
+        monkeypatch.setattr(sources, check, free)
+    monkeypatch.setattr(machines, "fleet_at", fleet_at)
+    state.source = None  # the name is free: the add registers it
+    add = KnowledgeSourceAddInput(
+        **_SCOPE,
+        kind="gdrive",
+        credential_mode="connected",
+        items=[{"type": "file", "id": _FILE}],
+        include=["pdf", "sheets"],
+        dry_run=dry_run,
+    )
+    with request_work.bind(bag), acting_as(_auth()):
+        if not (rolled_out or dry_run):
+            with pytest.raises(OverloadedError) as refused:
+                await sources.handle_knowledge_source_add(add)
+            assert refused.value.to_detail()["reason"] == "rollout_incomplete"
+            assert (state.source_writes, state.native_requests) == ([], [])
+            return
+        await sources.handle_knowledge_source_add(add)
+    assert (GDRIVE_FORMATS_MIGRATION in asked) is not dry_run
+    if dry_run:
+        assert state.source_writes == []
+        return
+    [saved] = state.source_writes
+    assert saved.config["include"] == ["pdf", "sheets"]
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_an_administrators_connected_add_stores_discover_org_wide(
+    world, monkeypatch: pytest.MonkeyPatch, on: bool
+) -> None:
+    """Fails when a connected add drops `discover_org_wide`, as the stored row reads back."""
+    state, bag = world
+
+    async def free(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    async def fleet_at(_ch: Any, _migration: int) -> bool:
+        return True
+
+    for check in ("_require_source_namespace", "_require_no_erasure", "_require_free"):
+        monkeypatch.setattr(sources, check, free)
+    monkeypatch.setattr(machines, "fleet_at", fleet_at)
+    state.roles["person"] = Role.ADMIN
+    state.source = None  # the name is free: the add registers it
+    add = KnowledgeSourceAddInput(
+        **_SCOPE,
+        kind="gdrive",
+        credential_mode="connected",
+        items=[{"type": "file", "id": _FILE}],
+        include=["pdf"],
+        discover_org_wide=on,
+    )
+    with request_work.bind(bag), acting_as(_auth(roles=(Role.ADMIN,))):
+        await sources.handle_knowledge_source_add(add)
+    [saved] = state.source_writes
+    stored = source_store._source(source_store._row(saved, source_store._raw_columns(saved)))
+    assert stored.discover_org_wide is on
+    assert (stored.credential_mode, stored.items) == ("connected", [{"type": "file", "id": _FILE}])
+
+
 async def test_namespace_admin_cannot_choose_new_items_for_another_owners_account(world) -> None:
     state, bag = world
     with (
@@ -376,8 +492,9 @@ async def _local_operation(operation: str):
             KnowledgeSourceSyncNowInput(**_SCOPE, full=True)
         )
     assert operation == "remove"
+    # A mirrored source's copies are queued whatever the call asks.
     return await sources.handle_knowledge_source_remove(
-        KnowledgeSourceRemoveInput(**_SCOPE, confirm="documents", delete_documents=True)
+        KnowledgeSourceRemoveInput(**_SCOPE, confirm="documents")
     )
 
 
@@ -442,6 +559,8 @@ _CHECKED = {
     "stores_copy": True,
     "later_matches": False,  # its one item names one file
     "limits": ["groups_not_expanded", "link_shares_not_read"],
+    "permission_lag_bound_s": None,
+    "capped": False,
 }
 
 
@@ -470,7 +589,7 @@ def _reads(state: _World, monkeypatch: pytest.MonkeyPatch, *listed: KnowledgeSou
     monkeypatch.setattr(sources.store, "list_sources", list_sources)
     monkeypatch.setattr(sources.store, "read_states", read_states)
     monkeypatch.setattr(sources.store, "get_source", get_source)
-    monkeypatch.setattr(sources, "_source_refusal", accepted)
+    monkeypatch.setattr(sources, "place_refusal", accepted)
     monkeypatch.setattr(source_access, "prepare", no_mirror_plan)
     monkeypatch.setattr(source_titles, "collect", no_titles)
 

@@ -39,10 +39,3 @@ export function readSessionHandoff(
     return "invalid";
   return { org, namespace, brief, revision, snapshot, commit };
 }
-
-export function sessionHandoffUrl(path: string, handoff: SessionHandoffRef): string {
-  const { revision, ...params } = handoff;
-  const url = new URL(path, window.location.origin);
-  url.search = new URLSearchParams({ ...params, revision: String(revision) }).toString();
-  return url.toString();
-}

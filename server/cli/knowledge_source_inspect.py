@@ -16,6 +16,9 @@ from collections.abc import Collection
 from typing import Any
 
 from server.cli.knowledge_source import (
+    _NO_NOTICE,
+    CONFIRM_CHANNELS,
+    _again,
     _call,
     _common,
     _governance_lines,
@@ -23,38 +26,62 @@ from server.cli.knowledge_source import (
     _one_line,
     _suite_held_lines,
 )
+from server.core.hashing import sha256_text
 
 # not a setting: the rows of a list the text form prints; `--json` prints every row.
 SHOWN_ROWS = 50
+SETTLE_UNREAD = (
+    "Not to be read? Remove the app from the channel (it leaves this list after two syncs, "
+    "nothing read), or add an exclude pattern."
+)
 # The most documents `knowledge.source.inspect` answers: `DOCUMENTS_LIMIT` of
 # `server.knowledge.store.sources`. A test holds the two equal: importing the store here
 # would load it at every start of `loom`.
 DOCUMENTS_ANSWERED = 200
 
 # The objects of an inspect answer printed as a block, in the order they print:
-# `time_precision_counts` counts the source's transcripts and chats by how precisely their
-# turns are placed (a line a precision, none for 0), the last two the decisions mined from
-# its documents.
+# `store_check` is a recording source's Zoom check (to an admin), `time_precision_counts`
+# counts the source's transcripts and chats by how precisely their turns are placed (a line
+# a precision, none for 0), `cascade` and `decisions` the decisions mined from its
+# documents, and the last two, to an admin, its declared upstream rate and its budget.
 INSPECT_BLOCKS = (
     "access_rule",
+    "follow",
     "sync",
     "effective_retention",
+    "store_check",
     "assignment",
     "worker",
     "time_precision_counts",
     "cascade",
     "decisions",
+    "rate_budget",
+    "rate",
 )
 # The lists printed a row a line, in the order they print: the list's name, the block
 # that holds it ("" for the answer itself) and the cells of a row, tab-separated. A
 # section with no cell prints each row whole.
 INSPECT_SECTIONS = (
     ("items", "", ()),
-    ("channels", "", ("id", "name", "status", "read_from")),
+    (
+        "channels",
+        "",
+        (
+            "id",
+            "name",
+            "status",
+            "read_from",
+            "read_floor",
+            "oldest_seen",
+            "beyond_api_window",
+            "follow",
+        ),
+    ),
     ("resources", "worker", ()),
     ("documents", "", ("source_uri", "title", "ingested_at", "time_precision", "item_time")),
     ("exclusions", "", ("source_uri", "title")),
     ("pending_changes", "", ("id", "cause", "deletes_at", "documents")),
+    ("rules", "", ("rule_id", "kind", "note", "removed", "pending_change")),
 )
 CHECK_SECTIONS = (("sample", "", ()), ("channels", "", ("id", "name", "status")))
 # The transport's keys of an answer, never a line of the source: `_call` words them on
@@ -62,7 +89,7 @@ CHECK_SECTIONS = (("sample", "", ()), ("channels", "", ("id", "name", "status"))
 NOTE_KEYS = ("ignored_args", "did_you_mean", "degraded")
 # Never a line of the text form: the mark of private source text, which `_call` words on
 # standard error, and for `inspect` the config, which says what the items say.
-INSPECT_UNPRINTED = ("config", "mirrored", "deferred_deletions", *NOTE_KEYS)
+INSPECT_UNPRINTED = ("config", "mirrored", "deferred_deletions", "retirements", *NOTE_KEYS)
 CHECK_UNPRINTED = ("mirrored", *NOTE_KEYS)
 # The block whose `false` prints no line: `silent` is false for every source that is not
 # silent, the empty block of a caller without the source's details included.
@@ -70,17 +97,21 @@ SYNC = "sync"
 # The fields whose `false` prints no line either: `retention_unreadable` is false for
 # every source whose retention settings Loom reads.
 QUIET_WHEN_FALSE = ("retention_unreadable",)
-# A recording source's own field: every other kind answers it false, so it prints only
-# for a recording source, where `no` says its links are off.
-RECORDING_ONLY = ("recording_links",)
+# A recording source's own fields: every other kind answers them false, so they print only
+# for a recording source, where `no` says its links are off or it does not follow the store.
+RECORDING_ONLY = ("recording_links", "follow_store")
 # The count of `sync` whose 0 is an answer: a withheld source that holds no copy. One
 # that is not withheld answers null.
 COUNTED_AT_ZERO = "copies_withheld"
+# not a setting: the hex characters of a digest the retirements block prints
+DIGEST_SHOWN = 8
 
 _INSPECT_HELP = (
     "Print one source: its settings, who reads its copies, its sync state, its "
     "assignment, its items and documents, its exclusion list, its transcripts' turn "
-    "times and its mined decisions (knowledge.source.inspect). A value that is empty or "
+    "times, its mined decisions and, to an admin of its namespace, its recent "
+    "retirements, its declared upstream rate and its budget (knowledge.source.inspect). "
+    "A value that is empty or "
     "0 prints no line. A list prints "
     f"its first {SHOWN_ROWS} rows and how many more the answer holds; --json prints the "
     f"answer whole. The answer holds at most the {DOCUMENTS_ANSWERED} documents ingested "
@@ -200,6 +231,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             _held_lines(args, listed)
             + _suite_held_lines(args, listed)
             + _governance_lines(args, listed)
+            + _waiting_lines(args, out)
         )
 
     def show(out: dict[str, Any]) -> None:
@@ -207,7 +239,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         unprinted = INSPECT_UNPRINTED if recording else (*INSPECT_UNPRINTED, *RECORDING_ONLY)
         for line in _text(out, INSPECT_BLOCKS, INSPECT_SECTIONS, unprinted):
             print(line)
-        for line in _deferred(out):
+        for line in _deferred(out) + _retirements(out):
             print(line)
         for line in waiting(out):
             print(line, file=sys.stderr)
@@ -216,6 +248,39 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     if args.json:
         return _call(args, "knowledge.source.inspect", body, notes=waiting)
     return _call(args, "knowledge.source.inspect", body, show=show)
+
+
+def _waiting_lines(args: argparse.Namespace, out: dict[str, Any]) -> list[str]:
+    """A Slack follow item's channels waiting for their notice, a line each for the first
+    CONFIRM_CHANNELS (one confirm run's ids) and how many more, then the command that
+    confirms those once the notice is posted in each, with the SHA-256 of the notice the
+    answer holds, and how to settle a channel without reading it. A source with more
+    waiting channels is confirmed over several runs, each printed by the next inspect."""
+    waiting = [
+        c
+        for c in out.get("channels") or ()
+        if isinstance(c, dict) and c.get("follow") == "pending_notice"
+    ]
+    if not waiting:
+        return []
+    shown = waiting[:CONFIRM_CHANNELS]
+    lines = [
+        f"#{_one_line(str(c.get('name') or ''))} ({_one_line(str(c.get('id') or ''))}) waits "
+        f"for its notice since {_one_line(str(c.get('pending_since') or ''))}"
+        for c in shown
+    ]
+    if len(waiting) > CONFIRM_CHANNELS:
+        lines.append(f"and {len(waiting) - CONFIRM_CHANNELS} more")
+    notice = str(out.get("notice") or "")
+    if notice:
+        ids = [word for c in shown for word in ("--confirm-channel", str(c.get("id") or ""))]
+        command = _again(
+            args, "update", ["--name", args.name], [*ids, "--notice-sha256", sha256_text(notice)]
+        )
+        lines.append(f"Post the notice in each, then run: {command}")
+    else:
+        lines.append(_NO_NOTICE)
+    return [*lines, SETTLE_UNREAD]
 
 
 def _deferred(out: dict[str, Any]) -> list[str]:
@@ -233,6 +298,43 @@ def _deferred(out: dict[str, Any]) -> list[str]:
         f"deferred_deletions: {sum(counts.values())}",
         *(f"  {cause_words(cause, kind)}\t{n}" for cause, n in sorted(counts.items())),
     ]
+
+
+def _retirements(out: dict[str, Any]) -> list[str]:
+    """An admin's retirements block: a line per mechanism (`-` for records that name
+    none) and cause, the cause in words, with its count and newest time, then the newest
+    listing decision with the first DIGEST_SHOWN characters of each digest (`profile -`
+    for a source with no profile). Nothing for an answer that holds none."""
+    held = out.get("retirements")
+    if not isinstance(held, dict):
+        return []
+    from server.knowledge.domain.hold_causes import cause_words
+
+    kind = str(out.get("kind") or "")
+    counts = [c for c in held.get("counts") or () if isinstance(c, dict)]
+    lines = [f"retirements ({held.get('days')} days):"]
+    lines += [
+        "  "
+        + "\t".join(
+            (
+                _one_line(str(c.get("mechanism") or "-")),
+                _one_line(cause_words(str(c.get("cause") or ""), kind)),
+                str(c.get("count") or 0),
+                f"last {_one_line(str(c.get('last_at') or ''))}",
+            )
+        )
+        for c in counts
+    ] or ["  none"]
+    last = held.get("last_listing")
+    if isinstance(last, dict):
+        digest = _one_line(str(last.get("listing_digest") or ""))[:DIGEST_SHOWN]
+        profile = _one_line(str(last.get("profile_digest") or ""))[:DIGEST_SHOWN] or "-"
+        lines.append(
+            f"last listing: {_one_line(str(last.get('at') or ''))},"
+            f" {last.get('listing_count') or 0} items listed, digest {digest},"
+            f" profile {profile}, {last.get('retired') or 0} retired"
+        )
+    return lines
 
 
 def _cmd_check(args: argparse.Namespace) -> int:

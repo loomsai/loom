@@ -41,6 +41,7 @@ import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from server.clients._http import new_client
 from server.core.capped_body import read_capped
 from server.core.ttl_cache import TtlCache
 from server.settings import settings
@@ -228,7 +229,7 @@ async def _call(
         # httpx inflates a whole network read before read_capped counts it.
         sent["Accept-Encoding"] = "identity"
     async with (
-        httpx.AsyncClient(timeout=per_read_s, follow_redirects=False) as client,
+        new_client(timeout=per_read_s, follow_redirects=False) as client,
         client.stream(method, target, headers=sent, data=data, extensions=extensions) as response,
     ):
         encoding = response.headers.get("content-encoding", "").strip().lower()

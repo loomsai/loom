@@ -1,7 +1,8 @@
 """The knowledge plane's part of `loom reconcile` (`server/cli/restore.py`): after a
 ClickHouse restore, every document head ClickHouse lost is owed again, held parked until
 the erasures ran, then released for publication. After a Postgres restore, each source a
-person changed past the point is asked for a full listing."""
+person changed past the point is asked for a full listing. After a restore of either
+store, every document vector index is built again."""
 
 from __future__ import annotations
 
@@ -10,10 +11,14 @@ from datetime import datetime
 from typing import Any
 
 from server.core.ch import sequential_reads
+from server.core.vectors.index import domain as vi
+from server.core.vectors.index import state as index_state
 from server.knowledge.app import sources as source_ops
 from server.knowledge.domain.sources import is_assigned, is_worker_source
+from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.knowledge.store import pg_datasets, pg_documents
 from server.knowledge.store import sources as source_store
+from server.memory.domain.provenance import cli_actor
 
 log = logging.getLogger(__name__)
 
@@ -48,10 +53,29 @@ async def hold_documents_behind(ch: Any, *, page: int = 2000) -> int:
         after = keys[-1]
 
 
+async def count_document_indexes() -> int:
+    """How many document vector indexes `reset_document_indexes` asks to be built again: the
+    namespaces whose method is `hnsw`."""
+    states = await index_state.build_states(DOCUMENT_INDEX)
+    return sum(state.method == vi.HNSW for state in states)
+
+
+async def reset_document_indexes() -> None:
+    """Ask every document vector index to be built again, once the erasures ran again. Under
+    the Postgres authority the index's state is in Postgres and its partitions in
+    ClickHouse, so a restore of either leaves `ready` rows that vouch for partitions they no
+    longer describe. The reset is written over an erasure's pending drop too
+    (`pg_state.WRITE_RESTORE_RESET` says why); an open erasure's resumed drop still finds
+    the user's namespaces by the user's rows in `loom.chunk_vectors`."""
+    await index_state.request_restore_reset(DOCUMENT_INDEX, actor=cli_actor("reconcile"))
+
+
 async def held_sources() -> list[dict[str, Any]]:
-    """The held live heads (org, namespace, source_uri): their documents are published
+    """The held live heads (org, namespace, source_uri, and `uploaded` with the
+    `original_filename` for a file knowledge.ingest stored): their documents are published
     again, but their chunks lived in ClickHouse alone, so those written after the point
-    are gone until the source is re-chunked (`loom rechunk`)."""
+    are gone until the source is re-chunked (`loom rechunk`), or an uploaded file, which
+    the command skips, is ingested again."""
     return await pg_documents.held_sources()
 
 
@@ -81,9 +105,9 @@ async def publish_held(*, batch: int = 200, passes: int = 1000) -> int:
 
 async def request_full_listings(after: datetime, *, apply: bool, ch: Any) -> int:
     """After a Postgres restore, a full sync request for each active native or assigned
-    source whose registry row, exclusion list or ClickHouse sync row was written at or
-    after `after`: an update's new items or an exclusion's removal survive in ClickHouse,
-    while the full request recorded with them went with the restore. A request that
+    source a ClickHouse row written at or after `after` names
+    (`source_store.sources_changed_since`): what the row recorded survives in ClickHouse,
+    while the full request recorded with it went with the restore. A request that
     already waits is kept. With `apply` False only counts them. The sources found, or
     with `apply` those asked: a source removed or added again since is not."""
     found = [

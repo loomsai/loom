@@ -59,13 +59,14 @@ def fake_api(
         assert path.startswith("actions/workflows/") and "/runs?" in path
         params = parse_qs(urlsplit(path).query)
         assert params["branch"] == ["main"] and params["status"] == ["completed"]
-        return {
-            "workflow_runs": [
-                row
-                for row in runs
-                if row["event"] == params["event"][0] and row["status"] == params["status"][0]
-            ]
-        }
+        # Newest first, one page, as the API answers.
+        rows = [
+            row
+            for row in runs
+            if row["event"] == params["event"][0] and row["status"] == params["status"][0]
+        ]
+        rows.sort(key=lambda row: row["created_at"], reverse=True)
+        return {"workflow_runs": rows[: int(params["per_page"][0])]}
 
     return Mock(side_effect=request)
 
@@ -239,6 +240,26 @@ class ToolingIssuesTests(unittest.TestCase):
         self.assertNotIn(
             "typescript-sdk", collect_failures(fake_api(runs, jobs=outcomes), ["ci.yml"])
         )
+
+    def test_cancelled_runs_ahead_of_a_failure_do_not_hide_it(self) -> None:
+        # A main push waiting behind a running ci.yml run is cancelled by the next one.
+        runs = [run(1), *(run(n, conclusion="cancelled") for n in range(2, 12))]
+        outcomes = {1: [{"name": "pytest unit part 1", "conclusion": "failure"}]}
+        api = fake_api(runs, jobs=outcomes)
+        findings = collect_failures(api, ["ci.yml"])
+        self.assertEqual(findings["python-unit"].source_id, 1)
+        jobs_read = [c.args[0] for c in api.call_args_list if "/jobs?" in c.args[0]]
+        self.assertEqual(jobs_read, ["actions/runs/1/jobs?filter=latest&per_page=100&page=1"])
+
+    def test_a_cancelled_newest_run_does_not_hide_a_dedicated_workflow_failure(self) -> None:
+        runs = [run(2), run(3, conclusion="cancelled")]
+        findings = collect_failures(fake_api(runs), ["external-links.yml"])
+        self.assertEqual(findings["external-links"].source_id, 2)
+
+    def test_a_full_page_with_no_finished_run_fails_the_sweep(self) -> None:
+        runs = [run(n, conclusion="cancelled") for n in range(1, 51)]
+        with self.assertRaises(ValueError):
+            collect_failures(fake_api(runs), ["ci.yml"])
 
     def test_shared_ci_only_reports_current_job_groups(self) -> None:
         jobs = [

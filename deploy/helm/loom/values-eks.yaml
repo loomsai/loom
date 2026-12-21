@@ -79,9 +79,10 @@ cache:
   ephemeral:
     storageClassName: gp3
     # A gp3 class with volumeBindingMode WaitForFirstConsumer, so each volume is
-    # made in its pod's zone. Full bare clones of every indexed repository plus
-    # the Go module cache. Past what fits here (the workers claims below hold 1Ti),
-    # set cache.cloneMirrors false so only the workers pods clone
+    # made in its pod's zone. Full bare clones of every indexed repository, one
+    # per org for a repository added with code.repo.add, plus the Go module
+    # cache. Past what fits here (the workers claims below hold 1Ti), set
+    # cache.cloneMirrors false so only the workers pods clone
     # (docs/operations/kubernetes.md#cache-and-git-mirrors).
     size: 50Gi
 

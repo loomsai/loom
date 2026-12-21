@@ -18,6 +18,8 @@ from server.clients import gdrive
 from server.knowledge.app import source_probes
 from server.knowledge.domain.sources import items_from_config
 
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
 FOLDER = "1AbCdEfGhIjKlMnOp"
 OTHER = "2QrStUvWxYzAbCdEf"
 CONFIG = {"folder_ids": [FOLDER, OTHER], "include": ["slides", "pdf"]}
@@ -63,6 +65,15 @@ def _store(request: httpx.Request) -> httpx.Response:
         {"id": "a", "name": "Older", "modifiedTime": "2026-01-01T00:00:00Z"},
     ]
     return httpx.Response(200, json={"files": files})
+
+
+def test_only_a_slack_source_probes_private_channels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when the private-channel probe runs for another kind, which ignores the
+    kind's own probe: the call is refused before any request."""
+    seen = _install(monkeypatch, _store)
+    with pytest.raises(ValueError, match="gdrive"):
+        asyncio.run(source_probes.probe("gdrive", CONFIG, CREDENTIAL, items=ITEMS, private=True))
+    assert seen == []
 
 
 def test_the_probe_lists_the_folder_with_a_signed_assertion(

@@ -22,6 +22,7 @@ from server.tracker.domain.github_feed import (
     positive_id,
     timestamp,
 )
+from server.tracker.domain.item_ids import item_id
 
 SECRET_PURPOSE = "tracker-linear-feed"
 SEVERITY = {1: "critical", 2: "major", 3: "medium", 4: "low"}
@@ -129,11 +130,14 @@ def item_row(repo: str, data: dict[str, Any], team_id: str) -> dict[str, Any]:
     number = _number(data.get("number"))
     row = {name: column_default(family) for name, family in COLUMNS_READ["github_issues"].items()}
     source_id = f"{repo}#{number}"
+    # the issue's own id, which a move to another team keeps while its identifier changes
+    upstream_id = str(data.get("id") or "")[:128]
     assignee = _display(data.get("assignee"))
     # A trashed issue keeps its number and state, nothing it said: its copy follows the trash.
     said = not data.get("trashed")
     row.update(
-        id=uuid.uuid5(uuid.NAMESPACE_DNS, f"github_issue:{source_id}"),
+        id=item_id("issue", upstream_id or source_id),
+        upstream_id=upstream_id,
         source_id=source_id,
         number=number,
         # Built from the configured names; a response URL is never followed or stored.

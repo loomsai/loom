@@ -261,6 +261,7 @@ class _Recount:
         self.now = 1000.0
         self.seconds: dict[str, float] = {}
         org_usage_recount._passed_over.clear()
+        monkeypatch.setattr(org_usage_recount, "_near_due", 0.0)
         monkeypatch.setattr(org_usage_recount.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(org_usage_recount, "get_client", lambda: None)
         monkeypatch.setattr(usage_counts, "older_build", self._older_build)

@@ -15,8 +15,9 @@ from pydantic import (
     model_validator,
 )
 
+from server.core.content_tag import CONTENT
 from server.core.naming import SENTINEL
-from server.core.past_time import Coverage
+from server.core.read_envelope import Coverage
 from server.memory.api.models_common import (
     AS_OF_HELP,
     KNOWN_AS_OF_HELP,
@@ -32,6 +33,7 @@ from server.memory.domain.grounding import CITED
 from server.memory.domain.provenance import DeclaredSourceClass
 from server.memory.domain.sensitivity import Sensitivity
 from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 # ============================================================
 # memory.bulk_set / memory.bulk_get
@@ -70,8 +72,7 @@ class _BulkSetEntry(BaseModel):
     memory_type: MemoryType = "semantic"
     value: dict[str, Any] | list[Any] | str | int | float | bool
     confidence: float = 1.0
-    # Provenance tag of the entry, as memory.set's; may not start with
-    # `memory.delete_version:` or `copy_rule:`.
+    # Provenance tag of the entry, as memory.set's, with the same prefixes refused.
     source_trace: str = ""
     # `external` / `imported` only — a downgrade the caller may declare; the
     # server decides the rest.
@@ -429,7 +430,7 @@ class MemorySetFromMessagesOutput(BaseModel):
     cached_tokens_in: int = 0
     # Extracted entity types / relation verbs outside the namespace's ontology
     # (loom.namespace_ontology). Never blocks the write. Empty on cold namespaces.
-    ontology_warnings: list[str] = Field(default_factory=list)
+    ontology_warnings: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Evidence-first provenance: set when raw source evidence was persisted before
     # extraction and linked to the written memories.
     evidence_ids: list[str] = Field(default_factory=list)
@@ -601,8 +602,9 @@ class MemoryBulkSetOutput(BaseModel):
     rejected_pinned: list[str] = Field(default_factory=list)
     # Keys inserted as `status=duplicate`: the same fact as a live row in other words.
     duplicates: list[str] = Field(default_factory=list)
-    # Keys inserted and cross-linked as `status=conflicted` with the rows they
-    # contradict.
+    # Keys inserted and cross-linked with the rows they contradict: stored as
+    # `status=conflicted`, or, under the namespace's review rule, as a proposal that
+    # records those rows.
     conflicted: list[str] = Field(default_factory=list)
     # Entries past bulk_conflict_check_max_entries, written without a check.
     unchecked: int = 0
@@ -622,7 +624,7 @@ class MemoryBulkSetOutput(BaseModel):
 MemorySetFromMessagesOutput.model_rebuild()
 
 
-class MemoryBulkGetInput(_Identity):
+class MemoryBulkGetInput(_Identity, ReplyChars):
     """Fetch many memory entries by key in one CH round-trip."""
 
     # Keys to read under this identity; a `chunk:memory.set:<key>:<n>` id from a
@@ -684,7 +686,7 @@ class MemoryImportCuratedInput(BaseModel):
 
 class MemoryImportCuratedRow(BaseModel):
     memory_key: str
-    section_heading: str
+    section_heading: Annotated[str, CONTENT]
     bytes_written: int
     # "written" | "merged" | "duplicate" | "rejected_pinned" | "skipped" |
     # "rejected_checks_required" (a required regression suite holds the section's text;
@@ -709,7 +711,7 @@ class MemoryImportCuratedOutput(BaseModel):
     skipped: int
 
 
-class MemoryExtractionStatusInput(_Identity):
+class MemoryExtractionStatusInput(_Identity, ReplyChars):
     """State of deferred set_from_messages batches.
 
     Scope follows memory.search: agent "*" and the identity sentinel widen the
@@ -761,13 +763,8 @@ class MemoryExtractionStatusOutput(BaseModel):
 MAX_OWN_BATCH_IDS = 20  # not a setting: a wire bound the request schema and SDKs publish
 
 
-class MemoryExtractionStatusMineInput(BaseModel):
-    """Your deferred memory.set_from_messages batches, by the queue_id each call returned.
-
-    Each batch's state (`pending`, `running`, `held`, `done`, `failed`), attempts, sizes and last
-    error. Only a batch the calling principal queued in this namespace, inside the token's
-    read scope, is answered; any other id is listed in `unknown`, as an id never queued is.
-    """
+class _MineBatches(BaseModel):
+    """The deferred batches of yours a status or retry call names."""
 
     org: str
     namespace: str
@@ -776,6 +773,15 @@ class MemoryExtractionStatusMineInput(BaseModel):
     queue_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
         ..., min_length=1, max_length=MAX_OWN_BATCH_IDS
     )
+
+
+class MemoryExtractionStatusMineInput(_MineBatches, ReplyChars):
+    """Your deferred memory.set_from_messages batches, by the queue_id each call returned.
+
+    Each batch's state (`pending`, `running`, `held`, `done`, `failed`), attempts, sizes and last
+    error. Only a batch the calling principal queued in this namespace, inside the token's
+    read scope, is answered; any other id is listed in `unknown`, as an id never queued is.
+    """
 
 
 class MemoryExtractionStatusMineOutput(BaseModel):
@@ -791,7 +797,7 @@ class MemoryExtractionStatusMineOutput(BaseModel):
     failed: int = 0
 
 
-class MemoryExtractionRetryMineInput(MemoryExtractionStatusMineInput):
+class MemoryExtractionRetryMineInput(_MineBatches):
     """Replay your failed deferred memory.set_from_messages batches once more, by queue_id.
 
     Each `failed` batch the calling principal queued in this namespace, inside the token's

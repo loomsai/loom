@@ -1,9 +1,9 @@
 """Under the Postgres authority every server reports its cell, tenancy mode and
-configuration fingerprint in Postgres's `loom.cell_heartbeats`, beside its ClickHouse
-`loom.instances` row, even outside a cell: `loom cell prepare` reads the fingerprint before
-`LOOM_CELL` is rolled out (docs/architecture/cells.md). ClickHouse's table of that name gets
-no row in either authority. Each test runs on a server of its authority and skips on the
-other."""
+configuration fingerprint in Postgres's `loom.cell_heartbeats`, beside its `loom.instances`
+row in the same Postgres, even outside a cell: `loom cell prepare` reads the fingerprint
+before `LOOM_CELL` is rolled out (docs/architecture/cells.md). ClickHouse's table of that
+name gets no row in either authority. Each test runs on a server of its authority and skips
+on the other."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from tests.integration._resources import ch_client_from_env
 def _server(control_plane_url: str) -> tuple[Any, dict[str, Any], str, str]:
     """The ClickHouse client, /v1/health, and the recorded authority and deployment id."""
     if not os.environ.get("LOOM_CH_HOST"):
-        pytest.skip("needs LOOM_CH_HOST: the test reads loom.instances")
+        pytest.skip("needs LOOM_CH_HOST: the test reads loom.storage_authority")
     with httpx.Client(base_url=control_plane_url, timeout=10.0) as c:
         health = c.get("/v1/health").json()
     ch = ch_client_from_env()
@@ -34,7 +34,8 @@ def _server(control_plane_url: str) -> tuple[Any, dict[str, Any], str, str]:
 
 
 def _instance_id(ch: Any, health: dict[str, Any]) -> str:
-    """The live process behind /v1/health, which names it as host:pid."""
+    """The live process behind /v1/health, which names it as host:pid, in ClickHouse's
+    KeeperMap, where a ClickHouse-only server beats."""
     host, _, pid = str(health["instance"]).rpartition(":")
     rows = ch.query(
         "SELECT instance_id FROM loom.instances "
@@ -47,18 +48,30 @@ def _instance_id(ch: Any, health: dict[str, Any]) -> str:
     return str(rows[0][0])
 
 
-async def _pg_cell_row(instance_id: str) -> Any:
+async def _pg_fetchrow(sql: str, *args: Any) -> Any:
     import asyncpg
 
     conn = await asyncpg.connect(os.environ["LOOM_PG_DSN"], timeout=5, command_timeout=5)
     try:
-        return await conn.fetchrow(
-            "SELECT cell, tenancy_mode, fingerprint FROM loom.cell_heartbeats "
-            "WHERE instance_id = $1",
-            instance_id,
-        )
+        return await conn.fetchrow(sql, *args)
     finally:
         await conn.close()
+
+
+def _pg_instance_id(health: dict[str, Any]) -> str:
+    """The same process's row under the Postgres authority, which keeps it in Postgres."""
+    host, _, pid = str(health["instance"]).rpartition(":")
+    row = asyncio.run(
+        _pg_fetchrow(
+            "SELECT instance_id FROM loom.instances WHERE host = $1 AND pid = $2 "
+            "AND label = $3 AND NOT stopped ORDER BY heartbeat_at DESC LIMIT 1",
+            host,
+            int(pid),
+            health["instance_label"],
+        )
+    )
+    assert row is not None, f"no instance row for {health['instance']}"
+    return str(row["instance_id"])
 
 
 def _ch_cell_rows(ch: Any, instance_id: str) -> int:
@@ -77,8 +90,14 @@ def test_the_server_reports_its_fingerprint_beside_its_instance_row(
         pytest.skip("needs the Postgres authority: only it writes cell heartbeats")
     if not os.environ.get("LOOM_PG_DSN"):
         pytest.skip("needs LOOM_PG_DSN: the test reads Postgres's loom.cell_heartbeats")
-    instance_id = _instance_id(ch, health)
-    row = asyncio.run(_pg_cell_row(instance_id))
+    instance_id = _pg_instance_id(health)
+    row = asyncio.run(
+        _pg_fetchrow(
+            "SELECT cell, tenancy_mode, fingerprint FROM loom.cell_heartbeats "
+            "WHERE instance_id = $1",
+            instance_id,
+        )
+    )
     assert row is not None, f"no cell heartbeat for {health['instance']}"
     assert _ch_cell_rows(ch, instance_id) == 0
     cell, mode, raw = row["cell"], row["tenancy_mode"], row["fingerprint"]

@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/pages/a5012dd8-d4e0-5af6-ab7f-2cac51e33a21",
+    "query": {}
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "object": "error",
+      "status": 404,
+      "code": "object_not_found",
+      "message": "object not found"
+    }
+  }
+}

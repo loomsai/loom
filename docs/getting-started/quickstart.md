@@ -30,7 +30,9 @@ curl -fsSL https://github.com/ClickHouse/loom/releases/latest/download/install.s
 
 The command saves and runs `loom-install.sh` in your current directory. In a shared
 directory, another user could replace the file before it runs. If the installer fails,
-fix the error it reports and run the command again. The installer downloads
+fix the error it reports and run the command again. Before the server starts it says
+[adoption telemetry](#adoption-telemetry) is on; `LOOM_ADOPTION_TELEMETRY_ENABLED=false` in
+front of `sh loom-install.sh` installs with it off. The installer downloads
 `loom-stack.tar.gz` from the latest GitHub Release, verifies its SHA-256, installs the
 Compose and ClickHouse configuration under `~/.loom`, pulls the matching
 `ghcr.io/clickhouse/loom:X.Y.Z` and `ghcr.io/clickhouse/loom-extractor:X.Y.Z` (the
@@ -84,7 +86,7 @@ Ctrl-C stops the run at any step; a clone an agent CLI started for its plugin ma
 finish in the background.
 
 The stack runs its own ClickHouse container. To use a ClickHouse you already run, a
-self-managed server or a ClickHouse Cloud service (26.4 or later, with a Keeper), pass its
+self-managed server or a ClickHouse Cloud service (26.8.66.20 or later, with a Keeper), pass its
 URL; the installer asks for the password when the URL has none, creates the `loom`
 database and a read-only reader user, or prints the SQL an admin has to run
 ([choosing the ClickHouse](../operations/deployment.md#choosing-the-clickhouse)):
@@ -122,10 +124,12 @@ LOOM_INSTALL_BUNDLE="$PWD/loom-stack.tar.gz" \
   LOOM_INSTALL_CHECKSUM="$PWD/loom-stack.tar.gz.sha256" sh loom-install.sh && rm loom-install.sh
 ```
 
-`LOOM_PORT`, `LOOM_BIND_HOST`, `LOOM_IMAGE_REPOSITORY`, `LOOM_EXTRACTOR_IMAGE_REPOSITORY`
-and `LOOM_CLICKHOUSE_IMAGE` given to the installer are written to the install directory's
-`.env`, so later `docker compose` commands there and later installer runs use the same
-port and images. A `LOOM_BIND_HOST` other than loopback publishes Loom beyond this host,
+`LOOM_PORT`, `LOOM_BIND_HOST`, `LOOM_IMAGE_REPOSITORY`, `LOOM_EXTRACTOR_IMAGE_REPOSITORY` and
+`LOOM_CLICKHOUSE_IMAGE` given to the installer are written to the install directory's `.env`,
+so later `docker compose` commands there and later installer runs use the same port and
+images. So is `LOOM_ADOPTION_TELEMETRY_ENABLED=false`, which turns
+[adoption telemetry](#adoption-telemetry) off; a run given `true`, the default, leaves no
+line that sets it. A `LOOM_BIND_HOST` other than loopback publishes Loom beyond this host,
 and the server refuses to start that way without `LOOM_PUBLIC_BASE_URL` and sign-in:
 install with `LOOM_SKIP_START=1`, set them in `.env` (below), then run the install command
 again without `LOOM_SKIP_START=1`.
@@ -157,6 +161,10 @@ forwarded address for port 7777); the installer's `http://127.0.0.1:7777/` above
 codespace's own address. In the codespace's terminal, run `cd ~ && claude` (outside the
 checkout, whose instructions are for working on Loom itself), sign in, and say "Remember
 that I never deploy on Friday"; in a new `claude` session, ask "When can I deploy?".
+[Adoption telemetry](#adoption-telemetry) is on there as in any install. To turn it off,
+add `LOOM_ADOPTION_TELEMETRY_ENABLED=false` to `/workspaces/.loom/.env` and run
+`docker compose --project-directory /workspaces/.loom up -d --force-recreate loom` in the
+codespace's terminal.
 
 The try-out runs single-user, with no sign-in. In the browser, port 7777 is forwarded
 privately: its address answers only your GitHub account. Keep it private: public, or
@@ -340,6 +348,30 @@ docker compose --env-file .env -f compose.yaml -f dev/docker-compose.dev.yml exe
 [how to check drift and rebuild other indexes](./models-and-keys.md#apply-changes-and-check-the-result).
 Advanced settings are in
 [Deployment → Providers](../operations/deployment.md#providers).
+
+### Adoption telemetry
+
+Self-hosted adoption telemetry is on by default. The server sends ClickHouse an adoption
+report for each completed 12-hour UTC window, plus activity snapshots every 30 minutes,
+to `https://loom.clickhouse.com/api/v1/adoption`. Reports carry an installation UUID,
+the Loom, ClickHouse and Postgres versions and hosting labels, request and active-user
+counts, and the email domains of namespace contact addresses with their activity. That
+domain activity feeds the public [adoption page](https://loom.clickhouse.com/adoption).
+Full email addresses, names, customer content and credentials are not sent.
+
+The installer says so before the server starts, on every run while it is on. To turn it
+off, set `LOOM_ADOPTION_TELEMETRY_ENABLED=false` on every server and worker replica. On a
+running stack, add it to `~/.loom/.env` (released stack) or `.env` (checkout) and recreate
+the server; running the install command again would also install the release it names. To
+install with it off, put it in front of `sh loom-install.sh`, which keeps it in
+`~/.loom/.env`. With a settings file, set `adoption_telemetry_enabled: false`.
+[Telemetry](../features/observability/telemetry.md#self-hosted-adoption) lists every field
+sent.
+
+```bash
+# Released stack
+docker compose --project-directory "$HOME/.loom" up -d --force-recreate loom
+```
 
 ### Check the stack
 
@@ -548,11 +580,12 @@ With auth on, create a token in **Settings → Tokens** and choose **Claude Code
 **Connect**: the dialog shows the setup for the plugin and for a `claude mcp add` entry,
 with the token in it. Then:
 
-1. Overwrite `~/.loom/config.json` with the dialog's `config.json` block plus the
-   namespace the token saves to (`"namespace": "<namespace>"`): an `org` or `namespace` a
-   single-user session left in the file outranks the token, and without one the plugin
-   writes to the token's first namespace other than `*`, or `coding`. Add back any
-   `code_repo` or `agent` you had set.
+1. Overwrite `~/.loom/config.json` with the dialog's `config.json` block: an `org` or
+   `namespace` a single-user session left in the file outranks the token. Without one
+   the plugin writes where the token saves (its `saves_to`, else its first namespace
+   other than `*`), or to `coding` for a token that names none (`*` alone): add
+   `"namespace": "<namespace>"` to the block for that one. Add back any `code_repo` or
+   `agent` you had set.
 2. Leave `LOOM_API_KEY` (step 3 may have exported one: `unset LOOM_API_KEY`) and the
    plugin's `token` option empty, or set them to the new token: the plugin reads both
    before that file

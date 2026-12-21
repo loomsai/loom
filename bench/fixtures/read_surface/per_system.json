@@ -1,0 +1,133 @@
+{
+  "tools": [
+    {
+      "system": "tickets",
+      "kind": "read",
+      "name": "tickets_search",
+      "description": "Search tickets by words, state or assignee.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "system": "tickets",
+      "kind": "read",
+      "name": "tickets_get",
+      "description": "Read one ticket with its comments.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ]
+      }
+    },
+    {
+      "system": "tickets",
+      "kind": "write",
+      "name": "tickets_comment",
+      "description": "Add a comment to a ticket.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "body"
+        ]
+      }
+    },
+    {
+      "system": "tickets",
+      "kind": "lookup",
+      "name": "tickets_find_user",
+      "description": "Find the account id of a person before assigning a ticket.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "email"
+        ]
+      }
+    },
+    {
+      "system": "wiki",
+      "kind": "read",
+      "name": "wiki_search",
+      "description": "Search wiki pages by title and text.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "system": "wiki",
+      "kind": "read",
+      "name": "wiki_page",
+      "description": "Read one wiki page.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "page_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page_id"
+        ]
+      }
+    },
+    {
+      "system": "metrics",
+      "kind": "read",
+      "name": "metrics_query",
+      "description": "Query a metric series over a time range.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "metric": {
+            "type": "string"
+          },
+          "range": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "metric"
+        ]
+      }
+    }
+  ]
+}

@@ -339,8 +339,8 @@ async def test_a_refused_subject_or_a_reserved_name_gets_no_note(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Neither turns on the role. A refused subject is answered as HTTP answers it, the
-    gate's role refusal with no index reason, by the namespace screen too; a mirror's or
-    code store's name refuses every token."""
+    gate's role refusal with the refused subject's reason and no index reason, by the
+    namespace screen too; a mirror's or code store's name refuses every token."""
     session = _third_party_session()
     refused = ActedForRefused("the subject this request acts for is revoked or deprovisioned")
     by_op = (
@@ -348,7 +348,7 @@ async def test_a_refused_subject_or_a_reserved_name_gets_no_note(
             OPERATIONS_BY_NAME["code.search"], refused, session, "clickhouse", "code-loom"
         )
     )["structuredContent"]
-    assert by_op["code"] == "AUTH_INSUFFICIENT" and "reason" not in by_op
+    assert (by_op["code"], by_op["reason"]) == ("AUTH_INSUFFICIENT", "subject_refused")
     assert UNWIELDED_NOTE not in by_op["error"]
 
     async def refuse_subject(*_a: Any, **_k: Any) -> None:
@@ -378,7 +378,7 @@ async def test_a_refused_subject_or_a_reserved_name_gets_no_note(
     call = {"id": 1, "params": {"name": "loom_activate", "arguments": {"namespace": "team-x"}}}
     screened = await mcp_auth._screen_tool_call(call, session)
     assert screened is not None
-    said = {"error": str(refused), "code": "AUTH_INSUFFICIENT"}
+    said = {"error": str(refused), "code": "AUTH_INSUFFICIENT", "reason": "subject_refused"}
     assert screened["result"]["structuredContent"] == said
 
     reserved = "acl-" + "0" * 24
@@ -400,7 +400,7 @@ def code_registry(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatc
         loom = repo_config(org="clickhouse", namespace="code-loom", repo="clickhouse/loom")
         monkeypatch.setattr(repos, "registry_unread", lambda: False)
         monkeypatch.setattr(repos, "configured_repos", lambda: [loom])
-        monkeypatch.setattr(tracker_ns, "configured_namespaces", dict)
+        monkeypatch.setattr(tracker_ns, "configured_namespaces", list)
         # The snapshot the gate's read would note: no row's rule is closed.
         monkeypatch.setattr(namespace_classification, "_closed", {"clickhouse": frozenset()})
     else:

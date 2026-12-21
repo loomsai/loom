@@ -148,3 +148,21 @@ def test_an_upstream_change_reaches_the_hit() -> None:
     # The server leaves both off the wire when nothing the row rests on changed.
     bare = _parse_search_hit(base)
     assert (bare.upstream_changed, bare.upstream_change) == (None, None)
+
+
+def test_decision_confirmation_and_kind_state_reach_the_hit() -> None:
+    base = {"memory_key": "k", "memory_type": "decision", "content_excerpt": "x"}
+    base |= {"distance": 0.1, "similarity": 0.9}
+    confirmation = {
+        "state": "confirmed",
+        "by": [{"actor": "user", "at": "2026-01-02T00:00:00Z", "participant": True}],
+    }
+    kind_state = {
+        "kind": "decision",
+        "status": "decided",
+        "set_aside": {"reason": "scope", "on": "2026-01-03"},
+    }
+    hit = _parse_search_hit(base | {"confirmation": confirmation, "kind_state": kind_state})
+    assert (hit.confirmation, hit.kind_state) == (confirmation, kind_state)
+    bare = _parse_search_hit(base)
+    assert (bare.confirmation, bare.kind_state) == (None, None)

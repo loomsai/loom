@@ -1,7 +1,8 @@
-"""A source's retention as the dashboard words it: its copy of the kinds that take
-retention, of the server's bound and of the server's product names and `kind_not_ready`
-sentence equals the server's, and its no-retention label says what the SDK's `loom sources
-show` prints. The dashboard's literals are read from `frontend/src/lib/knowledgeSources.ts`."""
+"""A source's retention and retirements as the dashboard words them: its copy of the
+kinds that take retention, of the server's bound and of the server's product names and
+`kind_not_ready` sentence equals the server's, its no-retention label says what the SDK's
+`loom sources show` prints, and it words every retirement mechanism the server records. The
+dashboard's literals are read from `frontend/src/lib/knowledgeSources.ts`."""
 
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from loom import cli_sources
 
-from server.knowledge.domain import source_controls
+from server.knowledge.domain import removals, source_controls
 
 TS = Path(__file__).resolve().parents[2] / "frontend" / "src" / "lib" / "knowledgeSources.ts"
 
@@ -58,3 +59,14 @@ def test_the_dashboard_names_each_kind_as_the_servers_refusal_does() -> None:
         "Slack", "${PRODUCT_NAMES[kind] ?? kind}"
     )
     assert f"`{said}`" in TS.read_text()
+
+
+def test_the_dashboard_words_every_retirement_mechanism_the_server_records() -> None:
+    """Fails when a mechanism the server records has no words in the Retirements panel,
+    which would show its raw value, or the panel words one the server never records."""
+    text = TS.read_text()
+    body = re.search(r"const MECHANISM_WORDS: Record<string, string> = \{(.*?)\};", text, re.S)
+    assert body
+    worded = re.findall(r'^\s*(\w+|""): "[^"]*",$', body.group(1), re.M)
+    # '' is a record written before records named their mechanism.
+    assert {key.strip('"') for key in worded} == set(removals.MECHANISMS) | {""}

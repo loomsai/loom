@@ -1,0 +1,16 @@
+{
+  "name": "show_file",
+  "arguments": {
+    "commit": "7a5b3a54fa4cc16d08eda9ec1a47bc0bed2c955d",
+    "path": "docs/expenses.md"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "# Expenses\n\nHow to claim an expense, with receipts within 30 days.\n"
+      }
+    ],
+    "isError": false
+  }
+}
